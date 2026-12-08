@@ -1191,13 +1191,13 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
 
 
 def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """Every image the prompts of a history carry."""
+    """Every image the typed prompts of a history carry, as its transcript lists them."""
     return [
         image
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if is_typed_prompt(part)
         for image in user_images(part)
     ]
 

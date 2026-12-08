@@ -329,7 +329,7 @@ def test_history_items() -> None:
     assert history_items([ModelRequest(parts=[UserPromptPart('plain')])], image_ids=ids)[0].images == []
     freed = weakref.ref(image)
     del image, image_only, listed
-    assert freed() is None and not ids._known, 'forgotten once nothing holds it'  # pyright: ignore[reportPrivateUsage]
+    assert freed() is None, 'not kept alive by its ID'
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40

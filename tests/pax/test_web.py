@@ -41,10 +41,18 @@ from websockets.typing import Origin
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserContent, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    FinalResultEvent,
+    ModelMessage,
+    ModelRequest,
+    UserContent,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins import web
 from pydantic_ai_pax.builtin_plugins.web import (
@@ -98,6 +106,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionEndReason
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.image_codec import decode_images
+from pydantic_ai_pax.runtime.imported_history import imported_context
 from pydantic_ai_pax.runtime.project_identity import (
     MISSING,
     ProjectIdentity,
@@ -703,13 +712,23 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     del prompt, image
     held = channel.image(image_id(red))
     assert held is not None, 'from the history'
+    # A turn whose compaction dropped it from the run's messages: the snapshot still lists it from the conversation.
+    web_.portal.call(channel.run_started, 'next')
+    web_.portal.call(
+        lambda: channel.observe(FinalResultEvent(tool_name=None, tool_call_id=None), usage=RunUsage(), messages=[])
+    )
+    assert channel.image(image_id(red)) is held, 'while the run has compacted it away'
+    web_.portal.call(channel.run_ended, 'completed')
+    hidden = imported_context('', source='claude', kind='file', files=[held], at=datetime.now())
+    web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[hidden])])
+    assert channel.image(image_id(red)) is None, 'not as context the transcript hides'
     # As `/compact` replaces the history.
     web_.portal.call(conversation.commit_messages, list[ModelMessage]())
     assert channel.image(image_id(red)) is None, 'not while only an in-flight request still holds it'
     again = BinaryContent(red.data, media_type=red.media_type)
     web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(['again', again])])])
     assert channel.image(image_id(red)) is again, 'the same image pasted again, though the dropped copy lives'
-    del held
+    del held, hidden
     gc.collect()
     assert freed() is None, 'freed once only the session held it'
 

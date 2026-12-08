@@ -146,7 +146,8 @@ class SessionChannel:
 
     def image(self, image_id: str) -> BinaryContent | None:
         """The image the transcript lists as `image_id`: the running turn's, or one of the conversation's prompts'."""
-        held = [*self._prompt_images, *history_images(self.messages)]
+        conversation = self.session.conversation.messages
+        held = [*self._prompt_images, *history_images(conversation), *history_images(self.messages)]
         return next((image for image in held if self._image_ids(image) == image_id), None)
 
     def status(self) -> StatusInfo:
