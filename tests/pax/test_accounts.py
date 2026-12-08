@@ -784,3 +784,30 @@ def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
     )
     codex = context.model_defaults('openai-codex:gpt-6-astra')('openai-codex:gpt-6-astra')
     assert codex is not None and codex.get('openai_service_tier') != 'ultrafast'
+
+
+async def test_a_listed_keyed_default_account_uses_the_environment(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    save_codex_credentials(account='openai@team', value='{}')
+    settings = Settings.model_validate(
+        {'accounts': [{'account': 'openai', 'settings': {'max_tokens': 32000}}, {'account': 'openai@team'}]}
+    )
+    default, team = accounts(store, settings.accounts)
+    assert default.signed_in and default.profile is None and team.signed_in
+    assert [item.profile for item in pool(store, 'openai', settings.accounts)] == [None, 'team']
+    assert [option.value for option in account_options(store, 'openai:gpt-5', settings.accounts)] == [
+        'openai@default:gpt-5',
+        'openai@team:gpt-5',
+        'openai@*:gpt-5',
+    ]
+    resolver = ModelResolver(
+        console=Console(file=io.StringIO()),
+        store=store,
+        settings=lambda: settings.model_copy(update={'pool_accounts': True}),
+    )
+    assert await resolver.expand('openai:gpt-5') == ['openai@default:gpt-5', 'openai@team:gpt-5']
+    # A login alias names the account it signs in to, so it is never a second one.
+    alias = Settings.model_validate({'accounts': [{'account': 'codex@work'}]}).accounts
+    assert alias[0].account == 'openai-codex@work'
+    with pytest.raises(ValidationError, match='listed more than once: openai-codex@work'):
+        Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})

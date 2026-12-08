@@ -61,7 +61,8 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
     """Every account by provider, `listed` ones first in their order, then the rest in the saved order.
 
     Logins found in the credential store are saved first, so they keep their place. A listed account
-    Pax has no record of is signed out: nothing is looked up under a name a settings file chose.
+    Pax has no record of is signed out, as nothing is looked up under a name a settings file chose,
+    unless it is a core provider's default account, which uses the environment's key.
     """
     for provider, profile in _found():
         store.add_account(StoredAccount(provider=provider, profile=profile))
@@ -83,12 +84,26 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
                 profile=row.profile,
                 label=(place and place[1].label) or row.label,
                 plugin_login=row.plugin_login,
-                signed_in=(row.provider, row.profile) in saved
-                and (row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile))),
+                signed_in=_signed_in(row) if (row.provider, row.profile) in saved else _environment(row),
                 listed=place is not None,
             )
         )
     return found
+
+
+def _signed_in(row: StoredAccount) -> bool:
+    return row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile))
+
+
+def _environment(row: StoredAccount) -> bool:
+    """Whether `row` is a core provider's default account, which reads its key from the environment."""
+    from pydantic_ai_pax.models.model_catalog import runnable_providers
+
+    return (
+        row.profile is None
+        and row.provider not in (*SUBSCRIPTIONS, *CONNECTIONS)
+        and row.provider in runnable_providers()
+    )
 
 
 def _found() -> list[tuple[str, str | None]]:

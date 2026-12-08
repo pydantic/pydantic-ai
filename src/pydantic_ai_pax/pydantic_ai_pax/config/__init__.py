@@ -103,9 +103,11 @@ class AccountSettings(BaseModel):
     @field_validator('account')
     @classmethod
     def _one_account(cls, value: str) -> str:
+        from pydantic_ai_pax.models import LOGIN_ALIASES
         from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, split_profile
 
         provider, profile = split_profile(value)
+        provider = LOGIN_ALIASES.get(provider, provider)
         if not _PROVIDER.fullmatch(provider) or profile == ALL:
             raise ValueError(f'{value!r}: name one account, as PROVIDER or PROVIDER@PROFILE.')
         return account(provider, None if profile == DEFAULT else profile)
