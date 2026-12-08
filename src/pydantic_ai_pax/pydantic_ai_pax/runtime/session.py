@@ -81,7 +81,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -107,8 +107,22 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
-_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority] | None] = ContextVar('pax_folder_authority', default=None)
-"""The running session's folder (`Session.workspace`) and the `authority` its `LocalWorkspace` gives its files."""
+@dataclass(frozen=True, kw_only=True)
+class _RunFolder:
+    """The running session's folder and the trust that sets the `authority` of its files."""
+
+    folder: str
+    """`Session.workspace`."""
+    authority: Authority
+    """The `authority` the session's `LocalWorkspace` gives the folder's files."""
+    trust: WorkspaceTrust | None
+    """`Session.trust`; `None` for a host that decides the folder's authority itself."""
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None
+    """`Session.resolve_trust`, which looks up the trust of a folder in another trust scope."""
+
+
+_FOLDER_AUTHORITY: ContextVar[_RunFolder | None] = ContextVar('pax_folder_authority', default=None)
+"""The running session's folder and its trust, for `folder_authority` and `scope_authority`."""
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -118,9 +132,25 @@ async def folder_authority(directory: str | Path) -> Authority:
     """
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
-    session_folder, authority = folder
     resolved = await to_thread.run_sync(Path(directory).resolve)
-    return authority if str(resolved) == session_folder else 'operator'
+    return folder.authority if str(resolved) == folder.folder else 'operator'
+
+
+async def scope_authority(directory: Path) -> Authority:
+    """The most `authority` folder trust gives the files in `directory` during the running session's run.
+
+    In the session's trust scope, `'operator'`: the session's own decision is what `folder_authority` gives. In
+    another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
+    and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
+    """
+    if (folder := _FOLDER_AUTHORITY.get()) is None or folder.trust is None:
+        return 'operator'
+    scope = await to_thread.run_sync(trust_scope, directory)
+    if scope.key == folder.trust.scope.key:
+        return 'operator'
+    other = None if folder.resolve_trust is None else await folder.resolve_trust(directory)
+    # A host that can't look up another folder's decision leaves it undecided.
+    return 'none' if other is None else other.authority
 
 
 class SessionStepStore(SqliteStepStore):
@@ -1395,7 +1425,9 @@ class Session(Generic[DepsT, OutputT]):
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        _FOLDER_AUTHORITY.set(
+            _RunFolder(folder=self.workspace, authority=authority, trust=self.trust, resolve_trust=self.resolve_trust)
+        )
         path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
         if (
             local := local_workspace(

@@ -1254,6 +1254,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.resolve_trust = self.session.resolve_trust
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window

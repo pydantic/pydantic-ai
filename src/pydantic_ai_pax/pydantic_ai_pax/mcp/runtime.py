@@ -14,6 +14,7 @@ An OAuth server connects with its stored sign-in only; `/mcp auth NAME` is the o
 Signed out, it is marked `error` with that hint instead of holding the prompt up for a sign-in.
 """
 
+import os
 import textwrap
 import time
 from collections.abc import Awaitable, Callable
@@ -263,15 +264,20 @@ class MCPServers:
 
         Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
         capped at the authority the session gives its folder's files (`folder_authority`), which folder trust sets, as
-        for the instruction files Pax reads from the folder and the folders above it. Accepting the file with
-        `/mcp trust` lets its servers run; it doesn't raise the ceiling.
+        for the instruction files Pax reads from the folder and the folders above it. A file found in a folder above
+        the session's that has a trust decision of its own, outside a Git repository, is also capped at that
+        folder's (`scope_authority`). Accepting the file with `/mcp trust` lets its servers run; it doesn't raise the
+        ceiling.
         """
-        if entry.source != 'project':
+        if entry.source != 'project' or entry.path is None:
             return 'operator'
         # Imported here: `runtime.session` reaches this package through `runtime.workspace_trust`.
-        from pydantic_ai_pax.runtime.session import folder_authority
+        from pydantic_ai_pax.runtime.session import folder_authority, scope_authority
 
-        return await folder_authority(self.store.workspace)
+        workspace = await to_thread.run_sync(self.store.workspace.resolve)
+        # The file is found at or above the session's folder, so the folder holding it is the one they share.
+        owner = Path(os.path.commonpath([workspace, entry.path]))
+        return _lower(await folder_authority(workspace), await scope_authority(owner))
 
     async def authority(self, entry: ServerEntry) -> Authority:
         """The server's authority: its `authority` setting, else `'operator'`, never above its `ceiling`.

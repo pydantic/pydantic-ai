@@ -119,11 +119,12 @@ async def run_session(
     mine: StdioServer | None = None,
     plugged: StdioServer | None = None,
     output: io.StringIO | None = None,
+    decided: dict[Path, bool] | None = None,
 ) -> list[ModelMessage]:
     """One prompt in a Pax session in `folder`, with your eager server `mine` and the accepted project file's `repo`.
 
     `trusted=None` leaves the folder undecided. `mine` replaces your server, `plugged` adds a server `plugged` to the
-    plugin's settings, and `output` gets what the plugin prints.
+    plugin's settings, `output` gets what the plugin prints, and `decided` holds trust decisions for other folders.
     """
     store = MCPStore(folder / 'config', workspace=folder)
     store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
@@ -132,8 +133,8 @@ async def run_session(
     servers: Servers = {} if plugged is None else {'plugged': plugged}
     plugin = MCPPlugin(host, MCPSettings(servers=servers), store=store)
     settings = SettingsStore(folder / 'config.db')
-    if trusted is not None:
-        settings.set_workspace_trust(folder.resolve(), trusted=trusted)
+    for directory, decision in {**(decided or {}), **({} if trusted is None else {folder: trusted})}.items():
+        settings.set_workspace_trust(directory.resolve(), trusted=decision)
     shell = create_shell(
         Agent(FunctionModel(stream_function=recorded.model), deps_type=type(None), output_type=str),
         deps=None,
@@ -306,6 +307,25 @@ async def test_a_trusted_project_server_can_lower_its_authority(tmp_path: Path) 
     await run_session(tmp_path, recorded, trusted=True, output=output)
     assert recorded.authorities == {'mcp_repo': 'user'}
     assert output.getvalue() == ''
+
+
+@pytest.mark.parametrize(
+    ('parent', 'expected'),
+    [(True, 'operator'), (False, 'none'), (None, 'none')],
+    ids=['trusted-parent', 'untrusted-parent', 'undecided-parent'],
+)
+async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
+    tmp_path: Path, parent: bool | None, expected: Authority
+) -> None:
+    """Outside a Git repository a folder's trust decision is its own, so a session in a trusted subfolder doesn't
+    lend it to the `.mcp.json` Pax finds in the folder above: that file has at most what its own folder's decision
+    gives it, `'none'` without one."""
+    project_file(tmp_path, eager=False)
+    child = tmp_path / 'child'
+    child.mkdir()
+    recorded = Recorded(load='mcp_repo')
+    await run_session(child, recorded, trusted=True, decided={} if parent is None else {tmp_path: parent})
+    assert recorded.authorities == {'mcp_repo': expected}
 
 
 def test_an_invalid_authority_is_a_validation_error() -> None:
