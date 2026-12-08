@@ -475,6 +475,21 @@ async def test_undecodable_and_replacement_char_names_keep_their_own_patches(rep
     assert texts == ['first = 1', 'second = 2']
 
 
+async def test_undecodable_content_asks_before_marking_reviewed(repo: Path) -> None:
+    """An invalid UTF-8 byte reads as U+FFFD, like a literal one, so the file counts as not fully shown."""
+    (repo / 'deny.sh').write_bytes('[ "$u" = "\ufffd" ]\n'.encode())
+    git(repo, 'add', 'deny.sh')
+    git(repo, 'commit', '-q', '-m', 'deny')
+    (repo / 'deny.sh').write_bytes(b'[ "$u" = "\xff" ]\n')
+    (repo / 'plain.py').write_text('x = "\ufffd"\n')
+    bundle = await load_review_bundle(repo, conversation_id='bytes-ffd', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert (
+        by_path['deny.sh'].hides_content and by_path['deny.sh'].note == 'Bytes that are not UTF-8 are shown as \ufffd.'
+    )
+    assert not by_path['plain.py'].hides_content
+
+
 async def test_checkout_name_ending_in_a_space_is_kept(tmp_path: Path) -> None:
     root = tmp_path / 'project '
     root.mkdir()

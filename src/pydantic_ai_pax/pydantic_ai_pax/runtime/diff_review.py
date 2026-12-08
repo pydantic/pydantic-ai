@@ -750,6 +750,8 @@ def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
         removed=entry.removed,
         lines=entries,
         truncated=entry.truncated or char_truncated or line_truncated,
+        note='Bytes that are not UTF-8 are shown as �.' if entry.undecodable else None,
+        hides_content=entry.undecodable,
     )
 
 

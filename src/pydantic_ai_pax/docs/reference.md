@@ -3655,7 +3655,8 @@ views inside the browser with **Ctrl+V** (or `v`):
 - **All**: every change against the branch's merge-base with `origin/HEAD`, `main`, or `master`
   (or against `HEAD` on the base branch, or the empty tree before the first commit). Files with
   uncommitted edits are marked `●`.
-- **Uncommitted**: working-tree, staged, and untracked changes against `HEAD`.
+- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Staged
+  content that differs from the file on disk is not shown separately.
 - **Since review**: changes since you last pressed **Ctrl+A** (mark reviewed). When a review
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.

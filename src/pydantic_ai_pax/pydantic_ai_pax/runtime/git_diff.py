@@ -73,6 +73,8 @@ class GitDiffFile:
     binary: bool = False
     diff: str = ''
     truncated: bool = False
+    undecodable: bool = False
+    """Whether `diff` shows bytes that are not UTF-8 as U+FFFD, so it may not tell them from a literal one."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -355,10 +357,15 @@ async def diff_against(
             binary=entry.binary,
             diff='' if entry.binary else _readable(bodies.get(entry.path, '')),
             truncated=entry.path in truncated_paths,
+            undecodable=_SURROGATE.search(bodies.get(entry.path, '')) is not None,
         )
         for entry in selected
     )
     return DiffResult(files=files, omitted=omitted, all_paths=all_paths)
+
+
+_SURROGATE = re.compile('[\udc80-\udcff]')
+"""An undecodable byte, as `surrogateescape` decodes it."""
 
 
 def _readable(text: str) -> str:
