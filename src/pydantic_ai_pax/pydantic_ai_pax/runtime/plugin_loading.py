@@ -41,9 +41,9 @@ HOOKS = frozenset(
     name
     for name in dir(AbstractCapability)
     if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name in ('for_run', 'get_workspace', 'process_history', 'compact_history')
+    or name in ('for_agent', 'for_run', 'get_workspace', 'process_history', 'compact_history')
 )
-"""The `AbstractCapability` methods that see or change a run, or build what it binds (`for_run`, `get_workspace`)."""
+"""The `AbstractCapability` methods that see or change a run, or build what it binds (`for_agent`, `for_run`, `get_workspace`)."""
 
 
 def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[DepsT]]:
@@ -145,8 +145,10 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         self.plugins.append_instructions(name)
         if name in self._bound_at_start.get(run, ()):
             return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'
-        loaded[name] = self._toolsets(name)
+        loaded[name] = toolsets = self._toolsets(name)
         self._serve(run)
+        if not toolsets:
+            return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
     def _serve(self, run: str) -> None:

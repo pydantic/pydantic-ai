@@ -16,7 +16,8 @@ from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls
+from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -308,6 +309,9 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
     assert 'greet' not in script.tools[2]
+    assert returns(script.requests[2]) == [
+        'Loaded greeter. Its tools, instructions and hooks apply from the next prompt.'
+    ]
     # From the next prompt it binds like any plugin: a deferred one through `load_capability`.
     assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
     # Bound unguarded, as any plugin's own capability is, so a failing setup still fails closed.
@@ -315,12 +319,17 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     await loader.close('exit')
 
 
-def test_a_workspace_provider_is_not_plain() -> None:
+def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
     class Scoped(Capability[None]):
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
             return None  # pragma: no cover
 
+    class PerAgent(Capability[None]):
+        def for_agent(self, agent: AbstractAgent[None, Any]) -> AbstractCapability[None]:
+            return self  # pragma: no cover
+
     assert not is_plain(Scoped())
+    assert not is_plain(PerAgent())
     assert is_plain(Capability[None]())
 
 

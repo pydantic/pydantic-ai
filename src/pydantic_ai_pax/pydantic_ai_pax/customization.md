@@ -127,10 +127,9 @@ class Search(Plugin):
         )
 ```
 
-The model loads a drop-in it wrote with load_plugin(name), asking first outside
-/permissions full: tools work from its next step, instructions and hooks from
-the next prompt. You can restart Pax, or use /plugins enable search (/plugins
-reload search after editing). /greet Ada prints Hello Ada. Or
+The model loads a drop-in it wrote with load_plugin(name), asking first unless
+/permissions full; or restart, or /plugins enable|reload search. /greet Ada
+prints Hello Ada. Or
 install a package in Pax's Python environment and run /plugins add search
 my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability
