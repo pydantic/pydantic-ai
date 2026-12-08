@@ -80,7 +80,7 @@ class SessionTracing(AbstractCapability[None]):
                 .get_tracer(SCOPE)
                 .start_span(
                     'Pax session',
-                    context=Context() if left is None else set_span_in_context(NonRecordingSpan(left)),
+                    context=Context() if left is None else set_span_in_context(NonRecordingSpan(left), Context()),
                     attributes={
                         'agent_session_id': session_id,
                         'logfire.msg': 'Pax session',
@@ -97,15 +97,20 @@ class SessionTracing(AbstractCapability[None]):
             loop.call_soon_threadsafe(self._schedule_rotation)
         return self._roots[session_id]
 
-    def switch(self) -> None:
-        """End the roots of every conversation but the current one, remembering them to continue on resume."""
-        session_id = self._bind_identity()
+    def switch(self, held: set[str]) -> None:
+        """End the roots of conversations neither current nor `held` by a live session, to continue them on resume."""
+        held = {*held, self._bind_identity()}
         for left, span in tuple(self._roots.items()):
-            if left != session_id:
+            if left not in held:
                 del self._roots[left]
                 if span.is_recording():
                     self._left.setdefault(left, span.get_span_context())
                     span.end()
+
+    def forget(self, conversation_id: str) -> None:
+        """Drop a deleted or reused conversation's left root and latest run, so a new one with its ID starts afresh."""
+        self._left.pop(conversation_id, None)
+        self._turns.pop(conversation_id, None)
 
     def turn(self) -> tuple[SpanContext, SpanContext | None] | None:
         """The current conversation's root and, once one ran under it, its latest run; `None` before a root opens.

@@ -7,6 +7,8 @@ import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import anyio
 import pytest
@@ -31,7 +33,15 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ConversationChanged, PluginHost, SessionStart, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    ConversationDeleted,
+    LiveSessions,
+    PluginHost,
+    SessionStart,
+    TurnEnd,
+    TurnStart,
+)
 from pydantic_ai_pax.runtime.session import Session, current_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui import telemetry
@@ -512,6 +522,72 @@ async def test_leaving_a_conversation_ends_its_root_and_resuming_continues_its_t
     assert resumed.parent == first.context
     runs = [span for span in recorder.spans() if operation(span) == 'invoke_agent']
     assert runs[-1].parent == resumed.context
+
+
+@pytest.mark.parametrize('forget', ['rotate', 'delete'])
+async def test_rotation_and_deletion_forget_left_conversations(recorder: Recorder, forget: str) -> None:
+    session_id = 'first'
+    plugin = load_logfire(
+        PluginHost(
+            name='observability', console=Console(file=io.StringIO()), settings={}, session_id=lambda: session_id
+        )
+    )
+    tracing = plugin.capabilities[0]
+    assert isinstance(tracing, logfire_session.SessionTracing)
+    agent = Agent(TestModel(), deps_type=type(None))
+    await plugin.dispatch(SessionStart(agent=agent))
+    try:
+        await agent.run('first', capabilities=plugin.capabilities, conversation_id=session_id)
+        session_id = 'second'
+        await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
+        await agent.run('second', capabilities=plugin.capabilities, conversation_id=session_id)
+        if forget == 'rotate':
+            tracing._rotate()  # pyright: ignore[reportPrivateUsage]
+        else:
+            await plugin.dispatch(ConversationDeleted(conversation_id='first'))
+        assert set(tracing._turns) == {'second'}  # pyright: ignore[reportPrivateUsage]
+        session_id = 'first'
+        await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
+        await agent.run('again', capabilities=plugin.capabilities)
+    finally:
+        await close(plugin)
+    roots = [span for span in recorder.spans() if span.name == 'Pax session']
+    assert [(span.attributes or {})['agent_session_id'] for span in roots] == ['first', 'second', 'first']
+    assert all(span.parent is None for span in roots)
+
+
+async def test_switching_keeps_the_roots_of_conversations_other_live_sessions_hold(recorder: Recorder) -> None:
+    session_id = 'other'
+    held = ['other']
+    live = SimpleNamespace(listing=lambda: [SimpleNamespace(session_id=held_id) for held_id in held])
+    plugin = load_logfire(
+        PluginHost(
+            name='observability',
+            console=Console(file=io.StringIO()),
+            settings={},
+            session_id=lambda: session_id,
+            live=cast(LiveSessions, live),
+        )
+    )
+    agent = Agent(TestModel(), deps_type=type(None))
+
+    def roots() -> list[object]:
+        return [(span.attributes or {})['agent_session_id'] for span in recorder.spans() if span.name == 'Pax session']
+
+    await plugin.dispatch(SessionStart(agent=agent))
+    try:
+        await agent.run('other', capabilities=plugin.capabilities)
+        session_id = 'first'
+        held = ['other', 'first']
+        await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
+        await agent.run('first', capabilities=plugin.capabilities)
+        session_id = 'second'
+        held = ['other', 'second']
+        await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
+        assert roots() == ['first']
+    finally:
+        await close(plugin)
+    assert sorted(map(str, roots())) == ['first', 'other']
 
 
 async def test_a_background_run_keeps_its_nesting_when_the_shell_leaves_its_conversation(recorder: Recorder) -> None:

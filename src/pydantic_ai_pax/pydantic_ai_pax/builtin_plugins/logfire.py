@@ -39,6 +39,7 @@ from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     PanelView,
     Plugin,
     PluginHost,
@@ -272,7 +273,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 self._pax.log('info', 'turn {outcome}', attributes={'outcome': event.outcome})
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
-        self._session_tracing.switch()
+        live = self.host.live.listing() if self.host.live is not None else []
+        self._session_tracing.switch({session.session_id for session in live if session.session_id is not None})
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        self._session_tracing.forget(event.conversation_id)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # HTTPX instrumentors are global: if another plugin instance remains, point them at its live provider.
