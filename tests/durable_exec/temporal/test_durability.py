@@ -4698,9 +4698,7 @@ class _ToolsetWrappingCombined(CombinedCapability[None]):
 
 @dataclass
 class _PerRunWorkspace(AbstractCapability[None]):
-    def get_workspace(
-        self, ctx: RunContext[None], *, ref: WorkspaceRef | None
-    ) -> WorkspaceBackend | None:  # pragma: no cover
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         return None
 
 
