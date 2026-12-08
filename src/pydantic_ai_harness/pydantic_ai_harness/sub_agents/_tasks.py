@@ -544,6 +544,8 @@ class DelegationTasks:
         self._queued_questions: dict[str, str] = {}
         self._woken = anyio.Event()
         self._stops: set[str] = set()
+        # Who cancelled each child with `cancel_task`: the run's own id is `None`.
+        self._cancellers: dict[str, str | None] = {}
         self._emitters: dict[tuple[str, str | None], list[Emitter]] = {}
         self._starting: dict[str, int] = {}
         self._live: dict[str, _LiveRun] = {}
@@ -1027,6 +1029,7 @@ class DelegationTasks:
             record.started_at, record.delivered = time.time(), False
             self._stopping.discard(record.id)
             self._stops.discard(record.id)
+            self._cancellers.pop(record.id, None)
             self._unsteered.pop(record.id, None)
             record.generation += 1
             record.run_id = uuid4().hex
@@ -1089,6 +1092,7 @@ class DelegationTasks:
             self._live.pop(record.id, None)
             self._stops.discard(record.id)
             record.status, record.finished_at = 'finished', time.time()
+            self._withhold_cancelled_report(record)
             # A cancelled/failed parent cannot leave descendants without an observer.
             if record.outcome != 'ok':
                 for child in tuple(self.records.values()):
@@ -1140,6 +1144,7 @@ class DelegationTasks:
                 # Its run never started to read steering sent meanwhile.
                 self._unsteered.pop(task_id, None)
                 self._settle_unstarted(record)
+                self._withhold_cancelled_report(record)
                 await self.notify(record)
             await self.save(record)
         if cleanup.cancel_called:
@@ -1457,6 +1462,19 @@ class DelegationTasks:
         question = self._questions.get(task_id)
         if question is not None and not question.answer.done():
             self._resolve(task_id, question, CANCELLED_ANSWER)
+
+    def cancelling(self, task_id: str, *, by: str | None) -> None:
+        """Note that `by` (a task's id, or `None` for the run) cancelled this child with `cancel_task`.
+
+        When `by` is the child's parent, a `cancelled` outcome isn't reported back to it: it already knows, and
+        a report queued as its run ends would turn its output into another turn. A report of any other outcome,
+        such as a child that finished before it stopped, is still delivered.
+        """
+        self._cancellers[task_id] = by
+
+    def _withhold_cancelled_report(self, record: DelegationTask) -> None:
+        if record.outcome == 'cancelled' and self._cancellers.get(record.id, '') == record.parent_id:
+            record.delivered = True
 
     def stop_requested(self, task_id: str) -> bool:
         """Whether `request_stop` asked this child to stop."""
