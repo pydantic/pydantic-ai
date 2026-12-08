@@ -749,8 +749,13 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     model last received in `original`, on the request holding the load in `compacted`, as the request after a load
     states it. The request then carries the instructions along with the tools, and the next one finds nothing to
     state. A request is replaced with a copy, so a message the compaction kept isn't changed.
+
+    Only text an instruction change in `original` stated is restated: those are the framework's own records, which
+    `sanitize_messages` strips from a client's history. A legacy load result's `instructions` is tool data a client
+    can forge, so a load it alone states is left to the next request, which resolves the capability's instructions.
     """
     before = LoadedInstructionValues.of(original)
+    trusted = set(before.stated_in_history)
     after = LoadedInstructionValues()
     holders: dict[str, int] = {}
     for index, part in loaded_window_parts(compacted):
@@ -760,7 +765,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
             holders.update(dict.fromkeys(after.observe(part), index))
     statements: dict[int, list[InstructionDeltaPart]] = {}
     for capability_id, value in after.values.items():
-        if value is None and (text := before.values.get(capability_id)) is not None:
+        if value is None and capability_id in trusted and (text := before.values[capability_id]) is not None:
             statements.setdefault(holders[capability_id], []).append(
                 _instruction_change(
                     loaded_instruction_id(capability_id), None, text, authority=before.authority_of(capability_id)
@@ -845,7 +850,8 @@ def restated_lowered_instructions(
 
     Each with the text and authority the model last received in `original`, so the compacted request carries
     them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
-    `restate_loaded_instructions`.
+    `restate_loaded_instructions`. Every statement comes from an instruction change, the framework's own record,
+    which `sanitize_messages` strips from a client's history.
     """
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
     kept = LoweredInstructions.of(compacted).values
