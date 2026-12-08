@@ -1505,7 +1505,7 @@ class _SummaryRequests(Generic[AgentDepsT]):
         if (budget := self.summarizer.max_summary_tokens) is not None:
             prompt = f'{prompt}\n\nWrite the complete summary within {budget} tokens.'
             if summary is not None:
-                prompt = f'{prompt} When updating a previous summary, rewrite it within this budget rather than appending to it.'
+                prompt = f'{prompt} Rewrite the previous summary within this budget rather than appending to it.'
         return prompt
 
 

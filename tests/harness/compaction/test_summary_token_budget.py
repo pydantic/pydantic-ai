@@ -98,7 +98,9 @@ class TestSummarizingCompaction:
             if budget is not None:
                 assert f'within {budget} tokens' in prompt
                 # Only an update has a previous summary to rewrite.
-                assert ('rewrite it within this budget rather than appending to it' in prompt) == (index == 1)
+                assert ('Rewrite the previous summary within this budget rather than appending to it' in prompt) == (
+                    index == 1
+                )
             else:
                 assert 'Write the complete summary within' not in prompt
             if not custom_prompt:

@@ -198,8 +198,9 @@ exhausting them raises `UnexpectedModelBehavior` rather than replacing history. 
 request's output-token limit, which includes reasoning/thinking tokens on providers that count
 them: on a reasoning summary model, set it well above the expected reasoning or disable thinking
 for the summary call via `model_settings`.
-Configure `FallbackCompaction(fallback_on=(UnexpectedModelBehavior, UsageLimitExceeded), ...)`
-to move to the next strategy on summary failure or exhausted usage.
+`FallbackCompaction` already falls back on `UnexpectedModelBehavior`. To also fall back when the summary run
+exhausts its usage limits, add `UsageLimitExceeded` to its `fallback_on`, e.g.
+`fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior, UsageLimitExceeded)`.
 `keep_messages=0` still keeps the newest message, the request being answered, alongside the summary.
 On its own trigger, a summary whose compacted history is not estimated smaller than the original
 is discarded and the history left unchanged (a `compact_messages` span with
