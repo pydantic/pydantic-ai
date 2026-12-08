@@ -439,6 +439,11 @@ def test_a_capability_with_a_hook_is_not_grouped(method: str) -> None:
     assert not _groupable(WrapperCapability(sets_up()))
 
 
+def test_every_hook_or_a_lowered_authority_keeps_a_capability_out_of_a_group() -> None:
+    assert {'process_history', 'compact_history', 'before_tool_execute', 'for_run'} <= set(_HOOKS)
+    assert not _groupable(type('Untrusted', (AbstractCapability,), {'authority': 'none'})())
+
+
 def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
     assert _groupable(WrapperCapability(Capability[None](instructions='Grouped.')))
     assert not _groupable(Capability[None](instructions='Prefixed.').prefix_tools('x'))

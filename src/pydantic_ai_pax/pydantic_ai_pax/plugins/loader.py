@@ -9,6 +9,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from inspect import isfunction
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Generic, Literal, TypeGuard, cast
@@ -185,19 +186,29 @@ class PluginLoads(AbstractCapability[DepsT]):
 
 # A group member's hooks apply only while the group is loaded: from after `before_run` on, and not once history
 # processing drops its load. So only a capability that contributes instructions alone joins a group.
-_CONTENT = {'get_serialization_name', 'get_ordering', 'get_instructions', 'get_description', 'get_toolset'}
+_NOT_HOOKS = {
+    'apply',
+    'visit_and_replace',
+    'listens_to',
+    'get_ordering',
+    'with_authority',
+    'durable_unsupported_reason',
+    'prefix_tools',
+    'get_instructions',
+    'get_description',
+    'get_toolset',
+}
 _HOOKS = tuple(
     name
-    for name in vars(AbstractCapability)
-    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'for_', 'get_', 'handle_', 'resolve_'))
-    and name not in _CONTENT
+    for name, value in vars(AbstractCapability).items()
+    if isfunction(value) and not name.startswith('_') and name not in _NOT_HOOKS
 )
 _BASES = (AbstractCapability, WrapperCapability, CombinedCapability)
 _PASS_THROUGH = {getattr(base, method) for base in _BASES for method in (*_HOOKS, 'get_toolset')}
 
 
 def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
-    """Whether `capability` can join a deferred group: not a function, and nothing in it deferred, hooked or with tools.
+    """Whether `capability` can join a deferred group: not a function, nothing in it deferred, lowered, hooked or with tools.
 
     A group member's tools name the group as their owner, which policy checks on a tool's capability don't expect.
     """
@@ -205,6 +216,7 @@ def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapabili
         return False
     return not any(
         part.defer_loading
+        or part.authority != 'operator'
         or any(getattr(type(part), method) not in _PASS_THROUGH for method in _HOOKS)
         or (type(part).get_toolset not in _PASS_THROUGH and _gives_tools(part))
         for part in parts(cast('AbstractCapability[Any]', capability))

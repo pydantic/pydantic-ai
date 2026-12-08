@@ -1252,10 +1252,11 @@ bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-
 conversation and the prompt prefix stays byte-identical, also on `--resume`. Reloading it appends
 what changed; disabling it appends a withdrawal note, which doesn't remove the earlier text from the
 history. Only a capability that contributes instructions alone joins the group; one returned as a
-function, deferred itself, with tools, or overriding any hook stays bound as before, since a group
-member's hooks apply only while the group is loaded. Unloading or reloading a plugin loaded before
-the conversation began still changes the instructions. With `--agent`, an agent that has no on-demand capability gains the
-`load_capability` tool when the first such group is bound, which moves the prefix once.
+function, deferred itself, with tools, lowered below operator authority, or overriding any hook
+stays bound as before, since a group member's hooks apply only while the group is loaded. Unloading
+or reloading a plugin loaded before the conversation began still changes the instructions. With
+`--agent`, an agent that has no on-demand capability gains the `load_capability` tool when the first
+such group is bound, which moves the prefix once.
 
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
