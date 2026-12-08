@@ -108,7 +108,10 @@ def test_root_exports_guardrail_types_and_tool_name_constants():
     for name, module in [
         ('FILE_SYSTEM_TOOL_NAMES', file_system),
         ('SHELL_TOOL_NAMES', shell),
+        ('StreamGuardrailPart', guardrails),
         ('ToolBlocked', guardrails),
+        ('ToolCallInfo', guardrails),
+        ('ToolResultInfo', guardrails),
         ('ToolGuardrailFunc', guardrails),
         ('ToolResultGuardrailFunc', guardrails),
     ]:

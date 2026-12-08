@@ -46,7 +46,7 @@ flowchart TB
 
 ## Usage
 
-`pydantic_ai_harness` exports the four capabilities, `GuardrailResult`, the `InputGuardrailFunc`, `OutputGuardrailFunc` and `StreamGuardrailFunc` aliases, and the `GuardrailError`, `InputBlocked`, and `OutputBlocked` exceptions. Import `ToolCallInfo`, `ToolResultInfo`, `ToolBlocked`, `StreamGuardrailPart`, the tool guard aliases, and `detectors` from `pydantic_ai_harness.guardrails`:
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from `pydantic_ai_harness.guardrails`:
 
 ```python
 from pydantic_ai import Agent
