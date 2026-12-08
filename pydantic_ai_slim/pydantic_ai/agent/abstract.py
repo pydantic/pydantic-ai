@@ -1280,6 +1280,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 f'`run_ephemeral()` needs the `run()` of {type(self).__name__} to reach an `Agent` run, '
                 'but it returned without starting one.'
             )
+        if isinstance(run_result.output, DeferredToolRequests | PendingModelResponse):
+            raise exceptions.UserError(
+                'An ephemeral side turn must finish in one go, but it paused on deferred tool calls or a pending '
+                'response. Leave approval-gated, external and deferring tools out of `tools`.'
+            )
 
         durable_conversation_id = resolve_durable_conversation_id(
             prepared.grounding_conversation_id, run_id=run_result.run_id

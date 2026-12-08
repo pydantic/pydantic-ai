@@ -531,6 +531,17 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
     assert write_calls == []
 
 
+async def test_ephemeral_side_turn_refuses_to_pause_on_deferred_tools():
+    agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def guarded_write() -> str:
+        return 'written'  # pragma: no cover
+
+    with pytest.raises(UserError, match='must finish in one go'):
+        await agent.run_ephemeral('Write it', tools='all', record_summary=True)
+
+
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_ephemeral_tools_selector_restricts_wrapped_tools_and_drops_native():
     """A `ToolSelector` filters before and after `get_wrapper_toolset` (restricting `ToolSearch`) and drops native tools."""
