@@ -131,6 +131,7 @@ class Greeter""",
     )
 )
 
+INSTANCE_LOWERED = GREETER.replace('tools=[greet])', "tools=[greet]).with_authority('none')")
 OWNED = GREETER.replace('tools=[greet])', "tools=[greet], id='greeter')")
 NESTED = LOWERED.replace(
     "(Audited(instructions='Greet people with the greet tool.', tools=[greet]),)",
@@ -384,10 +385,11 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 )
 @pytest.mark.parametrize(
     'source',
-    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING],
+    [AUDITED, LOWERED, INSTANCE_LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING],
     ids=[
         'hooks',
         'lowered-authority',
+        'instance-lowered',
         'deferred',
         'per-run',
         'requires',
