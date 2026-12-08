@@ -7940,7 +7940,7 @@ async def test_google_model_armor_response_template_text_gets_blocked(
 
 
 _RESPONSE_BLOCK_MODEL_ARMOR_CONFIG: ModelArmorConfigDict = {
-    'response_template_name': 'projects/gen-lang-client-0498264908/locations/europe-west4/templates/pyai-response-template',
+    'response_template_name': f'projects/{os.getenv("GOOGLE_PROJECT", "pydantic-ai")}/locations/europe-west4/templates/pyai-response-template',
 }
 
 

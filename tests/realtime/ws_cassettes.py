@@ -42,6 +42,7 @@ from unittest import mock
 
 from pydantic_ai._utils import is_str_dict
 
+from ..cassette_hooks import scrub_vertex_project_in_text
 from ..conftest import try_import
 
 with try_import() as imports_successful:
@@ -272,7 +273,7 @@ def _scrub(value: Any) -> Any:
         value = _SECRET_RE.sub(_SECRET_PLACEHOLDER, value)
         for secret in _configured_secret_values():
             value = value.replace(secret, _SECRET_PLACEHOLDER)
-        return value
+        return scrub_vertex_project_in_text(value)
     if isinstance(value, dict):
         return {
             key: _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
