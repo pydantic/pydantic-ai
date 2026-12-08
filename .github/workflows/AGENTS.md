@@ -346,8 +346,8 @@ output is the artifact's id, and `review-statuses` downloads that artifact of it
 `review-statuses` runs no git on those objects. It decides which carried pull requests need a merge from its own read
 of their files, recomputes the base, head and merge base through the API, and uses the file's entry only when all three
 match. A missing entry, a mismatch, a merge that conflicts or fails, a verification job that failed or was skipped, a
-download that did not succeed, even one that left a file, or
-a file that is missing, unreadable or invalid fails the gate for a pull request that needs a merge, and only for it.
+download that did not succeed, even one that left a file, or a file that is missing, unreadable or invalid fails the
+gate for a pull request that needs a merge, and only for it.
 
 The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
 of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
