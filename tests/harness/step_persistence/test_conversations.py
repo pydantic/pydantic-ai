@@ -453,14 +453,13 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pyt
     summary = await check(store, summary)
     history.clear()
     await check(store, summary)
-    # Recreated under the same ID, revision and time, so the row is not the one `store` last wrote.
+    # Rewritten as it was, but by a writer without tokens: `store` can't know that, so it writes everything.
     history.append(ModelResponse(parts=[TextPart('kept')]))
     first = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
-    with closing(sqlite3.connect(store.database)) as conn:
-        (metadata,) = conn.execute('SELECT metadata FROM conversations WHERE id=?', (first.id,)).fetchone()
-    await other.delete(source=first)
-    await other.save(summary=replace(first, revision=0), messages=[ModelResponse(parts=[TextPart('recreated')])])
     with closing(sqlite3.connect(store.database)) as conn, conn:
-        conn.execute('UPDATE conversations SET metadata=? WHERE id=?', (metadata, first.id))
-    history.append(ModelRequest(parts=[UserPromptPart('after recreation')]))
+        conn.execute(
+            "UPDATE conversations SET messages=replace(messages, 'kept', 'lost'), search_text='lost' WHERE id=?",
+            (first.id,),
+        )
+    history.append(ModelRequest(parts=[UserPromptPart('after rewrite')]))
     await check(store, first)
