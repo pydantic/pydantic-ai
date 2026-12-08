@@ -14,10 +14,12 @@ from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -131,7 +133,9 @@ def _attributes(text: str) -> dict[str, str]:
     attributes: dict[str, str] = {}
     for name, value in zip(pieces[0:-1:2], pieces[1::2]):
         if (name := name.strip()).endswith('=') and (tokens := name[:-1].split()):
-            attributes[tokens[-1]] = html.unescape(value)
+            # An undecodable value, like a huge numeric reference, is left out rather than failing the record.
+            with suppress(ValueError):
+                attributes[tokens[-1]] = html.unescape(value)
     return attributes
 
 
@@ -307,7 +311,9 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     """
     part = UserPromptPart(instruction)
     if isinstance(last := prefix[-1], ModelRequest):
-        kept = [p for p in last.parts if getattr(p, 'scope', None) != 'request']
+        kept = [
+            p for p in last.parts if not (isinstance(p, SystemPromptPart | CapabilityPart) and p.scope == 'request')
+        ]
         return [*prefix[:-1], replace(last, parts=[*kept, part], conversation_id=conversation_id)]
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 

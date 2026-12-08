@@ -191,7 +191,10 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         ]
 
     async def test_a_tool_quote_in_tool_output_stays_one_excerpt(self):
-        recorder = Recorder(record='<summary>s</summary><quote source="tool" name="x">a </compaction_quote> b</quote>')
+        undecodable = '&#' + '1' * 5000 + ';'
+        recorder = Recorder(
+            record=f'<summary>s</summary><quote source="tool" name="x" path="{undecodable}">a </compaction_quote> b</quote>'
+        )
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
 
         await agent.run('next', message_history=history(), compact=True)
