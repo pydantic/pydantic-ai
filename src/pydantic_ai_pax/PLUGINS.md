@@ -1292,7 +1292,7 @@ settings using the former import paths are redirected to the new modules.
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, and reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
-| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a managed headless Chromium, refusing private and loopback addresses and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
+| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a managed headless Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
@@ -2829,19 +2829,21 @@ output, and a page can carry instructions meant for it. Matching `cdp_browser`,
 approval outside `full` mode and while plan mode is on. Set `allowed_domains` when
 the model reads pages you do not control and you want it kept to known sites.
 
-**In a sandbox.** Chromium runs where Pax runs, also for a [`/sandbox`](docs/reference.md#sandboxes-sandbox)
-conversation: pages load over this machine's network, not the sandbox's, and a
-server the model starts in the sandbox is out of the browser's reach. Chromium's
-own renderer sandbox stays on unless you set `chromium_sandbox: false`.
+**In a sandbox.** Chromium runs where Pax runs, also for a
+[`/sandbox`](docs/reference.md#sandboxes-sandbox) conversation: pages load over
+this machine's network, not the sandbox's, and a server the model starts in the
+sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
+unless you set `chromium_sandbox: false`.
 
 Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
 note that a visible window lets the model paste from your desktop clipboard),
 `block_private_addresses` (set `false` to reach a local dev server; that lifts
 the check for every private address, cloud metadata included, so pair it with
-`allowed_domains`; `file:` URLs remain refused either way), and `chromium_sandbox` (set `false` in a container
-where Chromium's renderer sandbox cannot start and pages are trusted, as it
-removes the isolation around a compromised renderer), keeping Pax's approval hold,
-deferred loading, and Chromium check:
+`allowed_domains`; `file:` URLs remain refused either way), and
+`chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
+cannot start and pages are trusted, as it removes the isolation around a
+compromised renderer), keeping Pax's approval hold, deferred loading, and
+Chromium check:
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"headless": false}'

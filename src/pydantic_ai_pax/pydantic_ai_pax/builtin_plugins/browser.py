@@ -1,4 +1,4 @@
-"""Browse the web in a headless Chromium on this machine, which refuses private and loopback addresses.
+"""Browse the web in a headless Chromium on this machine, refusing private and loopback addresses by default.
 
 The built-in `browser` plugin, off until enabled: harness `PlaywrightBrowser`, headless and refusing private
 addresses by default, with optional `allowed_domains`, `headless`, `chromium_sandbox`, and
