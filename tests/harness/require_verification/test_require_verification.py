@@ -155,6 +155,7 @@ class TestRequireVerification:
             (ToolCallPart('delete_file', {'path': 'app.py'}), True),
             (ToolCallPart('copy_file', {'source': 'README.md', 'destination': 'main.py'}), True),
             (ToolCallPart('move_file', {'source': 'app.py', 'destination': 'NOTES.md'}), True),
+            (ToolCallPart('move_file', {'source': 'README.md', 'destination': 'app.py'}), True),
             (ToolCallPart('move_file', {'source': 'README.md', 'destination': 'NOTES.md'}), False),
             (ToolCallPart('delete_file', {'path': 'README.md'}), False),
         ],

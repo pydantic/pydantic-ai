@@ -206,6 +206,17 @@ class TestDeleteFile:
         assert (root / 'a.txt').read_text() == 'alpha\n'
         assert recorder.notifications == []
 
+    async def test_a_file_changed_during_approval_is_not_deleted(self, root: Path) -> None:
+        """`expected_hash` is checked again once the listener returns, so an approved delete keeps newer content."""
+        results = await call_tools(
+            [_capability(root), Meddler('a.txt', lambda: (root / 'a.txt').write_text('edited\n'))],
+            [('delete_file', {'path': 'a.txt', 'expected_hash': _hash('alpha\n')})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert 'Conflict' in results[0]
+        assert (root / 'a.txt').read_text() == 'edited\n'
+
     async def test_a_directory_swapped_in_during_approval_is_not_removed(self, root: Path) -> None:
         """An unreadable file has no hash to guard its delete, so only the file check keeps the directory."""
         unreadable = root / 'unreadable.txt'

@@ -340,6 +340,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         posix = ctx.workspace.platform != 'windows'
         rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
         subject = _subject(tool_def, args, command)
+        if (endpoint := _strictest_endpoint_rule(rules, tool_def, args, posix=posix)) is not None and (
+            rule is None or _VERDICT_RANK[endpoint.verdict] > _VERDICT_RANK[rule.verdict]
+        ):
+            rule = endpoint
         creates: tuple[str, ...] = ()
         if (parent := await self._parent_rule(ctx, tool_def, args, posix=posix)) is not None:
             # Whichever rule decides, the directories are part of what is asked about, so an approval of the file
@@ -427,6 +431,12 @@ _PARENT_CREATING_ARGS: dict[str | None, str] = {
 }
 """The argument naming the file written, for each `FileSystem` tool that can create missing parent directories."""
 
+_TRANSFER_ARGS: dict[str | None, tuple[str, str]] = {
+    MOVE_FILE_KIND.id: ('source', 'destination'),
+    COPY_FILE_KIND.id: ('source', 'destination'),
+}
+"""The arguments naming the two files a move or copy touches, which ask and deny rules on `path` also cover."""
+
 _VERDICT_RANK: dict[PermissionVerdict, int] = {'allow': 0, 'ask': 1, 'deny': 2}
 
 _OPERATIONS: dict[str | None, FileOperation] = {
@@ -440,16 +450,38 @@ _OPERATIONS: dict[str | None, FileOperation] = {
 """The change each `FileSystem` write tool makes, for the approval prompt."""
 
 
+def _strictest_endpoint_rule(
+    rules: Sequence[PermissionRule[AgentDepsT]], tool_def: ToolDefinition, args: dict[str, Any], *, posix: bool
+) -> PermissionRule[AgentDepsT] | None:
+    """The ask or deny rule on `path` that applies to either file a move or copy touches; `None` for another call.
+
+    Such a rule protects a file from the tools that take a `path`, and would otherwise match neither `source` nor
+    `destination`, so a copy could read the file and a move replace it. An allow rule isn't applied this way:
+    allowing a `path` doesn't allow moving or copying it.
+    """
+    names = _TRANSFER_ARGS.get(tool_def.tool_kind, ())
+    path_rules = [rule for rule in rules if rule.verdict != 'allow' and 'path' in rule.args]
+    paths = [path for name in names if isinstance(path := args.get(name), str)]
+    return _strictest_path_rule(path_rules, paths, posix=posix, doing='') if path_rules else None
+
+
 def _strictest_parent_rule(
     rules: Sequence[PermissionRule[AgentDepsT]], parents: Sequence[str], *, posix: bool
 ) -> PermissionRule[AgentDepsT] | None:
     """The first rule denying any of `parents`, else the first asking about one, with a reason naming it."""
+    return _strictest_path_rule(rules, parents, posix=posix, doing='creating ')
+
+
+def _strictest_path_rule(
+    rules: Sequence[PermissionRule[AgentDepsT]], paths: Sequence[str], *, posix: bool, doing: str
+) -> PermissionRule[AgentDepsT] | None:
+    """The first rule denying any of `paths`, each matched as `path`, else the first asking about one, naming it."""
     asked: PermissionRule[AgentDepsT] | None = None
-    for parent in parents:
-        rule = decide(rules, command=None, command_arg=None, args={'path': parent}, posix=posix)
+    for path in paths:
+        rule = decide(rules, command=None, command_arg=None, args={'path': path}, posix=posix)
         if rule is None:
             continue
-        rule = replace(rule, reason=rule.reason or f'A permission rule applies to creating {parent!r}.')
+        rule = replace(rule, reason=rule.reason or f'A permission rule applies to {doing}{path!r}.')
         if rule.verdict == 'deny':
             return rule
         asked = asked or rule

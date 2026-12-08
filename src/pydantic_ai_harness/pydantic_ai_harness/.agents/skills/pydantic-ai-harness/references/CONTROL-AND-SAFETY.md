@@ -430,7 +430,8 @@ Holds the `FileSystem` writes and `Shell` commands a permission mode asks about 
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
-A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved. An ask or deny rule that
+globs `path` also matches `move_file`'s and `copy_file`'s `source` and `destination`; an allow rule doesn't.
 
 ```python {test="skip"}
 from pydantic_ai import Agent

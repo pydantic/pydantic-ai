@@ -300,6 +300,109 @@ class TestPermissions:
                 )
             ]
 
+    @pytest.mark.parametrize('tool', ['move_file', 'copy_file'])
+    @pytest.mark.parametrize('verdict', ['deny', 'ask'])
+    async def test_a_directory_rule_applies_to_a_parent_a_move_or_copy_creates(
+        self, tmp_path: Path, verdict: PermissionVerdict, tool: str
+    ) -> None:
+        """The parent a move or copy creates is its destination's, never its source's."""
+        (tmp_path / 'a.txt').write_text('a')
+        person = _Person(PermissionDecision(approved=False))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls((tool, {'source': 'a.txt', 'destination': 'out/a.txt'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=True, tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                Permissions(rules=[PermissionRule(verdict, tools=['create_directory'], args={'path': 'out'})]),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert sorted(path.name for path in tmp_path.iterdir()) == ['a.txt']
+        if verdict == 'deny':
+            assert result.output == (
+                'A permission rule denied this file write, so it did not run. Do not retry it. '
+                "Reason: A permission rule applies to creating 'out'."
+            )
+            assert person.asked == []
+        else:
+            assert [(request.call.tool_name, request.subject, request.reason) for request in person.asked] == [
+                (tool, '"a.txt" -> "out/a.txt" (creates "out")', "A permission rule applies to creating 'out'.")
+            ]
+
+    @pytest.mark.parametrize(
+        ('tool', 'source', 'destination'),
+        [
+            ('copy_file', 'private.txt', 'public.txt'),
+            ('move_file', 'private.txt', 'public.txt'),
+            ('move_file', 'public.txt', 'private.txt'),
+        ],
+    )
+    async def test_a_path_rule_applies_to_both_files_a_move_or_copy_touches(
+        self, tmp_path: Path, tool: str, source: str, destination: str
+    ) -> None:
+        """A deny on `path` would otherwise match neither `source` nor `destination` of the call."""
+        (tmp_path / 'private.txt').write_text('secret')
+        (tmp_path / 'public.txt').write_text('public')
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls((tool, {'source': source, 'destination': destination})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                Permissions('auto', rules=[PermissionRule('deny', args={'path': 'private.txt'})]),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert result.output == (
+            'A permission rule denied this file write, so it did not run. Do not retry it. '
+            "Reason: A permission rule applies to 'private.txt'."
+        )
+        assert {path.name: path.read_text() for path in tmp_path.iterdir()} == {
+            'private.txt': 'secret',
+            'public.txt': 'public',
+        }
+
+    async def test_a_path_rule_asks_about_a_copy_but_an_allow_rule_does_not_allow_a_move(self, tmp_path: Path) -> None:
+        """Allowing a `path` doesn't allow moving or copying it, so read-only mode still asks."""
+        (tmp_path / 'a.txt').write_text('a')
+        person = _Person(PermissionDecision(approved=False), PermissionDecision(approved=False))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('move_file', {'source': 'a.txt', 'destination': 'b.txt'}),
+                ('copy_file', {'source': 'a.txt', 'destination': 'notes/c.txt'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                Permissions(
+                    'read-only',
+                    rules=[
+                        PermissionRule('allow', args={'path': 'a.txt'}),
+                        PermissionRule('ask', args={'path': 'notes/*'}, reason='Notes are reviewed.'),
+                    ],
+                ),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go')
+
+        assert [(request.subject, request.reason) for request in person.asked] == [
+            ('"a.txt" -> "b.txt"', 'Read-only mode asks before every file write.'),
+            ('"a.txt" -> "notes/c.txt"', 'Notes are reviewed.'),
+        ]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ['a.txt']
+
     async def test_a_remembered_write_does_not_approve_recreating_its_parent(self, tmp_path: Path) -> None:
         """Approved while `out` existed, the write said nothing about creating it, so that is asked about again."""
         (tmp_path / 'out').mkdir()

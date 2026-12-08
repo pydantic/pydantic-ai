@@ -37,24 +37,24 @@ async def call(
 
 class TestContentHashes:
     async def test_schema_omits_expected_hash(self, tmp_path: Path) -> None:
+        tools = [*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]
+        hashed = ['write_file', 'edit_file', 'delete_file', 'move_file']
         model = TestModel(call_tools=[])
-        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path, content_hashes=False)]).run(
+        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path, content_hashes=False, tools=tools)]).run(
             'Inspect', workspace=LocalWorkspaceBackend(tmp_path)
         )
         assert model.last_model_request_parameters is not None
         schemas = {t.name: t.parameters_json_schema for t in model.last_model_request_parameters.function_tools}
-        assert 'expected_hash' not in schemas['write_file']['properties']
-        assert 'expected_hash' not in schemas['edit_file']['properties']
+        assert [name for name in hashed if 'expected_hash' in schemas[name]['properties']] == []
         assert 'replacements' in schemas['edit_file']['properties']
 
         model = TestModel(call_tools=[])
-        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path)]).run(
+        await Agent(model, capabilities=[FileSystem(root_dir=tmp_path, tools=tools)]).run(
             'Inspect', workspace=LocalWorkspaceBackend(tmp_path)
         )
         assert model.last_model_request_parameters is not None
         schemas = {t.name: t.parameters_json_schema for t in model.last_model_request_parameters.function_tools}
-        assert 'expected_hash' in schemas['write_file']['properties']
-        assert 'expected_hash' in schemas['edit_file']['properties']
+        assert [name for name in hashed if 'expected_hash' in schemas[name]['properties']] == hashed
 
     async def test_results_omit_hashes(self, tmp_path: Path) -> None:
         written = await call(tmp_path, 'write_file', {'path': 'f.txt', 'content': 'one\ntwo\n'}, content_hashes=False)

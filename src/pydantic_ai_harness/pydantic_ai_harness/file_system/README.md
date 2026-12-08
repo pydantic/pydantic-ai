@@ -159,6 +159,9 @@ for the destination of `move_file` and `copy_file`. Every missing directory pass
 created as soon as its own change is approved, before the file's change is announced, so a listener that approves
 the directory and then refuses the file leaves an empty directory behind. `Permissions` asks about the file and the
 directories it creates as one request, so it doesn't.
+The parents are created by the file tool's own call, so a guardrail or approval wrapper on the `create_directory`
+tool doesn't apply to them; `Permissions`' `create_directory` rules do. Leave `create_parents` off if only
+`create_directory` may create directories.
 
 ### Content hashes
 
