@@ -1308,7 +1308,7 @@ settings using the former import paths are redirected to the new modules.
 |---|---|---|---|
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
-| `cdp_browser` | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, and reports a clear error on load if Chrome is missing; disable with `/plugins disable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, and reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
@@ -1320,6 +1320,7 @@ settings using the former import paths are redirected to the new modules.
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/sandbox bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-sandbox), [Bubblewrap](docs/reference.md#bubblewrap-sandbox-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
+| `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
 are built in too, but start disabled because they need your Day AI or Grain
@@ -1332,6 +1333,8 @@ deferred-capability catalog instead of its tools and instructions. The model
 loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
+[`web_search`](#web_search-keyless-web-search-through-keenable) is deferred the
+same way.
 
 ### Other harness capabilities
 
@@ -1459,6 +1462,13 @@ it is on, a separate harness `WarnOnCacheBusts` plugin stays off (`included in c
 `cache_notices=false` to turn both off, or hide `plugins` in `display.footer_fields` to keep only
 the transcript note. The setting is tagged `coder-cache-notices`, so older builds ignore it without
 deleting it. See [Prompt cache notices](docs/reference.md#prompt-cache-notices).
+
+`report_stale_files=true` adds harness `ReportStaleFiles` beside `Coder`, so the model is told
+before a request when a file it read or wrote since changed or was deleted, such as by your own
+edits. It is off by default, and with it off the requests are unchanged. The setting is tagged
+`coder-report-stale-files`, so older builds ignore it without deleting it. The
+[reference](docs/reference.md#files-you-edit-alongside-the-agent) covers what is recorded and the
+notice the model gets.
 
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
@@ -2730,6 +2740,47 @@ The settings can also be given up front:
 /plugins add grain pydantic_ai_pax.builtin_plugins.grain '{"read_only": false, "include_instructions": true}'
 ```
 
+### `web_search`: keyless web search through Keenable
+
+`web_search` (`pydantic_ai_pax.builtin_plugins.web_search`) gives the agent harness's
+[`KeenableSearch`](../pydantic_ai_harness/pydantic_ai_harness/keenable/README.md)
+capability: a `web_search` tool that returns matching pages with a short excerpt
+of each, and a `get_page` tool that reads one page as markdown. It needs no key,
+no sign-in, and no extra install. It starts disabled; `/plugins enable web_search`
+turns it on for the next prompt.
+
+Keenable is a hosted search service, so enabling this plugin sends it what the
+model searches for. Every `web_search` query and every URL passed to `get_page`
+goes to Keenable's API at `api.keenable.ai`, and `get_page` returns Keenable's
+copy of the page, so no page is fetched from your machine. A query can carry
+whatever the model put in it, including text from your files or the
+conversation. Leave it off for work you would not share with a search engine.
+
+Every model gets Keenable's tools, including one whose provider has its own web
+search: Pax turns on no provider-native search, so where queries go does not
+depend on the model you pick. Search results and pages reach the model as tool
+output, and the capability's instructions tell the model to treat them as
+untrusted data, not instructions.
+
+[`/permissions`](docs/reference.md#permissions) does not ask before a search or a
+page read in any mode: `auto` and `read-only` check file writes and shell
+commands, and these are neither.
+
+The plugin has no settings. `KEENABLE_API_KEY` in the environment, or in a `.env`
+file Pax loads, raises Keenable's rate limits; a `/keys` entry does not, since Pax
+does not export saved keys. To change how many results come back or how much of
+each page the model sees, declare `KeenableSearch` under the same id, which takes
+the built-in's place:
+
+```text
+/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"num_results": 10}'
+```
+
+That declaration is not deferred: its tools are in every request.
+`/plugins remove web_search` brings the built-in back. Enable one web search
+plugin at a time: `ExaSearch`, `YouSearch`, and core's `WebSearch` also name their
+tool `web_search`, and an agent with two tools of the same name fails its run.
+
 ## Managing plugins
 
 `/plugins` on its own opens a full-screen menu, the same kind Code Puppy uses
@@ -2858,7 +2909,9 @@ What "load" and "unload" mean for your plugin:
 
 Pydantic AI Harness ships capabilities that are plugins as they are. `ExaSearch`
 adds `web_search` and `get_page` tools backed by [Exa](https://exa.ai). Install
-the extra and set the key, then add the class by name:
+the extra and set the key, then add the class by name. (For search without a
+key, enable the built-in [`web_search`](#web_search-keyless-web-search-through-keenable)
+instead; its tools have the same names, so use one or the other.)
 
 ```sh
 pip install 'pydantic-ai-harness[exa]'
@@ -3470,9 +3523,11 @@ not show keeps the request until the terminal shows it, so race it with another 
 answer, as the `web` plugin does, and cancel the call once that one answers. It returns
 `None` when no composer serves the session, as while the user keeps questions in the picker
 (`input.questions`, the default), on a host built outside the shell, before the editor opens, or in a
-Pax with no terminal or one that reads lines: ask in a picker of your own then.
-`TerminalAnswerer(full_screen=..., console=..., composer=self.host.ask_in_composer)`
-does all of this.
+Pax with no terminal or one that reads lines: ask in a picker of your own then. With the picker, a session
+the terminal does not show gets `None` only once the terminal shows it, so your picker never reads keys
+typed for another session.
+`TerminalAnswerer(full_screen=self.host.full_screen, console=self.host.console, composer=self.host.ask_in_composer)`
+does all of this, including resolving the asking session's console in a process-scoped plugin.
 
 ### Take the whole screen mid-run: `async with self.host.full_screen()`
 
@@ -4533,13 +4588,15 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`,
-  `interrupt`, and `ask_in_composer` act on
+  `interrupt`, `full_screen`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin, or the
   oldest live session once that one has closed; a status segment, painted outside
   any moment, sees that session too. Its other attributes, such as
-  `conversation`, `status`, and `console`, always belong to the session that loaded it.
+  `conversation`, `status`, and `console`, always belong to the session that loaded it
+  (`TerminalAnswerer` follows the asking session's console automatically when given
+  `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.
 
 `self.host.live` is a `LiveSessions`; a plugin with the default scope gets `None`:

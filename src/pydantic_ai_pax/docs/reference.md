@@ -274,6 +274,34 @@ To turn notices off, set **Cache notices** to `false` in `/plugins configure cod
 hide only the footer indicator while keeping transcript notes, hide `plugins` in `/set`
 under `display.footer_fields`.
 
+### Files you edit alongside the agent
+
+If you edit files while the agent works, set **Stale file notices** to `true` in
+`/plugins configure coder` (`report_stale_files`, off by default). The `coder` plugin
+then adds harness [`ReportStaleFiles`](../../../docs/harness/report-stale-files.md): Pax
+records each file the agent reads or writes with `read_file`, `write_file`, or
+`edit_file`, also when it calls them from code mode's `run_code`. Before each model
+request it checks those files again, and when one changed or was deleted since,
+it tells the model before that request:
+
+```text
+These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+- `src/config.py`
+```
+
+A changed file is named on every request until the agent reads it again; a deleted
+one is named once. Nothing is added while no recorded file changed. The notice is
+sent with its own request only, at its end, so the history before it stays in the
+prompt cache. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
+are not recorded. In a [sandbox](#sandboxes-sandbox), the files checked are the
+sandbox's, and each check reads every recorded file there, a few round trips per
+file. In an untrusted local folder, the notice reaches the model as the folder's data,
+not as your instructions; a `/sandbox` conversation does not take the folder trust
+decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
+authority. Records are kept in memory while Pax runs, so restarting
+Pax or reloading `coder` starts without them. The setting is tagged
+`coder-report-stale-files`, so an older Pax build ignores a saved value.
+
 ### Folder trust
 
 Pax treats every folder as untrusted until you say otherwise, as Claude Code does. The
@@ -2587,6 +2615,9 @@ and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow key
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
 not submit an answer or select choices. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
+A question from a session the terminal does not show, such as one the browser opened, waits until
+you show that session there with `/resume` before the picker opens, so keys you type for the session
+on screen never answer it; the web UI can answer it meanwhile.
 
 Set `input.questions` to `composer`, in `/input` or with `/set`, to keep typing instead. A pending
 question then appears above the composer without taking focus, leaving your cursor, undo history,
@@ -2622,9 +2653,9 @@ shows how to put a different one, a web form for instance, in its place.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. With `input.questions=composer`, the approval waits above the composer
-instead: F2 focuses it before an option can authorize the call, and a call held in a session the terminal
-does not show waits until the terminal shows it, or the web UI answers it. Generic send, steering, queued
+picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
+instead: F2 focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
@@ -2636,7 +2667,7 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. File tools
+for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -3999,6 +4030,17 @@ many sessions run at once.
   draft, which returns past the newest. Elsewhere in a multiline draft, Up/down
   move the caret, and with command suggestions open they pick one. Queued
   messages are edited in the list above the composer instead.
+- **Unsent text drafts.** Each session's unsent text draft is saved in the
+  browser's `localStorage` for that origin (up to the 50 most recently edited
+  sessions and 200,000 characters total), so reloading or reopening a tab
+  restores it without sending it while the same `pax --web` server is running
+  (including after `/update`, which keeps the port), and across restarts when
+  `web.port` is fixed. Clearing the composer or having a sent message accepted
+  removes the saved copy. Under the default `web.port = 0`, restarting Pax
+  binds a new port, so drafts saved under an earlier port are not restored and
+  stay in the browser profile until you clear that address's site data.
+  Deleting a session removes its draft, and drafts left untouched for 30 days
+  are dropped. Pasted images stay in memory for the open page only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or
@@ -4130,6 +4172,13 @@ default, and opens its settings menu (`/plugins configure linear` reopens it). T
 key is picked from `/keys` by name (a new one is saved there as `LINEAR_API_KEY`),
 or choose browser sign-in. See [PLUGINS.md](../PLUGINS.md#linear-issues-and-projects).
 
+`/plugins enable web_search` gives the agent web search and page reading through
+[Keenable](https://keenable.ai), with no key or install. It is off by default
+because every search query and every page address the model reads is sent to
+Keenable's API. Every model gets these tools, including one with its own native
+search, since Pax turns on no provider search. See
+[PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
+
 ### Plugins for one launch
 
 ```sh
@@ -4161,12 +4210,14 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
-`cdp_browser` plugin is on by default with deferred loading: it exposes harness
-[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
-the model loads `cdp_browser`, starts no browser until it is used, requires a
-local Chrome or Chromium binary (returning an error on load if unavailable), and
-can be configured with `/plugins configure cdp_browser` or turned off with
-`/plugins disable cdp_browser`. The built-in
+`cdp_browser` plugin is off by default, so the agent never drives a browser
+you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
+it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
+(`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
+it is used, requires a local Chrome or Chromium binary (returning an error on
+load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
+turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
@@ -4204,7 +4255,7 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
-Hosted integrations such as `github`, `slack`, `linear`, and `logfire_mcp` load on
+Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and `web_search` load on
 demand: the model sees one catalog line for each enabled one and loads its tools
 with `load_capability` when a task needs them; see
 [the built-in plugins](../PLUGINS.md#the-built-in-plugins).

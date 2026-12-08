@@ -1,4 +1,4 @@
-"""The built-in `cdp_browser` plugin: deferred `CDPBrowser` enabled by default with graceful missing-Chrome handling."""
+"""The built-in `cdp_browser` plugin: opt-in deferred `CDPBrowser` with graceful missing-Chrome handling."""
 
 import io
 import os
@@ -34,9 +34,10 @@ from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
+ENABLED = BUILTIN.model_copy(update={'enabled': True})
 
 
-def _loader(store: SettingsStore, builtin: Sequence[PluginSettings] = (BUILTIN,)) -> PluginLoader[None]:
+def _loader(store: SettingsStore, builtin: Sequence[PluginSettings] = (ENABLED,)) -> PluginLoader[None]:
     return PluginLoader(
         store=store,
         console=Console(file=io.StringIO()),
@@ -116,9 +117,9 @@ def _load_returns(messages: Sequence[ModelMessage]) -> list[ToolReturnPart]:
     ]
 
 
-def test_default_enabled_in_builtin_and_stock_plugins() -> None:
+def test_off_by_default_in_builtin_and_stock_plugins() -> None:
     """Not a VCR test: it checks the built-in plugin declarations, which make no model request."""
-    assert BUILTIN.enabled is True
+    assert BUILTIN.enabled is False
     assert BUILTIN.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
     assert BUILTIN in STOCK_PLUGINS
 

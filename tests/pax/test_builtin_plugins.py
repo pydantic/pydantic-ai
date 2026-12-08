@@ -69,11 +69,13 @@ CURATED = {
     'grain',
     'linear',
     'web',
+    'web_search',
     'sandbox',
     'workspaces',
 }
 OPT_IN = {
     'aoe',
+    'cdp_browser',
     'day_ai',
     'github',
     'google_workspace',
@@ -87,6 +89,7 @@ OPT_IN = {
     'pylon',
     'slack',
     'web',
+    'web_search',
     'workspaces',
 }
 
