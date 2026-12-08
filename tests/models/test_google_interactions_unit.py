@@ -2782,9 +2782,9 @@ def test_dropping_native_system_prompts_is_linear_in_the_parts(hydrogen_model: G
     class CountingParts(list[ModelRequestPart]):
         reads = 0
 
-        def __getitem__(self, index: Any) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]
+        def __getitem__(self, index: Any) -> Any:
             type(self).reads += 1
-            return super().__getitem__(index)
+            return super().__getitem__(index)  # pyright: ignore[reportUnknownVariableType]
 
     count = 2000
     request = ModelRequest(parts=[])
