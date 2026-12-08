@@ -166,6 +166,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'computer-use.md',
         'deny-unanswered.md',
         'detect-loops.md',
+        'keenable-search.md',
         'memory.md',
         'pax.md',
         'peers.md',
