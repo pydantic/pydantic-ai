@@ -1012,6 +1012,11 @@ class TestParsePermissionRule:
     def test_other_arguments_keep_their_glob_as_written(self) -> None:
         assert parse_permission_rule('web_fetch(url=./x)', 'deny').args == {'url': './x'}
 
+    @pytest.mark.parametrize('rule', ['read_file(secrets\\**)', 'read_file(path=.\\.env)'])
+    def test_a_backslash_in_a_path_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='separate it with `/`'):
+            parse_permission_rule(rule, 'deny')
+
     @pytest.mark.parametrize('rule', ['read_file(/secrets/**)', 'read_file(~/.ssh/*)', 'read_file(path=/etc/*)'])
     def test_an_absolute_or_home_path_raises(self, rule: str) -> None:
         with pytest.raises(UserError, match='which matches the end of a longer path too'):

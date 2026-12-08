@@ -525,6 +525,9 @@ def _path_glob(rule: str, glob: str, verdict: PermissionVerdict) -> str:
             f'Permission rule {rule!r} starts its path with {glob[0]!r}: write it relative, such as `secrets/**`, '
             f'which matches {reach}.'
         )
+    if '\\' in glob:
+        # A call's Windows path is matched with `/` separators, so a `\` in the glob would match nothing there.
+        raise UserError(f'Permission rule {rule!r} has a `\\` in its path: separate it with `/`.')
     while True:
         if glob.startswith('./'):
             glob = glob[2:]
