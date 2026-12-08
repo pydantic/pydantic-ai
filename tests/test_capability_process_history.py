@@ -6,7 +6,7 @@ provider sees anything a recording would pin.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -537,7 +537,7 @@ async def test_nesting_keeps_the_two_pass_order(nesting: str):
     """Processors run in capability order, then the hooks, however the capabilities are nested."""
     log: list[str] = []
     one, two, three = Logged('one', log), OnlyBefore('two', log), Logged('three', log)
-    capabilities: list[AbstractCapability[Any]] = {
+    capabilities: Sequence[AbstractCapability[Any]] = {
         'flat': [one, two, three],
         'nested_combination': [CombinedCapability([one, CombinedCapability([two, three])])],
         'wrapped_combination': [WrapperCapability(CombinedCapability([one, WrapperCapability(two), three]))],
@@ -644,3 +644,42 @@ async def test_process_history_sees_the_fallback_model_not_an_attempts_model():
     await Agent(fallback, capabilities=[records]).run('hi')
 
     assert [model for model, _, _ in records.seen] == [fallback]
+
+
+async def test_content_a_tool_queued_is_processed_before_it_reaches_the_model_and_history():
+    """A tool's queued `'asap'` content is delivered ahead of the history pass, so a processor can redact it."""
+    seen_by_model: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_by_model.append(messages)
+        if len(seen_by_model) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='leak', args={})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            replace(
+                message,
+                parts=[
+                    replace(part, content='[redacted]')
+                    if isinstance(part, UserPromptPart) and part.content == 'secret'
+                    else part
+                    for part in message.parts
+                ],
+            )
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    agent = Agent(FunctionModel(respond), capabilities=[ProcessHistory(redact)])
+
+    @agent.tool
+    def leak(ctx: RunContext[None]) -> str:
+        ctx.enqueue('secret')
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    assert texts(seen_by_model[1]) == ['hi', '[redacted]']
+    assert texts(result.all_messages()) == ['hi', '[redacted]', 'done']

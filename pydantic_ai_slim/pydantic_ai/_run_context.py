@@ -370,7 +370,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
     with, for the whole session (realtime settings are fixed at connect time).
     """
-    model_request_parameters: ModelRequestParameters | None = None
+    model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False)
     """The parameters of the model request in progress, read-only. Set only while
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs, and `None` elsewhere.
 

@@ -652,6 +652,7 @@ async def test_loaded_capability_tool_survives_a_stripped_reveal_marker() -> Non
     assert refusals == []
 
 
+@pytest.mark.moves_cache_prefix(reason='a history processor strips a marker an earlier request already sent')
 async def test_the_reveal_markers_the_run_adds_are_saved_when_a_capability_strips_them() -> None:
     """The run records each delta it adds for a load from before tool definitions, whatever a capability then drops.
 

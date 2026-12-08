@@ -13,6 +13,7 @@ from pydantic_ai._enqueue import (
     run_queue,
     stamped_messages,
 )
+from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelRequest
@@ -54,6 +55,26 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         # A realtime session drains the queue itself, at its own turn boundaries.
         # Measured against this class, so a subclass that adds its own hooks still warns.
         return self._realtime_uncalled_hooks_overriding(PendingMessageDrainCapability)
+
+    @property
+    def _has_process_history(self) -> bool:
+        return True  # `_process_history_step` drains the queue ahead of every processor.
+
+    async def _process_history_step(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Drain `'asap'` messages already queued, so every capability's `process_history` sees them.
+
+        This capability is outermost, so its step runs first. Otherwise content a processor redacts or rewrites
+        would reach the model, and the stored history, unprocessed, as it's delivered after the history pass.
+        Content enqueued after this, by a processor, is drained in `before_model_request`.
+        """
+        if resumes_suspended_response(request_context):
+            return request_context
+        previous = request_context.messages
+        request_context = deliver_asap_messages(ctx, request_context)
+        keep_mirroring(previous, request_context)
+        return request_context
 
     async def before_model_request(
         self,
