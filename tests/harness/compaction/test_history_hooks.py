@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 
@@ -25,13 +24,6 @@ from pydantic_ai_harness.compaction import (
     DeduplicateFileReads,
     SlidingWindowCompaction,
 )
-
-pytestmark = pytest.mark.anyio
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return 'asyncio'
 
 
 def _read_call(call_id: str, path: str) -> ModelResponse:
@@ -64,15 +56,15 @@ def _chat() -> list[ModelMessage]:
     return history
 
 
-CASES: list[tuple[str, Callable[[], AbstractCapability[Any]], list[ModelMessage]]] = [
-    (
-        'clamp',
+CASES = [
+    pytest.param(
         lambda: ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10),
         [ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[TextPart('x' * 5_000)])],
+        id='clamp',
     ),
-    ('clear', lambda: ClearToolResults(max_messages=1, keep_pairs=1), _reads()),
-    ('dedupe', lambda: DeduplicateFileReads(file_key=_file_key), _reads()),
-    ('window', lambda: SlidingWindowCompaction(max_messages=4, keep_messages=2), _chat()),
+    pytest.param(lambda: ClearToolResults(max_messages=1, keep_pairs=1), _reads(), id='clear'),
+    pytest.param(lambda: DeduplicateFileReads(file_key=_file_key), _reads(), id='dedupe'),
+    pytest.param(lambda: SlidingWindowCompaction(max_messages=4, keep_messages=2), _chat(), id='window'),
 ]
 
 
@@ -85,18 +77,18 @@ def _texts(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(('name', 'build', 'history'), CASES, ids=[case[0] for case in CASES])
+@pytest.mark.parametrize(('build', 'history'), CASES)
 def test_the_editor_is_a_history_hook_not_a_request_hook(
-    name: str, build: Callable[[], AbstractCapability[Any]], history: list[ModelMessage]
+    build: Callable[[], AbstractCapability[object]], history: list[ModelMessage]
 ):
     capability = build()
     assert type(capability).process_history is not AbstractCapability.process_history
     assert type(capability).before_model_request is AbstractCapability.before_model_request
 
 
-@pytest.mark.parametrize(('name', 'build', 'history'), CASES, ids=[case[0] for case in CASES])
+@pytest.mark.parametrize(('build', 'history'), CASES)
 async def test_what_the_model_sees_is_what_is_stored(
-    name: str, build: Callable[[], AbstractCapability[Any]], history: list[ModelMessage]
+    build: Callable[[], AbstractCapability[object]], history: list[ModelMessage]
 ):
     sent: list[list[ModelMessage]] = []
 

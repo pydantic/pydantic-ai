@@ -97,7 +97,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
@@ -263,7 +263,7 @@ def _make_request_context(messages: list[ModelMessage], model: Model | None = No
 
 
 async def _process_history(
-    capability: AbstractCapability[Any], ctx: Any, request_context: ModelRequestContext
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
 ) -> ModelRequestContext:
     """Run the capability's `process_history` the way a request step does: its result is sent and kept."""
     messages = await capability.process_history(ctx, list(request_context.messages))

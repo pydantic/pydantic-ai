@@ -39,7 +39,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
@@ -149,7 +149,7 @@ def _request_context(
 
 
 async def _process_history(
-    capability: AbstractCapability[Any], ctx: Any, request_context: ModelRequestContext
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
 ) -> ModelRequestContext:
     """Run the capability's `process_history` the way a request step does: its result is sent and kept.
 
@@ -1122,7 +1122,7 @@ class TestReportContextUsage:
         before = estimate_token_count(messages)
         ctx = _ctx(messages=messages)
 
-        request_context = await compactor.before_model_request(ctx, request_context)
+        request_context = await _process_history(compactor, ctx, request_context)
         await monitor.before_model_request(ctx, request_context)
         await second_monitor.before_model_request(ctx, request_context)
 
@@ -1152,8 +1152,8 @@ class TestReportContextUsage:
         before = estimate_token_count(messages)
         ctx = _ctx(messages=messages)
 
-        request_context = await first_compactor.before_model_request(ctx, request_context)
-        request_context = await second_compactor.before_model_request(ctx, request_context)
+        request_context = await _process_history(first_compactor, ctx, request_context)
+        request_context = await _process_history(second_compactor, ctx, request_context)
         await monitor.before_model_request(ctx, request_context)
 
         expected = estimate_context_tokens(messages) - (before - estimate_token_count(request_context.messages))
@@ -1177,8 +1177,8 @@ class TestReportContextUsage:
         before = estimate_token_count(messages)
         ctx = _ctx(messages=messages)
 
-        request_context = await compactor.before_model_request(ctx, request_context)
-        request_context = await clamp.before_model_request(ctx, request_context)
+        request_context = await _process_history(compactor, ctx, request_context)
+        request_context = await _process_history(clamp, ctx, request_context)
         await monitor.before_model_request(ctx, request_context)
 
         expected = estimate_context_tokens(messages) - (before - estimate_token_count(request_context.messages))
@@ -1208,8 +1208,8 @@ class TestReportContextUsage:
             ]
         )
 
-        compacted_context = await compactor.before_model_request(
-            _ctx(messages=compacted_context.messages), compacted_context
+        compacted_context = await _process_history(
+            compactor, _ctx(messages=compacted_context.messages), compacted_context
         )
         await monitor.before_model_request(_ctx(), unrelated_context)
 
@@ -1230,7 +1230,7 @@ class TestReportContextUsage:
         monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
         ctx = _ctx(messages=messages)
 
-        request_context = await compactor.before_model_request(ctx, request_context)
+        request_context = await _process_history(compactor, ctx, request_context)
         await monitor.before_model_request(ctx, request_context)
 
         assert seen[0].used_tokens == estimate_context_tokens(request_context.messages)

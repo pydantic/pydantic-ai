@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ToolCallPart
@@ -22,9 +21,6 @@ from pydantic_ai_harness.compaction._shared import (
     resolve_token_trigger,
     validate_token_trigger,
 )
-
-if TYPE_CHECKING:
-    pass
 
 
 @positional_args_deprecated('file_key', 'placeholder', 'max_messages', 'max_tokens', 'tokenizer')
@@ -75,11 +71,11 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     max_fraction: float | None = field(default=None, kw_only=True)
     """Trigger when estimated tokens exceed this fraction of the model's context window.
 
-    Resolved per request from the request's model, so one setting behaves correctly on any
+    Resolved per step from the run's model, so one setting behaves correctly on any
     model. Mutually exclusive with `max_tokens`."""
 
     context_window: int | None = field(default=None, kw_only=True)
-    """Window override in tokens. `None` resolves it from the request's model.
+    """Window override in tokens. `None` resolves it from the run's model.
 
     Unlike `fallback_context_window`, this applies whether or not resolution succeeds. Reach
     for it when the registry is confidently wrong: a beta- or tier-gated window it records as
@@ -87,7 +83,7 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     deployment. Only consulted alongside `max_fraction`."""
 
     fallback_context_window: int = field(default=DEFAULT_CONTEXT_WINDOW, kw_only=True)
-    """Window assumed when the request's model is not in the pricing registry.
+    """Window assumed when the run's model is not in the pricing registry.
 
     Only consulted alongside `max_fraction`. Supply the real number for a deployment the
     registry cannot resolve."""
