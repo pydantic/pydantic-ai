@@ -646,7 +646,8 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     assert log.count('billing: toolset exit') == 1
     [error] = raised
     assert isinstance(error, ExceptionGroup)
-    assert [str(e) for e in error.exceptions] == ['listing failed', 'billing cannot deactivate']
+    failures: tuple[Exception, ...] = error.exceptions
+    assert [str(failure) for failure in failures] == ['listing failed', 'billing cannot deactivate']
 
 
 async def test_wrappers_and_hooks_receive_the_pair() -> None:
