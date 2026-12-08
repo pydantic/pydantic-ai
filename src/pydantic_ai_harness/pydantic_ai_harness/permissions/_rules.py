@@ -207,12 +207,18 @@ def _segments(command: str) -> list[_Segment] | None:
             return None  # such as `;>`, two operators the lexer joined
         else:
             target = True
-            segment.redirected |= (token, following) not in _HARMLESS_REDIRECTS
-            if '>' in token and following and _is_word(following) and not _DESCRIPTOR.fullmatch(f'{token}{following}'):
-                segment.targets.append(following)
-            if segment.words and segment.words[-1].isdigit():
-                segment.descriptors.add(len(segment.words) - 1)
+            _redirect(segment, token, following)
     return [segment for segment in segments if segment.words or segment.redirected]
+
+
+def _redirect(segment: _Segment, operator: str, following: str) -> None:
+    """Note on `segment` a redirection `operator` to `following`, and the descriptor it may follow."""
+    segment.redirected |= (operator, following) not in _HARMLESS_REDIRECTS
+    to_file = '>' in operator and _is_word(following) and not _DESCRIPTOR.fullmatch(f'{operator}{following}')
+    if to_file and following:
+        segment.targets.append(following)
+    if segment.words and segment.words[-1].isdigit():
+        segment.descriptors.add(len(segment.words) - 1)
 
 
 def _loose(words: Iterable[str]) -> list[str]:
@@ -443,34 +449,49 @@ def shell_write_targets(command: str) -> list[str] | None:
         return None
     targets: list[str] = []
     for segment in segments:
-        targets += segment.targets
-        # The program is the first word that isn't a redirection's descriptor or an assignment.
-        words = [
-            (index, word)
-            for index, word in enumerate(segment.words)
-            if index not in segment.descriptors and not _ASSIGNMENT.match(word)
-        ]
-        if words and _GLOB.search(words[0][1]):
+        written = _segment_targets(segment)
+        if written is None:
             return None
-        found = next(((index, name) for index, word in words if (name := posixpath.basename(word)) in _WRITERS), None)
-        if found is None:
-            continue
-        index, name = found
-        options, operands = _split_options(segment.words[index + 1 :], target=name in _WRITE_DESTINATION)
-        if name in _WRITE_DESTINATION:
-            # Every operand, as an option's value can follow the destination, as in `install a b -m 0644`.
-            destinations = _destinations(options, operands)
-            if destinations is None:
-                return None
-            targets += [*operands, *destinations]
-            if any(_BACKUP_OPTION.match(arg) for arg in options):
-                targets.append('*')  # a backup may take any name, so any file may be written
-        elif name in _WRITE_EVERY_OPERAND:
-            targets += operands
-        elif in_place := [match for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]:
-            suffix = in_place[-1][1] or in_place[-1][2]
-            targets += [*operands, *(f'{operand}{suffix}' for operand in operands if suffix)]
+        targets += written
     return targets
+
+
+def _segment_targets(segment: _Segment) -> list[str] | None:
+    """The files one simple command writes, or `None` when it can't tell."""
+    # The program is the first word that isn't a redirection's descriptor or an assignment.
+    words = [
+        (index, word)
+        for index, word in enumerate(segment.words)
+        if index not in segment.descriptors and not _ASSIGNMENT.match(word)
+    ]
+    if words and _GLOB.search(words[0][1]):
+        return None
+    found = next(((index, name) for index, word in words if (name := posixpath.basename(word)) in _WRITERS), None)
+    if found is None:
+        return segment.targets
+    index, name = found
+    options, operands = _split_options(segment.words[index + 1 :], target=name in _WRITE_DESTINATION)
+    written = _operand_targets(name, options, operands)
+    return None if written is None else [*segment.targets, *written]
+
+
+def _operand_targets(name: str, options: Sequence[str], operands: Sequence[str]) -> list[str] | None:
+    """The files writer `name` writes given its `options` and `operands`, or `None` when it can't tell."""
+    if name in _WRITE_EVERY_OPERAND:
+        return list(operands)
+    if name in _WRITE_DESTINATION:
+        destinations = _destinations(options, operands)
+        if destinations is None:
+            return None
+        # Every operand, as an option's value can follow the destination, as in `install a b -m 0644`;
+        # a backup may take any name, so any file may be written.
+        backup = ['*'] if any(_BACKUP_OPTION.match(arg) for arg in options) else []
+        return [*operands, *destinations, *backup]
+    in_place = [match for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]
+    if not in_place:
+        return []
+    suffix = in_place[-1][1] or in_place[-1][2]
+    return [*operands, *(f'{operand}{suffix}' for operand in operands if suffix)]
 
 
 def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[str] | None:
@@ -516,6 +537,24 @@ def _folders(glob: str) -> list[str]:
     return ['/'.join(parts[: end + 1]) for end in range(len(parts))]
 
 
+def _applies(
+    rule: PermissionRule[Any],
+    *,
+    command: str | None,
+    command_arg: str | None,
+    args: Mapping[str, Any],
+    paths: Sequence[str],
+    written: list[str] | None,
+    posix: bool,
+) -> bool:
+    """Whether `rule`'s `args` and `writes` match the call; an allow globbing the command argument never does."""
+    if rule.verdict == 'allow' and command_arg in rule.args:
+        return False
+    if not all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items()):
+        return False
+    return _writes_match(rule, command=command, paths=paths, written=written, posix=posix)
+
+
 def decide(
     rules: Sequence[PermissionRule[Any]],
     *,
@@ -536,9 +575,9 @@ def decide(
     applicable = [
         rule
         for rule in rules
-        if not (rule.verdict == 'allow' and command_arg in rule.args)
-        and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
-        and _writes_match(rule, command=command, paths=paths, written=written, posix=posix)
+        if _applies(
+            rule, command=command, command_arg=command_arg, args=args, paths=paths, written=written, posix=posix
+        )
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]
@@ -547,12 +586,16 @@ def decide(
         if decided is not None:
             found.append(decided)
     result = _strictest(found)
-    one_time = any(
+    if result is not None and result.verdict == 'ask' and _one_time(applicable, command, posix=posix):
+        return replace(result, remember=False)
+    return result
+
+
+def _one_time(rules: Sequence[PermissionRule[Any]], command: str | None, *, posix: bool) -> bool:
+    """Whether an ask rule with `remember=False` among `rules` matches the call."""
+    return any(
         rule.verdict == 'ask'
         and not rule.remember
         and (rule.command is None or (command is not None and _command_rule([rule], command, posix=posix)))
-        for rule in applicable
+        for rule in rules
     )
-    if result is not None and result.verdict == 'ask' and one_time:
-        return replace(result, remember=False)
-    return result
