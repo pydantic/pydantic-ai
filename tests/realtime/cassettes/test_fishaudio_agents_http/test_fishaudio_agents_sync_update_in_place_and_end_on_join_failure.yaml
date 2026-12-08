@@ -33,7 +33,7 @@ interactions:
       type: json
       content:
         agent_id: ebeb52dd22d34ea3b046ced8017a2975
-        workspace_id: 0105b1261a424413a84e6e0f7af87ab8
+        workspace_id: scrubbed
         name: pydantic-ai-live-verify
         description: Temporary test agent for Pydantic AI live verification
         status: active
@@ -578,7 +578,7 @@ interactions:
       type: json
       content:
         tool_id: 6be6a78c8dba42d0aef3f45047534ce1
-        workspace_id: 0105b1261a424413a84e6e0f7af87ab8
+        workspace_id: scrubbed
         name: get_weather
         description: Look up the current weather for a city.
         tool_type: client
@@ -687,7 +687,7 @@ interactions:
       content:
         tools:
         - tool_id: 6be6a78c8dba42d0aef3f45047534ce1
-          workspace_id: 0105b1261a424413a84e6e0f7af87ab8
+          workspace_id: scrubbed
           name: get_weather
           description: Look up the current weather for a city.
           tool_type: client
@@ -753,7 +753,7 @@ interactions:
       type: json
       content:
         tool_id: 6be6a78c8dba42d0aef3f45047534ce1
-        workspace_id: 0105b1261a424413a84e6e0f7af87ab8
+        workspace_id: scrubbed
         name: get_weather
         description: Look up the current weather forecast for a city.
         tool_type: client
