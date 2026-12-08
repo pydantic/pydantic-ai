@@ -3,7 +3,7 @@ from __future__ import annotations as _annotations
 import io
 import json
 import os
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import AsyncIterable, Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -10193,12 +10193,14 @@ def _enforce_thinking_binding(client: BaseClient) -> Generator[list[dict[str, An
         params['additionalModelRequestFields'] = fields
         sent.append(thinking)
 
-    event = 'before-parameter-build.bedrock-runtime.Converse'
-    client.meta.events.register(event, enforce)
+    events = [f'before-parameter-build.bedrock-runtime.{operation}' for operation in ('Converse', 'ConverseStream')]
+    for event in events:
+        client.meta.events.register(event, enforce)
     try:
         yield sent
     finally:
-        client.meta.events.unregister(event, enforce)
+        for event in events:
+            client.meta.events.unregister(event, enforce)
 
 
 @pytest.mark.moves_cache_prefix(
@@ -10261,6 +10263,64 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
     with _enforce_thinking_binding(bedrock_provider.client) as sent:
         await agent.run('Check once more.', message_history=result.all_messages())
     assert [thinking['block_binding'] for thinking in sent] == snapshot([{'prefix_mismatch_behavior': 'drop_block'}])
+
+
+@pytest.mark.moves_cache_prefix(
+    reason='the framing announcement joins the system prompt on the retry, which is the rejection'
+)
+async def test_bedrock_streamed_retry_with_drop_block_records_the_drop(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """A streamed request retried with `drop_block` records the drop on its response, as a non-streamed one does."""
+
+    class Quote(BaseModel):
+        holds: bool
+
+    agent = Agent(
+        BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=bedrock_provider),
+        output_type=Quote,
+        instructions='Check the quote.',
+        model_settings={'max_tokens': 4000, 'thinking': 'xhigh'},
+    )
+
+    attempts = 0
+
+    @agent.output_validator
+    def require_second_attempt(output: Quote) -> Quote:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelRetry('Check again.')
+        return output
+
+    async def handle_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    with _enforce_thinking_binding(bedrock_provider.client) as sent:
+        with pytest.warns(AnthropicStaleThinkingBlockWarning, match='rejected a replayed thinking block'):
+            result = await agent.run(
+                'How many positive integers below 1000 are divisible by 7 but not by 11, and what is their sum? '
+                'Work it out carefully.',
+                event_stream_handler=handle_events,
+            )
+
+    assert [thinking['block_binding'] for thinking in sent] == snapshot(
+        [
+            {'prefix_mismatch_behavior': 'error'},
+            {'prefix_mismatch_behavior': 'error'},
+            {'prefix_mismatch_behavior': 'drop_block'},
+        ]
+    )
+    final = result.all_messages()[-1]
+    assert isinstance(final, ModelResponse)
+    assert final.provider_details == snapshot(
+        {
+            'input_transformations': [{'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}],
+            'finish_reason': 'end_turn',
+        }
+    )
+    assert final.metadata == {'__pydantic_ai__': {'bedrock_dropped_stale_thinking_blocks': True}}
 
 
 @pytest.mark.parametrize(
