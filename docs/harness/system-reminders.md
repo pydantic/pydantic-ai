@@ -225,6 +225,7 @@ def mode() -> str:
 
 - **Cost:** after a change, one extra request-scoped part per request, at the tail and outside the cached prefix, carrying the instruction's text. It isn't kept in the model's later requests. For an instruction whose text changes on every request, such as one that includes the time, leave it out with `names=`.
 - **When it doesn't help:** if the static instructions contradict the change, the model still has two conflicting statements. Keep a rule that changes out of the static instructions and give it its own instruction function.
+- **With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback]:** the reminder is built once per request, from the instructions as resolved for the first candidate, and every candidate the request falls back to gets that same reminder. An instruction whose text depends on `ctx.model` is repeated with the first candidate's value.
 
 ## Observing reminders
 
