@@ -36,8 +36,8 @@ Set the light model's effort from the PR's complexity.
 
 | Size label | Needs |
 |---|---|
-| S | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green, `PR Review Checks` passed and `Gate: review findings dispositioned` passed only. |
-| M, L, XL | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. |
+| S | CI green, `Gate: review findings dispositioned` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green and `Gate: review findings dispositioned` passed only. |
+| M, L, XL | CI green, `Gate: review findings dispositioned` passed, and a clean douwebot approval. |
 
 Judge an S PR trivial only for string fixes or a clearly positive one-file docs update.
 State that judgment in the PR body.
@@ -65,10 +65,10 @@ On M, L and XL, the `Gate: clean douwebot approval` status reads `failure` until
 Its description `Requires a marked, successful douwebot approval on the current head.` means douwebot has not approved this head.
 If douwebot already reviewed the head, triage its findings in step 4; otherwise trigger douwebot as step 3 of the loop says. Do not debug that failure as a CI failure.
 
-`PR Review Checks` passed means its commit status reads `success` on the current head.
+`PR Review Checks` is not part of the merge bar: the `main` ruleset, which is the source of truth for required checks, does not require it.
+Its findings still count. Triage each one in step 4, and each inline one needs its reply for `Gate: review findings dispositioned`.
 [`.github/workflows/AGENTS.md`](../../../.github/workflows/AGENTS.md#pr-review-checks-reviews-every-same-repository-pull-request-head) and [`publish_pr_review_checks.py`](../../../.github/scripts/publish_pr_review_checks.py) define the workflow and its verdict.
-A maintainer can pass a head despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
-The label passes only the `PR Review Checks` status: each finding still needs its reply for `Gate: review findings dispositioned`.
+A maintainer can turn its status green despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
 Never apply `pr-review-checks:accepted` yourself.
 `PR Review Checks` posts as `github-actions[bot]` with its own `<!-- pr-review-checks run=… head=… -->` receipt. Its comments are not douwebot comments.
 
@@ -536,7 +536,17 @@ if the head changes, capture the new SHA and restart the loop.
    In every other case, ask the person driving you whether to start a separate worktree and task to fix it.
    Recommend yes.
 3. **Meet the merge bar on the captured SHA.**
-   - **`PR Review Checks`:** required for every PR. It starts on every push without a label, so watch it while CI runs.
+   Check it with [`pr-readiness`](pr-readiness): `.agents/skills/pushing-commits-to-the-repo/pr-readiness <pr>`.
+   It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
+   It applies the `main` ruleset's required checks, `Gate: review findings dispositioned`, douwebot on the head,
+   the size label, `needs-*` labels, unresolved threads and human requests for changes.
+   It lists every review body and top-level comment with content, APPROVED reviews included, until you
+   acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies.
+   `--json` prints the full result, `--full` adds the bodies, and `--cache DIR` reads a poller's saved `--json`
+   output and checks only that the head has not moved. Exit codes: 0 READY, 1 NOT READY, 2 STALE or unknown,
+   3 queued, merged or closed. Run it when something changes, not in a loop: never poll with `gh pr checks --watch`.
+   `READY` covers what can be computed; reading the diff yourself is still yours.
+   - **`PR Review Checks`:** not required, but its findings are. It starts on every push without a label, so watch it while CI runs.
      Its verdict is a commit status on the PR head, not a check run: the `CI` run and
      `commits/<sha>/check-runs` both miss it. Read it with
      `gh api repos/pydantic/pydantic-ai/commits/<sha>/status --jq '.statuses[] | select(.context == "PR Review Checks")'`.
@@ -546,7 +556,7 @@ if the head changes, capture the new SHA and restart the loop.
      It does nothing on a PR whose author has write access.
      A fork PR gets no `PR Review Checks` status: recreate it as a same-repository PR.
      A Dependabot push gets none either: a maintainer removes and reapplies `trusted:ci-run`.
-     A `failure` leaves the gate unsatisfied until a later head passes or a maintainer applies `pr-review-checks:accepted`.
+     A `failure` blocks nothing by itself: what blocks is a finding you have not answered.
      A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once, then escalate.
      A rerun keeps the original run's `pr-review-checks.yml`, including the secrets its steps receive, but checks out its scripts from current `main`. When a fix to that workflow file has merged since, push a new head instead.
      When the run posted findings, its `target_url` links that review. Triage the findings in step 4.
@@ -588,7 +598,7 @@ if the head changes, capture the new SHA and restart the loop.
    Address every `PR Review Checks` finding the same way, `medium` findings included.
    Its findings sit inline, keyed `<!-- pr-review-checks finding=… -->`, or in its review body when GitHub rejected inline comments.
    An inline finding that an earlier run posted is not posted again, but it still counts toward the status. Find it in the earlier `PR Review Checks` threads.
-   After you refute a `critical` or `high` finding, the status still fails. Ask a maintainer to apply `pr-review-checks:accepted` to the current head.
+   After you refute a `critical` or `high` finding, the status still fails. Say so in the PR; it does not block the merge.
    For each comment:
    - **Valid** → fix it, run targeted verification, commit, apply the pre-push gate and its scope/exemptions, and
      push. Then reply with what changed. On an inline finding from a review bot, open the reply, after any required
