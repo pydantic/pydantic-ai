@@ -368,7 +368,7 @@ With `sdk_version=6` or later, a call that a run error cut off after its argumen
 
 Pydantic AI supports two ways to provide guidance to the model: [`system_prompt`](../agent.md#system-prompts) (stored in the message history as [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s) and [`instructions`](../agent.md#instructions) (injected fresh on every request, never persisted). When you control the server side, `instructions` is the recommended default.
 
-The rest of this section only matters if you use `system_prompt`. If you only use `instructions`, there's nothing to configure — they're always applied regardless of the frontend message history.
+The rest of this section only matters if you use `system_prompt`. If you only use `instructions`, `manage_system_prompt` doesn't affect you, since they're always applied regardless of the frontend message history.
 
 For `system_prompt`, you choose who owns it with the `manage_system_prompt` parameter on [`VercelAIAdapter`][pydantic_ai.ui.vercel_ai.VercelAIAdapter]:
 
