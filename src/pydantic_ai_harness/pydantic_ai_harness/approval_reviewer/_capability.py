@@ -180,7 +180,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     def from_spec(
         cls,
         *,
-        model: str,
+        model: KnownModelName | str,
         question: str,
         tools: SerializableToolSelector = 'all',
         include_conversation: bool = False,

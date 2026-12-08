@@ -18,7 +18,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
 from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
@@ -71,6 +71,16 @@ def _executor_service(model: AbstractModel) -> str:
 
 # TODO(harness 1.0, #12997): remove `_Mode` along with the deprecated `Advisor.mode`.
 _Mode = Literal['auto', 'native', 'local']
+
+
+def _cache_ttl(caching: CacheSetting | None) -> Literal['5m', '1h'] | None:
+    """`caching` as the TTL Anthropic's advisor takes: a retention snaps down to `'5m'` or `'1h'`."""
+    if caching is None or caching is False:
+        return None
+    retention = caching if isinstance(caching, str) else None if caching is True else caching.get('retention')
+    return '1h' if retention in ('1h', '12h') else '5m'
+
+
 """The deprecated `Advisor.mode` values."""
 
 _T = TypeVar('_T')
@@ -179,7 +189,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         output_type: OutputSpec[object] = str,
         max_uses: int | Callable[[RunContext[AgentDepsT]], int] | None = None,
         max_tokens: int | None = None,
-        caching: Literal['5m', '1h'] | None = None,
+        caching: CacheSetting | None = None,
         forward_history: bool = False,
         id: str | None = None,
         defer_loading: bool = False,
@@ -209,7 +219,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             output_type: Output specification for local consultations.
             max_uses: Maximum consultations in one executor model request.
             max_tokens: Maximum output tokens for each consultation.
-            caching: Prompt-cache TTL for the native advisor's transcript.
+            caching: Prompt caching for the native advisor's transcript, as for `ModelSettings.cache`: a
+                retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'`, and `False` is `None`.
             forward_history: Whether local consultations receive the executor's message history.
             id: The capability id. Defaults to the class-level `id`: `'advisor'`, or a subclass's own.
             defer_loading: Whether to make this an on-demand capability, whose tools the model loads by `id`.
@@ -235,6 +246,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                 stacklevel=_caller_stacklevel(),
             )
             native, local = self._MODE_DECLARATIONS[mode]
+        caching = _cache_ttl(caching)
         self.model = model
         self.output_type = output_type
         self.max_uses = max_uses
@@ -296,7 +308,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         local: bool = True,
         max_uses: int | None = None,
         max_tokens: int | None = None,
-        caching: Literal['5m', '1h'] | None = None,
+        caching: CacheSetting | None = None,
         forward_history: bool = False,
         id: str | None = None,
         defer_loading: bool = False,

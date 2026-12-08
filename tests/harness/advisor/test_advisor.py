@@ -27,7 +27,7 @@ from pydantic_ai.models import AbstractModel, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.advisor import Advisor
@@ -877,6 +877,22 @@ class TestAdvisor:
             'description',
         }
         assert definitions['short_spec_Advisor']['properties']['Advisor']['anyOf'][-1] == {'type': 'string'}
+
+    @pytest.mark.parametrize(
+        ('caching', 'ttl'),
+        [
+            (None, None),
+            (False, None),
+            (True, '5m'),
+            ({}, '5m'),
+            ('30m', '5m'),
+            ('1h', '1h'),
+            ({'retention': '12h', 'messages': False}, '1h'),
+        ],
+    )
+    def test_caching_takes_a_cache_setting(self, caching: CacheSetting | None, ttl: str | None) -> None:
+        assert Advisor[None]('test', caching=caching).caching == ttl
+        assert Advisor[None].from_spec('test', caching=caching).caching == ttl
 
     def test_from_spec_forwards_its_fields(self) -> None:
         advisor = Advisor[None].from_spec(
