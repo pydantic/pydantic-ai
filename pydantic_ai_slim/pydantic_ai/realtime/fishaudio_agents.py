@@ -242,8 +242,8 @@ class FishAudioAgentsRealtimeModelSettings(RealtimeModelSettings, total=False):
     """Whether Fish Audio streams `tool.started`/`tool.completed`/`tool.failed` payloads on `agent-event`.
     Defaults to `True` on Fish Audio (exposing tool inputs/outputs on the client channel); set `False` to suppress them."""
     fishaudio_agents_record_audio: bool
-    """Whether Fish Audio records this session's audio. Defaults to `True` on Fish Audio — ensure callers are informed
-    and consent where required, or set `False` to disable recording for the session."""
+    """Whether Fish Audio records this session's audio. When unset, the agent's `conversation.record_audio` setting
+    applies; set `False` where callers have not consented to audio recording."""
     fishaudio_agents_tool_sync: Literal['error', 'sync', 'off']
     """How to reconcile the session's tools with the agent's live published client tools at connect time.
 
@@ -1783,7 +1783,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._unspoken_reply_deadline: float | None = None
         self._session_ended = False
         self._hangup_sent = False
-        self._end_reason: str | None = None
 
     @property
     def model_name(self) -> str | None:
@@ -2291,7 +2290,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _handle_session_ended(self, event: _SessionEndedEvent) -> RealtimeFrame:
         self._session_ended = True
-        self._end_reason = event.reason
         ended: list[RealtimeCodecEvent] = []
         if self._response_open:
             ended.extend(
