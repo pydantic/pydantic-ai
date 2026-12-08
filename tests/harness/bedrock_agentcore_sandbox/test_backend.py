@@ -29,6 +29,9 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .fake_agentcore import FakeAgentCore, Hold, client_error
 
+# The fake runs commands through `/bin/sh` and process groups, and these tests use FIFOs.
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+
 
 @pytest.mark.parametrize(
     ('ref', 'message'),
@@ -336,6 +339,18 @@ async def test_a_timed_out_command_that_replaced_its_output_file_still_reports_t
     assert (await backend.run(['echo', 'ok'])).stdout == 'ok\n'
 
 
+async def test_a_write_to_a_fifo_with_a_reader_is_refused_without_blocking(fake_agentcore: FakeAgentCore) -> None:
+    backend = BedrockAgentCoreSandboxBackend()
+    fifo = fake_agentcore.home / 'fifo'
+    os.mkfifo(fifo)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(OSError, match='not a regular file'):
+            await backend.write_bytes(str(fifo), b'data')
+    finally:
+        os.close(reader)
+
+
 async def test_files_and_output_travel_in_chunks(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -346,8 +361,13 @@ async def test_files_and_output_travel_in_chunks(
     fake_agentcore.calls.clear()
     await backend.write_bytes(path, b'0123456789')
     assert fake_agentcore.calls.count('executeCode') == 4
+    fake_agentcore.calls.clear()
     assert await backend.read_bytes(path) == b'0123456789'
+    assert fake_agentcore.calls == ['executeCode'] * 4  # A stat, then three 4-byte reads.
+    fake_agentcore.calls.clear()
     assert (await backend.run(['cat', path])).stdout == '0123456789'
+    # Past the 4-byte inline limit, so the output is read back in chunks too.
+    assert fake_agentcore.calls.count('executeCode') == 7
 
 
 async def test_a_read_stops_at_the_size_the_file_had(

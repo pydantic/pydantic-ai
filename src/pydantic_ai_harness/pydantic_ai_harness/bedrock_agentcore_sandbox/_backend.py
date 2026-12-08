@@ -179,9 +179,17 @@ def _pydantic_ai_workspace(encoded):
                 os.makedirs(parent, exist_ok=True)
             except FileExistsError:
                 raise NotADirectoryError(20, 'Not a directory', parent) from None
-        if os.path.exists(path):
-            check_regular(os.stat(path).st_mode, path)
-        with open(path, 'ab' if append else 'wb') as file:
+        # Checked on the descriptor, opened without waiting for a reader, and only then truncated: a FIFO swapped
+        # in would otherwise block this kernel.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | (os.O_APPEND if append else 0), 0o666)
+        try:
+            check_regular(os.fstat(fd).st_mode, path)
+        except OSError:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, 'wb') as file:
+            if not append:
+                file.truncate()
             file.write(base64.b64decode(data))
 
     def remove(path, root):

@@ -1,6 +1,6 @@
 """Pydantic AI's workspace backend conformance suite, run against `BedrockAgentCoreSandboxBackend`.
 
-`TestFakeBedrockAgentCoreSandboxBackend` runs everywhere, over a fake `bedrock-agentcore` client whose
+`TestFakeBedrockAgentCoreSandboxBackend` runs on any POSIX host, over a fake `bedrock-agentcore` client whose
 sessions run commands and code on the host. `TestLiveBedrockAgentCoreSandboxBackend` runs the same rules
 against a real Code Interpreter session, gated in `conftest.py`. Run it locally with
 `PYDANTIC_AI_HARNESS_BEDROCK_AGENTCORE_LIVE=1 uv run pytest -m bedrock_agentcore_live tests/harness/bedrock_agentcore_sandbox/`.
@@ -8,6 +8,7 @@ against a real Code Interpreter session, gated in `conftest.py`. Run it locally 
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
@@ -25,6 +26,7 @@ async def _stop(backend: WorkspaceBackend) -> None:
     await BedrockAgentCoreSandbox[None](region_name=LIVE_REGION).destroy(backend.ref)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 class TestFakeBedrockAgentCoreSandboxBackend(WorkspaceBackendSuite):
     @pytest.fixture
     def backend(self, fake_agentcore: FakeAgentCore) -> BedrockAgentCoreSandboxBackend:
