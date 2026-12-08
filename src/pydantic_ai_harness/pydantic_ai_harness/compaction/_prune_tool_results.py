@@ -56,11 +56,12 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import ClearToolResults, PruneToolResults
 
         agent = Agent(
             'openai:gpt-6.1-sol',
-            capabilities=[ClearToolResults(max_fraction=0.7), PruneToolResults()],
+            capabilities=[CompactionThreshold(fraction=0.7), ClearToolResults(), PruneToolResults()],
         )
         ```
     """
