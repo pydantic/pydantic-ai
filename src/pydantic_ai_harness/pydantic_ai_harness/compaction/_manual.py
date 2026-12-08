@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, Any, overload
 from opentelemetry.trace import Tracer
 
 from pydantic_ai import Agent
+from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, WrapperCapability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import infer_model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._warn import warn_argument_ignored
@@ -115,10 +117,20 @@ async def compact_now(
             stacklevel=2,
         )
     capability = strategy if tracer is None else _OnTracer(strategy, tracer=tracer)
-    agent = Agent[Any, str](model, capabilities=[capability])
+    resolved = infer_model(model)
+    agent = Agent[Any, str](resolved, capabilities=[capability])
     result = await agent.compact_history(
         messages, focus=focus, reason='manual', deps=deps, usage=usage, conversation_id=conversation_id
     )
     if not result.compactions:
         return messages
-    return result.all_messages()
+    # The agent compacted on registers only `strategy`, so core recorded again only the loads of capabilities it
+    # knows. The run the history is for is one this doesn't know, so a context without a registry stands for it:
+    # every load the compaction removed is recorded again, and that run ignores one of a capability it doesn't have.
+    unknown_run = RunContext[Any](deps=deps, model=resolved, usage=RunUsage())
+    return keep_loaded_state(
+        messages,
+        result.all_messages(),
+        kept_from=result.compactions[-1].kept_from,
+        deferred_ids=deferred_capability_ids(unknown_run),
+    )

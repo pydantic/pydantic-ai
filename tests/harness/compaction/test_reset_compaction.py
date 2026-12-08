@@ -627,7 +627,7 @@ class TestResetCompaction:
         )
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-    async def test_the_opt_out_leaves_a_capability_loaded_in_the_cleared_history_unloaded(self) -> None:
+    async def test_a_capability_loaded_in_the_cleared_history_stays_loaded_when_the_model_answers(self) -> None:
         class Weather(AbstractCapability[None]):
             def __init__(self) -> None:
                 self.id = 'weather'
@@ -652,7 +652,7 @@ class TestResetCompaction:
         first = await agent.run('Paris?', conversation_id=_CONVERSATION)
         second = await agent.run('And Rome?', message_history=first.all_messages())
 
-        # No load is recorded again: a note says the capability was unloaded.
+        # The load is recorded again after the notice, though the model answers without the capability's tool.
         assert _shape(second.all_messages()) == snapshot(
             [
                 'request: CompactionPart, notice #1',

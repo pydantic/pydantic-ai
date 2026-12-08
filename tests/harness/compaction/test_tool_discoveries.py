@@ -304,9 +304,14 @@ class TestToolDiscoveriesAcrossCompaction:
             model=FunctionModel(_summarize),
         )
 
-        # `compact_now` compacts on an agent without the capability, so its load isn't kept, and the summary doesn't
-        # reveal its tool again as if it had been discovered.
-        assert _reveals(compacted) == []
+        # The load is recorded again with the tool it revealed, right after its delta, and the tool isn't revealed
+        # again on its own as if it had been discovered.
+        [record] = [message for message in compacted if _reveals([message])]
+        assert [(type(part).__name__, getattr(part, 'loaded', None)) for part in record.parts] == [
+            ('CapabilityLoadDeltaPart', ['weather']),
+            ('ToolAvailabilityDeltaPart', None),
+        ]
+        assert [part.tools_added for part in _reveals(compacted)] == [['get_forecast']]
 
     @pytest.mark.parametrize(
         'make',

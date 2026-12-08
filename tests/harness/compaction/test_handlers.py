@@ -118,6 +118,19 @@ class TestRemovedTriggerFields:
         with pytest.raises(TypeError, match='`SlidingWindowCompaction` no longer takes `fallback_context_window`'):
             SlidingWindowCompaction(fallback_context_window=1)  # pyright: ignore[reportCallIssue]
 
+    @pytest.mark.parametrize(
+        'build',
+        [
+            pytest.param(lambda **kwargs: SummarizingCompaction(**kwargs), id='summarizing'),
+            pytest.param(lambda **kwargs: SlidingWindowCompaction(**kwargs), id='sliding_window'),
+            pytest.param(lambda **kwargs: RelevanceCompaction(TestModel(), **kwargs), id='relevance'),
+            pytest.param(lambda **kwargs: ResetCompaction(WorkLog[None](InMemoryWorkLogStore()), **kwargs), id='reset'),
+        ],
+    )
+    def test_loads_are_always_recorded_again(self, build: Callable[..., AbstractCapability[None]]) -> None:
+        with pytest.raises(TypeError, match='no longer takes `preserve_loaded_capabilities`: core now records'):
+            build(preserve_loaded_capabilities=False)
+
     def test_summarizing_no_longer_keeps_the_first_user_message(self) -> None:
         with pytest.raises(TypeError, match="the summary carries the user's original request"):
             SummarizingCompaction(preserve_first_user_message=False)  # pyright: ignore[reportCallIssue]

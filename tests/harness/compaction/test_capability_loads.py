@@ -50,11 +50,7 @@ STATED_STYLE_INSTRUCTIONS = (
     f'<system><pyai:context id="capability:style">\n{STYLE_INSTRUCTIONS}\n</pyai:context></system>'
 )
 SUMMARY = 'Athens was sunny.'
-"""Short enough that the compacted history, the unloaded-capability note included, is smaller than the original."""
-UNLOADED_NOTE = (
-    "Compacting the conversation unloaded these capabilities: 'weather'. Their instructions and tools are "
-    'no longer available. Call `load_capability` for any you still need before using its tools.'
-)
+"""Short enough that the compacted history is smaller than the original."""
 
 
 class Weather(AbstractCapability[None]):
@@ -437,7 +433,7 @@ class TestCapabilityLoadsAcrossCompaction:
 
         messages = result.all_messages()
         assert not any(isinstance(part, LoadCapabilityCallPart) for message in messages for part in message.parts)
-        assert UNLOADED_NOTE not in _user_texts(messages)
+        assert _load_deltas(messages) == []
 
     async def test_only_a_loads_own_reveal_is_recorded_with_it(self) -> None:
         # Tools revealed by a search or a tool's `ToolReturn(tools=...)` aren't the load's: they're kept, or not, apart.
@@ -491,6 +487,18 @@ class TestCapabilityLoadsAcrossCompaction:
                 "request: user 'And in Oslo?'",
             ]
         )
+
+    async def test_compact_now_records_loads_without_a_run(self) -> None:
+        history = await _first_turn_history()
+        next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])
+
+        compacted = await compact_now(
+            SummarizingCompaction[None](keep_messages=1), [*history, next_prompt], model=FunctionModel(_summarize)
+        )
+
+        # There's no registry of the next run to check; that run ignores a load of a capability it doesn't register.
+        assert [delta.loaded for delta in _load_deltas(compacted)] == [['weather']]
+        assert compacted[-1].parts[0] == next_prompt.parts[0]
 
     async def test_a_history_holding_only_recorded_loads_and_a_summary_is_not_summarized_again(self) -> None:
         history = await _first_turn_history()

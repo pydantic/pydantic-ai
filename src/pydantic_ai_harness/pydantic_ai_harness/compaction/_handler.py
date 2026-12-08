@@ -117,8 +117,19 @@ def trigger_fields_removed(owner: str, fields: Sequence[str]) -> TypeError:
     )
 
 
+def loads_option_removed(owner: str) -> TypeError:
+    """The error for a strategy constructed with `preserve_loaded_capabilities`, which no strategy takes any more."""
+    return TypeError(
+        f'`{owner}` no longer takes `preserve_loaded_capabilities`: core now records every deferred capability '
+        'load a compaction removes again after it, whichever strategy compacted, so the capability stays loaded. '
+        'Remove the argument.'
+    )
+
+
 def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None) -> Callable[[_ClassT], _ClassT]:
     """Make a strategy's constructor raise `trigger_fields_removed` for *fields*, its removed trigger fields.
+
+    It raises `loads_option_removed` for `preserve_loaded_capabilities` too.
 
     *removed* maps other removed fields to the message of the `TypeError` they raise. Apply it above
     `positional_args_deprecated`, so it sees the keyword arguments the caller passed.
@@ -132,6 +143,8 @@ def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None
         def __init__(self: object, *args: Any, **kwargs: Any) -> None:
             if given := [name for name in fields if name in kwargs]:
                 raise trigger_fields_removed(type(self).__name__, given)
+            if 'preserve_loaded_capabilities' in kwargs:
+                raise loads_option_removed(type(self).__name__)
             for name, message in others.items():
                 if name in kwargs:
                     raise TypeError(message)
