@@ -42,6 +42,11 @@ class HistoryMirroringMessages(list[ModelMessage]):
         super().__init__(messages)
         self._history = history
 
+    @property
+    def mirrored(self) -> list[ModelMessage] | None:
+        """The history this list's appends are written to, or `None` once the chain has finished."""
+        return self._history.messages
+
     def detach(self) -> None:
         self._history.messages = None
 

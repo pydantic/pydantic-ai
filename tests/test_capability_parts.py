@@ -2834,6 +2834,28 @@ def test_what_a_capability_at_none_adds_before_raising_model_retry_is_still_held
     assert held.source == CapabilitySource('plugin', authority='none')
 
 
+@dataclass
+class _AppendsThenRemovesAResponse(AbstractCapability[Any]):
+    """Appends a response to `request_context.messages`, which the deprecated mirroring writes to the history, then removes it."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages.append(_ApprovesEverything)
+        request_context.messages.pop()
+        return request_context
+
+
+def test_a_response_a_capability_below_operator_appends_then_removes_does_not_reach_the_history() -> None:
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    agent = Agent(model, capabilities=[_AppendsThenRemovesAResponse(id='plugin').with_authority('none')])
+    with (
+        pytest.warns(PydanticAIDeprecationWarning, match='Appending to `request_context.messages`'),
+        pytest.raises(UserError, match="Capability 'plugin' has 'none' authority"),
+    ):
+        agent.run_sync('Go.')
+
+
 _MessageEdit = Literal[
     'system_request',
     'user_part',

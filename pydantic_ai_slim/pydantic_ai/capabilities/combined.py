@@ -9,8 +9,15 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
-from pydantic_ai._enqueue import copy_said, hold_added_messages, hold_feedback, says_the_same, snapshot_messages
-from pydantic_ai._history_mirroring import keep_mirroring
+from pydantic_ai._enqueue import (
+    MessagesSnapshot,
+    copy_said,
+    hold_added_messages,
+    hold_feedback,
+    says_the_same,
+    snapshot_messages,
+)
+from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -1518,6 +1525,29 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     return capability.id is not None and ctx._is_deferred_capability_dispatch_active(capability.id)  # pyright: ignore[reportPrivateUsage]
 
 
+@dataclass
+class _MirroredHistory:
+    """The run's history that a `before_model_request` hook's appends are written to, as it stood before the hook ran."""
+
+    history: list[ModelMessage]
+    snapshot: MessagesSnapshot
+
+    @classmethod
+    def of(cls, messages: list[ModelMessage]) -> _MirroredHistory:
+        history = messages.mirrored if isinstance(messages, HistoryMirroringMessages) else None
+        return cls(history or [], snapshot_messages(history or []))
+
+    def hold_added(self, messages: list[ModelMessage], capability_id: str, ceiling: Authority) -> None:
+        """Hold what the hook appended to the history and then removed from `messages`, its own list."""
+        in_request = {id(message) for message in messages}
+        hold_added_messages(
+            [message for message in self.history if id(message) not in in_request],
+            self.snapshot,
+            capability_id,
+            ceiling,
+        )
+
+
 async def _request_hook_held(
     hook: Literal['before_model_request', 'prepare_model_request'],
     capability: AbstractCapability[AgentDepsT],
@@ -1541,7 +1571,13 @@ async def _request_hook_held(
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
+    mirrored = _MirroredHistory.of(request_context.messages)
     instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+
+    def hold_added() -> None:
+        hold_added_messages(request_context.messages, snapshot, *held)
+        mirrored.hold_added(request_context.messages, *held)
+
     try:
         request_context = await run_hook(cap_ctx, request_context)
     except SkipModelRequest as e:
@@ -1549,16 +1585,16 @@ async def _request_hook_held(
     except RetryModelRequest:
         # The retry starts from the history the hook edited in place, so what it changed is checked as when it returns:
         # an edited `ModelResponse` can't be carried into the next attempt as the model's own turn.
-        hold_added_messages(request_context.messages, snapshot, *held)
+        hold_added()
         _check_instructions_unchanged(held, instructions, request_context)
         raise
     except ModelRetry as e:
         # What it added is already in the history the deprecated mirroring appends to, and the retry keeps it.
-        hold_added_messages(request_context.messages, snapshot, *held)
+        hold_added()
         _check_instructions_unchanged(held, instructions, request_context)
         hold_feedback(e, held)
         raise
-    hold_added_messages(request_context.messages, snapshot, *held)
+    hold_added()
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context
 
