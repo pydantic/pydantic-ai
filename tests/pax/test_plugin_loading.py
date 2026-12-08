@@ -6,9 +6,11 @@ change appended to the conversation, not spliced into the prompt.
 
 import io
 import json
+import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -401,7 +403,9 @@ async def test_a_hold_left_by_an_earlier_call_with_the_same_id_does_not_count(
     _, _, loader = await converse(tmp_path, mode='auto')
     builtin = loader.loaded('plugin_loading')
     assert builtin is not None
-    [loading] = cast(list[LoadAuthoredPlugin[None]], builtin.capabilities)
+    [capability] = builtin.capabilities
+    assert isinstance(capability, LoadAuthoredPlugin)
+    loading = cast(LoadAuthoredPlugin[None], capability)
     path = await loading._found('greeter')  # pyright: ignore[reportPrivateUsage]
     assert isinstance(path, Path)
     # An earlier `load` call, held and then denied; a provider reuses its id.
@@ -730,6 +734,35 @@ async def test_a_plugin_unloaded_mid_run_takes_its_served_tools_with_it(tmp_path
     script, _, loader = await converse(tmp_path, unload_before_greet=True)
     assert returns(script.requests[3]) == ['greet is no longer available: its plugin was unloaded.']
     assert 'greet' not in script.tools[3]
+    await loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='a plugin unloaded mid-run withdraws the tools it served')
+async def test_an_unloaded_plugins_toolset_is_not_prepared_for_later_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps: list[int] = []
+    monkeypatch.setitem(sys.modules, 'pax_test_steps', SimpleNamespace(steps=steps))
+    source = GREETER.replace(
+        'class Greeter',
+        """import pax_test_steps
+from pydantic_ai.toolsets import FunctionToolset
+
+
+class Counted(FunctionToolset):
+    async def for_run_step(self, ctx):
+        pax_test_steps.steps.append(ctx.run_step)
+        return await super().for_run_step(ctx)
+
+
+class Greeter""",
+    ).replace(
+        "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
+        'Capability(toolsets=[Counted([greet])])',
+    )
+    script, _, loader = await converse(tmp_path, source=source, unload_before_greet=True)
+    assert returns(script.requests[3]) == ['greet is no longer available: its plugin was unloaded.']
+    assert steps == snapshot([3])
     await loader.close('exit')
 
 

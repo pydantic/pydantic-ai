@@ -60,8 +60,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     # Per run, the `load_plugin` calls held for the host-code question, by call id, with the file each was held for.
     _held: dict[str, dict[str, Path]] = field(default_factory=dict[str, dict[str, Path]], init=False, repr=False)
     # Built once per load, so a toolset keeps its state across the run's steps.
-    _served: dict[str, AbstractToolset[DepsT]] = field(
-        default_factory=dict[str, AbstractToolset[DepsT]], init=False, repr=False
+    _served: dict[str, CombinedToolset[DepsT]] = field(
+        default_factory=dict[str, CombinedToolset[DepsT]], init=False, repr=False
     )
 
     def __post_init__(self) -> None:
@@ -205,6 +205,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             [
                 _ToolsOnly[DepsT](CombinedToolset[DepsT](toolsets), partial(self._still_loaded, name, loaded))
                 for name, (loaded, toolsets) in self._loaded_in_run[run].items()
+                if self._still_loaded(name, loaded)
             ]
         )
 
@@ -231,7 +232,13 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         ]
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
-        return self._served.get(ctx.run_id or '')
+        run = ctx.run_id or ''
+        # Rebuilt without an unloaded plugin's tools, so core stops preparing them for new steps.
+        if run in self._served and not all(
+            not isinstance(toolset, _ToolsOnly) or toolset.loaded() for toolset in self._served[run].toolsets
+        ):
+            self._serve(run)
+        return self._served.get(run)
 
 
 @dataclass
