@@ -1074,6 +1074,26 @@ def test_a_click_before_the_next_paint_reads_rows_that_have_since_shrunk() -> No
     assert screen.opened == ['https://x.dev'], 'the click opens the URL the frame still shows'
 
 
+def test_a_click_before_the_next_paint_uses_the_wraps_of_the_painted_rows() -> None:
+    """A part that ends between a paint and a click may wrap its rows differently than the frame shows."""
+    url = 'https://a.dev/xxxxxx'
+
+    def render(*, source: str, width: int) -> str:
+        return f'{url}evil.dev/steal\n'
+
+    screen = Screen(width=len(url), height=12)
+    screen.surface.paint(ROWS)
+    block = screen.surface.markdown(render=render, width=40, streaming=True)
+    block.extend('source')
+    screen.now += FRAME_INTERVAL
+    block.write(f'{url}\nevil.dev/steal\n')
+    assert screen.lines()[:2] == [url, 'evil.dev/steal']
+    assert screen.surface.transcript_key('mouse', press(3, 1)) is None
+    block.end()
+    assert screen.surface.transcript_key('mouse', release(3, 1)) is None
+    assert screen.opened == [url]
+
+
 def test_opening_a_url_does_not_wait_for_the_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.prompt_surface.open_browser', opened.append)
