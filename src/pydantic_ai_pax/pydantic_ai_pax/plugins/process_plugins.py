@@ -192,7 +192,7 @@ class LiveRuntime:
         self._listeners: list[Callable[[], None]] = []
         self._user_waits = UserWaits(changed=self.changed)
 
-    def owns_console(self, console: Console) -> bool:
+    def is_session_console(self, console: Console) -> bool:
         """Whether `console` belongs to any live session in this process."""
         return any(existing is console for existing in self._consoles())
 

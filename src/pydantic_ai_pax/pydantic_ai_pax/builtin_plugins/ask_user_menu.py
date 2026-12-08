@@ -76,7 +76,7 @@ class TerminalAnswerer:
         if (
             self._composer is not None
             and (session := handled_session()) is not None
-            and (is_hidden(self._console) or session.owns_console(self._console))
+            and (is_hidden(self._console) or session.is_session_console(self._console))
         ):
             return session.host.console
         return self._console
