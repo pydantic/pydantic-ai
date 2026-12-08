@@ -454,28 +454,34 @@ class SessionPlugins(Generic[DepsT]):
         bound: list[AgentCapability[DepsT]] = []
         groups: list[str] = []
         for name, group in groupby(self._active_capabilities(), key=lambda item: item[0]):
-            raw = [capability for _, capability in group]
-            capabilities = [self._guarded(name, capability) for capability in raw]
-            # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
-            members = [
-                cast('AbstractCapability[DepsT]', guarded)
-                for capability, guarded in zip(raw, capabilities)
-                if _groupable(capability)
-            ]
-            # Without instructions or tools, binding it doesn't move the prefix, and a group would add the loader.
-            if name not in self._deferred or not any(
-                member.get_instructions() or member.get_toolset() is not None for member in members
-            ):
-                bound += capabilities
-                continue
-            bound += [capability for capability in capabilities if not any(capability is m for m in members)]
-            bound.append(self._group(name, members))
-            groups.append(group_id(name))
+            capabilities, grouped = self._bound(name, [capability for _, capability in group])
+            bound += capabilities
+            if grouped is not None:
+                bound.append(grouped)
+                groups.append(group_id(name))
         if groups:
             if groups != self._loads.groups:
                 self._loads = PluginLoads[DepsT](groups)
             bound.append(self._loads)
         return bound
+
+    def _bound(
+        self, name: str, raw: list[AgentCapability[DepsT]]
+    ) -> tuple[list[AgentCapability[DepsT]], CombinedCapability[DepsT] | None]:
+        """`name`'s capabilities guarded, with those that can join it in a deferred group if `name` is deferred."""
+        capabilities = [self._guarded(name, capability) for capability in raw]
+        # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
+        members = [
+            cast('AbstractCapability[DepsT]', guarded)
+            for capability, guarded in zip(raw, capabilities)
+            if _groupable(capability)
+        ]
+        # Without instructions or tools, binding it doesn't move the prefix, and a group would add the loader.
+        if name not in self._deferred or not any(
+            member.get_instructions() or member.get_toolset() is not None for member in members
+        ):
+            return capabilities, None
+        return [c for c in capabilities if not any(c is m for m in members)], self._group(name, members)
 
     def _group(self, name: str, members: list[AbstractCapability[DepsT]]) -> CombinedCapability[DepsT]:
         """`name`'s capabilities as one deferred group, kept while they are the same so a run's snapshot holds."""
