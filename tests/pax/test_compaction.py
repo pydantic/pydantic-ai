@@ -48,6 +48,7 @@ from pydantic_ai_harness.compaction import (
     estimate_message_tokens,
     resolve_context_window,
 )
+from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.builtin_plugins.compaction import (
@@ -1305,6 +1306,52 @@ async def test_older_builds_load_search_history_off(
         assert entry.loaded.plugin.settings.search_history == supported
     finally:
         await reloaded.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')
+async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> None:
+    """With `coder`'s `session_recall` on, `compaction` yields its `ConversationSearch` so turns don't fail."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    requests: list[tuple[list[str], str | None]] = []
+    session = Session(Agent(tools_and_instructions(requests)), deps=None, conversations=conversations)
+    builtin = tuple(
+        plugin.model_copy(update={'settings': {'search_history': True}}) if plugin.id == 'compaction' else plugin
+        for plugin in DEFAULT_PLUGINS
+        if plugin.id in {'coder', 'compaction'}
+    )
+    plugins = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=session.agent),
+        conversation=session,
+        workspace=lambda: tmp_path,
+        builtin=builtin,
+    )
+
+    def searches(capabilities: Sequence[object]) -> list[object]:
+        return [cap for cap in capabilities if isinstance(cap, ConversationSearch)]
+
+    try:
+        await plugins.load_all()
+        by_id = {entry.name: entry.loaded for entry in plugins.entries()}
+        assert by_id['coder'] is not None and by_id['compaction'] is not None
+        coder_searches = searches(by_id['coder'].capabilities)
+        compaction_searches = searches(by_id['compaction'].capabilities)
+        assert len(coder_searches) == 1 and len(compaction_searches) == 1
+
+        assert searches(plugins.run_capabilities()) == coder_searches
+        session.plugins = plugins.run_capabilities()
+        await session.prompt('hi')
+        assert 'search_conversation_history' in requests[-1][0]
+
+        await plugins.disable('coder')
+        assert searches(plugins.run_capabilities()) == compaction_searches
+        session.plugins = plugins.run_capabilities()
+        await session.prompt('hi again')
+        assert 'search_conversation_history' in requests[-1][0]
+    finally:
+        await plugins.close('exit')
 
 
 @pytest.mark.parametrize('decision_model', [None, NAME])

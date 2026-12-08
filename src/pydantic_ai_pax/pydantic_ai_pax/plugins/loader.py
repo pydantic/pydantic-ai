@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_pax.commands import Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.features import CAPABILITY_REQUIREMENTS
@@ -65,7 +66,14 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
+from pydantic_ai_pax.plugins.compatibility import (
+    AGENT_OWNER,
+    COMPACTION_FACTORY,
+    INCLUDED,
+    agent_skip_notice,
+    binds,
+    included_by,
+)
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -416,12 +424,30 @@ class SessionPlugins(Generic[DepsT]):
         return self._guards[name]
 
     def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
-        return [
+        active = [
             (name, capability)
             for name, host in self._loaded.items()
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
         ]
+        # Another plugin (e.g. `coder` with `session_recall`) already searches this conversation's snapshots;
+        # yield `compaction`'s narrower `ConversationSearch` so `ConversationSearch.combine()` does not fail.
+        other_capabilities: list[AbstractCapability[DepsT]] = [
+            capability
+            for name, capability in active
+            if self._factory(name) != COMPACTION_FACTORY and isinstance(capability, AbstractCapability)
+        ]
+        if any(binds(capability, ConversationSearch) for capability in other_capabilities):
+            return [
+                (name, capability)
+                for name, capability in active
+                if not (self._factory(name) == COMPACTION_FACTORY and isinstance(capability, ConversationSearch))
+            ]
+        return active
+
+    def _factory(self, name: str) -> str | None:
+        entry = self._entries.get(name)
+        return None if entry is None else entry.declaration.factory
 
     def suspend(self, error: CapabilitySetupError) -> str:
         """Leave the failed capability out of later runs until its plugin loads again; return the notice."""

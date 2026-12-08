@@ -35,9 +35,11 @@ HISTORY_COMPACTION: tuple[type[object], ...] = (
 before the chain, so `coder` and `compaction` run together.
 """
 
+COMPACTION_FACTORY = 'pydantic_ai_pax.builtin_plugins.compaction'
+
 INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     'pydantic_ai_pax.builtin_plugins.coder': {
-        'pydantic_ai_pax.builtin_plugins.compaction': HISTORY_COMPACTION,
+        COMPACTION_FACTORY: HISTORY_COMPACTION,
         'pydantic_ai_harness.sub_agents:SubAgents': SubAgents,
         'pydantic_ai_harness.require_verification:RequireVerification': RequireVerification,
         'pydantic_ai_harness:RequireVerification': RequireVerification,
@@ -59,7 +61,7 @@ catalog, matches too.
 """
 
 AGENT_INCLUDED: Mapping[str, Binds] = {
-    'pydantic_ai_pax.builtin_plugins.compaction': (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction),
+    COMPACTION_FACTORY: (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction),
 }
 """Factory of a plugin a supplied agent already provides, to the capability classes the agent must bind."""
 
