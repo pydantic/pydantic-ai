@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import inspect
+import json
 import logging
 import os
 import re
@@ -1263,6 +1264,9 @@ class _UnpatchedEventDispatchDurability(TemporalDurability[None]):
 _event_dispatch_agent_name = 'event_dispatch_patch_replay'
 # Two tools, so the model response that `TestModel` returns holds two calls: an unpatched
 # history then has one event-handler activity per call, which the patched burst loop must replay.
+_EVENT_ACTIVITY_CONFIG = ActivityConfig(
+    start_to_close_timeout=timedelta(seconds=30), schedule_to_close_timeout=timedelta(seconds=45)
+)
 _unpatched_event_dispatch_agent = Agent(
     TestModel(custom_output_text='replayed'),
     name=_event_dispatch_agent_name,
@@ -1272,6 +1276,7 @@ _unpatched_event_dispatch_agent = Agent(
         _UnpatchedEventDispatchDurability(
             activity_config=BASE_ACTIVITY_CONFIG,
             event_stream_handler=_migration_event_stream_handler,
+            event_stream_handler_activity_config=_EVENT_ACTIVITY_CONFIG,
         )
     ],
 )
@@ -1284,6 +1289,7 @@ _patched_event_dispatch_agent = Agent(
         TemporalDurability(
             activity_config=BASE_ACTIVITY_CONFIG,
             event_stream_handler=_migration_event_stream_handler,
+            event_stream_handler_activity_config=_EVENT_ACTIVITY_CONFIG,
         )
     ],
 )
@@ -1301,9 +1307,9 @@ class _EventHandlerActivityInput(TypedDict):
 _event_handler_activity_input_ta = TypeAdapter(_EventHandlerActivityInput)
 
 
-def _recorded_call_event_units(history: WorkflowHistory) -> list[int]:
-    """How many tool call events each event-handler activity in the history carries, for those that carry any."""
-    units: list[int] = []
+def _recorded_call_event_units(history: WorkflowHistory) -> list[tuple[int, int, int, str]]:
+    """Each event-handler activity carrying tool call events: how many, its timeouts in seconds, and its summary."""
+    units: list[tuple[int, int, int, str]] = []
     for event in history.events:
         if not event.HasField('activity_task_scheduled_event_attributes'):
             continue
@@ -1312,8 +1318,10 @@ def _recorded_call_event_units(history: WorkflowHistory) -> list[int]:
             continue
         payload = _event_handler_activity_input_ta.validate_json(scheduled.input.payloads[0].data)['event']
         events = payload if isinstance(payload, list) else [payload]
-        if calls := sum(event['event_kind'] == 'function_tool_call' for event in events):
-            units.append(calls)
+        if calls := sum(entry['event_kind'] == 'function_tool_call' for entry in events):
+            summary = json.loads(event.user_metadata.summary.data)
+            timeouts = scheduled.start_to_close_timeout.seconds, scheduled.schedule_to_close_timeout.seconds
+            units.append((calls, *timeouts, summary))
     return units
 
 
@@ -1350,8 +1358,13 @@ async def test_event_dispatch_patch_replays_patched_and_unpatched_histories(
             history = await client.get_workflow_handle(workflow_id).fetch_history()
 
         assert output == 'replayed'
-        # The unpatched recording dispatches one activity per call; the patched one sends both calls as one burst.
-        assert _recorded_call_event_units(history) == ([2] if record_patched else [1, 1])
+        # The unpatched recording dispatches one activity per call; the patched one sends both calls as one burst,
+        # which gets each event's timeouts once per event.
+        assert _recorded_call_event_units(history) == (
+            [(2, 60, 90, 'handle events: 2')]
+            if record_patched
+            else [(1, 30, 45, 'handle event: function_tool_call'), (1, 30, 45, 'handle event: function_tool_call')]
+        )
 
         _event_dispatch_agent = _patched_event_dispatch_agent
         await Replayer(

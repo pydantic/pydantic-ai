@@ -1793,41 +1793,6 @@ async def test_temporal_backend_dispatches_count_tokens(monkeypatch: pytest.Monk
     assert summary == 'count tokens: test:test'
 
 
-async def test_temporal_burst_activity_gets_each_events_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A burst's handler runs once per event in one activity, so its timeouts scale with the burst."""
-    pytest.importorskip('temporalio')
-    from temporalio.workflow import ActivityConfig
-
-    from pydantic_ai.durable_exec.temporal import TemporalDurability
-
-    config = ActivityConfig(
-        start_to_close_timeout=timedelta(seconds=60), schedule_to_close_timeout=timedelta(seconds=90)
-    )
-    agent = Agent(
-        TestModel(),
-        name='burst-timeouts',
-        capabilities=[
-            TemporalDurability(event_stream_handler=_event_handler, event_stream_handler_activity_config=config)
-        ],
-    )
-    durability = TemporalDurability.from_agent(agent)
-    assert durability is not None
-    timeouts: list[tuple[object, object]] = []
-
-    async def execute_activity(activity: Callable[..., object], *, args: Sequence[object], **config: object) -> None:
-        timeouts.append((config.get('start_to_close_timeout'), config.get('schedule_to_close_timeout')))
-
-    monkeypatch.setattr('pydantic_ai.durable_exec.temporal._operation_backend.execute_activity', execute_activity)
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    events = _call_events(3)
-    await durability._dispatch_event_stream_events(ctx, events[:1])  # pyright: ignore[reportPrivateUsage]
-    await durability._dispatch_event_stream_events(ctx, events)  # pyright: ignore[reportPrivateUsage]
-    assert timeouts == [
-        (timedelta(seconds=60), timedelta(seconds=90)),
-        (timedelta(seconds=180), timedelta(seconds=270)),
-    ]
-
-
 async def test_temporal_compaction_payload_round_trips_live_durable_model() -> None:
     pytest.importorskip('temporalio')
     from temporalio.contrib.pydantic import pydantic_data_converter
