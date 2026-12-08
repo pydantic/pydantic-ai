@@ -2920,9 +2920,7 @@ def _lock_pins(stem: str) -> dict[str, str]:
     return {name: version for name, version, _ in entries}
 
 
-@pytest.mark.parametrize(
-    'stem', ['scripts/requirements', 'scripts/telemetry-requirements', 'workflows/shared/engine-zai-requirements']
-)
+@pytest.mark.parametrize('stem', ['scripts/requirements', 'scripts/telemetry-requirements'])
 def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
     """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
     pins = _lock_pins(stem)
@@ -2949,14 +2947,16 @@ _INSTALL = re.compile(
     r'[^\n;&|]*'
 )
 # One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
-# `publish-review` fetches; or the gh-aw engine runtime lock, from the checkout or the copy
-# `shared/engine-zai.md` fetches.
+# `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
+# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-zai.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
     r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
     r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
     r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
     r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
-    r'(?:\.github/workflows/shared/engine-zai-requirements\.txt|"\$RUNNER_TEMP/engine-zai-requirements\.txt")'
+    r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
+    r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
@@ -2964,16 +2964,15 @@ _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
-            r'pip install --quiet --user --disable-pip-version-check (?:--no-index )?'
+            r'pip install --quiet --user --disable-pip-version-check '
             r'"pydantic-ai-harness\[coder\]==[^"]+" "pydantic-ai-pax==[^"]+"'
             r' "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
-            r'(?: "logfire>=[^"]+")?'
         ),
-        'the gh-aw engine runtime, from the engine definition',
+        "the gh-aw engine runtime at a workflow's own `engine: version:`, from the engine definition",
     ),
     (
         re.compile(r'pip install --quiet --user --disable-pip-version-check "logfire>=[^"]+"'),
-        'Logfire for the gh-aw engine runtime, from the same engine definition',
+        'Logfire for the same engine runtime, from the same engine definition',
     ),
     (
         re.compile(

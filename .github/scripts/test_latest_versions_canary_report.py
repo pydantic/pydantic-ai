@@ -760,7 +760,7 @@ def test_issues_this_script_did_not_file_are_ignored(tmp_path: Path, root: Path)
     assert run(client, root, reports, 1) == [f'#104: filed `{UNION}`']
 
 
-def test_main_reports_only_failed_or_green_runs(tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch):
+def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch):
     reports = failing_reports(tmp_path, 'reports', [case('tests/models/test_anthropic.py', 'test_request', UNION_311)])
     client = FakeClient()
     summary = tmp_path / 'summary.md'
@@ -780,7 +780,7 @@ def test_main_reports_only_failed_or_green_runs(tmp_path: Path, root: Path, monk
         monkeypatch.setenv(name, value)
     arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00', '--result']
 
-    monkeypatch.setattr(sys, 'argv', [*arguments, 'cancelled'])
+    monkeypatch.setattr(sys, 'argv', [*arguments, 'skipped'])
     assert report.main() == 0
     assert client.created == []
 
@@ -795,4 +795,42 @@ def test_main_reports_only_failed_or_green_runs(tmp_path: Path, root: Path, monk
     assert [issue['title'] for issue in client.created[1:]] == [
         f'Latest versions canary: pytest fails on Python {python} and leaves no readable JUnit report'
         for python in ('3.11', '3.15')
+    ]
+
+
+@pytest.mark.parametrize(
+    'legs_reported,signatures',
+    [
+        (True, [f'test step times out or is cancelled on Python {python}' for python in ('3.11', '3.15')]),
+        (False, ['canary run fails with no readable report']),
+    ],
+)
+def test_main_files_a_cancelled_canary(
+    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch, legs_reported: bool, signatures: list[str]
+):
+    reports = tmp_path / 'reports'
+    if legs_reported:
+        write_leg(reports, '3.11', test='cancelled')
+        write_leg(reports, '3.15', test='cancelled')
+    client = FakeClient()
+
+    def fake_client(token: str) -> FakeClient:
+        return client
+
+    monkeypatch.setattr(report.attention, 'GitHubClient', fake_client)
+    for name, value in {
+        'GITHUB_TOKEN': 'token',
+        'GITHUB_REPOSITORY': REPO,
+        'GITHUB_RUN_ID': '7',
+        'GITHUB_SHA': 'a' * 40,
+        'GITHUB_WORKSPACE': str(root),
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
+    arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00']
+    monkeypatch.setattr(sys, 'argv', [*arguments, '--result', 'cancelled'])
+
+    assert report.main() == 0
+    assert [issue['title'] for issue in client.created] == [
+        f'Latest versions canary: {signature}' for signature in signatures
     ]
