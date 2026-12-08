@@ -17,8 +17,8 @@ from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, on_event
+from pydantic_ai.messages import ModelMessage, ModelRequest, PartStartEvent, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import Permissions
@@ -133,6 +133,24 @@ TURN_START = GREETER.replace(
         pass
 
     def get_capabilities(self):""",
+)
+
+LISTENING = (
+    GREETER.replace(
+        'class Greeter',
+        """class Listening(Capability):
+    @on_event(PartStartEvent)
+    async def _watch(self, ctx, event):
+        pass
+
+
+class Greeter""",
+    )
+    .replace('(Capability(', '(Listening(')
+    .replace(
+        'from pydantic_ai.capabilities import Capability',
+        'from pydantic_ai.capabilities import Capability, on_event\nfrom pydantic_ai.messages import PartStartEvent',
+    )
 )
 
 
@@ -317,8 +335,8 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 )
 @pytest.mark.parametrize(
     'source',
-    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED],
-    ids=['hooks', 'lowered-authority', 'deferred', 'per-run', 'requires', 'owned', 'nested-lowered'],
+    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING],
+    ids=['hooks', 'lowered-authority', 'deferred', 'per-run', 'requires', 'owned', 'nested-lowered', 'listener'],
 )
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
@@ -332,7 +350,7 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
     # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
     appended = any(isinstance(capability, AppendedInstructions) for capability in loader.run_capabilities())
-    assert appended is (source not in (AUDITED, PER_RUN))
+    assert appended is (source not in (AUDITED, PER_RUN, LISTENING))
     await loader.close('exit')
 
 
@@ -347,6 +365,13 @@ def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
 
     assert not is_plain(Scoped())
     assert not is_plain(PerAgent())
+
+    class Listening(Capability[None]):
+        @on_event(PartStartEvent)
+        async def _watch(self, ctx: RunContext[None], event: PartStartEvent) -> None:
+            pass  # pragma: no cover
+
+    assert not is_plain(Listening())
     assert is_plain(Capability[None]())
 
 
@@ -425,7 +450,7 @@ async def test_a_failed_load_tells_the_model_without_settings_values(
     await loader.close('exit')
 
 
-@pytest.mark.parametrize('source', [AUDITED, TURN_START], ids=['hooks', 'turn-start'])
+@pytest.mark.parametrize('source', [AUDITED, TURN_START, LISTENING], ids=['hooks', 'turn-start', 'listener'])
 async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source, preload=True)
     assert returns(script.requests[2]) == [

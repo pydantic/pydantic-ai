@@ -28,11 +28,11 @@ HOOKS = frozenset(
     if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
     or name in ('for_agent', 'for_run', 'get_workspace', 'process_history', 'compact_history')
 )
-"""The `AbstractCapability` methods that see or change a run, or build what it binds (`for_agent`, `for_run`, `get_workspace`)."""
+"""The `AbstractCapability` methods that see or change a run, or build what it binds; `@on_event` listeners count too."""
 
 
 def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[DepsT]]:
-    """Whether `capability` only contributes tools and instructions: no `HOOKS` override in any part.
+    """Whether `capability` only contributes tools and instructions: no `HOOKS` override or event listener in any part.
 
     A capability function builds its real capability per run, so it isn't plain. A core container counts only for
     what a subclass changes.
@@ -43,7 +43,7 @@ def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[De
         base = next(
             (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
         )
-        if any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
+        if part.has_on_event or any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
             return False
     return True
 
