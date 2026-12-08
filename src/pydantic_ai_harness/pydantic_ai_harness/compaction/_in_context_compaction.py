@@ -157,9 +157,19 @@ def _quote(attributes: str, body: str, tool_names: Sequence[str]) -> _Quote | No
 
 
 def _capped(quote: _Quote, max_chars: int) -> _Quote:
-    if len(quote.text) <= max_chars:
-        return quote
-    return replace(quote, text=quote.text[: max_chars - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER)
+    """*quote* with its text, tool name and path each cut to *max_chars*."""
+    return _Quote(
+        _cut(quote.text, max_chars),
+        quote.source,
+        name=quote.name and _cut(quote.name, max_chars),
+        path=quote.path and _cut(quote.path, max_chars),
+    )
+
+
+def _cut(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
 
 
 @dataclass
@@ -202,7 +212,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     """How many quotes of the record are kept."""
 
     max_quote_chars: int = 400
-    """How long a kept quote can be; a longer one is cut, with a `[...]` marker."""
+    """How long a kept quote, and its tool name or path, can be; a longer one is cut, with a `[...]` marker."""
 
     id: str | None = 'in_context_compaction'
     """Fixed by default, like the other compaction strategies': two resolve to one, the later's settings kept."""
