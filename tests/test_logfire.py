@@ -6073,6 +6073,7 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
     """The run span converts its history once, not again for the new messages it counts for the index.
 
     Each conversion walks every tool result, which for a large one blocks the event loop.
+    This is not a VCR test: a recorded provider response cannot show how many times each message is converted.
     """
     converted: list[int] = []
     convert_request = InstrumentationSettings._request_otel_messages  # pyright: ignore[reportPrivateUsage]
@@ -6108,7 +6109,10 @@ def test_run_span_passes_an_override_the_whole_history(
     get_logfire_summary: Callable[[], LogfireSummary],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An override of `messages_to_otel_messages` still converts the run's whole history in one call."""
+    """An override of `messages_to_otel_messages` still converts the run's whole history in one call.
+
+    This is not a VCR test: a recorded provider response cannot observe how a custom converter is invoked.
+    """
     default_convert = InstrumentationSettings.messages_to_otel_messages
     recorded: list[Any] = []
     seen_lengths: list[int] = []
@@ -6151,6 +6155,7 @@ def test_tool_result_walk_does_not_visit_plain_scalars(
     """Recording a tool result walks its containers, not each plain scalar in them.
 
     A large result has far more scalars than containers, and the walk runs on the event loop.
+    This is not a VCR test: a recorded provider response cannot show how many times the redaction walk is called.
     """
     from pydantic_ai import _instrumentation
 

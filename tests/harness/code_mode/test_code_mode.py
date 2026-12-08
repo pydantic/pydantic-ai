@@ -510,6 +510,8 @@ class TestCodeMode:
 
         A per-key check made converting a large result several times slower than needed, and the
         conversion runs on the event loop, blocking every other task on it.
+        This is not a VCR test: it calls the sandbox toolset directly and counts internal serialization calls,
+        which a recorded provider response cannot observe.
         """
         calls = 0
 
