@@ -440,16 +440,32 @@ async def test_agent_passes_clean_result_through() -> None:
 # --- Durable execution ------------------------------------------------------
 
 
-def _durable_agent(defender: PromptInjectionDefender[object]) -> Agent[object, str]:
+def _durable_agent(defender: PromptInjectionDefender[object], body: str = INJECTION) -> Agent[object, str]:
     agent: Agent[object, str] = Agent(
         TestModel(call_tools=['fetch']), name='defended', capabilities=[defender, RecordingDurability()]
     )
 
     @agent.tool_plain
     def fetch() -> dict[str, str]:
-        return {'body': INJECTION}
+        return {'body': body}
 
     return agent
+
+
+@requires_onnx
+async def test_inference_failure_fails_the_run_through_the_classify_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    defender: PromptInjectionDefender[object] = PromptInjectionDefender(
+        PromptDefense(block_high_risk=True), id='defender'
+    )
+    agent = _durable_agent(defender, PLAIN['note'])
+    with pytest.raises(RuntimeError, match='Inference error'):
+        await agent.run('go')
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    assert bound.calls[-1][0].endswith('__capability__defender.classify')
 
 
 def test_a_defender_without_an_id_cannot_bind_to_a_durable_agent() -> None:

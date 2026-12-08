@@ -201,7 +201,7 @@ capability = PromptInjectionDefender(defense)
 A supplied defense owns its blocking and detection configuration. If it enables the
 local ML classifier and ONNX Runtime is installed, the capability loads the model
 before classifying, and a load failure fails the run. Without ONNX Runtime, the
-defense runs pattern detection only. To pay the load time before the first tool
+classifier is skipped and pattern detection decides. To pay the load time before the first tool
 result, call `defense.warmup_tier2()` during application startup (on the worker,
 under durable execution).
 
@@ -215,7 +215,8 @@ a failure. Report-only mode with `semantic_detection=True` continues the run aft
 an inference failure. Tier 3 provider failures follow StackOne Defender's own
 handling.
 Under durable execution, the engine's retry policy applies to the failing `classify`
-operation before the run fails.
+operation, so the run fails once the attempts are exhausted. Temporal's default policy
+has no attempt limit: set a retry policy with `maximum_attempts` in `activity_config`.
 
 ## Further reading
 

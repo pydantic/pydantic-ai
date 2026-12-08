@@ -335,7 +335,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
         # Report-only mode has nothing to withhold. A supplied defense doesn't expose its blocking setting, so it
         # counts as blocking. Without ONNX Runtime it runs pattern detection only.
-        if (self.block_high_risk or self.defense is not None) and _has_onnx_runtime():
+        if self.block_high_risk or self.defense is not None:
             # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
             nothing_to_classify = {
                 'No strings found in tier2_fields',
@@ -349,7 +349,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 if not verdict.allowed or reason is None:
                     continue
                 parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
-                if not nothing_to_classify.issuperset(parts):
+                # Probed last, so a clean verdict never searches the import path from workflow code.
+                if not nothing_to_classify.issuperset(parts) and _has_onnx_runtime():
                     raise RuntimeError(f'Semantic prompt injection detection failed: {reason}')
         return verdicts
 
