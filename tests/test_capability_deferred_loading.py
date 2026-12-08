@@ -10,7 +10,7 @@ import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -705,7 +705,7 @@ async def test_deferred_capability_partitions_native_tools() -> None:
     @dataclass
     class CallableNativeToolCap(AbstractCapability):
         id: str | None = 'callable-web-search'
-        defer_loading: bool = True
+        defer_loading: bool | Literal['requires_approval'] = True
 
         def get_native_tools(self) -> list[Callable[[RunContext], WebSearchTool]]:
             return [lambda ctx: WebSearchTool()]
@@ -3449,7 +3449,7 @@ async def test_load_capability_survives_a_fallback_attempt() -> None:
 @dataclass
 class _PerRunCapability(AbstractCapability[object]):
     id: str | None = 'per-run'
-    defer_loading: bool = True
+    defer_loading: bool | Literal['requires_approval'] = True
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
         return replace(self)
@@ -4199,7 +4199,7 @@ class _HotfixWorkflow(AbstractCapability[object]):
 
     id: str | None = 'hotfix'
     description: str | None = 'Hotfix workflow.'
-    defer_loading: bool = True
+    defer_loading: bool | Literal['requires_approval'] = True
     hook_fired_at: list[int] = field(default_factory=list[int])
 
     def get_model_settings(self) -> _ModelSettings:

@@ -40,7 +40,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerationError, PydanticUserError
 from pydantic_core import PydanticOmit, SchemaError, ValidationError
 
-from pydantic_ai._spec import CapabilitySpec, filter_serializable_type
+from pydantic_ai._spec import CapabilitySpec, _declaring_module, filter_serializable_type
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
@@ -57,6 +57,21 @@ _VALUES_OR_ENVIRONMENT = (UserError, ValueError, LookupError, NotImplementedErro
 def _hinted(target: Callable[..., object]) -> Callable[..., object]:
     """The function whose type hints describe `target`'s parameters: a class's `__init__`, or `target` itself."""
     return target.__init__ if isinstance(target, type) else target
+
+
+def _hint(function: Callable[..., object], name: str, cls: type | None) -> dict[str, Any]:
+    """The resolved type hint of parameter `name` of `function`, in the module declaring its field if `cls` is given.
+
+    A `@dataclass`-generated `__init__` resolves every annotation in the module of `cls`, which doesn't have the names
+    an inherited field's annotation uses, as `Literal` in `AbstractCapability.defer_loading`.
+    """
+    try:
+        return get_function_type_hints(function, include_keys={name})
+    except NameError:
+        module = None if cls is None else _declaring_module(function, cls, name)
+        if module is None:
+            raise
+        return get_function_type_hints(function, include_keys={name}, globalns=vars(module))
 
 
 def capability_loader_target(cls: type[AbstractCapability[None]]) -> Callable[..., object]:
@@ -242,6 +257,7 @@ def argument_errors(target: Callable[..., object], args: Sequence[object], kwarg
     """
     signature = inspect.signature(target)
     hinted = _hinted(target)
+    owner = target if isinstance(target, type) else None
     try:
         bound = signature.bind(*args, **kwargs)
     except TypeError as error:
@@ -251,7 +267,7 @@ def argument_errors(target: Callable[..., object], args: Sequence[object], kwarg
         if signature.parameters[name].kind in _VARIADIC:
             continue
         try:
-            hint = filter_serializable_type(get_function_type_hints(hinted, include_keys={name}).get(name, Any))
+            hint = filter_serializable_type(_hint(hinted, name, owner).get(name, Any))
             if hint is None:
                 errors[name] = 'its type has no JSON form'
                 continue

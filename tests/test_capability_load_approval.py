@@ -15,6 +15,7 @@ from pydantic_ai import (
     ModelResponse,
     RunContext,
     TextPart,
+    ToolApproved,
     ToolCallPart,
     ToolDenied,
     ToolReturnPart,
@@ -129,6 +130,36 @@ async def test_denied_load_leaves_the_capability_unloaded() -> None:
     assert returns == ['Not now.']
     assert parse_loaded_capabilities(result.all_messages()) == set()
     assert loaded_instruction(result.all_messages()) is None
+
+
+async def test_approval_override_to_another_id_does_not_load_the_requested_capability() -> None:
+    reader = Capability[object](id='reader', description='Reads.', instructions='Read.')
+    agent = Agent(
+        FunctionModel(_model_requests_load),
+        capabilities=[_browser(), reader],
+        output_type=[str, DeferredToolRequests],
+    )
+    paused = await agent.run('Browse.')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    tools: list[set[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools.append({tool.name for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('ok')])
+
+    with agent.override(model=FunctionModel(model)):
+        result = await agent.run(
+            message_history=paused.all_messages(),
+            deferred_tool_results=paused.output.build_results(
+                approvals={'load-browser': ToolApproved(override_args={'id': 'reader'})}
+            ),
+        )
+
+    returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
+    assert len(returns) == 1 and 'approved for' in str(returns[0])
+    assert parse_loaded_capabilities(result.all_messages()) == set()
+    assert 'open_page' not in tools[0]
 
 
 async def test_load_from_code_is_not_gated() -> None:

@@ -59,6 +59,10 @@ LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
     f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
 )
+LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE = (
+    f'The `{LOAD_CAPABILITY_TOOL_NAME}` call was approved for {{capability_id!r}}, not the capability it named, so '
+    'nothing was loaded. Call it again for the capability you want.'
+)
 
 _load_capability_args_ta = TypeAdapter(LoadCapabilityArgs)
 _LOAD_CAPABILITY_SCHEMA = _load_capability_args_ta.json_schema()
@@ -124,6 +128,10 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     capability_id=capability_id, available_ids=available_ids
                 )
             )
+        if _call_names_another_capability(ctx, capability_id):
+            # An approver's `override_args` changed the id. History records the model's call, so a load of the
+            # approved id would be recorded as a load of the id the model named, which the approver didn't approve.
+            raise ModelRetry(LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(capability_id=capability_id))
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
             # retry (#8096): the call cannot change anything, so spending the run's
@@ -347,6 +355,18 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     names = ' or '.join(repr(group_id) for group_id in groups)
     return (
         f'Capability {capability_id!r} is part of deferred capability {names} and loads with it. Load {names} instead.'
+    )
+
+
+def _call_names_another_capability(ctx: RunContext[Any], capability_id: str) -> bool:
+    """Whether the call being executed, in the response being executed, names a capability other than `capability_id`."""
+    responses = [message for message in ctx.messages if isinstance(message, ModelResponse)][-1:]
+    return any(
+        isinstance(part, LoadCapabilityCallPart)
+        and part.tool_call_id == ctx.tool_call_id
+        and part.capability_id != capability_id
+        for response in responses
+        for part in response.parts
     )
 
 

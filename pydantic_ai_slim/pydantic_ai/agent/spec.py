@@ -40,6 +40,7 @@ from pydantic_ai._spec import (
     build_registry,
     build_schema_types,
     has_generated_dataclass_init,
+    init_hints_resolve_in_declaring_modules,
 )
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent._spec_provider_types import SpecProvider
@@ -685,7 +686,9 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
     overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
-    if overridden or not has_generated_dataclass_init(cls):
+    # A hint inherited from a base class may name something that `cls`'s module doesn't import, like `Literal`, and
+    # resolves in the module of the class declaring it, so a decorated `__init__` is as good as a generated one.
+    if overridden or not (has_generated_dataclass_init(cls) or init_hints_resolve_in_declaring_modules(cls)):
         return cls.from_spec
     # Any exception while building the spec forms keeps the class on from_spec, not only the ones a hint is known to
     # raise: its name-only entry always builds.

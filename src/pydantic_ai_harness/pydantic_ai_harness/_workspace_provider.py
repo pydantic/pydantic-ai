@@ -7,7 +7,7 @@ import math
 import posixpath
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import anyio
 
@@ -63,7 +63,7 @@ def require_asyncio(message: str) -> None:
         raise UserError(message)
 
 
-def reject_defer_loading(owner: str, defer_loading: bool) -> None:
+def reject_defer_loading(owner: str, defer_loading: bool | Literal['requires_approval']) -> None:
     """Raise `UserError` if the workspace capability `owner` is set to load deferred.
 
     Core picks the run's workspace from the always-on capabilities only.

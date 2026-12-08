@@ -624,6 +624,10 @@ print(denied.output)
 
 An approved load proceeds as any other: the capability's instructions and tools reach the model on its next request, and [the load is recorded in message history](#resumable-across-runs), so it stays loaded when you resume the conversation. A denied load leaves the capability unloaded; the model receives the denial as the result of its call, and may ask again. See [human-in-the-loop tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) for how your application collects the answer. Under [durable execution](../durable_execution/overview.md), the approval works as it does for any tool.
 
+Approving a load approves the capability the model named. If your application approves with `ToolApproved(override_args=...)` that changes the `id`, nothing is loaded and the model is told to call again.
+
+The gate decides whether the model can use the capability's tools and instructions, not whether the capability's setup runs: an [`MCP`][pydantic_ai.capabilities.MCP] capability with a local transport still connects to its server and lists its tools during run setup, before any approval.
+
 The gate is on the model's call only. A [load from code](#loading-from-code), with `ctx.load_capability()`, isn't gated: your application deciding to load is its own approval. `'requires_approval'` is accepted wherever `True` is, with the same requirements (a stable `id`, and a `description` to help the model route) and the same restrictions: it's rejected on a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] and on a member of a [deferred group](#deferring-several-capabilities-as-one), where it goes on the group instead. It applies to capabilities only; a tool's `defer_loading` stays a plain `bool`.
 
 ## Loading skills from Markdown files

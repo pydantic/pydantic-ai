@@ -10,7 +10,7 @@ import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from traceback import extract_tb
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import anyio
 import pytest
@@ -169,12 +169,12 @@ async def test_abstract_capability_description_field_is_optional_in_deferred_cat
     class AccountSecurityRunbook(AbstractCapability):
         id: str | None = 'account-security'
         description: str | None = 'Use for suspicious logins, account takeover, or session revocation.'
-        defer_loading: bool = True
+        defer_loading: bool | Literal['requires_approval'] = True
 
     @dataclass
     class RefundsRunbook(AbstractCapability):
         id: str | None = 'refunds'
-        defer_loading: bool = True
+        defer_loading: bool | Literal['requires_approval'] = True
 
     def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('done')])
@@ -529,7 +529,7 @@ _DEFERRED_HOOK_NAMES = {
 @dataclass
 class _FailIfDispatchedDeferredCap(AbstractCapability):
     id: str | None = 'deferred'
-    defer_loading: bool = True
+    defer_loading: bool | Literal['requires_approval'] = True
 
     def __getattribute__(self, name: str) -> Any:
         if name in _DEFERRED_HOOK_NAMES:  # pragma: no cover
