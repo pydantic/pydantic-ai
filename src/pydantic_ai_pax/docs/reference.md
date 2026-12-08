@@ -2793,9 +2793,9 @@ When `coder` or its `session_recall` is off — for example, when you want curre
 search without cross-session recall — setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
-tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`
-(or another plugin's `ConversationSearch`) is active, `compaction` yields to it and `search_history`
-has no effect.
+tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
+`search_history` has no effect.
 
 When `compaction`'s search is active, it covers the current conversation only: turns saved under its
 session ID, including ones from before a `/resume` and ones a `/rewind` undid, and never reaches

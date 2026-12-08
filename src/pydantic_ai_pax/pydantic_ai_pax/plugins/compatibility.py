@@ -149,7 +149,7 @@ def filter_yielded(
             factory is not None
             and abstract is not None
             and (kind := YIELDS.get(factory)) is not None
-            and binds(abstract, kind)
+            and isinstance(abstract, kind)
             and _yield_owner(factory, bound, agent_yields) is not None
         )
     ]

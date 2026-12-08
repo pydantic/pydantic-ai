@@ -1407,6 +1407,59 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
 
 @pytest.mark.parametrize(
+    ('stored', 'supported', 'expected'),
+    [
+        ('{"threshold": 0.7}', True, False),
+        ('{"threshold": 0.7, "search_history": true}', True, True),
+        ('{"threshold": 0.7, "search_history": true}', False, False),
+    ],
+    ids=['saved-before-search-history', 'this-build', 'build-without-search-history'],
+)
+async def test_saved_search_history_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str,
+    supported: bool,
+    expected: bool,
+) -> None:
+    """A build lacking the feature drops a saved `search_history` and keeps the saved row intact."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
+                f'"settings": {stored}}}',
+            ),
+        )
+    if 'search_history' in stored:
+        store.save_plugin(store.plugins()[0], requires={'search_history': frozenset({'compaction-search-history'})})
+    saved = store.plugins()
+    if not supported:
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO(), width=200),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+    )
+
+    await loader.load_all()
+
+    [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert entry.loaded.plugin.settings.search_history is expected
+    assert entry.ignored == (
+        None
+        if supported
+        else 'compaction: ignored saved search_history (needs compaction-search-history); using defaults.'
+    )
+    assert store.plugins() == saved
+    await loader.close('exit')
+
+
+@pytest.mark.parametrize(
     ('stored', 'supported', 'titles'),
     [('{}', True, False), ('{"titles": true}', True, True), ('{"titles": true}', False, False)],
     ids=['saved-before-titles', 'this-build', 'build-without-titles'],

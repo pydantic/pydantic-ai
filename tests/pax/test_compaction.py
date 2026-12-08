@@ -58,7 +58,7 @@ from pydantic_ai_pax.builtin_plugins.compaction import (
     build_chain,
 )
 from pydantic_ai_pax.commands import Command, Commands
-from pydantic_ai_pax.config import PluginSettings, Settings, features
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.context_window import saved_context_window
@@ -1213,7 +1213,7 @@ async def said_then_compacted(session: Session[None, str], codeword: str) -> Non
     await session.prompt(f'The codeword is {codeword}.')
     await session.prompt('next')
     said = [part for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)]
-    assert all(codeword not in str(part.content) for part in said), 'compaction dropped the first turn'
+    assert all(codeword not in str(part.content) for part in said), 'compaction dropped the codeword turn'
 
 
 @pytest.mark.moves_cache_prefix(reason='compaction rewrites the history before every request')
@@ -1276,38 +1276,14 @@ async def test_search_history_is_off_unless_chosen_and_needs_saved_sessions(tmp_
 
 
 def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
+    """Every shipped store implements `list_snapshots`, so this defensive branch cannot be covered by a VCR test."""
+
     class StepsOnly:
         """A step store without `list_snapshots`, which harness search cannot read."""
 
     transcript = Transcript()
     transcript.step_store = StepsOnly()  # pyright: ignore[reportAttributeAccessIssue]
     assert len(make_plugin(transcript, search_history=True).capabilities) == 3
-
-
-@pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-search-history'])
-async def test_older_builds_load_search_history_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supported: bool
-) -> None:
-    """A build without the feature loads a saved `search_history` with it off."""
-    store = SettingsStore(tmp_path / 'settings.db')
-    plugins = compaction_loader(store)
-    try:
-        await plugins.load_all()
-        loaded = plugins.entries()[0].loaded
-        assert loaded is not None
-        loaded.host.save_settings(CompactionSettings(search_history=True))
-    finally:
-        await plugins.close('exit')
-    if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
-    reloaded = compaction_loader(store)
-    try:
-        await reloaded.load_all()
-        [entry] = reloaded.entries()
-        assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-        assert entry.loaded.plugin.settings.search_history == supported
-    finally:
-        await reloaded.close('exit')
 
 
 @pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')
