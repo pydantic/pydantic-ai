@@ -50,8 +50,8 @@ The capability adds two tools:
 - `web_search(query)`: the matching pages, each with title, URL, and the
   passages Firecrawl's [search highlights](https://docs.firecrawl.dev/features/search-highlights)
   pick as relevant to the query, collapsed onto one line. When Firecrawl has no
-  highlight for a page, the site's own description stands in. A result without
-  a URL, or whose URL has whitespace inside, is left out.
+  highlight for a page, the site's own description stands in. A result whose URL
+  is missing, malformed, or not plain `http(s)` is left out.
 - `get_page(url)`: one page scraped as markdown, with its title and final URL.
 
 Both return a `ToolReturn` whose `metadata['sources']` lists the URLs and titles behind
