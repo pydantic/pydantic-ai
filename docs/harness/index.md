@@ -294,6 +294,7 @@ How the agent thinks and divides the work.
 | Capability | Package | What it does |
 |---|---|---|
 | [Thinking](../capabilities/thinking.md) | Core | Provider-adaptive extended thinking at configurable effort |
+| [Adaptive Reasoning](adaptive-reasoning.md) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](planning.md) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Plan Mode](plan-mode.md) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
 | [Subagents](subagents.md) | Harness | Delegate self-contained tasks to named child agents |

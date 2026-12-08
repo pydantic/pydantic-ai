@@ -394,7 +394,7 @@ def create_shell(
         workspace=lambda: Path(session.workspace),
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
-    models.pool_accounts = lambda: context.settings.pool_accounts
+    models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
 
     def effort_menu() -> SettingsMenu:
@@ -688,7 +688,7 @@ def create_shell(
     models.plugins = loader.model_providers
     models.logins = loader.logins
     context.plugin_models = loader.model_names
-    context.settings_model = lambda model: loader.settings_model(chain_settings_model(store, model))
+    context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -1701,7 +1701,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             # A request left the window unresolved, as for a fallback model: the selected one's would be a guess.
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
-            saved = saved_context_window(self.context.store, chain_settings_model(self.context.store, model))
+            saved = saved_context_window(self.context.store, chain_settings_model(self.context.chains(), model))
             self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"

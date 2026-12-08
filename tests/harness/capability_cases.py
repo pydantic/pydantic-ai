@@ -43,6 +43,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
+    AdaptiveReasoning,
     Advisor,
     AnnounceCurrentTime,
     AnnounceWorkingDirectory,
@@ -65,6 +66,7 @@ from pydantic_ai_harness import (
     FirecrawlSearch,
     Goal,
     Grain,
+    InContextCompaction,
     InputGuardrail,
     KeenableSearch,
     LabelCrossModelHistory,
@@ -410,6 +412,10 @@ def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
+def _check_in_context(merged: InContextCompaction[None]) -> None:
+    assert merged.max_quotes == 5
+
+
 def _check_relevance(merged: RelevanceCompaction[None]) -> None:
     assert merged.keep_tokens == 7
 
@@ -443,6 +449,10 @@ def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
 
 def _check_tool_bridge(merged: ToolBridge[None]) -> None:
     assert merged.max_results == 5
+
+
+def _check_adaptive_reasoning(merged: AdaptiveReasoning[None]) -> None:
+    assert (merged.deliberate, merged.routine) == ('high', 'low')
 
 
 def _check_advisor(merged: Advisor[None]) -> None:
@@ -720,6 +730,13 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: SummarizingCompaction(TestModel(), max_messages=6, keep_messages=2),
     ),
+    'InContextCompaction': CapabilityCase(
+        Combines(
+            'two would each make a record request, the second compacting the first record',
+            lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
+            _check_in_context,
+        ),
+    ),
     'ComputerUse': CapabilityCase(
         Combines(
             'an agent has one display: the later configuration wins',
@@ -801,6 +818,13 @@ CASES: dict[str, CapabilityCase] = {
                 SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='beta'))]),
             ),
             _check_sub_agents,
+        )
+    ),
+    'AdaptiveReasoning': CapabilityCase(
+        Combines(
+            'one effort policy per agent; each sets the same `thinking` setting',
+            lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
+            _check_adaptive_reasoning,
         )
     ),
     'Advisor': CapabilityCase(
@@ -1672,7 +1696,7 @@ CASES: dict[str, CapabilityCase] = {
     'KeenableSearch': CapabilityCase(
         Narrows(
             'one Keenable search configuration per id; two that differ need their own ids and PrefixTools',
-            lambda cls: (cls(), cls(num_results=3)),
+            lambda cls: (cls(), cls(max_results=3)),
         ),
         calls=Calls(
             (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
