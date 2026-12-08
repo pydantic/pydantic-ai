@@ -497,6 +497,53 @@ If the service returns responses that don't match the OpenAI API, such as tool c
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### FlexAI {#flexai}
+
+[FlexAI](https://flex.ai) serves open-weight models through an [OpenAI-compatible API](https://docs.flex.ai/inference-api/reference/openai-compatibility) at `https://api.flex.ai/v1`. Create an API key on the [FlexAI platform](https://platform.flex.ai) and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+FLEXAI_FAMILY_VENDORS = {
+    'deepseek': 'deepseek',
+    'gemma': 'google',
+    'glm': 'zai',
+    'gpt-oss': 'openai',
+    'llama': 'meta',
+    'meta-llama': 'meta',
+    'mimo': 'xiaomi',
+    'minimax': 'minimax',
+    'mistral': 'mistralai',
+    'nvidia-nemotron': 'nvidia',
+    'qwen': 'qwen',
+}
+
+
+def flexai_model_profile(model_name: str) -> ModelProfile | None:
+    for prefix, vendor in FLEXAI_FAMILY_VENDORS.items():
+        if model_name.lower().startswith(prefix):
+            return OpenAICompatibleProvider.model_profile(f'{vendor}/{model_name}')
+    return OpenAICompatibleProvider.model_profile(model_name)
+
+
+provider = OpenAICompatibleProvider(
+    'flexai',
+    base_url='https://api.flex.ai/v1',
+    api_key='your-flexai-api-key',
+    profile=flexai_model_profile,
+)
+model = OpenAIChatModel('DeepSeek-V4-Flash-0731', provider=provider)
+agent = Agent(model)
+...
+```
+
+FlexAI names models without a vendor, such as `DeepSeek-V4-Flash-0731`, `gpt-oss-120b` or `gemma-4-31b-it`, so without the `profile` function every FlexAI model gets the profile OpenAI-compatible APIs share. The function matches the start of the name to a model family and gives the model the family profile of its `vendor/model` spelling, as [Gateways that serve several model families](#custom-openai-compatible-provider) explains; a name it doesn't match keeps the shared profile. `GET https://api.flex.ai/v1/models` lists the current model IDs.
+
+FlexAI accepts `response_format` with `json_object`, but enforces a strict `json_schema` only on some models, so with [`NativeOutput`](../output.md#native-output) the output of other models can fail validation. Use [tool output](../output.md#tool-output) or [prompted output](../output.md#prompted-output) for those. The Chat Completions endpoint also rejects `n` above 1 and `verbosity`, so leave [`openai_text_verbosity`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_text_verbosity] unset.
+
 ### GMI Cloud {#gmi-cloud}
 
 [GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
