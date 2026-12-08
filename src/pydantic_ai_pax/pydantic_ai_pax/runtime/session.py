@@ -791,9 +791,9 @@ class Session(Generic[DepsT, OutputT]):
         self._run_context: RunContext[DepsT] | None = None
         self._pending_steering: list[ModelRequest] = []
         self._monty_notes: list[tuple[str, str]] = []
-        self.typed_prompt: str | Sequence[UserContent] | None = None
-        """What the user typed for the latest prompt, without what Pax added to it; `None` for a run no one typed."""
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
+        self.typed_prompt: str | Sequence[UserContent] | None = None
+        """What the user typed for the running prompt, without what Pax added to it; `None` outside one."""
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
         """Told the conversation so far, history included, after each model response of a streamed run."""
@@ -1525,6 +1525,7 @@ class Session(Generic[DepsT, OutputT]):
                 self._run_context = None
                 self._pending_steering.clear()
                 self._running = False
+                self.typed_prompt = None
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
 

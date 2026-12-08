@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -430,6 +431,28 @@ async def test_a_user_cell_runs_in_the_session_monty(workspace: Path) -> None:
     # Told once: the next prompt carries no note.
     await shell.run_turn(TurnStart(text='again'), headless=True)
     assert asker.prompts[-1] == 'again'
+
+
+async def test_a_users_cell_runs_its_commands_in_auto_unreviewed(workspace: Path) -> None:
+    """The user wrote the cell, so `auto` doesn't put its commands to the reviewer, which runs on the cell's own model."""
+    asker = Asker('pass')
+    shell = create_shell(
+        Agent(FunctionModel(asker.respond, stream_function=asker.stream), capabilities=[Shell(tools=['shell'])]),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, code_mode=True),
+        store=SettingsStore(workspace / 'config.db'),
+        project=ProjectSettings(),
+        builtin_plugins=[],
+        headless=True,
+    )
+    assert shell.context.settings.permissions == 'auto'
+    assert 'hello' in await shell.commands.execute_async("/monty (await shell(command='echo hello'))")
+
+    await shell.run_turn(TurnStart(text='hi'), headless=True)
+    assert shell.session.typed_prompt is None, 'only a running prompt has one'
 
 
 async def test_a_failing_cell_is_reported_not_retried(workspace: Path) -> None:

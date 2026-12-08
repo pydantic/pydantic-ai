@@ -37,6 +37,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
@@ -54,6 +55,7 @@ from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -98,16 +100,19 @@ def session_permissions(
     conversation_id: Callable[[], str | None] = lambda: None,
     typed_prompt: Callable[[], str | Sequence[UserContent] | None] = lambda: None,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
-    """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
+    """What a session binds: `Permissions` reviewing with `review_call`, and its two backstops.
 
-    The reviewer sees `typed_prompt`, what the user typed for the turn, in the session's own conversation
+    `Permissions` reads `mode` on each call. The reviewer sees `typed_prompt`, what the user typed for the turn, in the
+    session's own conversation
     `conversation_id` only: a delegate's or fork's run gets no user prompt, as its prompt isn't what the user typed
-    for it. The runtime keeps them for the session,
-    so approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
+    for it. A user's own `/monty` cell runs its commands unreviewed. The runtime keeps these for the session, so
+    approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+        if is_monty_cell(ctx):
+            return True
         own = conversation_id()
         return await review_call(ctx, call, typed_prompt() if own is not None and ctx.conversation_id == own else None)
 
@@ -125,24 +130,35 @@ async def review_call(
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
-    is written in it. It also sees `prompt`, what the user typed for the turn, never tool results, so text the agent read can't talk it
-    into approving. A command the user denied before, one computed in a cell, or one with no model call to review
-    goes to the user. Without a request-response model, `auto` stays rule-based and the command runs.
+    is written in it. It also sees `prompt`, what the user typed for the turn, never tool results, so text the agent
+    read can't talk it into approving. A command the user denied before, one computed in a cell, one with no model
+    call to review, or one whose prompt has attachments the reviewer can't read goes to the user. Without a
+    request-response model, `auto` stays rule-based and the command runs.
     """
     if not is_request_response_model(ctx.model):
         return True
     made = _model_call(ctx, call)
-    if made is None or _denied_before(ctx.messages, call):
+    if made is None or _denied_before(ctx.messages, call) or not (prompt is None or isinstance(prompt, str)):
+        # An attachment the reviewer can't read may hold what the user asked for.
         return False
-    reviewer = ApprovalReviewer[AgentDepsT](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
+    reviewer = ApprovalReviewer[AgentDepsT](
+        ctx.model,
+        question=REVIEW_QUESTION,
+        include_conversation=True,
+        # Room for the whole prompt, so nothing the user wrote is cut.
+        conversation_window=len(prompt or '') // CHARS_PER_TOKEN + 1_000,
+    )
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     return (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
 
 
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
     """The call in the model's latest response that is `call`, or the `run_code` cell whose code holds its command."""
-    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    parts = [part for part in response.parts if isinstance(part, ToolCallPart)] if response is not None else []
+    # While its calls run, the step's response is the last message; before it is recorded, there is nothing to review.
+    response = ctx.messages[-1] if ctx.messages else None
+    if not isinstance(response, ModelResponse):
+        return None
+    parts = [part for part in response.parts if isinstance(part, ToolCallPart)]
     if any(part.tool_call_id == call.tool_call_id and part.tool_name == call.tool_name for part in parts):
         return call
     # Code mode numbers a cell's calls `<cell id>__<n>`; the longest matching id is the cell's own.
@@ -160,7 +176,7 @@ def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> b
 
 
 def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
-    """Whether a call with the same tool and arguments was denied earlier in `messages`, also inside a `run_code` cell."""
+    """Whether a call with the same tool and arguments was denied earlier in `messages`, also in a `run_code` cell."""
     args = call.args_as_dict().items()
     # The call under review has its defaults filled in; an earlier one is as the model or the cell sent it.
     return any(name == call.tool_name and earlier.items() <= args for name, earlier in _denied_calls(messages))

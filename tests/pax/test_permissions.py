@@ -13,7 +13,7 @@ import pytest
 from pydantic_core import to_jsonable_python
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
+from pydantic_ai import Agent, BinaryContent, DeferredToolRequests, RunContext, Tool, ToolDenied
 from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import (
@@ -634,8 +634,21 @@ class _RealtimeLikeModel(AbstractModel):
 async def test_without_a_request_response_model_auto_stays_rule_based_and_without_a_model_call_it_asks() -> None:
     call = ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='x')
     assert await review_call(RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage()), call)
-    # A call dispatched before the model's response is recorded, as code mode's eager calls are, has nothing to review.
-    assert not await review_call(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()), call)
+
+    def clear(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    def ctx(*messages: ModelMessage) -> RunContext[None]:
+        return RunContext[None](deps=None, model=FunctionModel(clear), usage=RunUsage(), messages=list(messages))
+
+    made = ModelResponse(parts=[call])
+    assert await review_call(ctx(made), call, 'list the files')
+    # A call dispatched before the model's response is recorded, as code mode's eager calls are, has nothing to review,
+    # even when an earlier response made a call with its id.
+    assert not await review_call(ctx(), call)
+    assert not await review_call(ctx(made, ModelRequest(parts=[UserPromptPart('next')])), call)
+    # A prompt with an attachment the reviewer can't read may hold what the user asked for.
+    assert not await review_call(ctx(made), call, ['ls', BinaryContent(b'', media_type='image/png')])
 
 
 def test_settings_copy_the_harness_permission_mode() -> None:

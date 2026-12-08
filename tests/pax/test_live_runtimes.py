@@ -920,9 +920,8 @@ async def test_run_web_loads_launched_plugins_in_every_session(tmp_path: Path, m
         async with anyio.create_task_group() as group:
             group.start_soon(
                 lambda: run_web(
-                    # `TestModel` calls every tool, and no one answers what `auto`'s reviewer leaves to the user.
-                    settings_for=lambda project: Settings(model='test', permissions='full'),
-                    store=SettingsStore(tmp_path / 'config.db'),
+                    settings_for=lambda project: Settings(model='test'),
+                    store=store,
                     project=ProjectSettings(),
                     console=Console(file=output, force_terminal=False, width=500),
                     token='secret',
