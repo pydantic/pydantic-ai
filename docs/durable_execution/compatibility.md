@@ -17,7 +17,8 @@ on each change. A third-party engine can run the same suite: see [Checking an en
   [DBOS: Tools with Side Effects](dbos.md#tools-with-side-effects).
 - **Limited**: the same, with a limit the cell names.
 - **Refused**: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] before the refused operation
-  records anything, leaving what the run recorded before it intact.
+  records a result, leaving what the run recorded before it intact. The engine may still record the operation's
+  inputs and the failure; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
 - **Broken**: the engine runs it and gets it wrong; the linked issue tracks the fix.
 
 Recovery is what an engine does after a crash: an engine that **replays** the record returns each completed call's
