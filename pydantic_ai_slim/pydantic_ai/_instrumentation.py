@@ -72,6 +72,12 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'frequency_penalty',
 )
 
+UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
+"""Settings a model's span never records, even with `include_content`: they can carry credentials or request content.
+
+Add a setting here when it can hold a secret, like a webhook URL or its auth header.
+"""
+
 # Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
 _PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
 _PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'

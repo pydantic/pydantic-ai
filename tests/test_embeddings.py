@@ -2799,11 +2799,7 @@ async def test_limited_instrumentation(capfire: CaptureLogfire):
                     'inputs_count': 1,
                     'logfire.json_schema': {
                         'type': 'object',
-                        'properties': {
-                            'input_type': {'type': 'string'},
-                            'inputs_count': {'type': 'integer'},
-                            'embedding_settings': {'type': 'object'},
-                        },
+                        'properties': {'input_type': {'type': 'string'}, 'inputs_count': {'type': 'integer'}},
                     },
                     'logfire.span_type': 'span',
                     'logfire.msg': 'embeddings test',
@@ -2834,6 +2830,20 @@ async def test_instrumentation_records_settings_without_extra_headers_and_extra_
     with_dimensions, only_extra_headers = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     assert with_dimensions['attributes']['embedding_settings'] == {'dimensions': 8}
     assert 'embedding_settings' not in only_extra_headers['attributes']
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_instrumentation_records_no_settings_without_include_content(capfire: CaptureLogfire):
+    """A provider setting can carry content, so `embedding_settings` is left off when content capture is off."""
+    embedder = Embedder(TestEmbeddingModel(), instrument=InstrumentationSettings(include_content=False))
+    await embedder.embed_query('Hello, world!', settings={'dimensions': 8})
+
+    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert 'embedding_settings' not in span['attributes']
+    assert span['attributes']['logfire.json_schema'] == snapshot(
+        {'type': 'object', 'properties': {'input_type': {'type': 'string'}, 'inputs_count': {'type': 'integer'}}}
+    )
+    assert span['attributes']['gen_ai.embeddings.dimension.count'] == 8
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')

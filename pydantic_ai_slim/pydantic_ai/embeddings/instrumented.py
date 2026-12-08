@@ -14,6 +14,7 @@ from pydantic_ai._instrumentation import (
     ANY_ADAPTER,
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
+    UNRECORDED_SETTINGS,
     record_uncaught_errors,
     server_attributes,
 )
@@ -66,10 +67,15 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
             finish(result)
             return result
 
-    @staticmethod
-    def _recorded_settings(settings: EmbeddingSettings | None) -> dict[str, object]:
-        """The settings recorded on the span: all but the request header and body overrides."""
-        return {key: value for key, value in (settings or {}).items() if key not in ('extra_headers', 'extra_body')}
+    def _recorded_settings(self, settings: EmbeddingSettings | None) -> dict[str, object]:
+        """The settings recorded on the span: none without `include_content`, and never the `UNRECORDED_SETTINGS`.
+
+        A provider's setting can carry content, like a prompt or a task description, and a settings dict has no
+        schema telling those apart, so they're recorded only when content is.
+        """
+        if not self.instrumentation_settings.include_content:
+            return {}
+        return {key: value for key, value in (settings or {}).items() if key not in UNRECORDED_SETTINGS}
 
     @contextmanager
     def _instrument(
@@ -102,9 +108,12 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
                 'properties': {
                     'input_type': {'type': 'string'},
                     'inputs_count': {'type': 'integer'},
-                    'embedding_settings': {'type': 'object'},
                     **(
-                        {'inputs': {'type': ['array']}, 'embeddings': {'type': 'array'}}
+                        {
+                            'embedding_settings': {'type': 'object'},
+                            'inputs': {'type': ['array']},
+                            'embeddings': {'type': 'array'},
+                        }
                         if self.instrumentation_settings.include_content
                         else {}
                     ),
