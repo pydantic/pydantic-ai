@@ -722,7 +722,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             # each must resolve inside the working directory too. The deprecated sniffer may name a directory
             # outside the working directory on purpose; only that one is exempt.
             verdict = 'surface'
-            if confine_target or current != directory or current.is_relative_to(working_dir):
+            confined = confine_target or current != directory or current.is_relative_to(working_dir)
+            if confined:
                 if real_working_dir is None:
                     real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
                 verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir, git_states)
@@ -738,6 +739,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 in_history,
                 written_file=written_file if is_target else None,
                 lowered=verdict == 'data',
+                git_states=git_states,
+                confined=confined,
             )
 
     def _chain_until_excluded(self, directory: Path, working_dir: Path) -> list[Path]:
@@ -785,6 +788,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         directory: Path,
         in_history: dict[str, str | None],
         *,
+        git_states: dict[Path, _GitState],
+        confined: bool,
         written_file: Path | None = None,
         lowered: bool = False,
     ) -> None:
@@ -795,7 +800,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if context_file is None or source is None:
             return
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
-        state = await self._file_state(ctx.workspace, context_file)
+        state = await self._file_state(ctx.workspace, context_file, git_states, confined=confined)
         if state == 'submodule':
             return
         label = context_file_label(context_file.path, self._cached_working_dir)
@@ -822,14 +827,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             _note(source, key, label=label, content=content if inline else None, operator=operator_text is not None)
         )
 
-    async def _file_state(self, workspace: Workspace, context_file: ContextFile) -> _GitState:
+    async def _file_state(
+        self, workspace: Workspace, context_file: ContextFile, git_states: dict[Path, _GitState], *, confined: bool
+    ) -> _GitState:
         """What the directory `context_file` was read from is: `'submodule'` also for one a `nested_exclude` pattern covers.
 
         A configured name such as `.github/copilot-instructions.md` can be a link into a vendored directory, a
         submodule or a clone, so the checks apply to where the file really sits as well as to the directory the
         traversal named. Both look at the file the bytes came from, not at where its path leads by now. A submodule
         skips the note, like one the traversal reaches directly, and a clone lowers it to data. The deprecated sniffer
-        may name a directory outside the working directory on purpose, which has neither.
+        may name a directory outside the working directory on purpose, which has neither; any other file that resolves outside
+        it, such as through a link retargeted after the directory was checked, is skipped.
         """
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         file_directory = context_file.path.parent
@@ -840,8 +848,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         ):
             return 'submodule'
         if not real_directory.is_relative_to(real_working_dir):
-            return 'plain'
-        return await _git_state(workspace, real_directory, real_working_dir, {})
+            return 'submodule' if confined else 'plain'
+        return await _git_state(workspace, real_directory, real_working_dir, git_states)
 
     def _fits(self, length: int) -> bool:
         """Whether a note inlining `length` characters is allowed: not in pointer mode, and within `nested_max_chars`."""

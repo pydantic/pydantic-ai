@@ -2061,6 +2061,7 @@ NESTED BODY
         )
         return self._note_parts(result.all_messages())
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_symlinked_instruction_path_into_a_nested_clone_is_sent_as_data(self, tmp_path: Path) -> None:
         """`sub/.github` links into `sub/dep/deep`, whose clone root is `sub/dep`, not the linked directory."""
         _write(tmp_path / 'sub' / 'dep' / '.git' / 'HEAD', 'ref: refs/heads/main')
@@ -2118,6 +2119,41 @@ NESTED BODY
         # The text came from the clone, so it stays data even though the link now leads to an ordinary directory.
         assert isinstance(note, ContextFilePart) and 'CLONE BODY' in note.content
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_a_directory_link_retargeted_outside_the_workspace_after_the_check_is_not_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The traversal checked `inside`, but the link leads outside by the time its instruction file is looked up."""
+        workspace = tmp_path / 'workspace'
+        _write(workspace / 'inside' / 'AGENTS.md', 'INSIDE BODY')
+        _write(workspace / 'inside' / 'one.py', 'one')
+        _write(tmp_path / 'outside' / 'AGENTS.md', 'OUTSIDE BODY')
+        _write(tmp_path / 'outside' / 'one.py', 'one')
+        link = workspace / 'link'
+        link.symlink_to(workspace / 'inside', target_is_directory=True)
+        original = find_dir_context_file
+
+        def retarget() -> None:
+            link.unlink()
+            link.symlink_to(tmp_path / 'outside', target_is_directory=True)
+
+        retarget_once = functools.cache(retarget)
+
+        async def retarget_before_the_lookup(
+            workspace: Workspace, directory: Path, filenames: Sequence[str]
+        ) -> ContextFile | None:
+            await anyio.to_thread.run_sync(retarget_once)
+            return await original(workspace, directory, filenames)
+
+        monkeypatch.setattr(
+            'pydantic_ai_harness.repo_context._capability.find_dir_context_file', retarget_before_the_lookup
+        )
+
+        result = await self._read_files(workspace, ['link/one.py'])
+
+        assert _repo_notes(result.all_messages()) == []
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_link_retargeted_after_the_read_is_judged_by_the_file_that_was_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
