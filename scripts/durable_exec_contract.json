@@ -554,7 +554,9 @@
     },
     "model_request_telemetry_url_ids": {
       "engines": [
+        "azure_durable_task",
         "hatchet",
+        "render",
         "temporal"
       ],
       "kinds": [
@@ -563,7 +565,9 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::<module>",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::<module>",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::<module>"
       ]
     },
     "open_request_policy": {
@@ -3063,6 +3067,19 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::PrefectDurability._get_default_run_id_for_inputs"
+      ]
+    },
+    "AbstractCapability._hands_streamed_deferred_calls_to_handlers": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability._hands_streamed_deferred_calls_to_handlers",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._hands_streamed_deferred_calls_to_handlers"
       ]
     },
     "AbstractCapability._one_per_agent": {
@@ -6119,6 +6136,21 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_resolved_output_mode"
       ]
     },
+    "Model._durable_unit_messages": {
+      "engines": [
+        "durable_exec",
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read",
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._build_durable_model.request_segment",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._build_durable_model.request_stream_segment",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel._durable_unit_messages"
+      ]
+    },
     "Model._model_for_response": {
       "engines": [
         "temporal"
@@ -6471,6 +6503,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_CompactMessagesTransport.to_wire",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.load",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.dump",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.load",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::make_model_request_context",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderCompactMessagesTransport.dump"
@@ -6491,6 +6524,8 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._build_durable_model",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._build_durable_model.count_tokens_segment",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._build_durable_model.request_segment",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._build_durable_model.request_stream_segment",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._compact_messages_operation",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._ensure_durable_model",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._model_id_for_request",
@@ -6560,6 +6595,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_CompactMessagesTransport.to_wire",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.load",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.dump",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.load",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::make_model_request_context",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderCompactMessagesTransport.dump"
@@ -6592,6 +6628,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_CompactMessagesTransport.to_wire",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.load",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.dump",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.load",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::make_model_request_context",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderCompactMessagesTransport.dump"
@@ -6618,6 +6655,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_CompactMessagesTransport.to_wire",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.load",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.dump",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.load",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::make_model_request_context",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderCompactMessagesTransport.dump"
@@ -6625,7 +6663,9 @@
     },
     "ModelRequestParameters._telemetry_mcp_url_ids": {
       "engines": [
+        "azure_durable_task",
         "hatchet",
+        "render",
         "temporal"
       ],
       "kinds": [
@@ -6633,12 +6673,16 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_restore_telemetry",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::_restore_telemetry",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::_restore_telemetry"
       ]
     },
     "ModelRequestParameters._telemetry_mcp_url_tool_names": {
       "engines": [
+        "azure_durable_task",
         "hatchet",
+        "render",
         "temporal"
       ],
       "kinds": [
@@ -6652,12 +6696,20 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.request_stream",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_ModelRequestTransport.dump",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::_restore_telemetry",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::request_transport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderCompactMessagesTransport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderModelRequestTransport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::_restore_telemetry"
       ]
     },
     "ModelRequestParameters._telemetry_mcp_url_toolset_ids": {
       "engines": [
+        "azure_durable_task",
         "hatchet",
+        "render",
         "temporal"
       ],
       "kinds": [
@@ -6671,7 +6723,13 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.request_stream",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_ModelRequestTransport.dump",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::_restore_telemetry",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::compact_transport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::request_transport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderCompactMessagesTransport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::RenderModelRequestTransport.dump",
+        "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::_restore_telemetry"
       ]
     },
     "ModelRequestParameters.allow_image_output": {
@@ -7203,6 +7261,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_model.py::DBOSModel.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_model.py::PrefectModel.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.__init__"
+      ]
+    },
+    "WrapperModel._durable_unit_messages": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel._durable_unit_messages"
       ]
     },
     "WrapperModel._model_for_response": {

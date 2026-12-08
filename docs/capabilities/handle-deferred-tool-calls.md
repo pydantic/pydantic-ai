@@ -216,7 +216,7 @@ Run outside a durable handler, for example in local development, the same agent 
 
 Under Temporal, add [`TemporalDurability`](../durable_execution/temporal.md) and run the agent from a workflow. The workflow records the answer and waits without holding a worker, for as long as the timeout allows. The token names the workflow, and the approval endpoint resolves it by signalling the workflow with [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] from `pydantic_ai.durable_exec.temporal`, which takes a Temporal client. The workflow declares no signal for it:
 
-```python {title="support_agent.py" test="skip"}
+```python {title="support_agent.py"}
 from datetime import timedelta
 
 from temporalio.client import Client
@@ -256,7 +256,7 @@ async def decide(client: Client, token: str, tool_call_ids: list[str], approved:
 
 The workflow lives in its own module and imports the agent under `workflow.unsafe.imports_passed_through()`:
 
-```python {title="support_workflow.py" test="skip" lint="skip"}
+```python {title="support_workflow.py" test="skip - Temporal workflow that imports the Temporal support_agent.py above, which the DBOS one of the same name replaces here" lint="skip"}
 from temporalio import workflow
 
 with workflow.unsafe.imports_passed_through():
@@ -277,7 +277,7 @@ A token handler that answers in place works the same on Temporal: its answer is 
 
 Under DBOS, add [`DBOSDurability`](../durable_execution/dbos.md) and run the agent from a workflow. The workflow records the answer and waits for a DBOS message, for as long as the timeout allows, and a recovered workflow keeps waiting without asking again. The token names the workflow, and the approval endpoint resolves it by sending the workflow a message with [`resolve_external_event`][pydantic_ai.durable_exec.dbos.resolve_external_event] from `pydantic_ai.durable_exec.dbos`:
 
-```python {title="support_agent.py" test="skip"}
+```python {title="support_agent.py"}
 from datetime import timedelta
 
 from dbos import DBOS
@@ -402,7 +402,7 @@ Several deferred tool call handlers can share an agent. Each gets the calls the 
 
 `HandleDeferredToolCalls` emits no telemetry of its own. The run's [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] and [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] mark the handler in the event stream, and a durable engine's execution history shows a wait.
 
-[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] ends the run on a call to a tool declared with `requires_approval=True` or as external without running deferred tool call handlers ([#12686](https://github.com/pydantic/pydantic-ai/issues/12686)). For those tools, use [`run()`][pydantic_ai.agent.AbstractAgent.run], [`iter()`][pydantic_ai.agent.AbstractAgent.iter] or [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events].
+[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] also gives the handlers a call to a tool declared with `requires_approval=True` or as external before ending the run on it, unless the model streamed text before the call: the run then ends on the unresolved [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests], or raises a `UserError` if `DeferredToolRequests` isn't in the agent's `output_type`.
 
 See [Resolving deferred calls with a handler](../deferred-tools.md#resolving-deferred-calls-with-a-handler) for how this fits into the wider deferred-tools flow.
 

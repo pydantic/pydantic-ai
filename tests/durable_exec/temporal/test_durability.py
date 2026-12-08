@@ -278,6 +278,7 @@ with workflow.unsafe.imports_passed_through():
         preamble_text_before_output_tool,
         run_and_stream,
     )
+    from ..streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
     from ._shared import (
@@ -391,16 +392,12 @@ class SubmitOutputInWorkflowWorkflow:
 
 
 def test_durability_engine_spec_declares_how_workflow_code_runs():
-    """Workflow code replays, runs on a loop other threads can't wake, and is stopped by the deadlock detector.
+    """Workflow code replays and runs on a loop other threads can't wake.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = TemporalDurability.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        True,
-        False,
-        True,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
 
 
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
@@ -1320,6 +1317,77 @@ async def test_durability_retry_owns_model_errors_over_the_activity_retry_policy
     assert _flaky_calls == ['flaky', 'flaky']
     assert _scheduled_activity_count(history) == 2
     assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
+
+
+_pass_calls: list[str] = []
+
+
+def _fails_first_pass_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _pass_calls.append('pass_primary')
+    if len(_pass_calls) == 1:
+        raise ModelUnavailableError(model_name='pass_primary', message='down')
+    return ModelResponse(parts=[TextPart('second pass')])
+
+
+def _always_failing_pass_target_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _pass_calls.append('pass_target')
+    raise ModelUnavailableError(model_name='pass_target', message='down')
+
+
+passes_durable_agent = Agent(
+    FunctionModel(_fails_first_pass_model_fn, model_name='pass_primary'),
+    name='durability_passes_agent',
+    capabilities=[
+        ModelFallback('pass_target', passes=2, initial_delay=0.01),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            models={'pass_target': FunctionModel(_always_failing_pass_target_fn, model_name='pass_target')},
+        ),
+    ],
+)
+
+
+@workflow.defn
+class PassesDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, list[tuple[str, str]]]:
+        result = await passes_durable_agent.run(prompt)
+        attempts = result.response.failed_attempts or []
+        return result.output, [(attempt.model_name, attempt.kind) for attempt in attempts]
+
+
+async def test_durability_fallback_passes_wait_on_a_durable_timer(client: Client):
+    """The wait before another pass through a `ModelFallback` chain is a workflow timer, which replays deterministically.
+
+    Each attempt in each pass is a model activity of its own.
+    """
+    _pass_calls.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PassesDurableAgentWorkflow],
+        plugins=[AgentPlugin(passes_durable_agent)],
+    ):
+        wf = await client.start_workflow(
+            PassesDurableAgentWorkflow.run,
+            args=['hello'],
+            id=PassesDurableAgentWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        output = await wf.result()
+        history = await wf.fetch_history()
+    assert output == ('second pass', [('pass_primary', 'fallback'), ('pass_target', 'fallback')])
+    assert _pass_calls == ['pass_primary', 'pass_target', 'pass_primary']
+    assert _scheduled_activity_count(history) == 3
+    assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
+
+    # Replaying the history makes the same activities and timer in the same order, without calling the models again.
+    await Replayer(
+        workflows=[PassesDurableAgentWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin(), AgentPlugin(passes_durable_agent)],
+    ).replay_workflow(history)
+    assert _pass_calls == ['pass_primary', 'pass_target', 'pass_primary']
 
 
 def test_durability_warns_that_retry_on_model_errors_ignores_non_retryable_model_errors():
@@ -2575,7 +2643,9 @@ async def test_durability_request_timeout_cancels_the_model_activity(client: Cli
 
     # The deadline replays from history, so a replayed run raises at the same point.
     await Replayer(
-        workflows=[RequestTimeoutWorkflow], workflow_runner=UnsandboxedWorkflowRunner(), plugins=[AgentPlugin(agent)]
+        workflows=[RequestTimeoutWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
     ).replay_workflow(history)
 
 
@@ -5001,6 +5071,78 @@ async def test_durability_run_stream_in_workflow(client: Client) -> None:
             ('PartEndEvent', True),
         ]
     )
+
+
+_streamed_deferred_call_agent = streamed_deferred_call_agent(
+    'durability_streamed_deferred_call_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class StreamedDeferredCallWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return await run_stream_output(_streamed_deferred_call_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_run_stream_gives_a_deferred_call_to_handlers_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker has `run_stream()` give a streamed deferred call to the handlers.
+
+    A history recorded before the patch ended the run on the call after the model request activity, so replaying it
+    under this code must end there too, not schedule the tool call and the next model request. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it; without
+    the gate, replaying that history fails. Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:run_stream_deferred_handlers' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StreamedDeferredCallWorkflow],
+        plugins=[AgentPlugin(_streamed_deferred_call_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StreamedDeferredCallWorkflow.run,
+            id=f'{StreamedDeferredCallWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ('done' if patched else 'deferred')
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    model_request = 'agent__durability_streamed_deferred_call_agent__model_request_stream'
+    tool_call = 'agent__durability_streamed_deferred_call_agent__toolset__<agent>__call_tool'
+    assert scheduled_activity_types(history) == (
+        [model_request, tool_call, model_request] if patched else [model_request]
+    )
+
+    def replayer() -> Replayer:
+        return Replayer(
+            workflows=[StreamedDeferredCallWorkflow],
+            plugins=[PydanticAIPlugin()],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        )
+
+    replay = await replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+    if not patched:
+
+        async def ungated(self: TemporalDurability[None], ctx: RunContext[None]) -> bool:
+            return True
+
+        monkeypatch.setattr(TemporalDurability, '_hands_streamed_deferred_calls_to_handlers', ungated)
+        replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
 
 
 _run_stream_events_durable_agent = Agent(

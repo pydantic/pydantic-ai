@@ -6,6 +6,7 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
     from .absurd import AbsurdDurability
+    from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
         CompactOnRequest,
         DeduplicateFileReads,
         FallbackCompaction,
+        InContextCompaction,
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
@@ -136,6 +138,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'AbsurdDurability',
+    'AdaptiveReasoning',
     'Advisor',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
@@ -197,6 +200,7 @@ __all__ = [
     'GuardrailResult',
     'HarnessDeprecationWarning',
     'IPythonCodeMode',
+    'InContextCompaction',
     'InputBlocked',
     'InputGuardrail',
     'InputGuardrailFunc',
@@ -292,6 +296,7 @@ __all__ = [
 
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
+    'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
@@ -351,6 +356,7 @@ _LAZY_EXPORTS = {
     'Grain': 'grain',
     'GuardrailError': 'guardrails',
     'GuardrailResult': 'guardrails',
+    'InContextCompaction': 'compaction',
     'InputBlocked': 'guardrails',
     'InputGuardrail': 'guardrails',
     'InputGuardrailFunc': 'guardrails',

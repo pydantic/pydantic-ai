@@ -77,7 +77,7 @@ Gotchas:
   capability, or pass `store=LocalFileOverflowStore()` (`from pydantic_ai_harness.tool_output_limits import
   LocalFileOverflowStore`) to spill on the agent's host. Custom delegates need their own store.
 - `Researcher` has no search-backend parameter. For Exa or You.com, compose the parts yourself:
-  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...], agent_folders=None)`,
+  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...])`,
   `ToolOutputLimits()`. The search capability goes on the delegate that searches (see the Exa
   example below).
 - `researcher_agent` (`pydantic_ai_harness.researcher`) is a model-less `Agent` for CLIs:
@@ -162,7 +162,7 @@ orchestrator = Agent(
     instructions='Split the question, delegate each part, then write a cited answer.',
     capabilities=[
         LocalWorkspace('.'),  # ToolOutputLimits spills oversized results here
-        SubAgents(agents=[SubAgent(researcher)], agent_folders=None),
+        SubAgents(agents=[SubAgent(researcher)]),
     ],
 )
 ```
@@ -224,10 +224,10 @@ from pydantic_ai import Agent
 
 from pydantic_ai_harness import KeenableSearch
 
-agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(num_results=5)])
+agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(max_results=5)])
 ```
 
-Fields: `num_results=5` (1 to 50, sent as Keenable's `max_results`), `max_snippet_chars=500`
+Fields: `max_results=5` (1 to 50; `num_results` is its deprecated name), `max_snippet_chars=500`
 (per-hit excerpt cap), `max_page_chars=10_000` (`get_page` cap; the truncation marker counts
 against it, and a budget too small to hold the marker ends the page with `…` instead),
 `guidance=None`, `client=None`.
@@ -236,7 +236,7 @@ Gotchas:
 
 - Keenable's snippets run to thousands of characters, so `max_snippet_chars` is what keeps
   `web_search` small; `get_page` is how the model opts into a full page.
-- Budgets must be positive integers, and `num_results` at most 50; anything else raises `ValueError`
+- Budgets must be positive integers, and `max_results` at most 50; anything else raises `ValueError`
   when the capability is built.
 - `KEENABLE_API_KEY` switches to the keyed endpoints; `KEENABLE_API_URL` overrides the base URL and must
   be `https://` (plain `http` only on loopback), or `UserError` is raised.
@@ -307,8 +307,10 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Under `TemporalDurability`, `Agent(...)` raises
-  `UserError` with either scope (its toolset has no stable id).
+  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+- Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
+  Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
+  Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
 - Default `'call'` scope launches one Chromium per concurrent call.
 - `file://` navigation is always prohibited. Without an allowlist, a `browser_profile.prohibited_domains`
   that reaches 100 entries once the harness's `file://` rules (and, with `block_ip_addresses`, its
