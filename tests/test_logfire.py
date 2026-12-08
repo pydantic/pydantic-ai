@@ -6,7 +6,7 @@ import json
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, Literal, NotRequired, Self
+from typing import Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
 import pytest
 from dirty_equals import IsJson, IsList
@@ -29,6 +29,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _otel_messages,
 )
 from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -6079,11 +6080,13 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
     convert_request = InstrumentationSettings._request_otel_messages  # pyright: ignore[reportPrivateUsage]
     convert_response = InstrumentationSettings._response_otel_message  # pyright: ignore[reportPrivateUsage]
 
-    def counting_request(self: InstrumentationSettings, message: ModelRequest) -> list[Any]:
+    def counting_request(self: InstrumentationSettings, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
         converted.append(id(message))
         return convert_request(self, message)
 
-    def counting_response(self: InstrumentationSettings, message: ModelResponse, sensitive_names: set[str]) -> Any:
+    def counting_response(
+        self: InstrumentationSettings, message: ModelResponse, sensitive_names: set[str]
+    ) -> _otel_messages.OutputMessage:
         converted.append(id(message))
         return convert_response(self, message, sensitive_names)
 
@@ -6114,12 +6117,12 @@ def test_run_span_passes_an_override_the_whole_history(
     This is not a VCR test: a recorded provider response cannot observe how a custom converter is invoked.
     """
     default_convert = InstrumentationSettings.messages_to_otel_messages
-    recorded: list[Any] = []
+    recorded: list[_otel_messages.ChatMessage] = []
     seen_lengths: list[int] = []
 
     def first_message(
         self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
-    ) -> list[Any]:
+    ) -> list[_otel_messages.ChatMessage]:
         seen_lengths.append(len(messages))
         # Refills one list, so the whole history's result has to be recorded before the tail is converted.
         recorded[:] = default_convert(self, messages[:1], mcp_url_ids=mcp_url_ids)
@@ -6161,18 +6164,25 @@ def test_tool_result_walk_does_not_visit_plain_scalars(
 
     walk = _instrumentation._replace_binary_content  # pyright: ignore[reportPrivateUsage]
     calls = 0
+    _P = ParamSpec('_P')
+    _R = TypeVar('_R')
 
-    def counting_walk(*args: Any, **kwargs: Any) -> object:
-        nonlocal calls
-        calls += 1
-        return walk(*args, **kwargs)
+    def counting(original: Callable[_P, _R]) -> Callable[_P, _R]:
+        def count(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
 
-    monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting_walk)
+        return count
+
+    monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting(walk))
 
     def count_calls(rows: int, *, width: int = 1, nested: bool = False) -> int:
-        def a_tool() -> list[dict[str, Any]]:
-            scalars = [[i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)]
-            row = {'values': scalars} if nested else {f'k{i}': scalar for i, scalar in enumerate(scalars)}
+        def a_tool() -> list[dict[str, object]]:
+            scalars: list[object] = [[i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)]
+            row: dict[str, object] = (
+                {'values': scalars} if nested else {f'k{i}': scalar for i, scalar in enumerate(scalars)}
+            )
             return [dict(row) for _ in range(rows)]
 
         agent = Agent(
