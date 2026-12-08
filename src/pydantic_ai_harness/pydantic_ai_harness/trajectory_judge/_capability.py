@@ -175,8 +175,9 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     `usage_limits`: each launch claims one request on the shared usage before the
     evaluation starts, so the parent's next preflight and sibling launches account for the
     in-flight call, and a launch the request budget cannot fit is skipped. Outside durable
-    execution, an evaluation failure is raised on the run once the step it fails during has finished;
-    inside a workflow or flow it is raised from the request that launched it. Give the
+    execution, an evaluation failure is raised on the run once the step it fails during has finished, and one
+    that settles after the run's last step, while the run ends, is not raised; inside a workflow or flow it is
+    raised from the request that launched it. Give the
     judge a fallback model (via `agent`) if you need it to degrade instead.
 
     ```python
@@ -336,10 +337,14 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         The launch is refused when the budget cannot fit both the parent's just-finished
         request (core records it only after this hook returns) and the claim; a judge that
         cannot afford its call skips the tick, like one that finds an evaluation still in
-        flight. `_evaluate` releases the claim once the judge's real spend is recorded.
+        flight, and so does one whose parent response already exceeds the output token limit, which the
+        judge's own request preflight doesn't check. `_evaluate` releases the claim once the judge's real
+        spend is recorded.
         """
-        limits = ctx.usage_limits
-        if limits is not None and limits.request_limit is not None and ctx.usage.requests + 2 > limits.request_limit:
+        if (limits := ctx.usage_limits) is not None and (
+            (limits.request_limit is not None and ctx.usage.requests + 2 > limits.request_limit)
+            or (limits.output_tokens_limit is not None and ctx.usage.output_tokens > limits.output_tokens_limit)
+        ):
             return False
         ctx.usage.requests += 1
         return True

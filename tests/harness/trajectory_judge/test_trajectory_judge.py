@@ -1933,6 +1933,18 @@ class TestUsageCoordination:
         assert await run_cap.wrap_run(ctx, handler=handler) == 'run-result'
         assert ctx.usage.requests == 0  # the never-started evaluation released its claim
 
+    async def test_launch_skips_once_output_tokens_exceed_the_limit(self) -> None:
+        """A response over the output token limit launches no evaluation, leaving the parent to raise."""
+        ctx = _ctx()
+        ctx.usage = RunUsage(requests=1, output_tokens=11)
+        ctx.usage_limits = UsageLimits(output_tokens_limit=10)
+        run_cap = await TrajectoryJudge(model=_steer_model(), every=1).for_run(ctx)
+        await run_cap.after_model_request(
+            ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
+        )
+        assert ctx.in_flight.live() == ()
+        assert ctx.usage.requests == 1
+
     async def test_unbounded_limits_pass_through(self) -> None:
         """A limits object without `request_limit` neither blocks the launch nor gains one."""
         cap = TrajectoryJudge(model=_steer_model('back on task'), every=1)
