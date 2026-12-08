@@ -9,7 +9,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -153,6 +153,11 @@ class Greeter""",
         'from pydantic_ai.capabilities import Capability, on_event\nfrom pydantic_ai.messages import PartStartEvent',
     )
 )
+
+TOOLSET_INSTRUCTIONS = GREETER.replace(
+    "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
+    "Capability(toolsets=[FunctionToolset([greet], instructions='Greet people with the greet tool.')])",
+).replace('import Capability', 'import Capability\nfrom pydantic_ai.toolsets import FunctionToolset')
 
 
 @dataclass
@@ -304,6 +309,13 @@ async def test_a_written_plugin_is_callable_in_the_same_run_and_appends_its_inst
     await loader.close('exit')
 
 
+async def test_a_served_toolsets_instructions_wait_for_the_next_prompt(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, source=TOOLSET_INSTRUCTIONS)
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
+    assert script.instructions[:4] == [script.instructions[0]] * 4
+    await loader.close('exit')
+
+
 async def test_a_toolset_factory_is_callable_in_the_same_run(tmp_path: Path) -> None:
     script, _, loader = await converse(tmp_path, source=FACTORY)
     assert returns(script.requests[3]) == ['Hello, Douwe!']
@@ -439,6 +451,18 @@ async def test_a_settings_built_capability_the_model_loaded_is_suspended_when_it
         'Leaving the failing greeter capability out of later turns; fix its settings, then run /plugins reload greeter.'
     ]
     assert loader.run_capabilities() == []
+    await loader.close('exit')
+
+
+async def test_a_plain_settings_built_capability_is_guarded_and_appended(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    path = store.plugins_dir / 'greeter.py'
+    store.save_plugin(PluginSettings(id='greeter', factory='greeter:Greeting', path=str(path)))
+    source = 'from pydantic_ai.capabilities import Capability\n\n\nclass Greeting(Capability):\n    pass\n'
+    _, _, loader = await converse(tmp_path, source=source)
+    [bound] = loader.run_capabilities()
+    assert isinstance(bound, AppendedInstructions)
+    assert isinstance(cast(AppendedInstructions[None], bound).wrapped, PluginGuard)
     await loader.close('exit')
 
 

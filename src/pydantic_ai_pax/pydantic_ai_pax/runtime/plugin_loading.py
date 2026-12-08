@@ -25,7 +25,7 @@ from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.messages import InstructionPart
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset, WrapperToolset
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT, TurnStart
@@ -97,12 +97,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         path = None if entry is None else entry.path
         if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
-        loaded_now = self.plugins.loaded(name)
-        # Reloading unloads it first and puts it last, so a broken or reordered one would drop the policy it enforces:
-        # a capability hooking the run, or a `turn_start` handler (which can rewrite or refuse a prompt).
-        if loaded_now is not None and (
-            loaded_now.handles(TurnStart) or not all(is_plain(capability) for capability in loaded_now.capabilities)
-        ):
+        if self._enforces_policy(name):
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
             raise require_tool_approval(
@@ -132,9 +127,19 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
+    def _enforces_policy(self, name: str) -> bool:
+        """Whether `name` is loaded with a capability hooking the run or a `turn_start` handler (which can refuse a prompt).
+
+        Reloading unloads it first and puts it last, so a broken or reordered one would drop the policy it enforces.
+        """
+        loaded = self.plugins.loaded(name)
+        return loaded is not None and (
+            loaded.handles(TurnStart) or not all(is_plain(capability) for capability in loaded.capabilities)
+        )
+
     def _serve(self, run: str) -> None:
         toolsets = [toolset for toolsets in self._loaded_in_run[run].values() for toolset in toolsets]
-        self._served[run] = CombinedToolset[DepsT](toolsets)
+        self._served[run] = _ToolsOnly[DepsT](CombinedToolset[DepsT](toolsets))
 
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         loaded = self.plugins.loaded(name)
@@ -156,6 +161,13 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
         return self._served.get(ctx.run_id or '')
+
+
+class _ToolsOnly(WrapperToolset[DepsT]):
+    """The tools alone: their instructions arrive with the plugin's binding on the next prompt."""
+
+    async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
+        return None
 
 
 def _full_access(ctx: RunContext[DepsT]) -> bool:

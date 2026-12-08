@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, Literal
+from typing import Generic, Literal, cast
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -419,7 +419,8 @@ class SessionPlugins(Generic[DepsT]):
         unguarded, so whatever they raise still fails closed every turn.
         """
         return [
-            self._appended(name, self._guarded(name, capability)) for name, capability in self._active_capabilities()
+            self._appended(name, capability, self._guarded(name, capability))
+            for name, capability in self._active_capabilities()
         ]
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
@@ -450,17 +451,20 @@ class SessionPlugins(Generic[DepsT]):
         """What `name` contributes while it is loaded, else `None`."""
         return self._loaded.get(name)
 
-    def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
+    def _appended(
+        self, name: str, capability: AgentCapability[DepsT], bound: AgentCapability[DepsT]
+    ) -> AgentCapability[DepsT]:
+        """`bound` (the plugin's `capability`, guarded or not) with its instructions appended, when the plugin was model-loaded."""
         wrappers = self._appending.get(name)
         # One that hooks the run, or has an id its tools are owned by, keeps its identity for the checks that look for it.
         if wrappers is None or not is_plain(capability) or any(part.id is not None for part in parts(capability)):
-            return capability
-        own = capability
-        kept = wrappers.get(id(own))
-        if kept is None or kept[0] is not own:
+            return bound
+        kept = wrappers.get(id(bound))
+        if kept is None or kept[0] is not bound:
             # Keyed by position, so two capabilities' unnamed blocks get distinct ids.
-            kept = (own, AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}'))
-            wrappers[id(own)] = kept
+            own = cast('AbstractCapability[DepsT]', bound)  # `capability` or its guard
+            kept = (bound, AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}'))
+            wrappers[id(bound)] = kept
         return kept[1]
 
     def suspend(self, error: CapabilitySetupError) -> str:
