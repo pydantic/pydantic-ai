@@ -27,7 +27,9 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetValidateToolArgumentsId,
 )
 from pydantic_ai.durable_exec._operation_backend import BoundDurableOperation, RegisteredOperationBackend
+from pydantic_ai.durable_exec._utils import ResolvedOutputModeResult
 from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models._streamed_before_failing import mark_streamed_before_failing
 
 from ._activity_execution import CancelledResultHandler, execute_activity, execute_child_workflow
@@ -68,6 +70,19 @@ Only a streamed model activity configured with `WAIT_CANCELLATION_COMPLETED` che
 `TRY_CANCEL` issues the commands it always did. With the marker, the run records the result the activity returns for
 the cancellation; without it, the run waited for that result and discarded it.
 """
+
+
+def _mark_streamed_before_cancelling(
+    cancellation: BaseException, result: ModelResponse | ResolvedOutputModeResult
+) -> None:
+    """Mark a run's cancellation with the response its stream's activity returned for it.
+
+    The activity of a model that answers through others, like a `FallbackModel`, returns the response with the output
+    mode it resolved `'auto'` to, which the cancellation doesn't need: the run records the response without replaying
+    it.
+    """
+    response = result.response if isinstance(result, ResolvedOutputModeResult) else result
+    mark_streamed_before_failing(cancellation, response)
 
 
 class TemporalParameterTransport(ParameterTransport[ParamsT, WireT], Protocol[ParamsT, WireT]):
@@ -180,7 +195,7 @@ class TemporalBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gen
             ):
                 # The stream's activity returns what it streamed when the run cancels it, which the run waits for and
                 # records.
-                on_cancelled_result = mark_streamed_before_failing
+                on_cancelled_result = _mark_streamed_before_cancelling
             with rebuilt_model_errors(), model_response_payload_errors(model_name):
                 return await execute_activity(
                     activity=self.registration,

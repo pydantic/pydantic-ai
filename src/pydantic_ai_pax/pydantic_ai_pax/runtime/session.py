@@ -254,6 +254,18 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """
         return None
 
+    def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
+        """What wraps the session's directory wherever Pax attaches it, such as a bubblewrap wrapper; `None` for nothing.
+
+        Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
+        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        """
+        return None
+
+
+LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
+"""Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellLineWorkspace:
@@ -275,16 +287,39 @@ def shell_line_workspace(
     `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
     not asked, and its `!` lines run on this machine.
     """
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            return supplier.shell_line_workspace(messages)
+    return None
+
+
+def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
+    """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
     leaves: list[AbstractCapability[DepsT]] = []
     for plugin in plugins:
         if isinstance(plugin, AbstractCapability):
             cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
-    for leaf in leaves:
-        if leaf.defer_loading:
-            continue
-        if isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace) and supplier.supplies(messages):
-            return supplier.shell_line_workspace(messages)
-    return None
+    return [
+        supplier
+        for leaf in leaves
+        if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
+    ]
+
+
+def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['LocalWrapper[DepsT]']:
+    """What wraps the session's directory where Pax attaches it, innermost first."""
+    return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
+
+
+def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
+
+    True when Pax attaches the directory and nothing wraps it, and when only a capability function might
+    supply the workspace instead, since what it supplies is known only once the run starts.
+    """
+    return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
+        configured
+    )
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
@@ -528,9 +563,10 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
-    added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
-    sandbox. When only a capability function might, the local one defers to it.
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
+    `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
+    the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
+    the local one defers to it.
     """
     if _supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -539,13 +575,20 @@ def local_workspace(
         if supports_local_workspace()
         else (WindowsWorkspace[DepsT], _WindowsFallback[DepsT])
     )
+    wrappers = _local_wrappers(configured)
+
+    def wrapped(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+        for wrapper in wrappers:
+            capability = wrapper(capability)
+        return capability
+
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(
-            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        fallback = wrapped(
+            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
+    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -629,14 +672,19 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
 
 
+def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the history's latest response worked in, if it names one."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response.workspace_ref if response is not None else None
+
+
 def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
     """Whether the history's latest response names a local directory other than `workspace`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
-    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    ref = response.workspace_ref if response is not None else None
+    ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
     return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
 
@@ -920,44 +968,71 @@ class Session(Generic[DepsT, OutputT]):
             await self.deleted(conversation_id, reason='reused')
         await self._publish()
 
-    async def _fork(self, conversation_id: str | None = None, *, notify: bool = True) -> str:
-        """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
+    async def fork(
+        self,
+        conversation_id: str | None = None,
+        *,
+        message_count: int | None = None,
+        title_suffix: str = '',
+        notify: bool = True,
+    ) -> ConversationSummary:
+        """Save a copy of this conversation under `conversation_id`, or a random ID, and switch to it.
 
-        The original is left as it was saved. Raises `ValueError` when a saved conversation already
-        uses `conversation_id`. This is `--fork-session`, named after Claude Code's flag: unlike
-        `/fork`, which runs a copy in the background, this session switches into the copy.
+        The original stays saved and unchanged. Raises `ValueError` when a saved conversation already
+        uses `conversation_id`, persistence is unconfigured, or `message_count` is out of range.
+
+        `--fork-session` keeps `title_suffix=''` to match Claude Code's flag; interactive `/fork`
+        passes `' (fork)'` so the new branch stands apart from the original in `/resume`. When
+        `message_count` truncates the history, the new session starts with a clean Monty REPL and
+        replays the kept history; a full-history fork copies the REPL state and keeps the live transcript.
         """
         if self._running:
             raise RuntimeError('Cannot fork a running conversation')
         if self.conversations is None:
             raise ValueError('Session persistence is not configured')
+        count = len(self._messages) if message_count is None else message_count
+        if not (0 <= count <= len(self._messages)):
+            raise ValueError(f'Fork point {count} is out of range for {len(self._messages)} messages.')
         self._running = True
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
             await self._flush_unsaved_turn()
             source = self.summary
+            copied = list(self._messages[:count])
+            truncated = count < len(self._messages)
+            title = (
+                source.title
+                if not title_suffix or source.title.endswith(title_suffix)
+                else f'{source.title}{title_suffix}'
+            )
             copy = ConversationSummary(
                 id=conversation_id or str(uuid4()),
                 workspace=self.workspace,
-                title=source.title,
+                title=title,
                 subtitle=source.subtitle,
                 tags=source.tags,
                 title_source=source.title_source,
                 model=self.model,
             )
-            self.summary = await self.conversations.save(
-                summary=await self._with_checkout(copy), messages=self._messages
-            )
+            saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
+            self.summary = saved
+            self._messages = copied
             self._auxiliary_usage.clear()
-            await self._copy_repl(source.id, self.summary.id)
-            telemetry.record('conversation forked', messages=len(self._messages))
+            if not truncated:
+                await self._copy_repl(source.id, self.summary.id)
+            elif self.repl_states is not None:
+                # Truncated forks start with a clean REPL; also clear any leftover file for an explicit ID.
+                await to_thread.run_sync(self.repl_states.delete, self.summary.id)
+            telemetry.record('conversation forked', messages=len(copied), truncated=truncated)
         finally:
             self._running = False
         if conversation_id is not None and notify:
             await self.deleted(conversation_id, reason='reused')
         await self._publish()
-        return f'Forked {source.title} ({source.id}) into {self.summary.id}.'
+        if truncated and self.on_resumed is not None:
+            await self.on_resumed()
+        return self.summary
 
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""

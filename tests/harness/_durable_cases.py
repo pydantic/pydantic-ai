@@ -23,6 +23,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
@@ -38,7 +39,12 @@ P = ParamSpec('P')
 T = TypeVar('T')
 
 UNPROMPTED_REQUEST = 'model.unprompted_request'
-"""What `REQUESTS` counts a request without `PROMPT` under: a nested run's, or one after compaction dropped it."""
+"""What `REQUESTS` counts a request without `PROMPT` under: a nested run's, or one after compaction dropped it.
+
+The `n`th such request of a run, from the second on, is counted under `f'{UNPROMPTED_REQUEST}.{n}'`: a nested run's
+requests can't be told apart by content (`BrowserUse`'s browser agent sends one identical request per step), so each
+one a run makes gets a key of its own, and a recovery that makes them again counts keys the first run didn't.
+"""
 
 
 def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
@@ -54,7 +60,8 @@ def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | No
         del info
         step = sum(isinstance(message, ModelResponse) for message in messages)
         if not any(isinstance(part, UserPromptPart) and part.content == PROMPT for part in messages[0].parts):
-            REQUESTS[UNPROMPTED_REQUEST] += 1
+            made_before = sum(key.startswith(UNPROMPTED_REQUEST) for key in REQUESTS)
+            REQUESTS[f'{UNPROMPTED_REQUEST}.{made_before + 1}' if made_before else UNPROMPTED_REQUEST] += 1
             return ModelResponse(parts=[TextPart('done')])
         if step >= len(made):
             return ModelResponse(parts=[TextPart('done')])
@@ -129,6 +136,11 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(CapabilityStore, 'write', _counted('store.write', CapabilityStore.write))
     monkeypatch.setattr(CapabilityStore, 'list_all', _counted('store.list_all', CapabilityStore.list_all))
     monkeypatch.setattr(CapabilityStore, 'disable', _counted('store.disable', CapabilityStore.disable))
+    monkeypatch.setattr(OutputModelStore, 'author', _counted('output_store.author', OutputModelStore.author))
+    monkeypatch.setattr(OutputModelStore, 'list_all', _counted('output_store.list_all', OutputModelStore.list_all))
+    monkeypatch.setattr(
+        OutputModelStore, 'deactivate', _counted('output_store.deactivate', OutputModelStore.deactivate)
+    )
     # A memory write first looks up its idempotency key; the write is what recovery must not repeat.
     monkeypatch.setattr(InMemoryMemoryStore, 'write', _counted('memory.write', InMemoryMemoryStore.write))
     # The plan tools read the store many times; a write is what recovery must not repeat.

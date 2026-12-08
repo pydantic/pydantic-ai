@@ -1,0 +1,96 @@
+"""Helpers shared by Pydantic AI's own durable execution engines, in core and in `pydantic-ai-harness`.
+
+This module is private: its contents can change in any release, with no stability promise. Third-party engines
+build on the public `pydantic_ai.durable_exec` surface instead. The shared dispatch still runs
+`dump_function_call_args` for them too, whenever their `ParameterTransports` overrides `prepare_function_call`,
+so a change to what it dumps reaches third-party engines as well.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai.toolsets.function import FunctionToolsetTool
+
+from ._operation import ParameterTransports
+
+if TYPE_CHECKING:
+    from pydantic_ai._function_schema import FunctionSchema
+
+
+def dump_function_call_args(
+    transports: ParameterTransports,
+    toolset: FunctionToolset[Any],
+    tool: ToolsetTool[Any],
+    tool_args: dict[str, Any],
+) -> dict[str, Any]:
+    """The arguments the shared dispatch hands a function tool call's parameter transport.
+
+    An engine that overrides `ParameterTransports.prepare_function_call` revalidates the arguments
+    worker-side after they crossed the boundary as JSON, so they're dumped with `dump_json_function_args`
+    first, with the `by_alias` and `round_trip` the engine's transport dumps them with. Every other
+    engine gets them as they are.
+    """
+    if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
+        return tool_args
+    return dump_json_function_args(
+        toolset,
+        tool,
+        tool_args,
+        by_alias=transports._function_args_by_alias,  # pyright: ignore[reportPrivateUsage]
+        round_trip=transports._function_args_round_trip,  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def revalidate_function_args(
+    toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
+) -> dict[str, Any]:
+    """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON."""
+    if (function_schema := _validating_function_schema(toolset, tool)) is not None:
+        return function_schema.revalidate(tool_args, context=context)
+    return tool.args_validator.validate_python(tool_args, context=context)
+
+
+def dump_json_function_args(
+    toolset: FunctionToolset[Any],
+    tool: ToolsetTool[Any],
+    tool_args: dict[str, Any],
+    *,
+    by_alias: bool | None,
+    round_trip: bool = False,
+) -> dict[str, Any]:
+    """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
+
+    A validated `Json` value is the parsed value, which the tool's schema rejects when
+    `revalidate_function_args` validates it again. So each argument whose parameter takes a `Json`
+    value is dumped by that parameter's schema in JSON mode, with those values as JSON strings again.
+
+    A `SecretStr`, `SecretBytes` or `Secret[T]` dumps in JSON mode as `'**********'`, which the tool
+    would get as the secret. So each argument whose parameter takes one is dumped by its schema in
+    JSON mode, with each secret replaced by its value: the secret is sent to the durable unit and
+    lands in the engine's history, as the model response that requested the call already does,
+    including a secret a hook added or a validator built, which that response doesn't hold.
+
+    Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
+    argument dumps as it did. Every other argument is returned as it is, so what the engine journals
+    for it doesn't change.
+    """
+    function_schema = _validating_function_schema(toolset, tool)
+    return (
+        tool_args
+        if function_schema is None
+        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
+    )
+
+
+def _validating_function_schema(toolset: FunctionToolset[Any], tool: ToolsetTool[Any]) -> FunctionSchema | None:
+    """The function schema whose validator produced `tool`'s arguments, if `tool` is one of `toolset`'s functions."""
+    if (
+        isinstance(tool, FunctionToolsetTool)
+        and (source := toolset.tools.get(tool.original_name or tool.tool_def.name)) is not None
+        # Only the source's own validator produced arguments in the shape `revalidate` expects.
+        and tool.args_validator is source.function_schema.validator
+    ):
+        return source.function_schema
+    return None
