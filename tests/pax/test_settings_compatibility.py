@@ -750,6 +750,35 @@ def test_database_from_before_account_pooling_keeps_its_settings(tmp_path: Path)
         }
 
 
+def test_database_from_before_account_and_chain_settings_keeps_its_data(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.save_chain(name='team', models=['openai:gpt-5', 'anthropic:claude-sonnet-4-5'])
+    store.save_model_settings('chain:team', {'max_tokens': 10})
+    store.add_account(StoredAccount(provider='openai', profile='work', label='Work'))
+    before = store.load()
+    assert before.accounts == [] and before.chains == {}
+    context = CommandContext(settings=before, store=store, apply_setting=lambda key, settings: None)
+    for key, value, bad in [
+        ('accounts.list', '[{"account": "openai@work", "label": "Team"}]', '[{"account": "openai@*"}]'),
+        ('models.chains', '{"team": ["openai:gpt-5", "openai@work:gpt-5"]}', '{"team": ["openai:gpt-5"]}'),
+    ]:
+        context.set_setting([key, value])
+        with pytest.raises(ValueError):
+            context.set_setting([key, bad])
+        assert SettingsStore(path).overrides()[key] == json.loads(value)
+    # A configured chain shadows the saved one of the same name; the saved one, and its settings, stay.
+    assert context.chains()['team'] == ['openai:gpt-5', 'openai@work:gpt-5']
+    assert context.models().count('chain:team') == 1
+    for key in ('accounts.list', 'models.chains'):
+        context.reset_setting(key)
+    reopened = SettingsStore(path)
+    assert reopened.load() == before and context.chains() == reopened.chains()
+    assert reopened.chains() == {'team': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}
+    assert reopened.model_settings('chain:team') == {'max_tokens': 10}
+    assert [(row.profile, row.label) for row in reopened.accounts()] == [('work', 'Work')]
+
+
 def test_update_channel_main_keeps_its_former_name_on_disk(tmp_path: Path) -> None:
     """`main` was called `bleeding`: older builds' rows read as `main`, and `main` is saved as `bleeding` for them."""
     path = tmp_path / 'config.db'
