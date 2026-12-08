@@ -34,3 +34,16 @@ def test_fold_withdrawal_is_kept_and_forget_moves_a_key_to_the_end():
     assert fold.forget('a') is None
     fold.apply('a', 'again', 'operator')
     assert list(fold.statements) == ['b', 'a']
+
+
+def test_folded_instructions_show_their_statements_in_repr():
+    from pydantic_ai._instructions import LoadedInstructionValues, LoweredInstructions
+    from pydantic_ai.messages import InstructionDeltaPart
+
+    lowered = LoweredInstructions()
+    lowered.apply(InstructionDeltaPart(id='capability:a', content='lowered text', authority='user'))
+    assert "Statement(text='lowered text', authority='user')" in repr(lowered)
+
+    loaded = LoadedInstructionValues()
+    loaded._fold.apply('b', 'loaded text', 'operator')  # pyright: ignore[reportPrivateUsage]
+    assert "Statement(text='loaded text', authority='operator')" in repr(loaded)

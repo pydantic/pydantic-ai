@@ -489,7 +489,7 @@ class LoadedInstructionValues:
     doesn't restate it and its changes stay in effect across windows.
     """
 
-    _fold: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str], repr=False)
+    _fold: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str])
     """Each loaded capability's last statement, keyed by its registry id: a load's, or an instruction change's."""
 
     _loads: LoadExchanges = field(default_factory=LoadExchanges, repr=False)
@@ -760,7 +760,7 @@ class LoweredInstructions:
     block, and the next request states it again.
     """
 
-    fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId], repr=False)
+    fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId])
     """Each lowered block's last statement in the window, keyed by its id."""
 
     @classmethod
