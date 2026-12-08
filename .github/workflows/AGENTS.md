@@ -381,6 +381,10 @@ head on a later push. It's the newest push, since a branch can leave a commit an
 fast-forward, which records no force push. The activity log is GitHub's own record, which deleting workflow runs
 doesn't change; commit dates aren't read. A push after the approval needs a new approval, and a head the log shows
 no push of fails closed. The gate runs default-branch code like the others, so a PR can't loosen it for itself.
+The two people are the PR's author and the approver; who pushed to the branch doesn't count. A maintainer's agents
+open and push PRs as that maintainer, so another maintainer approves those, and a maintainer's approval counts on a PR
+someone else opened even after their agents pushed to it. The verdict itself is `verdict` in `compliance_lock.py`, so
+changing it needs the same approval; `review_gates.py` only reads the reviews, pushes and changed files it needs.
 
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.

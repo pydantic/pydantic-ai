@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
-from compliance_lock import LOCKED_PATHS
+import compliance_lock as compliance_lock_module
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
     APPROVAL_BODY,
@@ -442,56 +442,36 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
 
 
 def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
-    """A change to a file in `LOCKED_PATHS` needs an approving review of the head from a maintainer other than its author.
-
-    The review counts when GitHub records it on the current head, from a `User` with write access who didn't open the
-    PR, and after GitHub last received that head: after the newest push of it to the PR's branch in the repository
-    activity log, and after any force push. The time check exists because GitHub can move an earlier review's
-    `commit_id` to the head on a later push (seen on #12375), and an approval from before the head arrived can't have
-    reviewed it. It's the newest push, since a branch can leave a commit and return to it later, by a force push and
-    then a fast-forward. The activity log is GitHub's own record, which deleting workflow runs doesn't change; commit
-    dates are the author's, so they aren't read.
-    """
-    locked = sorted(
-        {path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path}
-        & LOCKED_PATHS
-    )
-    if not locked:
-        return Verdict(summary=['No compliance-locked file changed.'])
-    changes = f'Changes compliance-locked {", ".join(locked)}'
-    # GitHub lists every review, so a maintainer's later request for changes withdraws their earlier approval.
-    # A dismissal withdraws the approval it dismissed, so it ends that reviewer's decision too.
+    """`Gate: compliance lock`, whose verdict is the locked `compliance_lock.verdict`: this only reads what it needs."""
     decisions = sorted(
         (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
     )
-    latest = {review.user.login: review for review in decisions}
-    approvals = [
-        review
-        for review in latest.values()
-        if review.state == 'APPROVED'
-        and review.commit_id == pull.head.sha
-        and review.submitted_at is not None
-        and review.user.login != pull.user.login
-        and _maintainer(github, review.user)
-    ]
-    if not approvals:
-        return Verdict(failures=[f'{changes}: a maintainer other than its author approves this head in a review.'])
-    pushes = [
-        push.timestamp
-        for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref)
-        if push.after == pull.head.sha
-    ]
-    if not pushes:
-        return Verdict(failures=[f"{changes}: the repository activity log shows no push of this PR's head."])
-    events = github.issue_events()
-    pushed = max([*pushes, *(event.created_at for event in events if event.event == 'head_ref_force_pushed')])
-    current = [review for review in approvals if review.submitted_at is not None and review.submitted_at > pushed]
-    if not current:
-        return Verdict(
-            failures=[f"{changes}: its approval predates the head's last push; a maintainer approves the head again."]
-        )
-    approver = max(current, key=lambda review: review.submitted_at or pushed).user
-    return Verdict(summary=[f'@{approver.login} approved the compliance-locked changes on this head.'])
+    return compliance_lock_module.verdict(
+        changed_paths=[
+            path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path
+        ],
+        author=pull.user.login,
+        head_sha=pull.head.sha,
+        decisions=[
+            compliance_lock_module.Decision(
+                reviewer=review.user.login,
+                reviewer_type=review.user.type,
+                state=review.state,
+                commit_id=review.commit_id,
+                submitted_at=review.submitted_at,
+            )
+            for review in decisions
+        ],
+        is_maintainer=lambda login: github.permission(login) in {'write', 'admin'},
+        head_pushes=lambda: [
+            push.timestamp
+            for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref)
+            if push.after == pull.head.sha
+        ],
+        force_pushes=lambda: [
+            event.created_at for event in github.issue_events() if event.event == 'head_ref_force_pushed'
+        ],
+    )
 
 
 def _maintainer(github: ReviewGitHub, user: ReviewUser) -> bool:
