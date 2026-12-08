@@ -7222,16 +7222,18 @@ response\
         pytest.param(
             'Reasoning</think>Answer',
             'Answer',
-            [
-                ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
-                TextPart('Answer'),
-            ],
+            snapshot(
+                [
+                    ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                    TextPart(content='Answer'),
+                ]
+            ),
             id='with-close-tag',
         ),
         pytest.param(
             'Direct answer',
             'Direct answer',
-            [TextPart('Direct answer')],
+            snapshot([TextPart(content='Direct answer')]),
             id='without-close-tag',
         ),
     ],
@@ -7272,10 +7274,12 @@ async def test_empty_start_thinking_tag_streaming(allow_model_requests: None, ch
     )
     async with Agent(model).run_stream('Question') as result:
         assert await result.get_output() == 'Answer'
-        assert result.all_messages()[1].parts == [
-            ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
-            TextPart('Answer'),
-        ]
+        assert result.all_messages()[1].parts == snapshot(
+            [
+                ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                TextPart(content='Answer'),
+            ]
+        )
 
 
 async def test_empty_start_thinking_tag_streaming_without_close_tag(allow_model_requests: None):
@@ -7291,9 +7295,11 @@ async def test_empty_start_thinking_tag_streaming_without_close_tag(allow_model_
     )
     async with Agent(model).run_stream('Question', output_type=str | None) as result:
         assert await result.get_output() is None
-        assert result.all_messages()[1].parts == [
-            ThinkingPart(content='Direct answer', id='content', provider_name='openai'),
-        ]
+        assert result.all_messages()[1].parts == snapshot(
+            [
+                ThinkingPart(content='Direct answer', id='content', provider_name='openai'),
+            ]
+        )
 
 
 async def test_openai_auto_mode_reasoning_field_sends_back_in_field(allow_model_requests: None):

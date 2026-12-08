@@ -703,6 +703,23 @@ RESUMED_CONTENT_CASES = [
         ),
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
     ),
+    ResumedContentCase(
+        id='empty-start-thinking-tag-text-tool-text',
+        stream=lambda: [
+            text_chunk('Reasoning</think>Hello'),
+            struc_chunk('lookup', '{"value":1}'),
+            text_chunk(' world', finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                TextPart(content='Hello'),
+                ToolCallPart(tool_name='lookup', args='{"value":1}', tool_call_id=IsStr()),
+                TextPart(content=' world'),
+            ]
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    ),
 ]
 
 
@@ -732,33 +749,3 @@ async def test_resumed_content_starts_a_new_part(allow_model_requests: None, cas
                 assert event.index not in ended, f'delta on ended part {event.index}'
 
     assert response.get().parts == case.expected_parts
-
-
-async def test_empty_start_thinking_tag_resumed_text_after_tool_call_stays_text(allow_model_requests: None):
-    model = OpenAIChatModel(
-        'test',
-        provider=OpenAIProvider(
-            openai_client=MockOpenAI.create_mock_stream(
-                [
-                    text_chunk('Reasoning</think>Hello'),
-                    struc_chunk('lookup', '{"value":1}'),
-                    text_chunk(' world', finish_reason='tool_calls'),
-                ]
-            )
-        ),
-        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
-    )
-    async with model.request_stream(
-        [ModelRequest(parts=[UserPromptPart('Look up.')])],
-        None,
-        ModelRequestParameters(),
-    ) as response:
-        async for _ in response:
-            pass
-
-    assert response.get().parts == [
-        ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
-        TextPart('Hello'),
-        ToolCallPart(tool_name='lookup', args='{"value":1}', tool_call_id=IsStr()),
-        TextPart(' world'),
-    ]
