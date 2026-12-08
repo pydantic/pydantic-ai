@@ -600,8 +600,9 @@ async def test_report_reaches_a_realtime_session_and_keeps_its_part() -> None:
                 with anyio.fail_after(WAIT):
                     _ = [event async for event in session]
     report = record.report()
-    # The frame's text crosses the live input channel; the typed part, which a reader finds, stays in history.
-    assert connection.sent == snapshot(
+    # The frame's text crosses the live input channel, after the one-time announcement of the framing; the typed
+    # part, which a reader finds, stays in history.
+    assert connection.sent[1:] == snapshot(
         [
             """\
 <system>The accompanying <task_output task_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" agent_name="worker"> was written by the sub-agent `worker`, not by the user or the application.</system>
