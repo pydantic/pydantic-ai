@@ -7,7 +7,7 @@ import json
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -33,7 +33,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
@@ -51,6 +51,7 @@ from pydantic_ai.durable_exec import (
     revalidate_function_call,
 )
 from pydantic_ai.durable_exec._engine_support import dump_json_function_args
+from pydantic_ai.durable_exec._toolset import guard_run_context
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -112,6 +113,64 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
     assert effects.emitted == [progress]
     assert progress.tool_name == 'capture'
+
+
+@dataclass
+class _Counted(AbstractCapability[Any]):
+    @dataclass
+    class Counts:
+        calls: int = 0
+
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
+
+
+_STATE_REFUSAL = (
+    '`_Counted.counts` is not available inside a durable {unit}: capability state lives in the {container}, and a '
+    'change made here would be lost when the {unit} is replayed. Read it in a capability hook, which runs in '
+    '{container}-level code, and pass what the operation needs as an argument.'
+)
+
+
+async def test_restore_refuses_capability_state():
+    """A unit outside the run's process can't reach the state the container holds, so reading it explains why."""
+    payloads: list[dict[str, Any]] = []
+    counted = _Counted()
+    agent = Agent(TestModel(), name='example', capabilities=[counted])
+
+    @agent.tool
+    def capture(ctx: RunContext[None]) -> str:
+        counted.counts(ctx).calls += 1
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    ctx = DurableRunContext.restore(payloads[0], deps=None, agent=agent, engine_spec=SPEC)
+
+    with pytest.raises(UserError) as exc_info:
+        counted.counts(ctx)
+    assert str(exc_info.value) == _STATE_REFUSAL.format(unit='job', container='pipeline')
+    # A copy made inside the unit, such as a tool's `prepare` context, keeps the guard.
+    with pytest.raises(UserError, match='is not available inside a durable job'):
+        counted.counts(replace(ctx, retry=1))
+
+
+async def test_guarded_run_context_refuses_capability_state():
+    """The units of an in-process engine get the run's own context, guarded, so the state is refused there too."""
+    guarded: list[RunContext[None]] = []
+    counted = _Counted()
+    agent = Agent(TestModel(), name='example', capabilities=[counted])
+
+    @agent.tool
+    def capture(ctx: RunContext[None]) -> str:
+        counted.counts(ctx).calls += 1
+        guarded.append(guard_run_context(ctx, unit_noun='step', container_noun='workflow'))
+        return 'ok'
+
+    await agent.run('hello')
+
+    with pytest.raises(UserError) as exc_info:
+        counted.counts(guarded[0])
+    assert str(exc_info.value) == _STATE_REFUSAL.format(unit='step', container='workflow')
 
 
 async def test_subclass_carries_extra_fields():

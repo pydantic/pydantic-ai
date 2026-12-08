@@ -733,13 +733,20 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
         """
-        return self._keep_authority(await self.for_run(ctx._attributed_to(self)))  # pyright: ignore[reportPrivateUsage]
+        resolved = await self.for_run(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        kept = self._keep_authority(resolved)
+        if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.
+            run_state.alias(resolved, kept)
+            run_state.alias(self, kept)
+        return kept
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return the capability instance to use for this agent run.
 
         Called once per run, before `get_*()` re-extraction and before any hooks fire.
-        Override to return a fresh instance for per-run state isolation.
+        Keep state the run changes in a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], which needs no
+        copy; override this for per-run configuration, such as a value resolved from `ctx`.
         Under durable execution, worker processes re-derive this instance from the deserialized
         run context, so all per-run state must be derivable from `ctx`.
         Default: return `self` (shared across runs).

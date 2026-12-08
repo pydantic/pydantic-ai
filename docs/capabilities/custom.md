@@ -4,7 +4,7 @@ description: "Write your own Pydantic AI capability by subclassing AbstractCapab
 
 # Building Custom Capabilities
 
-To build your own [capability](overview.md), subclass [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] and override the methods you need. There are two categories: **configuration methods** that are called at agent construction — and re-run at run setup on the replacement instance when [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] returns one (see [Per-run state isolation](#per-run-state-isolation)); [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] is called per-run (and, under [Temporal](../durable_execution/temporal.md#agent-names-and-toolset-ids) or [Prefect](../durable_execution/prefect.md#agent-requirements), once more at agent construction), and [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] per attempt at a model request — and **lifecycle hooks** that fire during each run.
+To build your own [capability](overview.md), subclass [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] and override the methods you need. There are two categories: **configuration methods** that are called at agent construction — and re-run at run setup on the replacement instance when [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] returns one (see [Per-run configuration](#per-run-configuration)); [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] is called per-run (and, under [Temporal](../durable_execution/temporal.md#agent-names-and-toolset-ids) or [Prefect](../durable_execution/prefect.md#agent-requirements), once more at agent construction), and [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] per attempt at a model request — and **lifecycle hooks** that fire during each run.
 
 Custom capability classes can be plain classes or dataclasses. The shared metadata attributes — [`id`][pydantic_ai.capabilities.AbstractCapability.id], [`description`][pydantic_ai.capabilities.AbstractCapability.description], and [`defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading] — are optional declarations on the capability object for always-on capabilities. If `id` is omitted there, Pydantic AI derives a run-local id from the class name and disambiguates duplicates within the run. Deferred capabilities require an explicit stable `id`.
 
@@ -275,7 +275,7 @@ Instructions from a capability with an [`id`][pydantic_ai.capabilities.AbstractC
 
 When a capability's instructions change partway through a conversation, we recommend having the changes [appended](../agent.md#appending-instruction-changes) to the history instead of rewriting the instruction prefix: the prefix, and the conversation cached behind it, stays the same, at the cost of the block's complete new text being added to the history for each change. This needs the capability to have an `id`, and the text must come from state you control: [keep untrusted text out of instructions](../agent.md#untrusted-instruction-text).
 
-For text that changes between runs, return an [`InstructionPart`][pydantic_ai.messages.InstructionPart] with `on_change='append'` from `get_instructions()`. It's read when the agent is built and reused, except in a run where [`for_run`](#per-run-state-isolation) returns a replacement, which is read again. So a capability that `for_run` rebuilds from the run's dependencies can change it from one run to the next:
+For text that changes between runs, return an [`InstructionPart`][pydantic_ai.messages.InstructionPart] with `on_change='append'` from `get_instructions()`. It's read when the agent is built and reused, except in a run where [`for_run`](#per-run-configuration) returns a replacement, which is read again. So a capability that `for_run` rebuilds from the run's dependencies can change it from one run to the next:
 
 ```python {title="capability_instruction_changes.py"}
 from dataclasses import dataclass
@@ -890,8 +890,16 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
 Use them for anything a capability sets up for itself that must also work when it's loaded mid-run: opening a client or a background task, claiming a resource, registering state. Keep `before_run` for what belongs to the run as a whole, and `after_run` for the run's result. Unlike `after_run`, `on_deactivate` also runs when the run fails or is cancelled, so cleanup that must always happen belongs there. A capability in a [deferred group](on-demand.md) is activated and deactivated with the group.
 
 ```python {test="skip" lint="skip"}
+from dataclasses import dataclass
+from typing import ClassVar
+
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
+
+
+@dataclass
+class Held:
+    session: LedgerSession | None = None
 
 
 class Ledger(AbstractCapability[None]):
@@ -899,16 +907,18 @@ class Ledger(AbstractCapability[None]):
     description = 'Reads and updates the ledger.'
     defer_loading = True
 
-    async def for_run(self, ctx: RunContext[None]) -> 'Ledger':
-        # A fresh instance per run, so overlapping runs don't share the session `on_activate` opens.
-        return Ledger()
+    # Held by the run, so overlapping runs don't share the session `on_activate` opens.
+    held: ClassVar[CapabilityState[Held]] = CapabilityState(Held, scope='activation')
 
     async def on_activate(self, ctx: RunContext[None]) -> None:
-        self.session = await open_ledger_session()
+        self.held(ctx).session = await open_ledger_session()
 
     async def on_deactivate(self, ctx: RunContext[None]) -> None:
-        await self.session.close()
+        if (session := self.held(ctx).session) is not None:
+            await session.close()
 ```
+
+See [Per-run state isolation](#per-run-state-isolation) for `CapabilityState`.
 
 The details:
 
@@ -1674,41 +1684,59 @@ The built-in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] is an example
 
 ## Per-run state isolation
 
-After construction-time [`for_agent()`][pydantic_ai.capabilities.AbstractCapability.for_agent] binding, the resulting capability instance is shared across all runs of an agent. If your capability accumulates mutable state that should not leak between runs, override [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] to return a fresh instance:
+After construction-time [`for_agent()`][pydantic_ai.capabilities.AbstractCapability.for_agent] binding, the resulting capability instance is shared across all runs of an agent, including runs that overlap. State a capability changes during a run, like a counter, a cache or a handle it opens, belongs to the run instead: declare it as a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], and read it by calling the attribute with the run's context:
 
-```python {title="per_run_state.py"}
+```python {title="capability_state.py"}
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
-from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, AgentRunResult, ModelRequestContext, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
+
+requests_per_run: list[int] = []
 
 
 @dataclass
 class RequestCounter(AbstractCapability[Any]):
     """Counts model requests per run."""
 
-    count: int = 0
+    @dataclass
+    class Counts:
+        requests: int = 0
 
-    async def for_run(self, ctx: RunContext[Any]) -> 'RequestCounter':
-        return RequestCounter()  # fresh instance for each run
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        self.count += 1
+        self.counts(ctx).requests += 1
         return request_context
 
+    async def after_run(
+        self, ctx: RunContext[Any], *, result: AgentRunResult[Any]
+    ) -> AgentRunResult[Any]:
+        requests_per_run.append(self.counts(ctx).requests)
+        return result
 
-counter = RequestCounter()
-agent = Agent('{{ openai:medium }}', capabilities=[counter])
 
-# The shared counter stays at 0 because for_run returns a fresh instance
+agent = Agent('{{ openai:medium }}', capabilities=[RequestCounter()])
 agent.run_sync('first run')
 agent.run_sync('second run')
-print(counter.count)
-#> 0
+print(requests_per_run)
+#> [1, 1]
 ```
+
+The first read in a run creates the value by calling the factory you passed, here the `Counts` class, with no arguments, so it's always there and typed as the factory's return type. Each run gets its own value, so two runs of the agent never share one, whether one after the other or at the same time.
+
+- **Declared as a `ClassVar`.** State isn't configuration: as a `ClassVar` it's never a dataclass or Pydantic field, so it's not a constructor parameter or part of an [agent spec](../agent-spec.md). Declaring it without `ClassVar` raises a [`UserError`][pydantic_ai.exceptions.UserError]. The attribute name is yours to choose, and a capability can declare several.
+- **Scope.** By default the value lasts until the run ends, through [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] and the end of [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run]. With `scope='activation'`, it lasts until the capability is [deactivated](#activation-hooks): it's dropped once [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns, so that hook can still read it to release what the activation held, and activating the capability again starts from a fresh value. Keep limits, and anything else that must not reset when the model unloads and reloads an [on-demand capability](on-demand.md), at the default `'run'` scope.
+- **Setup.** The factory takes no arguments. State that needs the run context or I/O to set up is filled in from [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate].
+- **Copies.** A run's copy of the capability from [`for_run`](#per-run-configuration) and the instance it was made from read the same value, so a toolset the capability built before the run reaches the run's state too.
+- **Durable execution.** The value lives in workflow code, where capability hooks run. Reading it inside a durable unit, like a [Temporal](../durable_execution/temporal.md) activity, a [DBOS](../durable_execution/dbos.md) step or a [Prefect](../durable_execution/prefect.md) task, raises a [`UserError`][pydantic_ai.exceptions.UserError]: a unit may run in another process, and a change it made would be lost when its recorded result is replayed. Read it in a hook and pass what the tool or [durable operation](#durable-capability-operations) needs as an argument. Like the hooks that change it, the value is rebuilt when a workflow replays.
+
+### Per-run configuration
+
+When a capability needs a different configuration in each run, such as a value resolved from the run's dependencies, override [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] to return an instance configured for the run. State it changes during the run still goes in a `CapabilityState`.
 
 When `for_run` returns a new instance, the capability's configuration is re-extracted from that replacement at run setup: [`get_instructions`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [`get_toolset`][pydantic_ai.capabilities.AbstractCapability.get_toolset], [`get_native_tools`][pydantic_ai.capabilities.AbstractCapability.get_native_tools], and [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] are re-invoked on it, and [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset], [`get_description`][pydantic_ai.capabilities.AbstractCapability.get_description], and all lifecycle hooks always run on it. The exceptions are model and workspace selection: [`get_model()`][pydantic_ai.capabilities.AbstractCapability.get_model], bootstrap [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id], and [`get_workspace()`][pydantic_ai.capabilities.AbstractCapability.get_workspace] run *before* `for_run` on the original instance (or on the capability a [capability function](#dynamically-building-a-capability) returns), so `for_run` can already use `ctx.workspace`. The bootstrap model selection is reused unless the replacement actually changes the model contribution — see [Model selection lifecycle and limitations](#model-selection-lifecycle-and-limitations). `for_run` can't change the workspace selected before it; to use a different one for a run, pass it as `workspace=`.
 

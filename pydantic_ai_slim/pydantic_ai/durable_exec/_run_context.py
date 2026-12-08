@@ -20,6 +20,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
 
 from ._toolset import (
+    CapabilityStateGuard,
     CompactionRequestGuard,
     DispatchSnapshots,
     compaction_request_not_supported_message,
@@ -365,8 +366,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
         `root_capability` so custom subclasses don't need to know about either. Setting
         `root_capability` lets the durability capability fire the capability chain against the live
         model stream inside the unit. The workspace is rebuilt from its serialized
-        [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages` and `_compaction_requests` get
-        guards so `ctx.enqueue()` and `ctx.request_compaction()` raise the shared explanations worded with
+        [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages`, `_compaction_requests` and the
+        run's capability state get guards so `ctx.enqueue()`, `ctx.request_compaction()` and reading a
+        [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raise the shared explanations worded with
         `engine_spec`'s nouns.
         `ctx.validation_context` is rebuilt from the agent's `validation_context` setting the first
         time it's read.
@@ -386,6 +388,12 @@ class DurableRunContext(RunContext[AgentDepsT]):
         ctx.__dict__['_compaction_requests'] = CompactionRequestGuard(
             compaction_request_not_supported_message(engine_spec.durable_unit_noun, engine_spec.durable_container_noun)
         )
+        # Capability state stays in the container's memory: reading it explains that, rather than the field guard's
+        # advice to carry the field.
+        ctx.__dict__['_run_state'] = CapabilityStateGuard(
+            engine_spec.durable_unit_noun, engine_spec.durable_container_noun
+        )
+        ctx._expose_field('_run_state')  # pyright: ignore[reportPrivateUsage]
         return ctx
 
 

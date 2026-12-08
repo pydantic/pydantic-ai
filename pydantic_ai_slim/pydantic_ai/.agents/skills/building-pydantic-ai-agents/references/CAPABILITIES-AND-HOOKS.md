@@ -258,40 +258,41 @@ Give a capability an `id` when its instructions should be addressable. You decla
 
 ### Isolate Mutable State Per Run
 
-Assume a capability instance may outlive and be reused across runs. By default, `for_run()` returns `self`, so every run uses that same instance. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
+Assume a capability instance may outlive and be reused across runs, including concurrent ones. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
 
-Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. If code executed during a run mutates per-run state, override `for_run()` to return a fresh instance. Do not mutate and return `self`, and do not rely on clearing shared state in `after_run()`; overlapping runs can still interfere, and `after_run()` is skipped when a run produces no result. Use `wrap_run()` with `try`/`finally` when external resources need cleanup on errors or cancellation. Run awaited cleanup that must finish inside `anyio.CancelScope(shield=True)`, and bound cleanup that does I/O with `anyio.move_on_after(..., shield=True)`: an `anyio` cancellation around the run, such as `anyio.fail_after()`, cuts unshielded cleanup at its next `await`.
-
-For dataclass capabilities, keep configuration in normal fields and declare per-run state with `init=False` so `dataclasses.replace()` preserves configuration while reinitializing the run state:
+Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. Declare per-run state as a `ClassVar[CapabilityState[S]]` and read it with `self.<name>(ctx)`, typed `S`: the run holds the value, the first read creates it with the factory (called with no arguments), and each run gets its own. Don't keep it on `self`, don't copy the capability in `for_run()` to hold it, and don't key a dict by `ctx.run_id`. Keep `for_run()` for per-run configuration.
 
 ```python
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field, replace
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.models import ModelRequestContext
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RequestCounter(AbstractCapability[Any]):
-    label: str
-    _requests: int = field(default=0, init=False, repr=False)
+class RequestCounts:
+    requests: int = 0
 
-    async def for_run(self, ctx: RunContext[Any]) -> RequestCounter:
-        return replace(self)
+
+@dataclass
+class RequestCounter(AbstractCapability[Any]):
+    label: str  # configuration: a field
+
+    counts: ClassVar[CapabilityState[RequestCounts]] = CapabilityState(RequestCounts)
 
     async def before_model_request(
         self,
         ctx: RunContext[Any],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        self._requests += 1
+        self.counts(ctx).requests += 1
         return request_context
 
     async def after_run(
@@ -300,11 +301,16 @@ class RequestCounter(AbstractCapability[Any]):
         *,
         result: AgentRunResult[Any],
     ) -> AgentRunResult[Any]:
-        logger.info('%s made %d model requests', self.label, self._requests)
+        logger.info('%s made %d model requests', self.label, self.counts(ctx).requests)
         return result
 ```
 
-`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation.
+- Without `ClassVar`, declaring it raises `UserError`: state must never become a field, constructor parameter or agent-spec key.
+- `scope='run'` (default) lasts until the run ends, through `after_run` and `wrap_run`; it survives the capability being unloaded and reloaded, so keep limits and budgets there. `scope='activation'` is dropped after `on_deactivate` returns (which can still read it), so a reload starts fresh.
+- A `for_run()` copy and the instance it was made from share the value, so a toolset built on the construction-time instance reads the run's state.
+- Reading it inside a durable unit (Temporal activity, DBOS step, Prefect task, any engine) raises `UserError`. Read it in a hook, which runs in workflow code, and pass what the tool or `@durable_operation` needs as an argument.
+
+Use `wrap_run()` with `try`/`finally`, or `on_deactivate()`, when external resources need cleanup on errors or cancellation; don't rely on `after_run()`, which is skipped when a run produces no result. Run awaited cleanup that must finish inside `anyio.CancelScope(shield=True)`, and bound cleanup that does I/O with `anyio.move_on_after(..., shield=True)`: an `anyio` cancellation around the run, such as `anyio.fail_after()`, cuts unshielded cleanup at its next `await`.
 
 For every capability, consider whether `defer_loading=True` would improve the system by keeping instructions and tool schemas out of the eager context. Keep it eager only when the model benefits from that capability on most turns, when its hooks/settings must always apply, or when deferral would make capability selection unreliable.
 

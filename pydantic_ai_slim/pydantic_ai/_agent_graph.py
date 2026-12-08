@@ -110,6 +110,7 @@ from ._cancel import RunCancellation
 from ._capability_activation import activate_capabilities
 from ._capability_loads import deferred_capability_ids, keep_loaded_state
 from ._capability_parts import has_capability_parts
+from ._capability_state import CapabilityStateStore
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
@@ -1630,6 +1631,12 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     """The capabilities `on_activate` ran for in this run, shared by reference with every `RunContext`.
 
     See `RunContext._activated_capabilities`.
+    """
+
+    run_state: CapabilityStateStore = dataclasses.field(default_factory=CapabilityStateStore, repr=False)
+    """The run's `CapabilityState` values, shared by reference with every `RunContext`.
+
+    See `RunContext._run_state`.
     """
 
     output_submissions: dict[str, _output.OutputSubmission] = dataclasses.field(
@@ -6646,6 +6653,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         loaded_capability_ids=ctx.deps.loaded_capability_ids,
         discovered_tool_names=ctx.deps.discovered_tool_names,
         _activated_capabilities=ctx.deps.activated_capabilities,
+        _run_state=ctx.deps.run_state,
         pending_messages=ctx.state.pending_messages,
         _compaction_requests=ctx.state.compaction_requests,
         _cancellation=ctx.deps.cancellation,
@@ -6663,7 +6671,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `_activated_capabilities`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
+    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
     # `_in_flight`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking

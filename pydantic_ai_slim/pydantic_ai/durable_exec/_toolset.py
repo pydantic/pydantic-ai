@@ -27,6 +27,7 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateStore, StateT
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
@@ -63,6 +64,7 @@ from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
+    from pydantic_ai.capabilities.abstract import AbstractCapability
     from pydantic_ai.mcp import MCPToolset
 
     from ._spec import DurabilityEngineSpec
@@ -785,8 +787,32 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
     )
 
 
+class CapabilityStateGuard(CapabilityStateStore):
+    """Replaces the run's `CapabilityState` values inside a durable unit, where reading them is refused.
+
+    The values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
+    them, and a change an in-process unit (a DBOS step, a Prefect task) made would be lost when its recorded result
+    is replayed. So every engine refuses a read with the same explanation, worded with its own nouns.
+    """
+
+    def __init__(self, unit_noun: str, container_noun: str):
+        super().__init__()
+        self._unit_noun = unit_noun
+        self._container_noun = container_noun
+
+    def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        raise UserError(
+            f'`{state._label}` is not available inside a durable {self._unit_noun}: capability state lives in '  # pyright: ignore[reportPrivateUsage]
+            f'the {self._container_noun}, and a change made here would be lost when the {self._unit_noun} is '
+            f'replayed. Read it in a capability hook, which runs in {self._container_noun}-level code, and pass '
+            'what the operation needs as an argument.'
+        )
+
+
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
     """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
+
+    Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too.
 
     Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
     `record_tool_call_result`), and raises otherwise.
@@ -805,6 +831,7 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
             compaction_request_not_supported_message(unit_noun, container_noun)
         ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
+        _run_state=CapabilityStateGuard(unit_noun, container_noun),
     )
 
 

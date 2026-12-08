@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import NoneType, SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 from unittest.mock import patch
 
 import anyio
@@ -82,6 +82,7 @@ from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
+    CapabilityState,
     DynamicCapability,
     FileUnderstanding,
     Hooks,
@@ -3536,6 +3537,73 @@ async def test_durability_activation_hooks_fire_at_the_same_points_when_the_work
     ]
     replay = await Replayer(workflows=[ActivationWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+# --- Capability state stays in workflow code ---
+
+
+class _CountedRequests(AbstractCapability[Any]):
+    """Counts model requests in a workflow-side hook, and exposes a tool that (wrongly) reads the count in its activity."""
+
+    id = 'counted_requests'
+
+    @dataclass
+    class Counts:
+        requests: int = 0
+
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.counts(ctx).requests += 1
+        return request_context
+
+    def get_toolset(self) -> FunctionToolset[Any]:
+        toolset = FunctionToolset[Any](id=self.id)
+
+        @toolset.tool
+        def requests_so_far(ctx: RunContext[Any]) -> int:
+            return self.counts(ctx).requests
+
+        return toolset
+
+
+def _counted_requests_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart(tool_name='requests_so_far', args='{}')])
+
+
+_counted_requests_agent = Agent(
+    FunctionModel(_counted_requests_model_fn),
+    name='counted_requests',
+    capabilities=[_CountedRequests(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class CountedRequestsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _counted_requests_agent.run(prompt)).output
+
+
+async def test_durability_capability_state_is_refused_inside_an_activity(client: Client):
+    """The hook reads the state in the workflow; the tool's activity can't reach it, so reading it there raises."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[CountedRequestsWorkflow],
+        plugins=[AgentPlugin(_counted_requests_agent)],
+    ):
+        with workflow_activity_raises(
+            UserError,
+            '`_CountedRequests.counts` is not available inside a durable activity: capability state lives in the '
+            'workflow, and a change made here would be lost when the activity is replayed. Read it in a capability '
+            'hook, which runs in workflow-level code, and pass what the operation needs as an argument.',
+        ):
+            await client.execute_workflow(
+                CountedRequestsWorkflow.run, args=['hi'], id=CountedRequestsWorkflow.__name__, task_queue=TASK_QUEUE
+            )
 
 
 # --- Durability outside workflow (transparent passthrough) ---
