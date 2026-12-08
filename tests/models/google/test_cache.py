@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel
 from pytest_mock import MockerFixture
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, UserError
 from pydantic_ai.output import PromptedOutput
 
 from ...conftest import try_import
@@ -144,3 +144,18 @@ async def test_google_model_cached_content_prompted_output_enables_json_mode(
     config = kwargs['config']
     assert not config.get('tools')
     assert config['response_mime_type'] == 'application/json'
+
+
+async def test_google_model_cached_content_refused_in_restricted_side_turn(
+    allow_model_requests: None,
+    google_model: GoogleModelFactory,
+    mocker: MockerFixture,
+):
+    """The cache's own tools would stay available, so a tool-restricted side turn refuses it before sending."""
+    model = google_model('gemini-2.5-pro')
+    mock = mocker.patch.object(model.client.aio.models, 'generate_content')
+    agent = Agent(model, model_settings=GoogleModelSettings(google_cached_content='projects/p/cachedContents/c'))
+
+    with pytest.raises(UserError, match='cannot be used in a `run_ephemeral\\(\\)` side turn that restricts tools'):
+        await agent.run_ephemeral('Side question')
+    mock.assert_not_called()
