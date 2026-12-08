@@ -7,8 +7,14 @@ from dataclasses import dataclass, field
 import pytest
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionThreshold, ValidatedToolArgs
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionThreshold,
+    Hooks,
+    ValidatedToolArgs,
+)
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -89,6 +95,22 @@ class TestPruneToolResults:
             'p1': 'Pruned: the result was replaced with your summary.',
         }
         assert _returns(result.all_messages())['g1'] == PRUNED
+
+    async def test_an_application_hook_can_veto_a_prune(self) -> None:
+        """Skipping the call in a `before_tool_execute` hook leaves the result as it was, answered with its reason."""
+        hooks = Hooks[None]()
+
+        @hooks.on.before_tool_execute(tools=['prune_tool_result'])
+        async def hold(
+            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            raise SkipToolExecution('Not pruned: held back for now.')
+
+        script = Script([GREP, _prune('g1'), DONE])
+
+        result = await _agent(script, hooks, PruneToolResults()).run('find the TODOs')
+
+        assert _returns(result.all_messages()) == {'g1': JUNK, 'p1': 'Not pruned: held back for now.'}
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_automatic_compaction_sees_the_pruned_history(self) -> None:
