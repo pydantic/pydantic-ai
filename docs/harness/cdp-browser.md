@@ -224,8 +224,9 @@ All four ride in one `--disable-features`, since Chrome keeps only the last one 
 WebPayments reach browser-level UI outside the tab, so none of them can be left to `Fetch` interception.
 
 Network prediction is turned off through the profile rather than a flag: `net.network_prediction_options` is set to
-`2`, which stops Chrome from prefetching, preconnecting and resolving DNS for the links a page holds
-(`cdp_browser/_toolset.py:80`). Profile preferences are read at startup from `Default/Preferences` of the throwaway
+`2`, which disables Chrome's profile-controlled preloading — prefetching, preconnecting and DNS resolution for the
+links a page holds (`cdp_browser/_toolset.py:80`) — but it does not block every speculative connection: Chrome opens
+preconnects for `103 Early Hints` in its network layer, before the policy sees the request. Profile preferences are read at startup from `Default/Preferences` of the throwaway
 profile directory, and `chrome-headless-shell` does not read them (`cdp_browser/_client.py:9-10`). With that binary
 the prediction setting does not apply, while the launch flags above still do; use Chrome or Chromium when the
 prediction gap matters.
