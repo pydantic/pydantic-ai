@@ -342,7 +342,7 @@ def test_the_renderer_refuses_the_frameworks_own_tags(tag: str) -> None:
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
 
     with pytest.raises(UserError, match='only Pydantic AI renders'):
-        render_history_as_data(messages, tag=tag)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+        render_history_as_data(messages, tag=tag)  # type: ignore[arg-type]
 
 
 def test_a_closing_tag_with_an_escaped_slash_is_escaped() -> None:
