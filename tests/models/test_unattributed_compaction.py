@@ -13,6 +13,7 @@ from __future__ import annotations as _annotations
 import importlib
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -35,15 +36,17 @@ from pydantic_ai import (
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, sanitize_messages
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters, sendable_request_parts
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
 from ..conftest import RequestCapture, try_import
 
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.realtime._openai_protocol import (
         _seed_request_items as _seed_openai_realtime_items,  # pyright: ignore[reportPrivateUsage]
@@ -539,7 +542,8 @@ async def test_mcp_sampling_sends_the_summary_in_user_voice(allow_model_requests
         ('user', McpTextContent(type='text', text=FRAMED)),
         ('user', McpTextContent(type='text', text=QUESTION)),
     ]
-    assert create_message.call_args.kwargs['system_prompt'] == 'You are a concise assistant.'
+    system_prompt = create_message.call_args.kwargs['system_prompt']
+    assert system_prompt == f'{lookalike_note_announcement(system_role=False)}\n\nYou are a concise assistant.'
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
@@ -697,6 +701,31 @@ async def test_openai_chat_reads_the_summary(
 
 
 @pytest.mark.vcr
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_openai_decisions_reads_the_summary(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    """Only the summary names the codename, so a `True` comes from the summary.
+
+    A decision model needs a typed output with a question, so it doesn't go through `_ask`.
+    """
+    provider = OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    model = OpenAIDecisionsModel('gpt-6-luna', provider=provider)
+    agent = Agent(model, output_type=bool, instructions="Did the user settle on the codename 'Bluefin'?")
+
+    result = await agent.run(QUESTION, message_history=_compacted_history())
+
+    assert result.output is True
+    [body] = request_capture.bodies()
+    assert body['input'] == [
+        {'role': 'system', 'content': 'You are a concise assistant.'},
+        {'role': 'user', 'content': FRAMED},
+        {'role': 'user', 'content': QUESTION},
+        {'role': 'system', 'content': ANNOUNCEMENT},
+    ]
+
+
+@pytest.mark.vcr
 @pytest.mark.skipif(not google_available(), reason='google-genai not installed')
 async def test_google_reads_the_summary(
     allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture
@@ -791,3 +820,56 @@ async def test_google_realtime_seeds_the_summary_as_user_text():
     )
 
     assert [part.text for part in parts] == [FRAMED]
+
+
+@dataclass(init=False)
+class _EchoModel(Model):
+    """A custom model whose adapter only knows how to map system, user and tool-return parts."""
+
+    seen: list[str]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen = []
+
+    @property
+    def model_name(self) -> str:
+        return 'echo'
+
+    @property
+    def system(self) -> str:
+        return 'echo'
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in sendable_request_parts(message.parts):
+                assert isinstance(part, (SystemPromptPart, UserPromptPart, ToolReturnPart)), part
+                self.seen.append(str(part.content))
+        return ModelResponse(parts=[TextPart('ok')])
+
+
+async def test_a_stored_summary_reaches_a_custom_model_as_framed_user_text():
+    model = _EchoModel()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content=SUMMARY)]),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
+
+    await Agent(model).run('When do I leave?', message_history=history)
+
+    assert model.seen == [FRAMED, 'When do I leave?']
+
+
+def test_other_parts_come_through_unchanged():
+    """Direct call: the pass-through arm sends nothing, and the `Agent.run` test above holds no other part kinds."""
+    prompt = UserPromptPart('hi')
+    tool_return = ToolReturnPart('search', 'found it', tool_call_id='call_1')
+
+    assert sendable_request_parts([prompt, tool_return]) == [prompt, tool_return]

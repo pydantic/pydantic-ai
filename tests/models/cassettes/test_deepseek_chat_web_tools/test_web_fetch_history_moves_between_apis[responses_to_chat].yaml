@@ -1,0 +1,213 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1479"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Read https://httpbin.org/json using the URL reading tool. Reply only READY,
+            without quoting the page.
+        - role: assistant
+          content: READY
+          server_tool_calls:
+          - index: 0
+            calls:
+            - index: 0
+              id: srvtoolu_rl_00_82da94fbf11a45bfb18b752b922d145e
+              status: completed
+              page:
+                url: https://httpbin.org/json
+                title: ""
+                published_at: null
+              type: deepseek_read_url
+              kind: read_link
+              action:
+                type: open_page
+                url: https://httpbin.org/json
+              signature: >-
+                3iVfdD0ejr0pSfgBhyCHqX8rX/hw599xbU1IRFWy0fxw7WVGfN3oUwx1FqdLJTfvN7lbaKxotJdnyrYuXF5qqGXtlF74burL2iPNk0DRgjFpTtHpzNkJJ3vDM3OjV3xL7Y0GXA1uL2WaBKXflaXjWtcESDPQeJuaRRcbL1dk5TmqMaoTKwxbYMf86K/kzOH9EFv6Bik2hyWT71SrDMvEMRWEdqo2GgPIZjNm87MhleGkpHQQfi0Pk9fILyHHWP4Iqs4xfohD22hyu+VUWFcPTyw9+l9eZhvrkX0q+f4UX2AcrwfwjzLMd5szEKDY6lKCslxj8Rdu5i4GGwscaesMt34dJCt/9EhAn6ylua0RhSsFkRhdLsTqpLNuzoxHsfHFUO7PiG+4kEcUtEKPFSgQgQM2uT+UkhXctbpdTpnZ7U1gV0r79Cw0x4RQuniNk7cXODe18tSbHpfDb31XTFyijR1tHOOYUyHr8Z2QzzmJioQuGZbRvyKU9j19oBS71PyxkcwZJOvmIoA6SlJWdqFmKg8UjR97JsfvLDPmFyHlNe5Y9TBdkU28+b6g4oOigKXfty0R7Bze4JegXbjB3eTKsTtHYzNpQsmhkTvP928FyyfS6Kr/lCtbzzlgiVAEpY/jHVWK35PLc+Hl1608CWWOWWPoI0GAQiXGIr1HxG0rKK0LQM9yuUMhl1keIFLepbeMe3hBh0vy0SHea5Yp+q1B7PIq59WFHMlI4461L1G7fRyL0FHp5W/kwmxDdWEDQxVk25cl24I0j/2l/udOSIIeNA==
+        - role: user
+          content: What is the exact title of the first slide in the slideshow from that JSON page?
+        reasoning_effort: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: bae3d890-8b76-4ddb-8aac-84bd7a0411b5
+        object: chat.completion
+        created: 1796135164
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: Wake up to WonderWidgets!
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 217
+          completion_tokens: 7
+          total_tokens: 224
+          prompt_tokens_details:
+            cached_tokens: 0
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 217
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:26:04.959329+00:00
+- request:
+    method: POST
+    uri: https://api.deepseek.com/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "271"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        input:
+        - role: user
+          content: >-
+            Read https://httpbin.org/json using the URL reading tool. Reply only READY,
+            without quoting the page.
+        reasoning:
+          effort: none
+        tool_choice: auto
+        tools:
+        - type: deepseek_read_url
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 5218f959-624c-48de-a0fe-06f72c5fe03b
+        object: response
+        created_at: 1796135163
+        status: completed
+        background: false
+        completed_at: 1796135164
+        content_filters: null
+        error: null
+        frequency_penalty: 0.0
+        incomplete_details: null
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: deepseek-flash
+        moderation: null
+        output:
+        - type: web_search_call
+          id: srvtoolu_rl_00_82da94fbf11a45bfb18b752b922d145e
+          status: completed
+          kind: read_link
+          action:
+            type: open_page
+            url: https://httpbin.org/json
+          page:
+            url: https://httpbin.org/json
+            title: ""
+            published_at: null
+          signature: >-
+            3iVfdD0ejr0pSfgBhyCHqX8rX/hw599xbU1IRFWy0fxw7WVGfN3oUwx1FqdLJTfvN7lbaKxotJdnyrYuXF5qqGXtlF74burL2iPNk0DRgjFpTtHpzNkJJ3vDM3OjV3xL7Y0GXA1uL2WaBKXflaXjWtcESDPQeJuaRRcbL1dk5TmqMaoTKwxbYMf86K/kzOH9EFv6Bik2hyWT71SrDMvEMRWEdqo2GgPIZjNm87MhleGkpHQQfi0Pk9fILyHHWP4Iqs4xfohD22hyu+VUWFcPTyw9+l9eZhvrkX0q+f4UX2AcrwfwjzLMd5szEKDY6lKCslxj8Rdu5i4GGwscaesMt34dJCt/9EhAn6ylua0RhSsFkRhdLsTqpLNuzoxHsfHFUO7PiG+4kEcUtEKPFSgQgQM2uT+UkhXctbpdTpnZ7U1gV0r79Cw0x4RQuniNk7cXODe18tSbHpfDb31XTFyijR1tHOOYUyHr8Z2QzzmJioQuGZbRvyKU9j19oBS71PyxkcwZJOvmIoA6SlJWdqFmKg8UjR97JsfvLDPmFyHlNe5Y9TBdkU28+b6g4oOigKXfty0R7Bze4JegXbjB3eTKsTtHYzNpQsmhkTvP928FyyfS6Kr/lCtbzzlgiVAEpY/jHVWK35PLc+Hl1608CWWOWWPoI0GAQiXGIr1HxG0rKK0LQM9yuUMhl1keIFLepbeMe3hBh0vy0SHea5Yp+q1B7PIq59WFHMlI4461L1G7fRyL0FHp5W/kwmxDdWEDQxVk25cl24I0j/2l/udOSIIeNA==
+        - type: message
+          id: 4541c2cf-e9d6-486b-9475-3c64abb1f9ed
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: READY
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: null
+        reasoning:
+          effort: none
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: false
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: null
+        tool_choice: auto
+        tools: []
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 220
+          input_tokens_details:
+            cached_tokens: 0
+          output_tokens: 2
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 222
+          server_tool_use:
+            tool_search: 0
+            tool_fetch: 1
+            tool_image_search: 0
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-01T14:26:04.222108+00:00

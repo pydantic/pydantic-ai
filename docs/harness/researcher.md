@@ -57,10 +57,10 @@ print(result.output)
 The same agent works with every Pydantic AI interface: [`agent.to_cli_sync()`](https://pydantic.dev/docs/ai/cli/) for terminal chat, [`agent.to_web()`](https://pydantic.dev/docs/ai/web/) for a browser chat UI.
 It works under [durable execution](../workspace.md#durable-execution) too: pass `Researcher()` next to `TemporalDurability()`, `DBOSDurability()`, or `PrefectDurability()` when you construct the agent, and keep the workspace attached for its tool-result spills.
 
-Or skip the file entirely and run the exported [`researcher_agent`](#api-reference) with [`clai`](https://pydantic.dev/docs/ai/cli/#custom-agents) (the Pydantic AI CLI), via [`uvx`](https://docs.astral.sh/uv/guides/tools/):
+Or skip the file entirely and run the exported [`researcher_agent`](#api-reference) in [Pax](pax.md), with `--agent` taking the import path, via [`uvx`](https://docs.astral.sh/uv/guides/tools/):
 
 ```bash
-uvx --with 'pydantic-ai-harness[researcher]' clai -a pydantic_ai_harness.researcher:researcher_agent -m {{ openai:medium }}
+uvx --with 'pydantic-ai-harness[researcher]' pydantic-ai-pax --agent pydantic_ai_harness.researcher:researcher_agent -m {{ openai:medium }}
 ```
 
 ## What's inside
@@ -75,7 +75,7 @@ It combines these capabilities, in order:
 
 Pass `subagents=[]` to disable delegation, or supply your own `SubAgent` entries.
 
-Oversized tool results are stored in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), under `.pydantic-ai-harness/tool-output/` (git-ignored), so a run without one fails at its start. `LocalWorkspace('.')` keeps them in the current directory and a sandbox capability keeps them in the sandbox. To run without a workspace, pass `Researcher(store=LocalFileStore())`; spills then stay on the machine running the agent, including for its default delegate. A custom delegate needs its own store configured.
+Oversized tool results are stored in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), under `.pydantic-ai-harness/tool-output/` (git-ignored), so a run without one fails at its start. `LocalWorkspace('.')` keeps them in the current directory and a sandbox capability keeps them in the sandbox. To run without a workspace, pass `Researcher(store=LocalFileOverflowStore())`; spills then stay on the machine running the agent, including for its default delegate. A custom delegate needs its own store configured.
 
 ### Instructions
 
@@ -119,7 +119,7 @@ agent = Agent(
         LocalWorkspace('.'),  # where oversized tool results are spilled
         WebSearch(local=True),  # native provider search, DuckDuckGo fallback on models without it
         WebFetch(local=True),  # read the pages behind the results, native or local
-        SubAgents(agents=[sub_researcher], agent_folders=None),
+        SubAgents(agents=[sub_researcher]),
         ToolOutputLimits(),  # spills oversized results to the workspace
     ],
 )

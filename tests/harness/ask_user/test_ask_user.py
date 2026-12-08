@@ -21,12 +21,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
     HandleDeferredToolCalls,
     Instrumentation,
     PrefixTools,
-    RequestInput,
     on_event,
 )
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -83,7 +83,7 @@ from pydantic_ai_harness.ask_user import (
     check_response,
 )
 from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
-from pydantic_ai_harness.subagents import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 
 
 def question(header: str = 'Approach', *, multi_select: bool = False, labels: Sequence[str] = ('A', 'B')) -> Question:
@@ -613,6 +613,11 @@ class TestDeferred:
         with pytest.raises(UserError, match='cannot be combined with `answerer=None`'):
             AskUser(answerer=None, timeout=5)
 
+    def test_a_spec_offers_timeout_only_as_null(self) -> None:
+        """A spec's `answerer` can only be `None`, so its schema offers `timeout` only as `null`."""
+        schema = AgentSpec.model_json_schema_with_capabilities([AskUser])
+        assert schema['$defs']['spec_params_AskUser']['properties']['timeout'] == {'title': 'Timeout', 'type': 'null'}
+
     @pytest.mark.parametrize('timeout', [0, -1])
     def test_a_timeout_must_be_positive(self, timeout: float) -> None:
         with pytest.raises(UserError, match='must be positive'):
@@ -787,7 +792,7 @@ class TestRunStream:
 
 
 class TestComposition:
-    async def test_ask_user_answers_its_questions_before_request_input_is_asked(self) -> None:
+    async def test_ask_user_answers_its_questions_before_a_handler_that_takes_a_token_is_asked(self) -> None:
         asked: list[DeferredToolRequests] = []
 
         def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
@@ -796,7 +801,7 @@ class TestComposition:
         agent = Agent(
             calling(raw_questions()),
             deps_type=type(None),
-            capabilities=[RequestInput[None](ask), AskUser(answerer=ScriptedAnswerer())],
+            capabilities=[HandleDeferredToolCalls[None](ask), AskUser(answerer=ScriptedAnswerer())],
         )
         result = await agent.run('go')
 
@@ -927,7 +932,7 @@ class TestComposition:
             capabilities=[
                 AskUser(answerer=first, id=None),
                 PrefixTools(AskUser(answerer=second, id='later_ask_user'), prefix='later'),
-                RequestInput[None](ask),
+                HandleDeferredToolCalls[None](ask),
             ],
         )
 
@@ -940,8 +945,8 @@ class TestComposition:
         assert first.requests[0].id != second.requests[0].id
         assert asked == [['foreign']]
 
-    async def test_without_an_answerer_request_input_gets_the_question(self) -> None:
-        """One inbox: `RequestInput` sees the question, marked as one, and answers it like any deferred call."""
+    async def test_without_an_answerer_a_handler_that_takes_a_token_gets_the_question(self) -> None:
+        """One inbox: the handler sees the question, marked as one, and answers it like any deferred call."""
         kinds: list[str] = []
 
         def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
@@ -959,7 +964,7 @@ class TestComposition:
         agent = Agent(
             calling(raw_questions()),
             deps_type=type(None),
-            capabilities=[AskUser(answerer=None), RequestInput[None](ask)],
+            capabilities=[AskUser(answerer=None), HandleDeferredToolCalls[None](ask)],
         )
         result = await agent.run('go')
 

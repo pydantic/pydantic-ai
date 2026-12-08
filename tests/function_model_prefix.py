@@ -33,6 +33,7 @@ from .cassette_utils import (
     classify_prefix_pair,
     moves_cache_prefix,
 )
+from .harness._replay_model import ReplayModel
 
 _ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages'
 
@@ -96,8 +97,8 @@ class RequestRecorder:
 
 
 def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> None:
-    """Record every request `FunctionModel` and `TestModel` receive, before they run it."""
-    for model_class in (FunctionModel, TestModel):
+    """Record every request `FunctionModel`, `TestModel`, and `ReplayModel` receive, before they run it."""
+    for model_class in (FunctionModel, TestModel, ReplayModel):
         original_request = model_class.request
         original_request_stream = model_class.request_stream
 
@@ -169,7 +170,7 @@ class _CapturingAnthropicClient:
         )
 
 
-def _render_anthropic_bodies(requests: list[RecordedRequest]) -> list[dict[str, Any] | None]:
+def render_anthropic_bodies(requests: list[RecordedRequest]) -> list[dict[str, Any] | None]:
     """The body `AnthropicModel` would send for each request, without `cache_control`, or `None` if it can't."""
     try:
         from anthropic import AsyncAnthropic
@@ -286,7 +287,7 @@ def _content_blocks(body: dict[str, Any]) -> list[PrefixBlock]:
 
 def function_model_prefix_violations(requests: list[RecordedRequest]) -> list[CassettePrefixViolation]:
     """The prefix violations between each request and the request it follows in its conversation."""
-    bodies = _render_anthropic_bodies(requests)
+    bodies = render_anthropic_bodies(requests)
     violations: list[CassettePrefixViolation] = []
     for later_index, later_body in enumerate(bodies):
         earlier_index = _previous_request(requests, later_index)

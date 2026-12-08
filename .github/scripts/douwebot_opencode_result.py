@@ -16,6 +16,8 @@ _EVENT = TypeAdapter(dict[str, object])
 # The last fenced block is the answer when it ends the text; text after it still fails.
 _OPENING_FENCE = re.compile(r'[ \t]*```[\w+-]*[ \t]*')
 _CLOSING_FENCE = re.compile(r'[ \t]*```')
+# The shape of the JSON parser's message, such as `trailing characters at line 40 column 1`: fixed text and a position.
+_JSON_ERROR = re.compile(r'[a-zA-Z0-9 `:,()\\-]{1,80} at line [0-9]{1,9} column [0-9]{1,9}')
 
 
 def final_text(path: Path) -> str:
@@ -48,33 +50,63 @@ def final_text(path: Path) -> str:
 
 
 def unfenced(text: str) -> str:
-    """Return the fenced block that ends `text`, or `text` itself when no fence ends it.
+    """Return the JSON object that ends the answer in `text`.
 
-    One pass over the lines: the answer is model-controlled, and a backtracking regex over it is quadratic.
+    The answer is the fenced block that ends `text`, or `text` itself when no fence ends it. Some models write prose
+    before a bare JSON object, and that prose can hold a `{`, so the object starts at the `{` that matches the answer's
+    final `}`. An answer that does not end with an object is returned whole, and fails validation.
+
+    One pass over the text: the answer is model-controlled, and a backtracking regex over it is quadratic.
     """
     *lines, closing = text.rstrip().split('\n')
     if _CLOSING_FENCE.fullmatch(closing):
         # The block between the opening and the closing fence has at least one line, possibly empty.
         for index in range(len(lines) - 2, -1, -1):
             if _OPENING_FENCE.fullmatch(lines[index]):
-                return '\n'.join(lines[index + 1 :])
+                text = '\n'.join(lines[index + 1 :])
+                break
+    answer = text.rstrip()
+    if not answer.endswith('}'):
+        return text
+    depth = 0
+    in_string = False
+    for index in range(len(answer) - 1, -1, -1):
+        char = answer[index]
+        if char == '"':
+            # A quote after an odd run of backslashes is escaped. Each run of backslashes precedes at most one quote,
+            # so counting runs stays linear.
+            backslashes = 0
+            while backslashes < index and answer[index - backslashes - 1] == '\\':
+                backslashes += 1
+            if backslashes % 2 == 0:
+                in_string = not in_string
+        elif not in_string and char == '}':
+            depth += 1
+        elif not in_string and char == '{':
+            depth -= 1
+            if not depth:
+                return answer[index:]
     return text
 
 
 def rejection_reason(error: ValueError) -> str:
     """Say why `final_text`, or validation of the text it returned, rejected a stream, without repeating the stream."""
     if isinstance(error, ValidationError):
-        # A validation error's message repeats its input, which can be model text, and job logs are public.
-        return 'validation failed: ' + ', '.join(sorted({detail['type'] for detail in error.errors()}))
+        # A validation error's message repeats its input, which can be model text, and job logs are public. The JSON
+        # parser's own message names only where parsing stopped; one of another shape is left out.
+        reasons: set[str] = set()
+        for detail in error.errors():
+            parsed = str(detail.get('ctx', {}).get('error', ''))
+            json_error = detail['type'] == 'json_invalid' and _JSON_ERROR.fullmatch(parsed)
+            reasons.add(f'{detail["type"]} ({parsed})' if json_error else detail['type'])
+        return 'validation failed: ' + ', '.join(sorted(reasons))
     # A subclass, such as `UnicodeDecodeError`, can describe its input.
     return str(error) if type(error) is ValueError else type(error).__name__
 
 
 def review_result(path: Path) -> ReviewResult:
     """Return the final assistant result only after a normal completed stream."""
-    text = unfenced(final_text(path))
-    # glm-5.3-flash also writes prose before a bare JSON object. That prose still fails when it holds a `{`.
-    return ReviewResult.model_validate_json(text[max(text.find('{'), 0) :])
+    return ReviewResult.model_validate_json(unfenced(final_text(path)))
 
 
 def main() -> None:

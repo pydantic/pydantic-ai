@@ -6,17 +6,19 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import functools
+import http.client
 import json
 import math
 import os
 import re
+import secrets
 import ssl
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -25,15 +27,16 @@ API_ROOT = 'https://api.github.com'
 ZAI_QUOTA_URL = 'https://api.z.ai/api/monitor/usage/quota/limit'
 MARKER_PREFIX = '<!-- pydantic-ai-provider-health:v1 '
 MARKER_RE = re.compile(r'<!-- pydantic-ai-provider-health:v1 (\{[^\n]*\}) -->')
-REQUIRED_LABELS = ('agentic-workflows', 'pydanty:meta')
+_TRACE_ID_RE = re.compile('[0-9a-f]{32}')
+_SPAN_ID_RE = re.compile('[0-9a-f]{16}')
+REQUIRED_LABELS = ('area:agentic-workflows', 'pydanty:meta')
 ASSIGNEE = 'dsfaccini'
-# The recheck, artifact-replacement and two stop steps `shared/provider-health.md` adds to each agent job.
+# The recheck, artifact-replacement and stop steps `shared/provider-health.md` adds to each agent job.
 # `agentic_workflow_guard.py` requires these names in every compiled lock.
 AGENT_START_HEALTH_STEPS = (
     'Recheck Z.AI provider health at agent start',
     'Replace health decision for the incident monitor',
     'Stop before inference on a blocked provider-health decision',
-    "Stop before inference when the health decision hides the run's account",
 )
 # Minimum age before a healthy scheduled check closes a quota or rate-limit incident with no recorded reset time.
 _NULL_RESET_COOL_DOWN = dt.timedelta(hours=1)
@@ -74,13 +77,11 @@ QuotaDiagnostic = Literal[
     'invalid_reset_time',
     'missing_windows',
 ]
-FailureKind = Literal['authentication', 'rate_limit', 'plan_limit', 'request_limit', 'time_limit', 'timeout', 'other']
-# Two Z.ai Coding Plan accounts. Runs use the backup only when the primary is unusable and its key is configured.
-Account = Literal['primary', 'backup']
-# Each account's provider incident key and API key variable. The primary keeps the `zai` key of earlier incidents.
-_PROVIDER_KEYS: dict[Account, str] = {'primary': 'zai', 'backup': 'zai:backup'}
-_ACCOUNTS_BY_KEY: dict[str, Account] = {key: account for account, key in _PROVIDER_KEYS.items()}
-_API_KEY_VARIABLES: dict[Account, str] = {'primary': 'ZAI_API_KEY', 'backup': 'ZAI_BACKUP_API_KEY'}
+FailureKind = Literal[
+    'authentication', 'rate_limit', 'plan_limit', 'request_limit', 'time_limit', 'timeout', 'cache_miss_limit', 'other'
+]
+# The incident marker key of a provider incident on the Z.ai Coding Plan account that `ZAI_API_KEY` holds.
+_PROVIDER_KEY = 'zai'
 
 
 @dataclass(frozen=True)
@@ -98,22 +99,8 @@ class Quota:
 
 
 @dataclass(frozen=True)
-class AccountHealth:
-    """One Z.ai account's part of a gate decision that checked both accounts."""
-
-    account: Account
-    ready: bool
-    reason: str
-    quota: Quota
-
-
-@dataclass(frozen=True)
 class Health:
-    """The trusted gate decision written to the workflow artifact.
-
-    `quota` is the primary account's. `account` names the account a ready decision runs on. `accounts` holds each
-    account's own decision when the gate also checked the backup, and is empty when it checked only the primary.
-    """
+    """The trusted gate decision written to the workflow artifact."""
 
     workflow: str
     task_key: str
@@ -125,8 +112,6 @@ class Health:
     quota: Quota
     run_id: str | None = None
     recovery_issue: int | None = None
-    account: Account | None = None
-    accounts: tuple[AccountHealth, ...] = ()
 
     def __post_init__(self) -> None:
         if _positive_attempt(self.run_attempt) is None:
@@ -201,8 +186,6 @@ class RunResult:
     failure: Failure | None
     # Set only from the host-written record: a host-side Z.ai check observed the provider-wide failure itself.
     provider_confirmed: bool = False
-    # The account the run's engine used, from the trusted health decision.
-    account: Account = 'primary'
 
     def __post_init__(self) -> None:
         if _positive_attempt(self.run_attempt) is None:
@@ -315,13 +298,6 @@ def _write_health(path: Path, health: Health) -> None:
         payload['run_id'] = health.run_id
     if health.recovery_issue is not None:
         payload['recovery_issue'] = health.recovery_issue
-    if health.account is not None:
-        payload['account'] = health.account
-    if health.accounts:
-        payload['accounts'] = [
-            {'account': item.account, 'ready': item.ready, 'reason': item.reason, 'quota': _quota_json(item.quota)}
-            for item in health.accounts
-        ]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
 
@@ -363,32 +339,6 @@ def _quota_from_json(value: object) -> Quota:
     )
 
 
-def _account_from_json(value: object) -> Account:
-    if value == 'primary':
-        return 'primary'
-    if value == 'backup':
-        return 'backup'
-    raise ValueError('provider-health artifact has an invalid account')
-
-
-def _accounts_from_json(value: object) -> tuple[AccountHealth, ...]:
-    if value is None:
-        return ()
-    if not isinstance(value, list):
-        raise ValueError('provider-health artifact has invalid account decisions')
-    entries: list[object] = value  # pyright: ignore[reportUnknownVariableType]
-    accounts: list[AccountHealth] = []
-    for entry in entries:
-        data = _mapping(entry)
-        ready = data.get('ready') if data is not None else None
-        reason = _object_string(data, 'reason') if data is not None else None
-        if data is None or not isinstance(ready, bool) or reason is None:
-            raise ValueError('provider-health artifact has invalid account decisions')
-        account = _account_from_json(data.get('account'))
-        accounts.append(AccountHealth(account, ready, reason, _quota_from_json(data.get('quota'))))
-    return tuple(accounts)
-
-
 def _health_from_json(value: object) -> Health:
     data = _mapping(value)
     version = data.get('version') if data is not None else None
@@ -418,7 +368,6 @@ def _health_from_json(value: object) -> Health:
         or (recovery_issue_value is not None and recovery_issue is None)
     ):
         raise ValueError('provider-health artifact is missing required validated fields')
-    account = _account_from_json(data.get('account')) if data.get('account') is not None else None
     return Health(
         workflow,
         task_key,
@@ -430,8 +379,6 @@ def _health_from_json(value: object) -> Health:
         quota,
         run_id,
         recovery_issue,
-        account,
-        _accounts_from_json(data.get('accounts')),
     )
 
 
@@ -565,19 +512,24 @@ def _parse_zai_quota(value: object) -> Quota:
     )
 
 
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    """An opener without a redirect handler: `urllib` would resend the request's `Authorization` to any host."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.ProxyHandler())
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
 def _fetch_zai_quota(api_key: str) -> Quota:
     if not api_key:
         return _unknown_quota('missing_api_key')
     try:
         headers: dict[str, str] = {'Authorization': api_key, 'Accept': 'application/json'}
         request = urllib.request.Request(ZAI_QUOTA_URL, headers=headers, method='GET')
-        opener = urllib.request.OpenerDirector()
-        opener.add_handler(urllib.request.ProxyHandler())
-        opener.add_handler(urllib.request.HTTPHandler())
-        opener.add_handler(urllib.request.HTTPSHandler())
-        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
-        opener.add_handler(urllib.request.HTTPErrorProcessor())
-        with opener.open(request, timeout=20) as response:
+        with _no_redirect_opener().open(request, timeout=20) as response:
             status = response.status
             if status != 200:
                 return _unknown_quota('invalid_response_code', _safe_http_status(status))
@@ -588,6 +540,7 @@ def _fetch_zai_quota(api_key: str) -> Quota:
             except ValueError:
                 return _unknown_quota('invalid_json', 200)
     except urllib.error.HTTPError as exc:
+        exc.close()
         return _unknown_quota('http_error', _safe_http_status(exc.code))
     except ssl.SSLError:
         return _unknown_quota('tls_error')
@@ -760,14 +713,14 @@ def _marker_from_body(body: str) -> IncidentMarker | None:
     return IncidentMarker(scope, key, kind, run_id, reset_at, stage, run_attempt)
 
 
-def _matching_incident(health: Health, issues: list[Issue], account: Account = 'primary') -> Issue | None:
-    """Return an open incident that blocks this run on `account`; a provider incident blocks only its own account."""
+def _matching_incident(health: Health, issues: list[Issue]) -> Issue | None:
+    """Return an open incident that blocks this run."""
     task_scope_key = f'{health.workflow}:{health.task_key}'
     for issue in issues:
         marker = _marker_from_body(issue.body)
         if marker is None:
             continue
-        if marker.scope == 'provider' and marker.key == _PROVIDER_KEYS[account]:
+        if marker.scope == 'provider' and marker.key == _PROVIDER_KEY:
             return issue
         if marker.scope == 'workflow' and marker.key == health.workflow:
             return issue
@@ -808,12 +761,12 @@ def _open_incidents_until(client: GitHubClient, found: Callable[[list[Issue]], b
     return list(issues.values())
 
 
-def _blocking_incident(health: Health, issues: list[Issue], account: Account = 'primary') -> Issue | None:
-    """Return the open incident that blocks this run on `account`; a workflow incident spares its own recovery dispatch."""
-    incident = _matching_incident(health, issues, account)
+def _blocking_incident(health: Health, issues: list[Issue]) -> Issue | None:
+    """Return the open incident that blocks this run; a workflow incident spares its own recovery dispatch."""
+    incident = _matching_incident(health, issues)
     if incident is not None and health.recovery_issue == incident.number:
         marker = _marker_from_body(incident.body)
-        matching = [item for item in issues if _matching_incident(health, [item], account) is not None]
+        matching = [item for item in issues if _matching_incident(health, [item]) is not None]
         if (
             health.trigger_event == 'workflow_dispatch'
             and marker is not None
@@ -824,14 +777,14 @@ def _blocking_incident(health: Health, issues: list[Issue], account: Account = '
     return incident
 
 
-def _health_decision(health: Health, issues: list[Issue], account: Account = 'primary') -> Health:
-    incident = _blocking_incident(health, issues, account)
+def _health_decision(health: Health, issues: list[Issue]) -> Health:
+    incident = _blocking_incident(health, issues)
     if incident is not None:
         return replace(health, ready=False, reason=f'Open operational incident #{incident.number} blocks inference')
     if health.quota.status != 'healthy':
         message = 'Z.ai quota is exhausted' if health.quota.status == 'exhausted' else 'Z.ai quota health is unknown'
         return replace(health, ready=False, reason=message)
-    return replace(health, ready=True, reason='Provider health check passed', account=account)
+    return replace(health, ready=True, reason='Provider health check passed')
 
 
 def check_health(
@@ -843,13 +796,8 @@ def check_health(
     issues: list[Issue],
     checked_at: dt.datetime | None = None,
     recovery_issue: int | None = None,
-    backup_quota: Callable[[], Quota] | None = None,
 ) -> Health:
-    """Return the inference gate decision from provider and incident state.
-
-    `quota` is the primary account's. When the primary is unusable, `backup_quota`, if given, supplies the
-    backup account's quota and the decision falls back to that account.
-    """
+    """Return the inference gate decision from provider and incident state."""
     if _positive_attempt(run_attempt) is None:
         raise ValueError('run_attempt must be a positive integer')
     base = Health(
@@ -863,31 +811,7 @@ def check_health(
         quota,
         recovery_issue=recovery_issue,
     )
-    primary = _health_decision(base, issues)
-    # A workflow or task incident blocks every account: only the primary's own provider incident or quota
-    # can be avoided on the backup.
-    incident = _blocking_incident(base, issues)
-    marker = _marker_from_body(incident.body) if incident is not None else None
-    if primary.ready or backup_quota is None or (marker is not None and marker.scope != 'provider'):
-        return primary
-    backup = _health_decision(replace(base, quota=backup_quota()), issues, 'backup')
-    # The combined reason names each account's quota diagnostic next to that account's own reason.
-    primary_reason = primary.reason + _quota_diagnostic_suffix(primary.quota)
-    if backup.ready:
-        reason = f'Provider health check passed on the backup Z.ai account; primary account: {primary_reason}'
-    else:
-        backup_reason = backup.reason + _quota_diagnostic_suffix(backup.quota)
-        reason = f'Primary Z.ai account: {primary_reason}; backup Z.ai account: {backup_reason}'
-    return replace(
-        primary,
-        ready=backup.ready,
-        reason=reason,
-        account=backup.account,
-        accounts=(
-            AccountHealth('primary', primary.ready, primary.reason, primary.quota),
-            AccountHealth('backup', backup.ready, backup.reason, backup.quota),
-        ),
-    )
+    return _health_decision(base, issues)
 
 
 def _failure_from(value: object) -> Failure | None:
@@ -895,7 +819,16 @@ def _failure_from(value: object) -> Failure | None:
     if data is None:
         return None
     kind = data.get('kind')
-    if kind not in ('authentication', 'rate_limit', 'plan_limit', 'request_limit', 'time_limit', 'timeout', 'other'):
+    if kind not in (
+        'authentication',
+        'rate_limit',
+        'plan_limit',
+        'request_limit',
+        'time_limit',
+        'timeout',
+        'cache_miss_limit',
+        'other',
+    ):
         return None
     status = data.get('http_status')
     if status is not None and (isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599):
@@ -1025,7 +958,10 @@ def parse_run_result(path: Path, expected_attempt: int | None = None) -> RunResu
 
 
 def _claims_provider_scope(failure: Failure) -> bool:
-    return failure.kind in ('authentication', 'plan_limit') or failure.http_status in (401, 403)
+    # AWF's API proxy sends the `cache_miss_limit` 403 itself, so Z.ai never saw the refused request.
+    return failure.kind != 'cache_miss_limit' and (
+        failure.kind in ('authentication', 'plan_limit') or failure.http_status in (401, 403)
+    )
 
 
 def _scope_for(result: RunResult) -> tuple[Scope, str, str]:
@@ -1034,7 +970,7 @@ def _scope_for(result: RunResult) -> tuple[Scope, str, str]:
         return 'workflow', result.workflow, 'execution'
     # A provider incident needs the host's own Z.ai check to confirm the failure; otherwise the rules below apply.
     if result.provider_confirmed and _claims_provider_scope(failure):
-        return 'provider', _PROVIDER_KEYS[result.account], failure.kind
+        return 'provider', _PROVIDER_KEY, failure.kind
     if result.trigger_event == 'schedule' and failure.kind not in ('timeout', 'time_limit'):
         return 'workflow', result.workflow, failure.kind
     return 'task', f'{result.workflow}:{result.task_key}', failure.kind
@@ -1133,9 +1069,10 @@ def _monitor_workflow_outcome(
         result = RunResult(health.workflow, health.task_key, health.trigger_event, run_attempt, None)
     # The runner reports a Z.ai account or plan limit as `plan_limit`, and a request-rate 429 that outlasts its
     # retry window as `rate_limit`. Runners on older branches report every 429 as `rate_limit`; the next run's
-    # quota check still blocks on an exhausted plan.
+    # quota check still blocks on an exhausted plan. `cache_miss_limit` is AWF's API proxy refusing this run
+    # after its consecutive cache misses reached the cap; the next run starts a fresh count.
     if result.failure is not None and (
-        result.failure.kind in ('timeout', 'rate_limit') or result.failure.http_status == 529
+        result.failure.kind in ('timeout', 'rate_limit', 'cache_miss_limit') or result.failure.http_status == 529
     ):
         print('Transient request failure remains local to this attempt')
         return 0
@@ -1180,46 +1117,36 @@ def _reconcile_blocked_gate(
     *,
     triage: bool,
 ) -> int:
-    """Open a quota incident for each account whose quota, not an incident, blocked a run that no account could serve."""
-    decisions = health.accounts or (AccountHealth('primary', health.ready, health.reason, health.quota),)
-    if any(decision.ready for decision in decisions):
+    """Open a quota incident when the quota, not an incident, blocked the run."""
+    suffix = _quota_diagnostic_suffix(health.quota)
+    if health.reason.startswith('Open operational incident #'):
+        print(f'Activation was blocked by an existing incident: {health.reason}{suffix}')
+        return 0
+    if health.quota.status == 'healthy':
         print(f'Activation was blocked by existing state: {health.reason}')
         return 0
-    markers: list[tuple[AccountHealth, IncidentMarker]] = []
-    for decision in decisions:
-        suffix = _quota_diagnostic_suffix(decision.quota)
-        if decision.reason.startswith('Open operational incident #'):
-            print(f'Activation was blocked by an existing incident: {decision.reason}{suffix}')
-        elif decision.quota.status == 'healthy':
-            print(f'Activation was blocked by existing state: {decision.reason}')
-        elif decision.quota.diagnostic == 'missing_api_key' and health.trigger_event in _SECRETLESS_PR_EVENTS:
-            print('Activation had no Z.ai key for this pull request event; no operational incident was created')
-        else:
-            kind = 'quota_unknown' if decision.quota.status == 'unknown' else 'quota_exhausted'
-            key = _PROVIDER_KEYS[decision.account]
-            markers.append((decision, IncidentMarker('provider', key, kind, str(args.run_id), decision.quota.reset_at)))
-    if not markers:
+    if health.quota.diagnostic == 'missing_api_key' and health.trigger_event in _SECRETLESS_PR_EVENTS:
+        print('Activation had no Z.ai key for this pull request event; no operational incident was created')
         return 0
     if triage:
         return _defer_incident_reconciliation()
+    kind = 'quota_unknown' if health.quota.status == 'unknown' else 'quota_exhausted'
+    marker = IncidentMarker('provider', _PROVIDER_KEY, kind, str(args.run_id), health.quota.reset_at)
+    existing = next((issue for issue in client.open_incidents() if _marker_from_body(issue.body) == marker), None)
+    if existing is not None:
+        print(f'Reusing operational incident #{existing.number}: {existing.html_url}{suffix}')
+        return 0
     result = RunResult(health.workflow, health.task_key, health.trigger_event, run_attempt, None)
-    issues = client.open_incidents()
-    for decision, marker in markers:
-        suffix = _quota_diagnostic_suffix(decision.quota)
-        existing = next((issue for issue in issues if _marker_from_body(issue.body) == marker), None)
-        if existing is not None:
-            print(f'Reusing operational incident #{existing.number}: {existing.html_url}{suffix}')
-            continue
-        _create_or_reuse_incident(
-            client,
-            result,
-            str(args.run_id),
-            repo,
-            decision.reason + suffix,
-            dry_run=args.dry_run,
-            marker_override=marker,
-            quota=decision.quota,
-        )
+    _create_or_reuse_incident(
+        client,
+        result,
+        str(args.run_id),
+        repo,
+        health.reason + suffix,
+        dry_run=args.dry_run,
+        marker_override=marker,
+        quota=health.quota,
+    )
     return 0
 
 
@@ -1242,6 +1169,7 @@ def _failure_reason(result: RunResult) -> str:
         'request_limit': 'The agent reached its per-run request limit',
         'time_limit': 'The agent reached its per-run time limit',
         'timeout': 'A provider request timed out',
+        'cache_miss_limit': "AWF's API proxy stopped the run at its consecutive cache-miss limit",
         'other': 'The provider request failed with a typed error',
     }
     reason = reasons[failure.kind]
@@ -1266,8 +1194,6 @@ def _incident_body(marker: IncidentMarker, workflow: str, task_key: str, run_id:
     if marker.run_attempt is not None:
         marker_data['run_attempt'] = marker.run_attempt
     run_url = f'https://github.com/{repo}/actions/runs/{urllib.parse.quote(run_id)}'
-    account = _ACCOUNTS_BY_KEY.get(marker.key) if marker.scope == 'provider' else None
-    account_line = f'- Z.ai account: {account}\n' if account is not None else ''
     if marker.kind in ('request_limit', 'time_limit'):
         check = 'The run stopped at its own limit, not on a provider error. Find out why it needed more than the limit.'
     elif marker.stage is not None:
@@ -1276,7 +1202,7 @@ def _incident_body(marker: IncidentMarker, workflow: str, task_key: str, run_id:
         check = 'Confirm provider credentials, configuration, and quota health.'
     return (
         f'## Operational failure\n\n{reason}\n\n'
-        f'- Workflow: `{workflow}`\n- Task: `{task_key}`\n{account_line}- First failing run: {run_url}\n\n'
+        f'- Workflow: `{workflow}`\n- Task: `{task_key}`\n- First failing run: {run_url}\n\n'
         f'{check} Close this incident after the cause is fixed and the required recovery check passes.\n\n'
         f'{MARKER_PREFIX}{json.dumps(marker_data, separators=(",", ":"))} -->\n'
     )
@@ -1310,7 +1236,7 @@ def _create_or_reuse_incident(
     find: Callable[[list[Issue]], Issue | None] = (
         functools.partial(_same_scope_incident, marker)
         if marker_override is not None
-        else functools.partial(_matching_incident, matching_key, account=result.account)
+        else functools.partial(_matching_incident, matching_key)
     )
     existing = find(_open_incidents_until(client, lambda issues: find(issues) is not None))
     if existing is not None:
@@ -1338,12 +1264,116 @@ def _health_from_artifact(path: Path) -> Health:
     raise ValueError('provider-health artifact contains no valid health DTO')
 
 
-def _account_quota(account: Account) -> Quota:
-    api_key = os.environ.get(_API_KEY_VARIABLES[account], '')
+def _account_quota() -> Quota:
+    api_key = os.environ.get('ZAI_API_KEY', '')
     return _fetch_zai_quota(api_key) if api_key else _unknown_quota('missing_api_key')
 
 
+def _otel_pairs(value: str) -> dict[str, str]:
+    """Parse an OTel `key=value,...` environment variable, whose keys and values are percent-encoded."""
+    pairs: dict[str, str] = {}
+    for item in value.split(','):
+        key, separator, raw = item.partition('=')
+        if separator and key.strip():
+            pairs[urllib.parse.unquote(key).strip()] = urllib.parse.unquote(raw).strip()
+    return pairs
+
+
+def _otlp_attributes(values: Mapping[str, object]) -> list[dict[str, object]]:
+    attributes: list[dict[str, object]] = []
+    for key, value in values.items():
+        if isinstance(value, bool):
+            encoded: dict[str, object] = {'boolValue': value}
+        elif isinstance(value, int):
+            encoded = {'intValue': str(value)}
+        elif isinstance(value, float):
+            encoded = {'doubleValue': value}
+        else:
+            encoded = {'stringValue': str(value)}
+        attributes.append({'key': key, 'value': encoded})
+    return attributes
+
+
+def _export_decision_span(health: Health, started_ns: int) -> None:
+    """Send the decision as one span to the OTLP endpoint gh-aw sets in every lock's workflow-level `env:`.
+
+    Without a token, as on fork pull request events, nothing is sent. A failed export only warns: the decision
+    is already in the step outputs and the artifact.
+    """
+    endpoint = os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT', '').rstrip('/')
+    headers = _otel_pairs(os.environ.get('OTEL_EXPORTER_OTLP_HEADERS', ''))
+    if not endpoint or not headers.get('Authorization'):
+        return
+    values: dict[str, object] = {
+        'github.job': os.environ.get('GITHUB_JOB', ''),
+        'provider_health.ready': health.ready,
+        'provider_health.reason': health.reason,
+        'provider_health.workflow': health.workflow,
+        'provider_health.task_key': health.task_key,
+        'provider_health.trigger_event': health.trigger_event,
+        'provider_health.run_attempt': health.run_attempt,
+    }
+    if health.recovery_issue is not None:
+        values['provider_health.recovery_issue'] = health.recovery_issue
+    # These names are kept so existing Logfire queries keep matching.
+    values['provider_health.primary.ready'] = health.ready
+    values['provider_health.primary.reason'] = health.reason
+    for name, value in _quota_json(health.quota).items():
+        if value is not None:
+            values[f'provider_health.primary.quota.{name}'] = value
+    # gh-aw's `Setup Scripts` step, the agent job's first, writes this pair to `GITHUB_ENV`, so the recheck joins
+    # the agent job's trace. The gate job runs before gh-aw starts the run's trace, and starts its own.
+    trace_id = os.environ.get('GITHUB_AW_OTEL_TRACE_ID', '')
+    parent_span_id = os.environ.get('GITHUB_AW_OTEL_PARENT_SPAN_ID', '')
+    joins_trace = bool(_TRACE_ID_RE.fullmatch(trace_id) and _SPAN_ID_RE.fullmatch(parent_span_id))
+    span: dict[str, object] = {
+        'traceId': trace_id if joins_trace else secrets.token_hex(16),
+        'spanId': secrets.token_hex(8),
+        'name': 'Z.AI provider health decision',
+        'kind': 1,
+        'startTimeUnixNano': str(started_ns),
+        'endTimeUnixNano': str(time.time_ns()),
+        'attributes': _otlp_attributes(values),
+    }
+    if joins_trace:
+        span['parentSpanId'] = parent_span_id
+    resource = _otel_pairs(os.environ.get('OTEL_RESOURCE_ATTRIBUTES', ''))
+    # As in the OTel SDKs, `OTEL_SERVICE_NAME` takes precedence over a `service.name` resource attribute.
+    resource['service.name'] = (
+        os.environ.get('OTEL_SERVICE_NAME') or resource.get('service.name') or 'agent-provider-health'
+    )
+    body = {
+        'resourceSpans': [
+            {
+                'resource': {'attributes': _otlp_attributes(resource)},
+                'scopeSpans': [{'scope': {'name': 'agent_provider_health'}, 'spans': [span]}],
+            }
+        ]
+    }
+    try:
+        # The no-redirect opener has no handler for another scheme: `open` would return `None` and fail the decision.
+        # `urlsplit` itself raises `ValueError` on a malformed bracketed host.
+        if urllib.parse.urlsplit(endpoint).scheme not in ('http', 'https'):
+            print('::warning::Could not export the provider health span: the OTLP endpoint has no http(s) scheme')
+            return
+        request = urllib.request.Request(
+            f'{endpoint}/v1/traces',
+            data=json.dumps(body).encode(),
+            headers={**headers, 'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with _no_redirect_opener().open(request, timeout=10):
+            pass
+    except urllib.error.HTTPError as error:
+        error.close()
+        print(f'::warning::Could not export the provider health span: HTTP {error.code}')
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        # An invalid header value's error message would repeat the token.
+        print(f'::warning::Could not export the provider health span: {type(error).__name__}')
+
+
 def _check_command(args: argparse.Namespace) -> int:
+    started_ns = time.time_ns()
     workflow = os.environ.get('GITHUB_WORKFLOW', '')
     task_key = os.environ.get('PYDANTIC_AI_TASK_KEY', '')
     trigger_event = os.environ.get('PYDANTIC_AI_TRIGGER_EVENT', '')
@@ -1365,14 +1395,7 @@ def _check_command(args: argparse.Namespace) -> int:
             Quota('unknown'),
         )
     else:
-        quota = _account_quota('primary')
-        # Without a backup key the gate checks only the primary. The backup is checked at most once, and only
-        # when the primary is unusable.
-        backup_quota = (
-            functools.cache(functools.partial(_account_quota, 'backup'))
-            if os.environ.get(_API_KEY_VARIABLES['backup'])
-            else None
-        )
+        quota = _account_quota()
         client = GitHubClient(repo, token)
         recovery_issue = None
         raw_issue = os.environ.get('PYDANTIC_AI_RECOVERY_ISSUE')
@@ -1391,25 +1414,21 @@ def _check_command(args: argparse.Namespace) -> int:
             run_attempt,
             quota,
             recovery_issue=recovery_issue,
-            backup_quota=backup_quota,
         )
         health = decide(_open_incidents_until(client, lambda issues: not decide(issues).ready))
     if not workflow or not task_key or not trigger_event:
-        health = replace(health, ready=False, reason='Workflow task identity is unavailable', account=None)
+        health = replace(health, ready=False, reason='Workflow task identity is unavailable')
     health = replace(health, run_id=_string(os.environ.get('GITHUB_RUN_ID')))
     _write_health(args.output, health)
     if output := os.environ.get('GITHUB_OUTPUT'):
-        # `shared/engine-zai.md` selects the engine's API key from `account`.
         with open(output, 'a', encoding='utf-8') as handle:
-            handle.write(f'ready={str(health.ready).lower()}\nreason={health.reason}\naccount={health.account or ""}\n')
+            handle.write(f'ready={str(health.ready).lower()}\nreason={health.reason}\n')
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
-    displayed_reason = health.reason if health.accounts else health.reason + _quota_diagnostic_suffix(health.quota)
+    displayed_reason = health.reason + _quota_diagnostic_suffix(health.quota)
     if summary:
         quota_detail = ''
-        account_quotas = [(item.account, item.quota) for item in health.accounts] or [('primary', health.quota)]
-        for account, checked in account_quotas:
-            if checked.interval_reset_at is None or checked.weekly_reset_at is None:
-                continue
+        checked = health.quota
+        if checked.interval_reset_at is not None and checked.weekly_reset_at is not None:
             windows = (
                 ('interval', checked.interval_remaining_percent, checked.interval_reset_at),
                 ('weekly', checked.weekly_remaining_percent, checked.weekly_reset_at),
@@ -1418,13 +1437,13 @@ def _check_command(args: argparse.Namespace) -> int:
             for name, percent, reset_at in windows:
                 remaining = f'{percent:g}% remaining' if percent is not None else 'remaining percentage unknown'
                 details.append(f'{name}: {remaining}; resets at {reset_at}')
-            label = 'Plan quota windows' if not health.accounts else f'{account.capitalize()} plan quota windows'
-            quota_detail += f'\n\n{label}: ' + '; '.join(details) + '.'
+            quota_detail = '\n\nPlan quota windows: ' + '; '.join(details) + '.'
         with open(summary, 'a', encoding='utf-8') as handle:
             handle.write(
                 f'### Provider health: {"ready" if health.ready else "blocked"}\n\n{displayed_reason}.{quota_detail}\n'
             )
     print(f'{"ready" if health.ready else "blocked"}: {displayed_reason}')
+    _export_decision_span(health, started_ns)
     return 0
 
 
@@ -1443,9 +1462,7 @@ def _record_command(args: argparse.Namespace) -> int:
     failure = result.failure
     confirmed = False
     if failure is not None and _claims_provider_scope(failure):
-        # Check the account whose key the engine used, from the decision the agent-start recheck uploaded.
-        account = _health_from_artifact(args.health_artifact).account if args.health_artifact is not None else None
-        quota = _account_quota(account or 'primary')
+        quota = _account_quota()
         # Confirm only what this check observes itself: the same credential rejected, or the plan's quota exhausted.
         if failure.kind == 'authentication' or failure.http_status in (401, 403):
             confirmed = quota.http_status in (401, 403)
@@ -1496,8 +1513,6 @@ def _monitor_command(args: argparse.Namespace, *, triage: bool = False) -> int:
     ):
         print('Agent result identity did not match the trusted provider-health artifact; treating it as untyped')
         result = None
-    if result is not None and health.account is not None:
-        result = replace(result, account=health.account)
     if not health.ready and health.reason == _RETIRED_PROVIDER_REASON:
         print(f'Skipping retired provider configuration: {health.workflow}')
         return 0
@@ -1559,6 +1574,7 @@ def _task_retirement(client: GitHubClient, marker: IncidentMarker) -> str | None
             response = client.request('GET', f'actions/runs/{task_id}')
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
+                exc.close()
                 return f'Dispatch run {task_id} no longer exists.'
             raise
         run = _mapping(response)
@@ -1622,6 +1638,8 @@ def _retire_task_incidents(client: GitHubClient, issues: list[Issue], *, dry_run
                 client.request('POST', f'issues/{issue.number}/comments', {'body': comment})
             client.close_issue(issue.number)
         except (OSError, ValueError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             print(f'Could not retire task incident #{issue.number}: {exc}')
             continue
         print(f'Retired task incident #{issue.number}: {reason}')
@@ -1642,80 +1660,65 @@ def _reconcile_recovery(client: GitHubClient, args: argparse.Namespace) -> int:
                 'and close it manually'
             )
             return 0
-        account = _ACCOUNTS_BY_KEY.get(marker.key)
-        if account is None:
+        if marker.key != _PROVIDER_KEY:
             raise ValueError(f'issue #{issue.number} is not a Z.ai provider-health incident')
-        # Only the incident's own account's health can recover it.
-        _recover_issue(client, issue, marker, _account_quota(account), _now(), dry_run=args.dry_run, automatic=False)
+        _recover_issue(client, issue, marker, _account_quota(), _now(), dry_run=args.dry_run, automatic=False)
         return 0
     _retire_task_incidents(client, issues, dry_run=args.dry_run)
-    accounts: list[Account] = ['primary']
-    if os.environ.get(_API_KEY_VARIABLES['backup']):
-        accounts.append('backup')
-    quotas: dict[Account, Quota] = {account: _account_quota(account) for account in accounts}
+    quota = _account_quota()
     now = _now()
-    # Accounts that keep an open provider incident after recovery cannot serve a run.
-    incident_accounts: dict[Account, Issue] = {}
+    # The first provider incident that stays open after recovery.
+    open_incident: Issue | None = None
     for issue in issues:
         marker = _marker_from_body(issue.body)
-        account = _ACCOUNTS_BY_KEY.get(marker.key) if marker is not None and marker.scope == 'provider' else None
-        if marker is None or account is None:
+        if marker is None or marker.scope != 'provider' or marker.key != _PROVIDER_KEY:
             continue
-        if (
-            account in quotas
-            and marker.kind in ('rate_limit', 'plan_limit', 'quota_exhausted', 'quota_unknown')
-            and _recover_issue(client, issue, marker, quotas[account], now, dry_run=args.dry_run, automatic=True)
+        if marker.kind in ('rate_limit', 'plan_limit', 'quota_exhausted', 'quota_unknown') and _recover_issue(
+            client, issue, marker, quota, now, dry_run=args.dry_run, automatic=True
         ):
             continue
-        incident_accounts.setdefault(account, issue)
-    if not any(quota.status == 'healthy' and account not in incident_accounts for account, quota in quotas.items()):
-        _report_scheduled_quota_block(client, args, quotas, incident_accounts)
+        open_incident = open_incident or issue
+    if quota.status != 'healthy':
+        _report_scheduled_quota_block(client, args, quota, open_incident)
     return 0
 
 
 def _report_scheduled_quota_block(
-    client: GitHubClient,
-    args: argparse.Namespace,
-    quotas: dict[Account, Quota],
-    incident_accounts: dict[Account, Issue],
+    client: GitHubClient, args: argparse.Namespace, quota: Quota, existing: Issue | None
 ) -> None:
-    """Open or reuse a quota incident for each account whose quota is unhealthy, once no account can serve a run."""
-    for account, quota in quotas.items():
-        if quota.status == 'healthy':
-            continue
-        suffix = _quota_diagnostic_suffix(quota)
-        existing = incident_accounts.get(account)
-        if existing is not None:
-            print(f'Provider quota remains {quota.status}; incident #{existing.number} is open{suffix}')
-            continue
-        if args.dry_run:
-            print(f'DRY RUN: provider quota is {quota.status}; would open/reuse an incident{suffix}')
-            continue
-        marker = IncidentMarker(
-            'provider',
-            _PROVIDER_KEYS[account],
-            'quota_unknown' if quota.status == 'unknown' else 'quota_exhausted',
-            None,
-            quota.reset_at if quota.status == 'exhausted' else None,
-        )
-        result = RunResult(
-            os.environ.get('GITHUB_WORKFLOW', 'provider-health-recovery'),
-            os.environ.get('PYDANTIC_AI_TASK_KEY', 'provider-health-recovery'),
-            os.environ.get('PYDANTIC_AI_TRIGGER_EVENT', 'schedule'),
-            _run_attempt_from_env(),
-            Failure('other', None, None),
-        )
-        _create_or_reuse_incident(
-            client,
-            result,
-            os.environ.get('GITHUB_RUN_ID', 'unknown'),
-            client.repo,
-            'Z.ai quota could not be confirmed healthy' + suffix,
-            dry_run=False,
-            marker_override=marker,
-            quota=quota,
-        )
-        print(f'Provider quota remains {quota.status}{suffix}')
+    """Open or reuse a quota incident while the quota is unhealthy, unless a provider incident is already open."""
+    suffix = _quota_diagnostic_suffix(quota)
+    if existing is not None:
+        print(f'Provider quota remains {quota.status}; incident #{existing.number} is open{suffix}')
+        return
+    if args.dry_run:
+        print(f'DRY RUN: provider quota is {quota.status}; would open/reuse an incident{suffix}')
+        return
+    marker = IncidentMarker(
+        'provider',
+        _PROVIDER_KEY,
+        'quota_unknown' if quota.status == 'unknown' else 'quota_exhausted',
+        None,
+        quota.reset_at if quota.status == 'exhausted' else None,
+    )
+    result = RunResult(
+        os.environ.get('GITHUB_WORKFLOW', 'provider-health-recovery'),
+        os.environ.get('PYDANTIC_AI_TASK_KEY', 'provider-health-recovery'),
+        os.environ.get('PYDANTIC_AI_TRIGGER_EVENT', 'schedule'),
+        _run_attempt_from_env(),
+        Failure('other', None, None),
+    )
+    _create_or_reuse_incident(
+        client,
+        result,
+        os.environ.get('GITHUB_RUN_ID', 'unknown'),
+        client.repo,
+        'Z.ai quota could not be confirmed healthy' + suffix,
+        dry_run=False,
+        marker_override=marker,
+        quota=quota,
+    )
+    print(f'Provider quota remains {quota.status}{suffix}')
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1728,7 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
     record = commands.add_parser('record', help='record the terminal agent result on the host after inference')
     record.add_argument('--agent-session', type=Path, required=True)
     record.add_argument('--output', type=Path, required=True)
-    # The health decision names the account whose key the engine used. Without it, the record checks the primary.
+    # Older locks pass it, and argparse rejects an unknown argument. Its value is unused.
     record.add_argument('--health-artifact', type=Path)
     record.set_defaults(handler=_record_command)
     monitor = commands.add_parser('monitor', help='reconcile a completed agent workflow or provider recovery')
@@ -1757,6 +1760,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.handler(args)
     except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
         print(f'provider-health failed: {exc}', file=sys.stderr)
         return 1
 

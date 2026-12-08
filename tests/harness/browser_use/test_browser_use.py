@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, TypeVar, overload
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 # `browser_use.Agent` is imported from its defining module: the test package
@@ -34,11 +35,14 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import AbstractModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.browser_use import (
     BrowserAgent,
@@ -50,6 +54,7 @@ from pydantic_ai_harness.browser_use import (
     PydanticAIChatModel,
     default_browser_agent,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 T = TypeVar('T', bound=BaseModel)
 
@@ -1727,6 +1732,83 @@ class TestSessionScope:
         capability = BrowserUse[None]()
         assert capability.get_toolset() is capability.get_toolset()
 
+    async def test_agent_scope_tool_is_sequential_and_call_scope_is_concurrent(self) -> None:
+        agent_tools = await BrowserUse[None](session_scope='agent').get_toolset().get_tools(_ctx())
+        call_tools = await BrowserUse[None](session_scope='call').get_toolset().get_tools(_ctx())
+        assert agent_tools['browse_web'].tool_def.sequential is True
+        assert call_tools['browse_web'].tool_def.sequential is False
+
+    async def test_agent_scope_runs_multiple_calls_in_one_response_in_order(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        factory = _success_factory()
+        hooks: Hooks[object] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def yield_before_first(
+            ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if args.get('task') == 'first':
+                await anyio.lowlevel.checkpoint()
+            return args
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browse_web', {'task': 'first'}),
+                        ToolCallPart('browse_web', {'task': 'second'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        async with BrowserUse(session_scope='agent', browser_agent=factory) as browser:
+            agent = Agent(FunctionModel(respond), capabilities=[browser, hooks])
+            result = await agent.run('do two tasks in order')
+
+        assert result.output == 'done'
+        assert [request.task for request in factory.requests] == ['first', 'second']
+
+    async def test_call_scope_runs_multiple_calls_in_one_response_concurrently(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        first_running = anyio.Event()
+        second_running = anyio.Event()
+
+        class _RendezvousAgent:
+            def __init__(self, task: str) -> None:
+                self._task = task
+
+            async def run(self, max_steps: int = 500) -> _FakeHistory:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    if self._task == 'first':
+                        first_running.set()
+                        await second_running.wait()
+                    else:
+                        second_running.set()
+                        await first_running.wait()
+                return _FakeHistory(result=self._task, success=True)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browse_web', {'task': 'first'}),
+                        ToolCallPart('browse_web', {'task': 'second'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        browser = BrowserUse(
+            session_scope='call',
+            browser_agent=lambda request: _RendezvousAgent(request.task),
+        )
+        agent = Agent(FunctionModel(respond), capabilities=[browser])
+        result = await agent.run('browse two sites in parallel')
+
+        assert result.output == 'done'
+        assert first_running.is_set() and second_running.is_set()
+
 
 class TestBrowserUse:
     def test_instructions_reference_the_tool(self) -> None:
@@ -1757,6 +1839,38 @@ class TestBrowserUse:
             if isinstance(part, ToolReturnPart) and part.tool_name == 'browse_web'
         ]
         assert [part.content for part in parts] == ['The answer is 42.']
+
+    # This doesn't name a durable engine: the harness durable-engine CI job collects every test module that does,
+    # and that job has no `browser_use` to import.
+    @pytest.mark.parametrize(('browser', 'toolset_id'), [(BrowserUse(), 'browser_use'), (BrowserUse(id='web'), 'web')])
+    def test_toolset_id_is_the_capability_id_or_browser_use(self, browser: BrowserUse[None], toolset_id: str) -> None:
+        """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it."""
+        assert browser.get_toolset().id == toolset_id
+
+    @pytest.mark.parametrize(
+        ('lifecycle', 'llm', 'refused'),
+        [
+            ('enter-outside-durable', None, True),
+            ('enter-outside-durable', TestModel(), False),
+            ('enter-always', None, False),
+        ],
+    )
+    def test_durable_engine_refused_when_its_tool_unit_lacks_the_runs_model(
+        self, lifecycle: Literal['enter-outside-durable', 'enter-always'], llm: TestModel | None, refused: bool
+    ) -> None:
+        """Without `llm`, a tool unit that may run in another process has no run's model for the browser agent."""
+        spec = DurabilityEngineSpec(
+            engine_name='Engine',
+            durable_unit_noun='activity',
+            durable_container_noun='container',
+            toolset_lifecycles={'function': lifecycle, 'mcp': lifecycle, 'dynamic': 'enter-never'},
+        )
+        reason = BrowserUse[None](llm=llm).durable_unsupported_reason(spec)
+        assert reason == (
+            "without `llm`, `browse_web` needs the run's model, which the tool's activity doesn't carry"
+            if refused
+            else None
+        )
 
 
 class TestAgentSpec:

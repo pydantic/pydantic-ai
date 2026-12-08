@@ -10,12 +10,14 @@ A decision model answers typed questions about a text rather than writing text: 
 
 A decision model can also work together with a language model. When it picks a route it cannot continue down — a tool with an argument it cannot fill, such as a free-form `str`, or one of several output types with such a field — it escalates: with [`ModelFallback`](../capabilities/model-fallback.md), a language model takes that whole step, with the same tools and output types to choose from. The same fallback can take the steps the decision model [was unsure about](#falling-back-on-low-confidence). The cheap model answers what it can, and the expensive one only runs when it is needed.
 
-Pydantic AI supports four decision model backends out of the box:
+Pydantic AI supports six decision model backends out of the box:
 
 - TypeSafe's Jev, through [`TypeSafeModel`](typesafe.md), as `typesafe:jev-latest`.
 - Any other decision model behind the same `/v1/systemone` API as Jev, such as [Contrastive Language Models](https://huggingface.co/Contrastive-LM/CLM-v0.1-8B) (CLM), [Laya](https://huggingface.co/convaiinnovations/laya), or the models [Ollama](system-one.md#ollama) runs locally, through [`SystemOneModel`](system-one.md), as `system-one:<model>`.
 - OpenAI's `gpt-6-luna` on its Decisions API, with image input support, through [`OpenAIDecisionsModel`](openai.md#decisions-api), as `openai-decisions:gpt-6-luna`.
 - Google's Gemini decision model on the Gemini API, with image input support, through [`GoogleDecisionsModel`](google.md#decisions-api), as `google-decisions:gemini-decision-1`.
+- Cloudflare's Clef on Workers AI, with image input support, through [`CloudflareDecisionsModel`](cloudflare.md#decisions), as `cloudflare-decisions:@cf/cloudflare/clef`.
+- The decision models OpenRouter serves, such as Liquid's, Microsoft's and Perplexity's, through [`OpenRouterDecisionsModel`](openrouter.md#decision-models), as `openrouter-decisions:<vendor>/<model>`.
 
 The examples on this page use Jev, and run on any other decision model by changing the model name. This page covers what `DecisionModel` does for any backend; each backend's page covers its setup, its own limits and what it answers badly. To use another backend, [implement `decide`](#implementing-a-decision-model).
 
@@ -274,7 +276,12 @@ Dependencies and anything else on the run context are not sent, unless a prompt,
 
 Prefer an output type with fields to a bare output with its question in `instructions`: each field carries its own question, so several questions can be asked in one request. Reach for `instructions` for framing that applies to every question — the voice to judge in, the domain, what the material is — and for the question itself only when there is one question and no field to describe.
 
+The same split is what [`StructuredJudge`](../evals/evaluators/llm-judge.md#several-measures-in-one-request) gives a Pydantic Evals suite: the case's output is the prompt, the measures are the fields, and a decision model answers all of them in one request.
+
 Unless the schema describes an option, the model sees it by its name alone, so name `Literal` and `Enum` options for what they mean. A `Literal` has nowhere to write a meaning per option; where the difference between two options needs explaining, use an `Enum` that mixes in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] and put a docstring under each member, which is what puts a description on each option in the schema.
+
+!!! note "Docstrings in a notebook"
+    Docstrings under fields and enum members are read from the class's source. In a Jupyter or IPython notebook, an `Enum` mixing in `UseEnumMemberDocstrings` is read from the cell it was defined in, and it warns when its source cannot be read at all. A field's docstring is read by Pydantic's `use_attribute_docstrings`, which cannot find a class defined in a cell, so there the field is left without its question and nothing says so. In a notebook, write each field's question with `Field(description=...)`, describe options that have no source with [`Choices()`][pydantic_ai.output.Choices], or keep the output types in a `.py` file, for example written by a `%%writefile` cell, and import them.
 
 In short:
 
@@ -381,9 +388,9 @@ A `Literal[True, False]` has nowhere to write the two meanings at all, and asks 
 
 A rubric is a set of ordered levels rather than a set of alternatives: the whole numbers from 0 upwards, at least two of them and no more than the backend's [`max_score_levels`][pydantic_ai.models.decision.DecisionModel.max_score_levels], and every level needs a description in the schema saying what it means. The ordering is the numbers' own, so the order the levels are declared in does not matter. The model answers with a position along the rubric, which lands between levels, and the field gets the nearest one — a half rounds up. The unrounded position is in `provider_details['scores']`.
 
-A level's description reaches the schema the [same way an option's meaning does](#where-the-wording-comes-from), which makes an `IntEnum` mixing in `UseEnumMemberDocstrings` the way to declare one. The descriptions are all the model sees of the levels: the member names, `opaque` and `actionable` below, are not sent. So each description has to stand alone, and should, as TypeSafe [put it](https://docs.typesafe.ai/primitives/score), "describe situations, not degrees": "A reader who did not already know could act on it" gives the model something to match the text against, where "Very clear" does not.
+A level's description reaches the schema the [same way an option's meaning does](#where-the-wording-comes-from), which makes an `IntEnum` mixing in `UseEnumMemberDocstrings` the usual way to declare one. The descriptions are all the model sees of the levels: the member names, `opaque` and `actionable` below, are not sent. So each description has to stand alone, and should, as TypeSafe [put it](https://docs.typesafe.ai/primitives/score), "describe situations, not degrees": "A reader who did not already know could act on it" gives the model something to match the text against, where "Very clear" does not.
 
-Any other whole numbers are labels rather than levels, and are a pick-one like strings: `Literal[200, 404, 500]`, an `IntEnum` of codes, or `Literal['a', 1]` mixing the two. That includes numbers from 0 upwards that miss being a rubric only because a level says nothing about itself — a bare `Literal[0, 1, 2]`, a plain `IntEnum` — or because there are more of them than the backend scores against. A pick-one weighs its options without their order, so describe every level of a rubric you mean as one. The model picks a number by its digits, and the field gets back the option itself, number and all. A number whose digits are already a string option is offered as `1 (number)`, so `Literal['1', 1]` is still two options.
+Any other whole numbers are labels rather than levels, and are a pick-one like strings: `Literal[200, 404, 500]`, an `IntEnum` of codes, or `Literal['a', 1]` mixing the two. That includes numbers from 0 upwards that miss being a rubric only because a level says nothing about itself — a bare `Literal[0, 1, 2]`, a plain `IntEnum` — or because there are more of them than the backend scores against. A pick-one weighs its options without their order, so describe every level of a rubric you mean as one. When some levels from 0 upwards are described and others are not, the field is asked as a pick-one with a [`PartialRubricWarning`][pydantic_ai.exceptions.PartialRubricWarning]; if a pick-one is what you meant, silence it with `warnings.filterwarnings('ignore', category=PartialRubricWarning)`. The model picks a number by its digits, and the field gets back the option itself, number and all. A number whose digits are already a string option is offered as `1 (number)`, so `Literal['1', 1]` is still two options.
 
 ```python {title="grade_with_a_rubric.py"}
 from enum import IntEnum
@@ -457,9 +464,10 @@ Each option goes by the name you gave the route:
 - a tool or an [output function](../output.md#output-functions) by the function's name;
 - an output type by its class name, an `Enum`'s included, or by the `name` you gave it with [`ToolOutput`][pydantic_ai.output.ToolOutput];
 - a `None` member of a union as `None`;
+- an [on-demand capability](#on-demand-capabilities) by its `id`;
 - a single output type with no class name of its own, such as a bare `bool` or `Literal`, as `output`.
 
-Where a tool and an output type would share a name, the tool keeps it and the output type's option becomes, say, `Refund (output)`.
+Where a tool and an output type would share a name, the tool keeps it and the output type's option becomes, say, `Refund (output)`. A capability that shares a tool's name becomes `refund (capability)` the same way.
 
 The route the model picks is the one that runs. The fields of every route the model can fill — a tool's arguments, a [union](#a-union-of-output-types) member's fields — ride along in the *same* request as the route question, so the answers the pick needs are already in hand when it comes back. Only the picked route's answers are read: the rest are about routes that were not taken, and reach neither the output nor `provider_details`. A route with no arguments — an [output function](../output.md#output-functions) that takes nothing but the run context, or a tool with no parameters — is called on the pick alone.
 
@@ -470,7 +478,7 @@ A route with even one field or argument the model cannot fill is still offered, 
 | a single output type or output function with arguments | its fields in the same request as the route question, or alone when nothing else is on offer | only the route is asked, and picking it escalates; with no route beside it that the model can take, a [`UserError`][pydantic_ai.exceptions.UserError] |
 | a member of a union of output types or output functions | its fields beside the route question, or, past the size cutoff below, in a second request once picked | picking it escalates |
 | a tool with arguments | its arguments beside the route question, or, past the size cutoff, in a second request once picked | picking it escalates |
-| an output function with no arguments, `None`, or a tool with no arguments | picked, and taken with nothing to fill | — |
+| an output function with no arguments, `None`, a tool with no arguments, or an [on-demand capability](#on-demand-capabilities) | picked, and taken with nothing to fill | — |
 
 Asking every route up front costs the questions of the routes not taken, so it is only done while they cost no more than the second request they save, which sends the state again, and while the request stays under about 16,000 tokens and the backend's per-request question cap. Past that, a route is picked first and filled after, in a second request carrying only its questions; a single output type beside tools is still asked up front when its fields fit beside the route question. Many routes with many fields, over a short text, is what tips it, as in the [support desk](#how-it-runs).
 
@@ -578,6 +586,69 @@ async def main():
 An `Args:` entry describes the *argument*, not its options: a `Literal` argument's options go out named and nothing more, the same as [a `Literal` output field](#where-the-wording-comes-from). Where the difference between two of them needs explaining, make the argument an `Enum` that mixes in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] with a docstring under each member, or a [`Choices`][pydantic_ai.output.Choices] set built from a mapping of option to meaning — either puts a description on each option in the schema, which is what the model weighs them by. `Choices` built from a bare sequence of names describes nothing, and leaves the model weighing the names alone like a `Literal` does.
 
 **Unsupported arguments: the model behind it.** A plain `str`, an unbounded number, or any other unsupported argument cannot be filled, so picking the tool [escalates](#escalating-to-a-language-model) the step.
+
+### On-demand capabilities
+
+An [on-demand capability](../capabilities/on-demand.md) is offered as a route of its own, under its `id` and described by its `description`, beside the tools and output types. Picking it loads it, on the pick alone: its instructions reach the next request in the history, and its tools are on offer from then on. A capability that is already active, loaded by the model or by your code with [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability], is not offered again, and loading one leaves the others on offer, so a turn that needs two can load both.
+
+A language model loads a capability by calling `load_capability` with the capability's `id`, and reads which ids there are from a catalog appended to the agent's instructions. A decision model cannot fill a free-form `id`, and the catalog would otherwise be framing on every question, fields included, repeating every capability's description whatever was being asked. So a decision model leaves the catalog out, along with the changes appended to it when a later run of the conversation adds a capability, and offers each capability as the route it is instead, reading them from the step's catalog on [`ModelRequestParameters.deferred_capabilities`][pydantic_ai.models.ModelRequestParameters.deferred_capabilities]. What a language model is sent does not change:
+
+```python {title="decision_on_demand_capability.py"}
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+
+class Resolution(BaseModel):
+    """Close the conversation once the customer's question has been answered."""
+
+    resolved: bool = Field(description="Has the customer's question been answered?")
+
+
+refunds = Capability(
+    id='refunds',
+    description='Use for refund eligibility, refund status, or processing a refund.',
+    instructions='Confirm the order ID before issuing a refund.',
+    defer_loading=True,
+)
+
+
+@refunds.tool_plain
+def latest_refund() -> str:
+    """Look up the status of the customer's latest refund."""
+    return 'Refund of $40 issued on 2026-05-01.'
+
+
+shipping = Capability(
+    id='shipping',
+    description='Use for where an order is, delivery dates, and tracking.',
+    defer_loading=True,
+)
+
+agent = Agent(
+    'typesafe:jev-latest',
+    output_type=Resolution,
+    instructions='You are a customer support assistant for an online store.',
+    capabilities=[refunds, shipping],
+)
+result = agent.run_sync('Has the refund for my returned blender gone through?')
+print(result.output)
+#> resolved=True
+print(
+    [
+        part.tool_name
+        for message in result.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+)
+#> ['load_capability', 'latest_refund', 'final_result']
+```
+
+The first request's route question offers `Resolution`, `refunds` and `shipping`. Once `refunds` has loaded, it offers `Resolution`, `shipping` and `latest_refund`, and once `latest_refund` has returned, `Resolution` and `shipping`. Every request here is a decision model request.
 
 ### A union of output types
 
@@ -905,6 +976,8 @@ print(result.output)
 #> True
 ```
 
+To ask a question like this about the output of every case in a dataset, use the [`StructuredJudge`](../evals/evaluators/built-in.md#structuredjudge) evaluator from Pydantic Evals: `StructuredJudge('Was the reply polite?')` with a decision model as its `model` asks it in one request per case, and reports the model's confidence as each answer's reason.
+
 A new prompt on top of a history is judged as `text` beside it; the latest prompt with no history before it is the whole state, as plain text. Once a tool has returned or a retry was sent since the latest prompt, the state is split at that prompt: the conversation before it is `history`, the prompt is `text`, and everything since — the calls, their results, retry feedback — is `done`, so the text being judged stays the request, whether the agent made those calls itself or they came in a `message_history`, such as another agent's finished run. Either way the conversation in the history goes to the backend — system prompts, tool arguments and tool results included, though a `CachePoint` is left out and a file is refused — so trim it to what the question is about: `message_history=conversation.all_messages()[-4:]`, a [history processor](../message-history.md#processing-message-history), or a compaction capability, which works on a decision model agent as on any other. A summary it writes goes along as a `summary` entry when it is a [`CompactionPart`][pydantic_ai.messages.CompactionPart], or as a `system` entry when it was written as a system prompt, which the [harness's compaction](../harness/compaction.md) does.
 
 A model's thinking goes along as a `thinking` entry, where it was in the response, so a question can be about the reasoning itself, such as whether the model considered getting around its tests. Thinking a provider returned only in encrypted form, as a [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] with a `signature` and no text, has nothing to judge and is left out.
@@ -1121,7 +1194,7 @@ async def main():
     too. Put the side effect in a function tool if it needs to pass this guard, or validate it inside the output
     function or action itself.
 
-The alternative is [deferred tools](../deferred-tools.md): mark a tool `requires_approval=True` and resolve the approval request with [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls]. Use that when the decision has to leave the process — a person approving in another system, a queue, a run that is resumed later. Use the hook when the decision is made in-process, as it is here. The hook sees the validated arguments, including any rewrite by a [tool validation hook](../hooks.md#tool-validation-hooks); the handler sees the arguments as the model sent them. Only the deferral can outlive the run.
+The alternative is [deferred tools](../deferred-tools.md): mark a tool `requires_approval=True` and resolve the approval request with [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls]. Use that when the decision has to leave the process — a person approving in another system, a queue, a run that is resumed later. Use the hook when the decision is made in-process, as it is here. Both see the validated arguments, including any rewrite by a [tool validation hook](../hooks.md#tool-validation-hooks): the hook as its `args`, the handler in [`validated_args`][pydantic_ai.tools.DeferredToolRequests.validated_args]. Only the deferral can outlive the run.
 
 The call goes to the judge as JSON, so the text it judges reads as structured data, with the tool and its arguments named, rather than as a Python repr. Those arguments go to the decision model's backend before the verdict comes back, so a call is disclosed to a third party even when it is then refused. Send the judge what it needs to decide — the tool name and the fields that bear on safety — rather than the whole argument dict, when those arguments can carry credentials or customer data.
 

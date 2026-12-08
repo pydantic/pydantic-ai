@@ -134,11 +134,11 @@ Questions = Annotated[
 """The `questions` argument of `ask_user_question`."""
 
 
-class _ToolArguments(TypedDict):
+class _ToolArgs(TypedDict):
     questions: Questions
 
 
-_TOOL_ARGUMENTS = TypeAdapter(_ToolArguments)
+_TOOL_ARGUMENTS = TypeAdapter(_ToolArgs)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -276,7 +276,9 @@ class TokenAnswerer(Protocol[AgentDepsT]):
     as the other forms do, or `None` after delivering `token` to whoever will answer, such as in a
     Slack message. The run then waits until the token is resolved with the JSON form of an
     `AskUserResponse`: with `pydantic_ai.external_events.resolve_external_event` in process, or
-    through the durable engine's API, such as AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+    through the durable engine's API, such as `resolve_external_event` from
+    `pydantic_ai.durable_exec.temporal` or `pydantic_ai.durable_exec.dbos`, or AWS Lambda's
+    `SendDurableExecutionCallbackSuccess`.
     """
 
     async def __call__(

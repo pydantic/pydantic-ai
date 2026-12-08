@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from douwebot_opencode_result import main, review_result
+from douwebot_opencode_result import main, rejection_reason, review_result
 
 _RESULT = '{"verdict":"APPROVE","comments":[],"discussion":""}'
 _STOP: dict[str, object] = {'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop'}}
@@ -85,6 +85,14 @@ _FINDINGS = json.dumps(
         'discussion': '',
     }
 )
+# Braces and escaped quotes inside JSON strings, and a string that ends with an escaped backslash.
+_STRINGS_WITH_BRACES = json.dumps(
+    {
+        'verdict': 'REQUEST_CHANGES',
+        'comments': [{'path': 'a.py', 'line': 1, 'side': 'RIGHT', 'body': 'Write `f"{x}"`, not `"}"`.'}],
+        'discussion': 'Ends with a backslash: \\',
+    }
+)
 
 
 @pytest.mark.parametrize(
@@ -93,18 +101,30 @@ _FINDINGS = json.dumps(
         pytest.param(f'{_PROSE}\n\n{_FINDINGS}', id='paragraph-before'),
         pytest.param(f'{_PROSE} {_FINDINGS}', id='same-line'),
         pytest.param(f'```json\n{_FINDINGS}', id='unterminated-fence'),
+        pytest.param(
+            f'The workflow reads `${{{{ github.sha }}}}`, not `{{}}`.\n\n{_FINDINGS}', id='prose-holding-braces'
+        ),
+        pytest.param(f'Checked `{{`.\n\n{_STRINGS_WITH_BRACES}', id='braces-and-escapes-in-strings'),
     ],
 )
 def test_prose_before_bare_json_is_dropped(tmp_path: Path, text: str) -> None:
-    """Accept a bare JSON object that ends the answer after prose."""
+    """Accept the JSON object that ends the answer, bare or fenced, after prose, even prose that holds a `{`."""
     result = review_result(_stream(tmp_path, text))
     assert result.verdict == 'REQUEST_CHANGES'
 
 
-def test_fence_heavy_answer_is_rejected_in_linear_time(tmp_path: Path) -> None:
-    """A model-controlled answer of a million fence characters cannot stall validation."""
+@pytest.mark.parametrize(
+    'text',
+    [
+        pytest.param('```\n' * 250_000 + 'x', id='fences'),
+        pytest.param('"' * 1_000_000 + '}', id='quotes'),
+        pytest.param('{' * 500_000 + '}' * 500_000, id='braces'),
+    ],
+)
+def test_adversarial_answer_is_rejected_in_linear_time(tmp_path: Path, text: str) -> None:
+    """A model-controlled answer of a million fence, quote or brace characters cannot stall validation."""
     with pytest.raises(ValidationError):
-        review_result(_stream(tmp_path, '```\n' * 250_000 + 'x'))
+        review_result(_stream(tmp_path, text))
 
 
 @pytest.mark.parametrize(
@@ -133,5 +153,27 @@ def test_rejected_review_exits_with_its_reason(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(sys, 'argv', ['douwebot_opencode_result.py', str(_stream(tmp_path, 'Private finding.'))])
     with pytest.raises(SystemExit) as raised:
         main()
-    assert raised.value.code == 'OpenCode returned an invalid review: validation failed: json_invalid'
+    assert raised.value.code == (
+        'OpenCode returned an invalid review: validation failed: json_invalid (expected value at line 1 column 1)'
+    )
     assert output.read_text(encoding='utf-8') == ''
+
+
+@pytest.mark.parametrize(
+    ('parsed', 'reason'),
+    [
+        pytest.param(
+            'EOF while parsing a string at line 3 column 12',
+            'validation failed: json_invalid (EOF while parsing a string at line 3 column 12)',
+            id='position',
+        ),
+        pytest.param('unexpected "Private finding" at line 1 column 1', 'validation failed: json_invalid', id='quoted'),
+        pytest.param('Private finding', 'validation failed: json_invalid', id='no-position'),
+    ],
+)
+def test_json_parser_message_names_only_a_position(parsed: str, reason: str) -> None:
+    """The parser's message reaches the job log only when it is shaped like fixed text and a position."""
+    error = ValidationError.from_exception_data(
+        'ReviewResult', [{'type': 'json_invalid', 'loc': (), 'input': 'Private finding', 'ctx': {'error': parsed}}]
+    )
+    assert rejection_reason(error) == reason

@@ -12,15 +12,18 @@ from typing import Any, Literal, cast
 from openai import AsyncStream
 from openai.types import chat
 from openai.types.chat import ChatCompletionChunk, chat_completion_chunk
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
-from ... import ModelAPIError, _utils, usage
+from ... import _utils, usage
 from ..._utils import now_utc as _now_utc, number_to_datetime
+from ..._warnings import alias_deprecated_hooks
+from ...exceptions import ModelConnectionError
 from ...messages import FinishReason, ModelResponseStreamEvent, PartStartEvent, TextPart, ThinkingPart
 from ...profiles import DEFAULT_THINKING_TAGS
 from ...profiles.openai import OpenAIModelProfile
 from .. import StreamedResponse
 from .._decode_errors import MapStreamDecodeErrors
+from .._tool_call_ids import stored_tool_call_id
 from ._chat_completions import (
     CHAT_FINISH_REASON_MAP,
     map_provider_details,
@@ -28,16 +31,29 @@ from ._chat_completions import (
     split_content_parts,
     unmapped_choice_data,
 )
-from ._citations import chat_annotation_ta, chat_citations_provider_details, map_chat_citations
+from ._citations import (
+    chat_annotation_ta,
+    chat_citations_provider_details,
+    jsonable_annotation,
+    map_chat_citations,
+)
 from ._errors import map_api_errors
 from ._model_names import OpenAIModelName
-from ._response_fields import map_usage
+from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
 from ._settings import OpenAIChatModelSettings
+
+_DEPRECATED_HOOKS = {'_validate_response': 'validate_chunks'}
+"""The hooks `OpenAIStreamedResponse` renamed from a private name, by their old name."""
 
 
 @dataclass
 class OpenAIStreamedResponse(StreamedResponse):
-    """Implementation of `StreamedResponse` for OpenAI models."""
+    """Implementation of `StreamedResponse` for OpenAI models.
+
+    Subclass it and override [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks]
+    to repair non-conforming chunks from an OpenAI-compatible server, then return the subclass from
+    [`OpenAIChatModel.streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls].
+    """
 
     _model_name: OpenAIModelName
     _model_profile: OpenAIModelProfile
@@ -52,87 +68,33 @@ class OpenAIStreamedResponse(StreamedResponse):
     # Content segments are anonymous; reasoning segments also carry their field identity.
     _content_generation: int = field(default=0, init=False)
     _reasoning_generation: int = field(default=0, init=False)
-    _held_text_whitespace: str = field(default='', init=False)
+    # Text kept across deltas, here and in `_refusal_deltas` and `_raw_text_deltas`, is collected as a list and joined
+    # when it's read: appending each delta to a string would copy the whole string every time.
+    _held_text_whitespace: list[str] = field(default_factory=list[str], init=False)
     _awaiting_text_after_reasoning: bool = field(default=False, init=False)
     _has_refusal: bool = field(default=False, init=False)
-    _refusal_text: str = field(default='', init=False)
+    _refusal_deltas: list[str] = field(default_factory=list[str], init=False)
     _has_finish_reason: bool = field(default=False, init=False)
     _logprobs: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
-    _raw_text_content: str = field(default='', init=False)
+    _raw_text_deltas: list[str] = field(default_factory=list[str], init=False)
     _pending_raw_annotations: list[object] = field(default_factory=list[object], init=False)
     _unmapped_chunks: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
     async def close_stream(self) -> None:
         await self._response.source.close()
 
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:  # noqa: C901
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         with map_api_errors(self._model_name, self._model_id_namespace):
-            async for chunk in MapStreamDecodeErrors(self._validate_response(), self._model_name):
-                if self._provider_timestamp is None and chunk.created:
-                    self._provider_timestamp = number_to_datetime(chunk.created)
-                    self.provider_details = {
-                        **(self.provider_details or {}),
-                        'timestamp': self._provider_timestamp,
-                    }
-
-                # When continuous_usage_stats is enabled, each chunk contains cumulative usage,
-                # so we replace rather than increment to avoid double-counting.
-                cumulative = bool(self._model_settings and self._model_settings.get('openai_continuous_usage_stats'))
-                if chunk.usage is not None or not cumulative:
-                    self._add_usage(self._map_usage(chunk), reported=chunk.usage is not None, cumulative=cumulative)
-
-                if chunk.id:  # pragma: no branch
-                    self.provider_response_id = chunk.id
-
-                if chunk.model:
-                    self._model_name = chunk.model
-
-                # The moderation chunk carries no choices, so this has to happen before the guard below.
-                if chunk.moderation:
-                    self.provider_details = {
-                        **(self.provider_details or {}),
-                        'moderation': chunk.moderation.model_dump(),
-                    }
-                if chunk.service_tier:
-                    self.provider_details = {**(self.provider_details or {}), 'service_tier': chunk.service_tier}
-                if chunk_provider_details := self._map_chunk_provider_details(chunk):
-                    self.provider_details = {**(self.provider_details or {}), **chunk_provider_details}
-                self._record_unmapped_chunk_data(chunk)
-
-                # Empty on the final usage-only chunk; `None` from OpenAI-compatible providers emitting
-                # malformed chunks that the openai SDK's loose constructor lets through (https://github.com/pydantic/pydantic-ai/issues/5165).
-                if not chunk.choices:
-                    continue
-                choice = chunk.choices[0]
-                raw_finish_reason = choice.finish_reason
-                self._has_finish_reason = self._has_finish_reason or bool(raw_finish_reason)
-
-                # When using Azure OpenAI and an async content filter is enabled, the openai SDK can return None deltas.
-                if choice.delta is None:  # pyright: ignore[reportUnnecessaryComparison]
-                    continue
-
-                # Handle refusal responses (structured output safety filter).
-                # Note: OpenAI sends refusal instead of content (not alongside it), so in practice
-                # text parts won't have been yielded before _has_refusal is set.
-                if choice.delta.refusal:
-                    self._has_refusal = True
-                    self.finish_reason = 'content_filter'
-                    self._refusal_text += choice.delta.refusal
-                    continue
-
-                if raw_finish_reason and not self._has_refusal:
-                    self.finish_reason = self._map_finish_reason(raw_finish_reason)
-
-                if provider_details := self._map_provider_details(chunk):  # pragma: no branch
-                    if self._has_refusal:
-                        provider_details.pop('finish_reason', None)
-                    self.provider_details = {**(self.provider_details or {}), **provider_details}
-
-                for event in self._map_part_delta(choice):
+            async for chunk in MapStreamDecodeErrors(self.validate_chunks(), self._model_name):
+                for event in self._map_chunk(chunk):
                     yield event
 
-            if self._refusal_text:
-                self.provider_details = {**(self.provider_details or {}), 'refusal': self._refusal_text}
+            if refusal := ''.join(self._refusal_deltas):
+                self.provider_details = {**(self.provider_details or {}), 'refusal': refusal}
             if self._logprobs:
                 self.provider_details = {**(self.provider_details or {}), 'logprobs': self._logprobs}
             self._publish_unmapped_chunks()
@@ -141,15 +103,92 @@ class OpenAIStreamedResponse(StreamedResponse):
                 and not self._has_finish_reason
                 and not self.cancelled
             ):
-                raise ModelAPIError(
+                # The provider promises a finish reason, so a stream without one was cut off.
+                raise ModelConnectionError(
                     model_name=self.model_name,
                     message='Streamed response ended without a `finish_reason`',
+                    phase='read',
                 )
             if not self._has_finish_reason and not self._has_refusal and not self.cancelled:
                 # Some OpenAI-compatible providers never send a finish reason.
                 self.finish_reason = self._missing_finish_reason()
+            # Release text held back as a possible thinking tag first, so the annotations see all of the text.
+            for event in self._parts_manager.flush_text_tags():
+                if isinstance(event, PartStartEvent):
+                    self._start_content_part(event)
+                yield event
             for event in self._flush_pending_chat_annotations():
                 yield event
+
+    def _map_chunk(self, chunk: ChatCompletionChunk) -> Iterator[ModelResponseStreamEvent]:
+        self._map_top_level_fields(chunk)
+
+        # Empty on the final usage-only chunk; `None` from OpenAI-compatible providers emitting
+        # malformed chunks that the openai SDK's loose constructor lets through (https://github.com/pydantic/pydantic-ai/issues/5165).
+        if not chunk.choices:
+            return
+        choice = chunk.choices[0]
+        raw_finish_reason = choice.finish_reason
+        self._has_finish_reason = self._has_finish_reason or bool(raw_finish_reason)
+
+        # When using Azure OpenAI and an async content filter is enabled, the openai SDK can return None deltas.
+        if choice.delta is None:  # pyright: ignore[reportUnnecessaryComparison]
+            return
+
+        # Handle refusal responses (structured output safety filter).
+        # Note: OpenAI sends refusal instead of content (not alongside it), so in practice
+        # text parts won't have been yielded before _has_refusal is set.
+        if choice.delta.refusal:
+            self._has_refusal = True
+            self.finish_reason = 'content_filter'
+            self._refusal_deltas.append(choice.delta.refusal)
+            return
+
+        if raw_finish_reason and not self._has_refusal:
+            self.finish_reason = self._map_finish_reason(raw_finish_reason)
+
+        if provider_details := self._map_provider_details(chunk):  # pragma: no branch
+            if self._has_refusal:
+                provider_details.pop('finish_reason', None)
+            self.provider_details = {**(self.provider_details or {}), **provider_details}
+
+        yield from self._map_part_delta(choice)
+
+    def _map_top_level_fields(self, chunk: ChatCompletionChunk) -> None:
+        """Map the fields of `chunk` outside its choices, which chunks without choices carry too."""
+        if self._provider_timestamp is None and chunk.created:
+            self._provider_timestamp = number_to_datetime(chunk.created)
+            self.provider_details = {
+                **(self.provider_details or {}),
+                'timestamp': self._provider_timestamp,
+            }
+
+        # When continuous_usage_stats is enabled or the profile declares it, each chunk contains cumulative usage,
+        # so we replace rather than increment to avoid double-counting.
+        cumulative = bool(
+            self._model_profile.get('openai_chat_streaming_repeats_usage_totals')
+            or (self._model_settings and self._model_settings.get('openai_continuous_usage_stats'))
+        )
+        if chunk.usage is not None or not cumulative:
+            self._add_usage(self._map_usage(chunk), reported=chunk.usage is not None, cumulative=cumulative)
+
+        if chunk.id:  # pragma: no branch
+            self.provider_response_id = chunk.id
+
+        if chunk.model:
+            self._model_name = chunk.model
+
+        # The moderation chunk carries no choices.
+        if chunk.moderation:
+            self.provider_details = {
+                **(self.provider_details or {}),
+                'moderation': chunk.moderation.model_dump(),
+            }
+        if chunk.service_tier:
+            self.provider_details = {**(self.provider_details or {}), 'service_tier': chunk.service_tier}
+        if chunk_provider_details := self._map_chunk_provider_details(chunk):
+            self.provider_details = {**(self.provider_details or {}), **chunk_provider_details}
+        self._record_unmapped_chunk_data(chunk)
 
     def _flush_pending_chat_annotations(self) -> Iterator[ModelResponseStreamEvent]:
         if not self._pending_raw_annotations:
@@ -172,9 +211,7 @@ class OpenAIStreamedResponse(StreamedResponse):
                 annotation = chat_annotation_ta.validate_python(raw_annotation)
             except ValidationError:
                 # OpenRouter's stream parses its own annotation types, such as `file`, into models.
-                serialized_annotations.append(
-                    raw_annotation.model_dump(mode='json') if isinstance(raw_annotation, BaseModel) else raw_annotation
-                )
+                serialized_annotations.append(jsonable_annotation(raw_annotation))
             else:
                 annotations.append(annotation)
                 serialized_annotations.append(chat_annotation_ta.dump_python(annotation, warnings=False))
@@ -184,8 +221,12 @@ class OpenAIStreamedResponse(StreamedResponse):
         # Annotation positions count into the message's original text, so citations only go on a single text part that
         # still equals it: not split by reasoning, and not changed by removing thinking tags or whitespace.
         citations = (
-            map_chat_citations(annotations, part.content)
-            if len(text_part_ids) == 1 and part.content == self._raw_text_content
+            map_chat_citations(
+                annotations,
+                part.content,
+                content_offsets=self._model_profile.get('openai_chat_url_citation_content_offsets', False),
+            )
+            if len(text_part_ids) == 1 and part.content == ''.join(self._raw_text_deltas)
             else None
         )
         provider_details: dict[str, Any] = {}
@@ -203,12 +244,15 @@ class OpenAIStreamedResponse(StreamedResponse):
             citations=citations,
         )
 
-    def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
-        """Hook that validates incoming chunks.
+    def validate_chunks(self) -> AsyncIterable[ChatCompletionChunk]:
+        """Yield the chunks of the streamed response.
 
-        This method may be overridden by subclasses of `OpenAIStreamedResponse` to apply custom chunk validations.
+        Override this in a subclass to repair chunks from an OpenAI-compatible server that don't match the OpenAI
+        schema, by wrapping `super().validate_chunks()` in an async generator that edits and yields each chunk (or
+        build `ChatCompletionChunk`s from your own validation of the raw payload).
 
-        By default, this is a no-op since `ChatCompletionChunk` is already validated.
+        By default, the chunks pass through unchanged. The OpenAI SDK builds them as `ChatCompletionChunk`s without
+        validating them, so a field that doesn't match the schema arrives as the server sent it, ready to repair here.
         """
         return self._response
 
@@ -263,6 +307,7 @@ class OpenAIStreamedResponse(StreamedResponse):
                     UserWarning,
                 )
                 continue
+            yield from self._release_held_text()
             for event in self._parts_manager.handle_thinking_delta(
                 vendor_part_id=('reasoning', field_name, self._reasoning_generation),
                 id=field_name,
@@ -282,7 +327,7 @@ class OpenAIStreamedResponse(StreamedResponse):
         # Handle the text part of the response. Some OpenAI-compatible servers stream it as a list of parts.
         content, _ = split_content_parts(choice.delta.content)
         if isinstance(content, str) and content:
-            self._raw_text_content += content
+            self._raw_text_deltas.append(content)
             emitted = False
             for event in self._parts_manager.handle_text_delta(
                 vendor_part_id=('content', self._content_generation),
@@ -292,25 +337,39 @@ class OpenAIStreamedResponse(StreamedResponse):
             ):
                 emitted = True
                 if isinstance(event, PartStartEvent):
-                    self._advance_part_boundary('content')
-                    if isinstance(event.part, ThinkingPart):
-                        event.part.id = 'content'
-                        event.part.provider_name = self.provider_name
-                    elif isinstance(event.part, TextPart) and self._held_text_whitespace:
-                        event.part.content = self._held_text_whitespace + event.part.content
-                        self._held_text_whitespace = ''
+                    self._start_content_part(event)
                 yield event
             if not emitted and content.isspace() and self._awaiting_text_after_reasoning:
                 # `ignore_streamed_leading_whitespace` dropped the whitespace-only start of text right after reasoning
                 # that interrupted a text part. Hold it for the next text part, even across a tool call or `<think>`
                 # part, so the joined text keeps the separator; if no text follows, it stays dropped. Leading
                 # whitespace anywhere else is dropped as usual.
-                self._held_text_whitespace += content
+                self._held_text_whitespace.append(content)
 
         # Chat chunk deltas don't declare annotations, so they arrive as an extra field.
         raw_annotations = getattr(choice.delta, 'annotations', None)
         if isinstance(raw_annotations, list):
             self._pending_raw_annotations.extend(cast(list[object], raw_annotations))
+
+    def _release_held_text(self) -> Iterator[ModelResponseStreamEvent]:
+        """Release content text held back as a possible tag start, before another part starts.
+
+        Its part must be set up before the other part's vendor ID, which depends on the part boundaries, is computed.
+        """
+        for event in self._parts_manager.release_held_text():
+            if isinstance(event, PartStartEvent):
+                self._start_content_part(event)
+            yield event
+
+    def _start_content_part(self, event: PartStartEvent) -> None:
+        """Set up a part the `content` field starts, before its `PartStartEvent` is yielded."""
+        self._advance_part_boundary('content')
+        if isinstance(event.part, ThinkingPart):
+            event.part.id = 'content'
+            event.part.provider_name = self.provider_name
+        elif isinstance(event.part, TextPart) and self._held_text_whitespace:
+            event.part.content = ''.join(self._held_text_whitespace) + event.part.content
+            self._held_text_whitespace.clear()
 
     def _map_tool_call_delta(self, choice: chat_completion_chunk.Choice) -> Iterable[ModelResponseStreamEvent]:
         """Hook that maps tool call delta content to events.
@@ -318,12 +377,19 @@ class OpenAIStreamedResponse(StreamedResponse):
         This method may be overridden by subclasses of `OpenAIStreamResponse` to customize the mapping.
         """
         for dtc in choice.delta.tool_calls or []:
+            yield from self._release_held_text()
             provider_details = map_tool_call_provider_details(dtc)
+            tool_call_id = dtc.id and stored_tool_call_id(
+                dtc.id,
+                response_scoped=self._model_profile.get('tool_call_ids_are_response_scoped', False),
+                provider_response_id=self.provider_response_id,
+                timestamp=self.timestamp,
+            )
             for event in self._parts_manager.handle_tool_call_delta_events(
                 vendor_part_id=dtc.index,
                 tool_name=dtc.function.name if dtc.function is not None else None,
                 args=dtc.function.arguments if dtc.function is not None else None,
-                tool_call_id=dtc.id,
+                tool_call_id=tool_call_id,
                 provider_name=self.provider_name if provider_details else None,
                 provider_details=provider_details,
             ):
@@ -383,7 +449,10 @@ class OpenAIStreamedResponse(StreamedResponse):
         return None
 
     def _map_usage(self, response: ChatCompletionChunk) -> usage.RequestUsage:
-        return map_usage(response, self._provider_name, self._provider_url, self.model_name)
+        request_usage = map_usage(response, self._provider_name, self._provider_url, self.model_name)
+        if self._model_profile.get('openai_chat_completion_tokens_omit_reasoning', False):
+            add_reasoning_tokens_omitted_from_completion_tokens(request_usage, response.usage)
+        return request_usage
 
     def _map_finish_reason(
         self, key: Literal['stop', 'length', 'tool_calls', 'content_filter', 'function_call']
@@ -413,3 +482,6 @@ class OpenAIStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+alias_deprecated_hooks(OpenAIStreamedResponse, _DEPRECATED_HOOKS)  # TODO(v3): remove

@@ -31,7 +31,7 @@ Paths are relative to `pydantic_ai_slim/pydantic_ai/`.
 
 ### Gate a capability on a profile flag
 
-- Where a capability is used, read only a profile flag or the adapter's own declaration, such as `_unsupported_file_inputs`. Never check the transport, the model name, the provider name or the `base_url` there. The transport is the client class, or the client's own mode, such as `genai.Client.vertexai` behind `GoogleModel._is_google_cloud`. — A use-site check keeps the fact out of the profile, so a user's `profile=` can't override it and every other use site needs its own copy. `models/AGENTS.md` names the one host-based default that falls back to the `base_url` after the profile flag.
+- Where a capability is used, read only a profile flag or the adapter's own declaration, such as `_unsupported_file_inputs`. Never check the transport, the model name, the provider name or the `base_url` there. The transport is the client class, or the client's own mode, such as `genai.Client.vertexai` behind `GoogleModel._is_google_cloud`. — A use-site check keeps the fact out of the profile, so a user's `profile=` can't override it and every other use site needs its own copy. `models/AGENTS.md` names the host-based defaults that fall back to the `base_url` after the profile flag.
 - A gate decides whether to send a feature. A branch that sends the same feature in each transport's own wire form is mapping, not a gate, and may branch on the transport: Vertex takes the service tier as headers, the Gemini API as a request field.
 - Set each flag where its fact lives:
   - a model-family fact in the family's `*_model_profile()` in `profiles/`;
@@ -44,9 +44,10 @@ Paths are relative to `pydantic_ai_slim/pydantic_ai/`.
 
 ### Tool-call IDs
 
-- Store the provider's call ID in `tool_call_id` as the provider sent it. When the provider sends none, mint one with `_utils.generate_tool_call_id()`. Never encode another value into `tool_call_id`. — Other adapters replay the ID as-is, and [`pydantic_ai/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/AGENTS.md) says to "Store provider-specific metadata in structured `provider_details` or `provider_metadata` fields, not in `id`, `content`, or `args`".
+- Store the provider's call ID in `tool_call_id` as the provider sent it. When the provider sends none, mint one with `_utils.generate_tool_call_id()`. Never encode another value into `tool_call_id`, except the response-scoped suffix below. — Other adapters replay the ID as-is, and [`pydantic_ai/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/AGENTS.md) says to "Store provider-specific metadata in structured `provider_details` or `provider_metadata` fields, not in `id`, `content`, or `args`".
 - Fit IDs to an API's format only by setting the profile's `tool_call_id_length`. `Model.prepare_messages` then rewrites the outgoing copy of a call and its result together, with a hash of the original ID (`models/__init__.py::_fit_tool_call_ids`). — A remapped ID must be a pure function of the original, or the cached prefix moves (see "Canonicalize on send" in [Message History & Prompt Caching](message-history-and-caching.md)).
 - Recognize a minted ID by `_utils.TOOL_CALL_ID_PREFIX`, never by a string literal.
+- When an API's IDs are only unique within one response, set the profile's `tool_call_ids_are_response_scoped` rather than rewriting IDs in the adapter. The adapter stores each ID the provider sends through `models/_tool_call_ids.py::stored_tool_call_id`, in `_process_response` and the stream alike, passing the `provider_response_id` and `timestamp` that end up on the `ModelResponse`, and calls `self._restore_response_scoped_tool_call_ids()` before mapping a history. Precedent: `models/openai/_chat_model.py::OpenAIChatModel`. — This is the one value encoded into `tool_call_id`: the suffix is a pure function of the response, so a stored history restores the same IDs, and only the endpoint that issued them gets them back.
 
 ### Replay data
 
