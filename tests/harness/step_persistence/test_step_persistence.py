@@ -1372,6 +1372,14 @@ class TestStepPersistenceCapability:
         assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
         assert (loaded.extra, loaded.capture_frontier) == (3, True)
 
+    def test_a_subclass_keeps_its_own_from_spec(self) -> None:
+        class Own(StepPersistence[None]):
+            @classmethod
+            def from_spec(cls, *args: Any, **kwargs: Any) -> StepPersistence[Any]:
+                return cls(InMemoryStepStore(), agent_name='own')
+
+        assert Own.from_spec().agent_name == 'own'
+
     async def test_from_spec_file_backend_default_directory(self) -> None:
         cap = StepPersistence.from_spec(backend='file')
         assert isinstance(cap.store, FileStepStore)
