@@ -249,10 +249,9 @@ Relay the page's requests with `call_tool_for_app(name, arguments)` (app-visible
 
 `MCPToolset` filters MCP content blocks by `annotations.audience` and preserves `_meta` without sending either to the model:
 
-- Blocks with no `audience` or with `'assistant'` in `audience` become the model-visible return value. Blocks with `audience == ['user']` are kept out of the model-visible return value and stored in wire form under `ToolReturnPart.metadata['mcp_result']` (`MCP_RESULT_METADATA_KEY`). Blocks with `audience == []` are omitted from both.
-- Result-level `_meta` (excluding MCP-reserved prefixes whose second dot-separated label is `modelcontextprotocol` or `mcp`, plus `'fastmcp'`), assistant-block `_meta`, and user-only blocks live together in the JSON-native `MCPResultMetadataWire` record under `ToolReturnPart.metadata['mcp_result']`.
-- Read the typed `MCPToolResultMetadata` view (`meta`, `content_meta: tuple[MCPContentMeta, ...]`, `user_content: tuple[MCPUserContent, ...]`) with `get_mcp_tool_result_metadata(part_or_result)` — it reconstructs native types (`str`, `BinaryImage`/`BinaryContent`, `ResourceLink`, `EmbeddedResource`) identically both in-process and after `ModelMessagesTypeAdapter` or durable-execution JSON round-trips.
-- When any application `_meta` or user-only block is present, `direct_call_tool` returns a `ToolReturn` (which `process_tool_call` hooks and `WrapperToolset` wrappers receive, so inspect or edit `result.return_value` after checking `isinstance(result, ToolReturn)`); plain results with none of them keep returning the bare mapped value. On MCP Apps tools, `'mcp_app'` is merged into the same `metadata` dict.
+- Blocks with no `audience` or with `'assistant'` in `audience` become the model-visible return value. Blocks restricted to `'user'` only are withheld from the model and preserved for application code; blocks with `audience == []` are omitted from both. When every block is excluded and no `structuredContent` was returned, the model receives `[]`.
+- When application `_meta` (protocol-reserved and FastMCP-internal keys are ignored) or user-only blocks are present, `direct_call_tool` returns a `ToolReturn` carrying an opaque metadata record (merged with `'mcp_app'` on MCP Apps tools); plain results keep returning the bare mapped value. `process_tool_call` hooks and `WrapperToolset` wrappers receive that same `ToolReturn`, so check `isinstance(result, ToolReturn)` before inspecting or editing `result.return_value`.
+- Read the typed `MCPToolResultMetadata` (`meta`, `content_meta`, `user_content`) with `get_mcp_tool_result_metadata(part_or_result)` — it returns the same typed values in-process and after `ModelMessagesTypeAdapter` or durable-execution JSON round-trips.
 
 ## Use Embeddings for RAG
 

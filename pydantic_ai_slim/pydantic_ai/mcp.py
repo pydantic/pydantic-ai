@@ -161,8 +161,6 @@ __all__ = (
     'ContentBlock',
     'PromptRole',
     'MCPAppToolResult',
-    'MCP_RESULT_METADATA_KEY',
-    'MCPResultMetadataWire',
     'MCPContentMeta',
     'MCPUserContent',
     'MCPToolResultMetadata',
@@ -714,7 +712,6 @@ ToolResult = (
     | list[Any]
     | Sequence[str | messages.BinaryContent | dict[str, Any] | list[Any]]
     | messages.ToolReturn[Any]
-    | None
 )
 """The result type of an MCP tool call."""
 
@@ -783,34 +780,6 @@ class MCPToolResultMetadata:
     user_content: tuple[MCPUserContent, ...] = ()
     """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
 
-    @classmethod
-    def from_metadata(cls, metadata: Any) -> MCPToolResultMetadata | None:
-        """Parse `ToolReturn.metadata` or `ToolReturnPart.metadata` into a typed `MCPToolResultMetadata`, or `None`."""
-        if not _utils.is_str_dict(metadata) or (raw := metadata.get(MCP_RESULT_METADATA_KEY)) is None:
-            return None
-        try:
-            wire = _MCP_RESULT_METADATA_WIRE_ADAPTER.validate_python(raw)
-            if not wire:
-                return None
-            content_meta = tuple(
-                MCPContentMeta(
-                    index=entry['index'],
-                    assistant_index=entry['assistant_index'],
-                    type=entry['type'],
-                    meta=entry.get('meta'),
-                    resource_meta=entry.get('resource_meta'),
-                    uri=entry.get('uri'),
-                )
-                for entry in wire.get('content_meta', ())
-            )
-            user_content = tuple(
-                _map_mcp_user_block(entry['index'], _MCP_CONTENT_BLOCK_ADAPTER.validate_python(entry['block']))
-                for entry in wire.get('user_content', ())
-            )
-        except (ValidationError, ValueError):
-            return None
-        return cls(meta=wire.get('meta'), content_meta=content_meta, user_content=user_content)
-
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
@@ -824,9 +793,33 @@ def get_mcp_tool_result_metadata(
     [`ToolReturn`][pydantic_ai.messages.ToolReturn]) is model-facing tool output, not metadata, so this returns
     `None` for it rather than inspecting its keys.
     """
-    if isinstance(result, (messages.ToolReturn, messages.BaseToolReturnPart)):
-        return MCPToolResultMetadata.from_metadata(result.metadata)
-    return None
+    if not isinstance(result, (messages.ToolReturn, messages.BaseToolReturnPart)):
+        return None
+    metadata = result.metadata
+    if not _utils.is_str_dict(metadata) or (raw := metadata.get(MCP_RESULT_METADATA_KEY)) is None:
+        return None
+    try:
+        wire = _MCP_RESULT_METADATA_WIRE_ADAPTER.validate_python(raw)
+        if not wire:
+            return None
+        content_meta = tuple(
+            MCPContentMeta(
+                index=entry['index'],
+                assistant_index=entry['assistant_index'],
+                type=entry['type'],
+                meta=entry.get('meta'),
+                resource_meta=entry.get('resource_meta'),
+                uri=entry.get('uri'),
+            )
+            for entry in wire.get('content_meta', ())
+        )
+        user_content = tuple(
+            _map_mcp_user_block(entry['index'], _MCP_CONTENT_BLOCK_ADAPTER.validate_python(entry['block']))
+            for entry in wire.get('user_content', ())
+        )
+    except (ValidationError, ValueError):
+        return None
+    return MCPToolResultMetadata(meta=wire.get('meta'), content_meta=content_meta, user_content=user_content)
 
 
 class CallToolFunc(Protocol):
@@ -1803,13 +1796,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         When the result carries application-level `_meta` (at the result or content-block level) or
         content blocks restricted to `annotations.audience == ['user']`, this returns a
-        [`ToolReturn`][pydantic_ai.messages.ToolReturn] with a JSON-native [`MCPResultMetadataWire`][pydantic_ai.mcp.MCPResultMetadataWire]
-        record under `metadata['mcp_result']` (`MCP_RESULT_METADATA_KEY`) so they stay accessible to
-        application code without reaching the model. Use
-        [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata] to read the typed
-        [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] view (both in-process and after
-        `ModelMessagesTypeAdapter` or durable-execution JSON round-trips). Otherwise this returns the
-        mapped return value directly.
+        [`ToolReturn`][pydantic_ai.messages.ToolReturn] with an opaque record in `metadata` so they stay
+        accessible to application code without reaching the model. Read the typed
+        [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] view with
+        [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata]. Otherwise this
+        returns the mapped return value directly.
 
         Args:
             name: The name of the tool to call.
@@ -2583,8 +2574,6 @@ def _select_mcp_return_value(
             return structured['result']
         return structured
 
-    if not assistant_parts and result.content:
-        return None
     return _map_mcp_tool_results(assistant_parts)
 
 

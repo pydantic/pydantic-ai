@@ -45,7 +45,6 @@ from pydantic_ai._mcp_apps import (
     MCP_APP_METADATA_KEY,
     MCP_RESULT_METADATA_KEY,
     get_mcp_app_tool_result,
-    redact_mcp_metadata_binary,
 )
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup, is_str_dict
@@ -4462,6 +4461,20 @@ def _register_result_meta_tools(server: FastMCP[None]) -> None:
             meta={'request_id': 'req-1'},
         )
 
+    @server.tool()
+    async def user_before_meta_assistant() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(type='text', text='for user', annotations=Annotations(audience=['user'])),
+                McpTextContent(
+                    type='text',
+                    text='for model',
+                    annotations=Annotations(audience=['assistant']),
+                    _meta={'shifted': True},
+                ),
+            ]
+        )
+
 
 def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
     @server.tool()
@@ -4671,6 +4684,7 @@ class TestMCPToolResultMetadata:
             emb_blob_res = await toolset.direct_call_tool('embedded_blob_with_meta', {})
             link_res = await toolset.direct_call_tool('resource_link_with_meta', {})
             multi_res = await toolset.direct_call_tool('multi_part_partial_meta', {})
+            shifted_res = await toolset.direct_call_tool('user_before_meta_assistant', {})
 
         # `structuredContent` is selected as `return_value` while fallback block `_meta` is still preserved.
         assert get_mcp_tool_result_metadata(top_res) == snapshot(
@@ -4799,6 +4813,22 @@ class TestMCPToolResultMetadata:
         assert isinstance(multi_res, ToolReturn)
         assert multi_res.return_value == ['plain', 'tagged']
 
+        # When an earlier block is filtered out, `index` (wire position) differs from `assistant_index`.
+        assert get_mcp_tool_result_metadata(shifted_res) == snapshot(
+            MCPToolResultMetadata(
+                content_meta=(MCPContentMeta(index=1, assistant_index=0, type='text', meta={'shifted': True}),),
+                user_content=(
+                    MCPUserContent(
+                        index=0,
+                        content='for user',
+                        annotations=ResourceAnnotations(audience=['user']),
+                    ),
+                ),
+            )
+        )
+        assert isinstance(shifted_res, ToolReturn)
+        assert shifted_res.return_value == 'for model'
+
     async def test_audience_filtering_and_typed_user_content(self, meta_server: FastMCP[None]) -> None:
         toolset = MCPToolset(meta_server)
         async with toolset:
@@ -4899,7 +4929,7 @@ class TestMCPToolResultMetadata:
             )
         )
         assert isinstance(all_user, ToolReturn)
-        assert all_user.return_value is None
+        assert all_user.return_value == []
 
         assert get_mcp_tool_result_metadata(all_user_structured) == snapshot(
             MCPToolResultMetadata(
@@ -4914,7 +4944,7 @@ class TestMCPToolResultMetadata:
         )
         assert isinstance(all_user_structured, ToolReturn)
         assert all_user_structured.return_value == {'summary': 'ok'}
-        assert empty_only is None
+        assert empty_only == []
         assert empty_mixed == 'visible'
 
     async def test_accessor_edge_cases(self) -> None:
@@ -4925,38 +4955,53 @@ class TestMCPToolResultMetadata:
         assert get_mcp_tool_result_metadata(ToolReturn(return_value='ok')) is None
 
         # Empty or invalid wire records return `None`.
-        assert MCPToolResultMetadata.from_metadata(None) is None
-        assert MCPToolResultMetadata.from_metadata({MCP_RESULT_METADATA_KEY: {}}) is None
-        assert MCPToolResultMetadata.from_metadata({MCP_RESULT_METADATA_KEY: 'invalid'}) is None
         assert (
-            MCPToolResultMetadata.from_metadata(
-                {
-                    MCP_RESULT_METADATA_KEY: {
-                        'user_content': [{'index': 0, 'block': {'type': 'image', 'mimeType': 'image/png'}}]
-                    }
-                }
+            get_mcp_tool_result_metadata(ToolReturn(return_value='ok', metadata={MCP_RESULT_METADATA_KEY: {}})) is None
+        )
+        assert (
+            get_mcp_tool_result_metadata(ToolReturn(return_value='ok', metadata={MCP_RESULT_METADATA_KEY: 'invalid'}))
+            is None
+        )
+        assert (
+            get_mcp_tool_result_metadata(
+                ToolReturn(
+                    return_value='ok',
+                    metadata={
+                        MCP_RESULT_METADATA_KEY: {
+                            'user_content': [{'index': 0, 'block': {'type': 'image', 'mimeType': 'image/png'}}]
+                        }
+                    },
+                )
             )
             is None
         )
         assert (
-            MCPToolResultMetadata.from_metadata(
-                {
-                    MCP_RESULT_METADATA_KEY: {
-                        'user_content': [
-                            {
-                                'index': 0,
-                                'block': {'type': 'image', 'data': '!!!not-base64!!!', 'mimeType': 'image/png'},
-                            }
-                        ]
-                    }
-                }
+            get_mcp_tool_result_metadata(
+                ToolReturn(
+                    return_value='ok',
+                    metadata={
+                        MCP_RESULT_METADATA_KEY: {
+                            'user_content': [
+                                {
+                                    'index': 0,
+                                    'block': {'type': 'image', 'data': '!!!not-base64!!!', 'mimeType': 'image/png'},
+                                }
+                            ]
+                        }
+                    },
+                )
             )
             is None
         )
 
         # User block without `annotations` parses with `annotations=None`.
-        parsed = MCPToolResultMetadata.from_metadata(
-            {MCP_RESULT_METADATA_KEY: {'user_content': [{'index': 0, 'block': {'type': 'text', 'text': 'bare'}}]}}
+        parsed = get_mcp_tool_result_metadata(
+            ToolReturn(
+                return_value='ok',
+                metadata={
+                    MCP_RESULT_METADATA_KEY: {'user_content': [{'index': 0, 'block': {'type': 'text', 'text': 'bare'}}]}
+                },
+            )
         )
         assert parsed == MCPToolResultMetadata(user_content=(MCPUserContent(index=0, content='bare'),))
 
@@ -5154,10 +5199,18 @@ class TestMCPToolResultMetadata:
         assert 'data' not in redacted_part.metadata[MCP_RESULT_METADATA_KEY]['user_content'][1]['block']
         assert 'blob' not in redacted_part.metadata[MCP_RESULT_METADATA_KEY]['user_content'][4]['block']['resource']
 
-        # Non-dict entries in malformed `user_content` are left untouched by `redact_mcp_metadata_binary`.
-        assert redact_mcp_metadata_binary({MCP_RESULT_METADATA_KEY: {'user_content': ['raw']}}) == {
-            MCP_RESULT_METADATA_KEY: {'user_content': ['raw']}
-        }
+        # Non-dict entries in malformed `user_content` are left untouched when redacting binary content.
+        malformed_part = ToolReturnPart(
+            tool_name='audience_user_all_variants',
+            content='ok',
+            tool_call_id='c-raw',
+            metadata={MCP_RESULT_METADATA_KEY: {'user_content': ['raw']}},
+        )
+        redacted_malformed = tool_result_otel_value(
+            malformed_part, InstrumentationSettings(include_binary_content=False)
+        )
+        assert isinstance(redacted_malformed, ToolReturnPart)
+        assert redacted_malformed.metadata == {MCP_RESULT_METADATA_KEY: {'user_content': ['raw']}}
 
         # `ui_visibility='redacted'` strips `'mcp_result'` (alongside `'mcp_app'`) while keeping other keys.
         redacted_for_client = client_tool_return(part, 'redacted')

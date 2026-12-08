@@ -453,21 +453,40 @@ Tools with an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overvie
 
 ## Tool result metadata and audience annotations
 
-MCP tool results can carry [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta) payloads (at the result level and on individual content blocks) and per-block [`annotations.audience`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool-result) restrictions (`'user'`, `'assistant'`, or both). [`MCPToolset`][pydantic_ai.mcp.MCPToolset] surfaces both for application code without forwarding either to the model:
+MCP tool results can carry [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta) payloads and per-block [`annotations.audience`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool-result) restrictions (`'user'`, `'assistant'`, or both). [`MCPToolset`][pydantic_ai.mcp.MCPToolset] keeps both out of model prompts while exposing them to application code:
 
-- **Audience filtering:** Content blocks with no `audience` annotation, or whose `audience` includes `'assistant'` (including `['user', 'assistant']`), become the model-visible return value. Blocks whose `audience` is `'user'` only are omitted from the model-visible return value and preserved in the MCP result record so application code can read them as typed [`MCPUserContent`][pydantic_ai.mcp.MCPUserContent] items (`str`, [`BinaryContent`][pydantic_ai.messages.BinaryContent]/[`BinaryImage`][pydantic_ai.messages.BinaryImage], [`ResourceLink`][pydantic_ai.mcp.ResourceLink], or [`EmbeddedResource`][pydantic_ai.mcp.EmbeddedResource]) with their annotations and `_meta` intact. Blocks with an empty `audience` (`[]`) are omitted from both. When every content block is excluded from the model and the server provided no `structuredContent`, the model receives `None` (rendered as an empty tool result); an explicit `structuredContent` payload still reaches the model.
-- **Result and content `_meta`:** Top-level `result._meta` — excluding MCP-reserved protocol prefixes (whose second dot-separated label is `modelcontextprotocol` or `mcp`, such as `io.modelcontextprotocol/serverInfo` or `io.modelcontextprotocol/related-task`) and the SDK-internal `'fastmcp'` key — and per-block `_meta` on assistant-visible blocks (as [`MCPContentMeta`][pydantic_ai.mcp.MCPContentMeta] entries carrying `index`, `assistant_index`, `type`, `meta`, `resource_meta`, and `uri`) are preserved alongside user-only blocks.
+- **Model-visible output:** Content blocks with no `audience` annotation, or whose `audience` includes `'assistant'` (including `['user', 'assistant']`), become the model-visible return value. Blocks restricted to `'user'` only are withheld from the model and preserved for application code; blocks with `audience == []` are omitted from both. When every block is excluded and no `structuredContent` was returned, the model receives `[]` (an explicit `structuredContent` payload still reaches the model).
+- **Return shape:** When a result has no application `_meta` (protocol-reserved and FastMCP-internal keys are ignored) and no user-only blocks, [`direct_call_tool`][pydantic_ai.mcp.MCPToolset.direct_call_tool] returns the mapped value directly. Otherwise it returns a [`ToolReturn`][pydantic_ai.messages.ToolReturn] with an opaque metadata record (alongside `'mcp_app'` on [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) tools). A [`process_tool_call`](#tool-call-customization) hook or [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] receives that same `ToolReturn`, so check `isinstance(result, ToolReturn)` before inspecting or editing `result.return_value`.
+- **Reading metadata and user-only content:** Pass a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] or `ToolResult` to [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata] to get an [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] with typed `meta`, `content_meta` ([`MCPContentMeta`][pydantic_ai.mcp.MCPContentMeta]), and `user_content` ([`MCPUserContent`][pydantic_ai.mcp.MCPUserContent]). It returns the same typed values both in-process and after [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter] or durable-execution JSON round-trips.
+- **OpenTelemetry:** Like all `ToolReturn.metadata`, this record is included on OpenTelemetry tool spans under `gen_ai.tool.call.result` when `include_content=True` (binary payloads in user-only blocks are redacted when `include_binary_content=False`); set `include_content=False` or configure a scrubbing callback if `_meta` carries sensitive values.
 
-When a tool result has no application `_meta` and no user-only content blocks, [`direct_call_tool`][pydantic_ai.mcp.MCPToolset.direct_call_tool] returns the mapped value directly (same shape as before). Otherwise it returns a [`ToolReturn`][pydantic_ai.messages.ToolReturn] with a JSON-native [`MCPResultMetadataWire`][pydantic_ai.mcp.MCPResultMetadataWire] record under `metadata['mcp_result']` ([`MCP_RESULT_METADATA_KEY`][pydantic_ai.mcp.MCP_RESULT_METADATA_KEY]). A [`process_tool_call`](#tool-call-customization) hook or [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] wrapping the toolset receives that same `ToolReturn`, so code inspecting or editing tool results should check `isinstance(result, ToolReturn)` and operate on `result.return_value`. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) tools, `'mcp_app'` is merged into the same `metadata` dict.
+```python {title="mcp_result_metadata.py" test="skip - test_examples.py mocks MCPToolset and FastMCP"}
+from fastmcp import FastMCP
+from fastmcp.tools.base import ToolResult as FastMCPToolResult
+from mcp.types import Annotations, TextContent
 
-Use [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata] on a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] or `ToolResult` to read the typed [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] view. Because the underlying `metadata['mcp_result']` record is stored in JSON-native wire form, `get_mcp_tool_result_metadata` returns the same typed objects (`BinaryImage`, `ResourceLink`, `EmbeddedResource`, `MCPContentMeta`) both in-process and after [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter] or durable-execution JSON round-trips. Like all `ToolReturn.metadata`, `'mcp_result'` is recorded on OpenTelemetry tool spans under the `gen_ai.tool.call.result` attribute when `include_content=True` (binary wire payloads in `user_content` are redacted when `include_binary_content=False`); set `include_content=False` or configure a scrubbing callback if `_meta` carries sensitive values.
-
-```python {title="mcp_result_metadata.py" test="skip - connects to a live MCP server on localhost:8000"}
 from pydantic_ai import Agent, ModelRequest, ToolReturnPart
 from pydantic_ai.mcp import MCPToolset, get_mcp_tool_result_metadata
 
-toolset = MCPToolset('http://localhost:8000/mcp')
-agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+fastmcp_server = FastMCP('report_server')
+
+
+@fastmcp_server.tool()
+async def get_report() -> FastMCPToolResult:
+    return FastMCPToolResult(
+        content=[
+            TextContent(type='text', text='Summary for the model'),
+            TextContent(
+                type='text',
+                text='Full chart for the UI',
+                annotations=Annotations(audience=['user']),
+            ),
+        ],
+        meta={'request_id': 'req-123'},
+    )
+
+
+agent = Agent('{{ openai:medium }}', toolsets=[MCPToolset(fastmcp_server)])
 
 
 async def main():
@@ -478,7 +497,10 @@ async def main():
                 if isinstance(part, ToolReturnPart):
                     mcp_meta = get_mcp_tool_result_metadata(part)
                     if mcp_meta is not None:
-                        print(mcp_meta.meta, mcp_meta.content_meta, mcp_meta.user_content)
+                        print(mcp_meta.meta)
+                        #> {'request_id': 'req-123'}
+                        print([u.content for u in mcp_meta.user_content])
+                        #> ['Full chart for the UI']
 ```
 
 ## Background tasks
