@@ -470,17 +470,21 @@ HISTORIES = Path(__file__).parent / 'histories'
     [
         ('main_background_only', BackgroundToolsWorkflow),
         ('main_background_with_foreground_sibling', BackgroundToolsSiblingWorkflow),
+        ('main_background_and_foreground_in_one_toolset', BackgroundToolsSharedToolsetWorkflow),
     ],
 )
 async def test_histories_recorded_before_the_in_flight_registry_replay(
-    workflow_id: str, workflow_cls: type[BackgroundToolsWorkflow | BackgroundToolsSiblingWorkflow]
+    workflow_id: str,
+    workflow_cls: type[BackgroundToolsWorkflow | BackgroundToolsSiblingWorkflow | BackgroundToolsSharedToolsetWorkflow],
 ) -> None:
     """Workflows that started before `BackgroundTools` moved onto `ctx.in_flight` replay on the current code.
 
     Each history was recorded with the previous `BackgroundTools`, running these workflows and agents: one with only
-    a background call, and one whose background result arrives while a foreground call of the same step still runs.
-    A workflow in flight across the upgrade replays its history on the new code, so the new code must make the same
-    model requests and tool calls, in the same order.
+    a background call, one whose background result arrives while a foreground call of the same step still runs, and
+    one whose background and foreground calls come from the same toolset. A workflow in flight across the upgrade
+    replays its history on the new code, so the new code must make the same model requests and tool calls, in the
+    same order. The calls from one toolset have activities of the same type, which Temporal tells apart only by
+    order, so that workflow also checks that each call gets its own recorded result.
     """
     history = WorkflowHistory.from_json(workflow_id, (HISTORIES / f'{workflow_id}.json').read_text())
     # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
