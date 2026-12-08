@@ -6,7 +6,8 @@ connects to this listener instead, which makes the hop to the [`EgressProxy`][py
 passes the destination's hostname through unchanged, leaving the proxy to resolve it and apply its own ACL.
 
 `--proxy-bypass-list=<-loopback>` removes Chrome's implicit exemption for loopback and link-local destinations,
-and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` keeps WebRTC from sending UDP outside the proxy.
+`--force-webrtc-ip-handling-policy=disable_non_proxied_udp` keeps WebRTC from sending UDP outside the proxy, and
+`--host-resolver-rules` disables browser-side hostname resolution so names only leave over the tunnel.
 Chrome has no fallback to a direct connection, so a connection the listener does not relay fails.
 """
 
@@ -19,6 +20,7 @@ import ipaddress
 import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from typing import get_args
 
 import anyio
 import httpx2
@@ -34,6 +36,7 @@ from pydantic_ai_harness._browser_egress import (
     PRIVATE_ADDRESS_REASON,
     EgressPolicy,
     EgressRequest,
+    RequestKind,
     url_host,
 )
 
@@ -46,6 +49,9 @@ REPLY_CONNECTED = b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00'
 REPLY_NOT_ALLOWED = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
 MAX_RESPONSE_HEAD_BYTES = 16_384
 """Largest `CONNECT` response head a proxy may send before the tunnel is refused."""
+MAX_INTERIM_CONNECT_HEADS = 5
+"""Most interim `1xx` response heads accepted before a final `CONNECT` status."""
+_FULL_ALLOWLIST_REACH: frozenset[RequestKind] = frozenset(get_args(RequestKind))
 
 Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
 """A connected stream, as `asyncio.open_connection` returns it."""
@@ -74,6 +80,7 @@ def proxied_chromium_args(http_socks_port: int, ws_socks_port: int | None = None
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--disable-quic',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     ]
 
 
@@ -86,14 +93,14 @@ async def egress_proxy_tunnel(
 ) -> AsyncGenerator[int]:
     """Serve a SOCKS5 listener on a loopback port that dials `egress_proxy`, and yield the port.
 
-    With a `policy`, each connection is checked against `blocked_domains` (and `allowed_domains` whenever
-    `allowlist_reach` is non-empty) before it is dialed, bounding redirect hops and passive subresources at the
-    socket layer too since a SOCKS5 connection carries only the host and port. Under `enforce_policy_on_all`, a
-    custom `EgressPolicy.refuse` override also runs against the socket's `ws://host:port/` view, which is what
-    WebSocket listeners (`CDPBrowser`'s and `PlaywrightBrowser`'s) need.
+    With a `policy`, each connection is checked against `blocked_domains` (plus `allowed_domains` under
+    `enforce_policy_on_all`, or on the HTTP tunnel when `allowlist_reach` covers all request kinds including
+    `subresource` and `subframe`) before it is dialed. Under `enforce_policy_on_all`, a custom `EgressPolicy.refuse`
+    override also runs against the socket's `ws://host:port/` view, which is what WebSocket listeners
+    (`CDPBrowser`'s and `PlaywrightBrowser`'s) need.
 
     The policy's address rules never apply here: the hostname goes to the upstream proxy, which resolves it and
-    decides whether it may be reached.
+    decides whether it may be reached (while literal cloud-metadata IP addresses remain blocked client-side).
     """
     checked_policy = _tunnel_policy(policy, enforce_policy_on_all=enforce_policy_on_all)
 
@@ -156,13 +163,14 @@ def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) 
         return None
     if enforce_policy_on_all:
         return proxied_egress_policy(policy)
+    full_reach = _FULL_ALLOWLIST_REACH <= set(policy.allowlist_reach)
     return proxied_egress_policy(
         EgressPolicy(
-            allowed_domains=policy.allowed_domains if policy.allowlist_reach else None,
+            allowed_domains=policy.allowed_domains if full_reach else None,
             blocked_domains=policy.blocked_domains,
             include_subdomains=policy.include_subdomains,
             block_private_addresses=False,
-            allowlist_reach=frozenset({'data'}) if policy.allowlist_reach else frozenset(),
+            allowlist_reach=frozenset({'data'}) if full_reach else frozenset(),
             resolved_kinds=frozenset(),
         )
     )
@@ -391,9 +399,17 @@ async def _connect_handshake(
     lines.extend(_proxy_header_lines(dict(egress_proxy.headers or {}), credentials))
     writer.write('\r\n'.join(lines).encode('latin-1') + b'\r\n\r\n')
     await writer.drain()
-    status = (await _read_response_head(reader)).partition(b'\r\n')[0].split(b' ', 2)
-    if len(status) < 2 or status[1] != b'200':
+    for _ in range(MAX_INTERIM_CONNECT_HEADS + 1):
+        status = (await _read_response_head(reader)).partition(b'\r\n')[0].split(b' ', 2)
+        if len(status) < 2 or len(status[1]) != 3 or not status[1].isdigit():
+            raise OSError('upstream proxy refused CONNECT')
+        code = int(status[1])
+        if 100 <= code < 200:
+            continue
+        if 200 <= code < 300:
+            return
         raise OSError('upstream proxy refused CONNECT')
+    raise OSError('upstream proxy refused CONNECT')
 
 
 async def _socks5_handshake(

@@ -668,15 +668,17 @@ the run. Two loopback SOCKS5 tunnels carry it, because Chromium's own `--proxy-s
 credential, a custom header or a TLS setting, and it connects there or not at all: `http` and `https` go through one,
 `ws` and `wss` through the other, which applies the whole egress policy to the socket (where a custom
 `EgressPolicy.refuse` sees a WebSocket as `ws://host:port/`, without its real scheme or path). `<-loopback>` removes
-its implicit exemption for loopback and link-local destinations, and non-proxied WebRTC UDP is disabled.
+its implicit exemption for loopback and link-local destinations, non-proxied WebRTC UDP and QUIC are disabled, and
+`--host-resolver-rules` turns off browser-side hostname resolution.
 
 In this mode the proxy resolves the destination and enforces its own allowlist, so the hostname goes to it as written
 and this session does not look anything up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
-addresses remain blocked client-side), and a name that only resolves on the proxy's network works. `allowed_domains`
-and `blocked_domains` still apply to the hostname at the tunnel before any connection is dialed (bounding passive
-subresources and redirect hops too whenever `allowlist_reach` is non-empty, since a SOCKS5 connection carries only the
-host and port). DNS rebinding is the proxy's to
-refuse, since it is the only party that resolves the name.
+addresses remain blocked client-side), and a name that only resolves on the proxy's network works. `blocked_domains`
+and the metadata IP-literal check apply at both tunnels before any connection is dialed; `allowed_domains` continues to
+apply in the route guard (covering navigation, data requests and their redirect hops while leaving passive subresources
+and sub-frame documents reachable under the default `allowlist_reach`), at the WebSocket tunnel, and at the HTTP tunnel
+too when `allowlist_reach` includes `subresource` and `subframe`. DNS rebinding is the proxy's to refuse, since it is
+the only party that resolves the name.
 
 A browser already running behind `cdp_url` owns its own network configuration, so it cannot be routed from Python:
 that combination raises `UserError` unless you pass `proxy=False`, which is how to attach such a browser under

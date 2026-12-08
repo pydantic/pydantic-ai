@@ -213,14 +213,16 @@ not used.
 [`Egress`][pydantic_ai.capabilities.Egress] on the agent sets it for the run. Two loopback SOCKS5 tunnels carry it,
 because Chrome's own `--proxy-server` flags cannot hold a proxy credential, a custom header or a TLS setting: `http`
 and `https` go through one, `ws` and `wss` through the other, which applies the whole egress policy to the socket.
-`<-loopback>` removes Chrome's implicit exemption for loopback and link-local destinations, and non-proxied WebRTC UDP
-is disabled.
+`<-loopback>` removes Chrome's implicit exemption for loopback and link-local destinations, non-proxied WebRTC UDP and
+QUIC are disabled, and `--host-resolver-rules` turns off browser-side hostname resolution.
 
 The proxy resolves the destination and enforces its own allowlist, so a connection carries the hostname as written and
 this capability stops looking names up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
-addresses remain blocked client-side), while `allowed_domains` and `blocked_domains` still apply to each hostname, at
-the tunnels (bounding passive subresources too whenever `allowlist_reach` is non-empty) and in `Fetch` interception. DNS rebinding is the proxy's to refuse, since it is the only party that
-resolves the name.
+addresses remain blocked client-side). `blocked_domains` and the metadata IP-literal check apply at both tunnels before
+any connection is dialed, while `allowed_domains` continues to apply in `Fetch` interception (leaving passive
+subresources and sub-frame documents reachable under the default `allowlist_reach`), at the WebSocket tunnel, and at
+the HTTP tunnel too when `allowlist_reach` includes `subresource` and `subframe`. DNS rebinding is the proxy's to
+refuse, since it is the only party that resolves the name.
 
 See [network egress](../egress.md) for the other paths `Egress` covers.
 

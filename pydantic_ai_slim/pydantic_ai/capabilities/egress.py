@@ -52,8 +52,9 @@ class EgressProxy:
     url: str
     """Proxy URL, with scheme `http://`, `https://`, `socks5://` or `socks5h://`.
 
-    Credentials in the URL (`http://user:pass@proxy:3128`) are sent to the proxy as Basic auth. A `socks5h://`
-    proxy resolves the destination name itself; use it for names that only resolve on the proxy's network.
+    Credentials in the URL (`http://user:pass@proxy:3128`) are sent to the proxy as Basic auth (or SOCKS5
+    username/password auth). Both `socks5://` and `socks5h://` send the destination hostname to the proxy without
+    local DNS resolution.
     """
 
     _: KW_ONLY
@@ -68,9 +69,11 @@ class EgressProxy:
     """
 
     verify: ssl.SSLContext | str | bool = True
-    """TLS verification for a `https://` proxy connection: `True`, a CA bundle path, or an `ssl.SSLContext`.
+    """TLS verification for a `https://` proxy connection: `True`, `False`, a CA bundle path, or an `ssl.SSLContext`.
 
-    It covers the hop to the proxy only. Destination TLS is the client's own `verify`, unchanged.
+    It covers the hop to the proxy only; destination TLS is the client's own `verify`, unchanged. Durable execution
+    rejects an `ssl.SSLContext` because it cannot be serialized across workers; pass a CA bundle path or boolean
+    `verify` instead.
     """
 
     def __post_init__(self) -> None:
@@ -118,7 +121,13 @@ class Egress(AbstractCapability[AgentDepsT]):
     """The proxy every covered request goes through."""
 
     id: str | None = 'egress'
-    """Fixed, so a later `Egress` replaces an earlier one whole; pass distinct ids to keep both."""
+    """Capability identifier and durable proxy scope.
+
+    A later `Egress` with the same `id` replaces an earlier one whole; distinct `id`s keep both instances, though
+    only the last active `Egress` applies to a run. Under durable execution, `id` is also part of the non-secret
+    proxy identity used for worker verification and Prefect cache keys, so runs sharing one proxy gateway URL under
+    different credentials can set a distinct `id` per authorization scope.
+    """
 
     def __init__(self, proxy: EgressProxy | str, *, id: str | None = 'egress') -> None:
         from pydantic_ai._egress import coerce_egress_proxy

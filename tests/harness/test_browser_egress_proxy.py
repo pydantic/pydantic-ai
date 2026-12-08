@@ -24,8 +24,9 @@ from pydantic_ai import ModelRetry
 from pydantic_ai._egress import set_current_egress_proxy
 from pydantic_ai.capabilities import EgressProxy
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_harness._browser_egress import PRIVATE_ADDRESS_REASON, EgressPolicy, EgressRequest
+from pydantic_ai_harness._browser_egress import PRIVATE_ADDRESS_REASON, EgressPolicy, EgressRequest, RequestKind
 from pydantic_ai_harness._egress_tunnel import (
+    MAX_INTERIM_CONNECT_HEADS,
     REPLY_CONNECTED,
     REPLY_NOT_ALLOWED,
     egress_proxy_tunnel,
@@ -368,6 +369,26 @@ class TestOpenViaEgressProxy:
             with pytest.raises(OSError, match='refused CONNECT'):
                 await open_via_egress_proxy(EgressProxy(proxy.url), 'origin.internal', 443)
 
+    async def test_connect_skips_interim_1xx_and_accepts_any_2xx_while_refusing_malformed_or_excessive_1xx(
+        self,
+    ) -> None:
+        early_hints_then_204 = (
+            b'HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n'
+        )
+        async with scripted_proxy(early_hints_then_204) as ok_proxy:
+            _, writer = await open_via_egress_proxy(EgressProxy(ok_proxy.url), 'origin.internal', 443)
+            writer.close()
+            await writer.wait_closed()
+
+        too_many_1xx = b'HTTP/1.1 103 Early Hints\r\n\r\n' * (MAX_INTERIM_CONNECT_HEADS + 1)
+        async with scripted_proxy(too_many_1xx) as loop_proxy:
+            with pytest.raises(OSError, match='refused CONNECT'):
+                await open_via_egress_proxy(EgressProxy(loop_proxy.url), 'origin.internal', 443)
+
+        async with scripted_proxy(b'HTTP/1.1 bad\r\n\r\n') as bad_proxy:
+            with pytest.raises(OSError, match='refused CONNECT'):
+                await open_via_egress_proxy(EgressProxy(bad_proxy.url), 'origin.internal', 443)
+
     async def test_a_socks5_proxy_receives_the_name_and_the_credentials(self) -> None:
         async with echo() as origin, socks5_proxy(('127.0.0.1', origin.port), credentials=('user', 'p@ss')) as proxy:
             reader, writer = await open_via_egress_proxy(
@@ -626,24 +647,36 @@ class TestEgressProxyTunnel:
 
         assert upstream.requests == []
 
-    async def test_the_allowlist_bounds_sockets_whenever_allowlist_reach_is_non_empty(self) -> None:
-        """`allowed_domains` applies at the tunnel whenever `allowlist_reach` is non-empty, bounding redirect hops too."""
+    async def test_the_allowlist_bounds_http_sockets_only_when_allowlist_reach_covers_subresources_and_subframes(
+        self,
+    ) -> None:
+        """Default `allowlist_reach` leaves HTTP subresource/subframe sockets open while full reach locks them down."""
+        from typing import get_args
+
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
-            policy = EgressPolicy(allowed_domains=['allowed.test'])
+            policy = EgressPolicy(allowed_domains=['allowed.test'], blocked_domains=['blocked.test'])
             async with egress_proxy_tunnel(EgressProxy(upstream.url), policy) as port:
+                _, writer, reply = await socks5_connect(port, 'other.test', 443)
+                assert reply == REPLY_CONNECTED
+                writer.close()
+                await writer.wait_closed()
+
+                _, writer, reply = await socks5_connect(port, 'blocked.test', 443)
+                assert reply == REPLY_NOT_ALLOWED
+                writer.close()
+                await writer.wait_closed()
+
+            full_reach_policy = EgressPolicy(
+                allowed_domains=['allowed.test'],
+                allowlist_reach=frozenset(get_args(RequestKind)),
+            )
+            async with egress_proxy_tunnel(EgressProxy(upstream.url), full_reach_policy) as port:
                 _, writer, reply = await socks5_connect(port, 'other.test', 443)
                 assert reply == REPLY_NOT_ALLOWED
                 writer.close()
                 await writer.wait_closed()
 
                 _, writer, reply = await socks5_connect(port, 'allowed.test', 443)
-                assert reply == REPLY_CONNECTED
-                writer.close()
-                await writer.wait_closed()
-
-            unbounded_policy = EgressPolicy(allowed_domains=['allowed.test'], allowlist_reach=frozenset())
-            async with egress_proxy_tunnel(EgressProxy(upstream.url), unbounded_policy) as port:
-                _, writer, reply = await socks5_connect(port, 'other.test', 443)
                 assert reply == REPLY_CONNECTED
                 writer.close()
                 await writer.wait_closed()
@@ -725,6 +758,7 @@ class TestEgressProxyTunnel:
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--disable-quic',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         ]
 
     def test_a_two_tunnel_browser_splits_http_from_sockets(self) -> None:
@@ -734,6 +768,7 @@ class TestEgressProxyTunnel:
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--disable-quic',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         ]
 
 
@@ -827,13 +862,18 @@ class TestPlaywrightBrowserEgressProxy:
         monkeypatch.setattr(playwright_toolset, 'async_playwright', DriverCM)
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
             session = PlaywrightBrowserSession(
-                policy=EgressPolicy(allowed_domains=['allowed.internal']),
+                policy=EgressPolicy(allowed_domains=['allowed.internal'], blocked_domains=['blocked.internal']),
                 proxy=upstream.url,
             )
             await session.__aenter__()
             try:
                 # Before `ensure_page()` launches Chromium, `decide()` already honors the proxy policy.
                 assert await session.decide(EgressRequest(url='http://allowed.internal/x', kind='navigation')) is None
+                assert (
+                    await session.decide(EgressRequest(url='http://cdn.internal/x', kind='navigation'))
+                    == 'domain not in allowed_domains'
+                )
+                assert await session.decide(EgressRequest(url='http://cdn.internal/app.js', kind='subresource')) is None
                 assert (
                     await session.decide(EgressRequest(url='http://169.254.169.254/x', kind='navigation'))
                     == PRIVATE_ADDRESS_REASON
@@ -847,10 +887,10 @@ class TestPlaywrightBrowserEgressProxy:
                 http_port = int(proxy_flag.split('http=socks5://127.0.0.1:')[1].split(';')[0])
                 ws_port = int(proxy_flag.split('socks=socks5://127.0.0.1:')[1])
 
-                _, blocked_ws, blocked_reply = await socks5_connect(ws_port, 'blocked.internal', 443)
-                assert blocked_reply == REPLY_NOT_ALLOWED
-                blocked_ws.close()
-                await blocked_ws.wait_closed()
+                _, offlist_ws, offlist_ws_reply = await socks5_connect(ws_port, 'cdn.internal', 443)
+                assert offlist_ws_reply == REPLY_NOT_ALLOWED
+                offlist_ws.close()
+                await offlist_ws.wait_closed()
 
                 _, meta_ws, meta_reply = await socks5_connect(ws_port, '169.254.169.254', 80)
                 assert meta_reply == REPLY_NOT_ALLOWED
@@ -865,25 +905,28 @@ class TestPlaywrightBrowserEgressProxy:
                 ws_writer.close()
                 await ws_writer.wait_closed()
 
-                _, blocked_http, blocked_http_reply = await socks5_connect(http_port, 'cdn.internal', 80)
+                _, blocked_http, blocked_http_reply = await socks5_connect(http_port, 'blocked.internal', 80)
                 assert blocked_http_reply == REPLY_NOT_ALLOWED
                 blocked_http.close()
                 await blocked_http.wait_closed()
 
-                http_reader, http_writer, http_reply = await socks5_connect(http_port, 'sub.allowed.internal', 80)
-                assert http_reply == REPLY_CONNECTED
-                http_writer.write(b'http-ping')
-                await http_writer.drain()
-                assert await http_reader.readexactly(9) == b'http-ping'
-                http_writer.close()
-                await http_writer.wait_closed()
+                # Passive subresources on un-blocked third-party CDNs remain reachable over the HTTP tunnel
+                # under default `allowlist_reach`.
+                cdn_reader, cdn_writer, cdn_reply = await socks5_connect(http_port, 'cdn.internal', 80)
+                assert cdn_reply == REPLY_CONNECTED
+                cdn_writer.write(b'http-ping')
+                await cdn_writer.drain()
+                assert await cdn_reader.readexactly(9) == b'http-ping'
+                cdn_writer.close()
+                await cdn_writer.wait_closed()
             finally:
                 await session.__aexit__(None)
 
-        assert [target for target, _ in upstream.requests] == ['allowed.internal:443', 'sub.allowed.internal:80']
+        assert [target for target, _ in upstream.requests] == ['allowed.internal:443', 'cdn.internal:80']
         assert origin.received == [b'ws-ping', b'http-ping']
         assert '--proxy-bypass-list=<-loopback>' in launch_flags
         assert '--webrtc-ip-handling-policy=disable_non_proxied_udp' in launch_flags
+        assert '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' in launch_flags
 
     async def test_lazy_decide_honors_run_egress_proxy_before_launch(self) -> None:
         from pydantic_ai_harness.playwright import PlaywrightBrowserSession
@@ -1004,10 +1047,10 @@ class TestCDPBrowserEgressProxy:
                 http_port = int(proxy_flag.split('http=socks5://127.0.0.1:')[1].split(';')[0])
                 ws_port = int(proxy_flag.split('socks=socks5://127.0.0.1:')[1])
 
-                _, blocked_ws, blocked_reply = await socks5_connect(ws_port, 'blocked.internal', 443)
-                assert blocked_reply == REPLY_NOT_ALLOWED
-                blocked_ws.close()
-                await blocked_ws.wait_closed()
+                _, offlist_ws, offlist_ws_reply = await socks5_connect(ws_port, 'cdn.internal', 443)
+                assert offlist_ws_reply == REPLY_NOT_ALLOWED
+                offlist_ws.close()
+                await offlist_ws.wait_closed()
 
                 _, meta_http, meta_reply = await socks5_connect(http_port, '169.254.169.254', 80)
                 assert meta_reply == REPLY_NOT_ALLOWED
@@ -1022,12 +1065,12 @@ class TestCDPBrowserEgressProxy:
                 ws_writer.close()
                 await ws_writer.wait_closed()
 
-                _, blocked_http, blocked_http_reply = await socks5_connect(http_port, 'cdn.internal', 80)
+                _, blocked_http, blocked_http_reply = await socks5_connect(http_port, 'blocked.internal', 80)
                 assert blocked_http_reply == REPLY_NOT_ALLOWED
                 blocked_http.close()
                 await blocked_http.wait_closed()
 
-                http_reader, http_writer, http_reply = await socks5_connect(http_port, 'sub.allowed.internal', 80)
+                http_reader, http_writer, http_reply = await socks5_connect(http_port, 'cdn.internal', 80)
                 assert http_reply == REPLY_CONNECTED
                 http_writer.write(b'http')
                 await http_writer.drain()
@@ -1040,7 +1083,7 @@ class TestCDPBrowserEgressProxy:
 
             monkeypatch.setattr(cdp_toolset, 'launch_chrome', probe_tunnels_then_stop)
             toolset = cdp_toolset.CDPBrowserToolset[None](
-                policy=EgressPolicy(allowed_domains=['allowed.internal']),
+                policy=EgressPolicy(allowed_domains=['allowed.internal'], blocked_domains=['blocked.internal']),
                 proxy=EgressProxy(upstream.url),
             )
             assert '(private/internal addresses blocked)' not in toolset._describe_tool()  # pyright: ignore[reportPrivateUsage]
@@ -1048,11 +1091,12 @@ class TestCDPBrowserEgressProxy:
                 async with toolset:
                     pass  # pragma: no cover
 
-        assert [target for target, _ in upstream.requests] == ['allowed.internal:443', 'sub.allowed.internal:80']
+        assert [target for target, _ in upstream.requests] == ['allowed.internal:443', 'cdn.internal:80']
         assert origin.received == [b'ws', b'http']
         assert '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' in launched
         assert '--webrtc-ip-handling-policy=disable_non_proxied_udp' in launched
         assert '--disable-quic' in launched
+        assert '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' in launched
 
     async def test_lazy_cdp_browser_navigation_precheck_honors_run_egress_proxy_before_start(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1203,27 +1247,27 @@ def test_playwright_instructions_and_proxied_custom_policy_preserve_subclass_sta
         is None
     )
 
-    # `_tunnel_policy` keeps `allowed_domains` at the socket layer whenever `allowlist_reach` is non-empty.
+    # `_tunnel_policy` keeps `allowed_domains` on the HTTP tunnel only when `allowlist_reach` covers all request kinds.
+    from typing import get_args
+
     from pydantic_ai_harness._egress_tunnel import (
         _tunnel_policy,  # pyright: ignore[reportPrivateUsage]
     )
 
-    nav_only_reach = EgressPolicy(
+    default_reach = EgressPolicy(allowed_domains=['allowed.corp'])
+    default_tunnel = _tunnel_policy(default_reach, enforce_policy_on_all=False)
+    assert default_tunnel is not None and default_tunnel.allowed_domains is None
+
+    full_reach = EgressPolicy(
         allowed_domains=['allowed.corp'],
-        allowlist_reach=frozenset({'navigation'}),
+        allowlist_reach=frozenset(get_args(RequestKind)),
     )
-    nav_tunnel = _tunnel_policy(nav_only_reach, enforce_policy_on_all=False)
-    assert nav_tunnel is not None and nav_tunnel.allowed_domains == ['allowed.corp']
+    full_tunnel = _tunnel_policy(full_reach, enforce_policy_on_all=False)
+    assert full_tunnel is not None and full_tunnel.allowed_domains == ['allowed.corp']
     assert (
-        nav_tunnel.refuse(EgressRequest(url='ws://other.corp:443/', kind='data', resource_type='websocket'))
+        full_tunnel.refuse(EgressRequest(url='ws://other.corp:443/', kind='data', resource_type='websocket'))
         == 'domain not in allowed_domains'
     )
-    empty_reach = EgressPolicy(
-        allowed_domains=['allowed.corp'],
-        allowlist_reach=frozenset(),
-    )
-    empty_tunnel = _tunnel_policy(empty_reach, enforce_policy_on_all=False)
-    assert empty_tunnel is not None and empty_tunnel.allowed_domains is None
 
     # The HTTP/HTTPS tunnel (`enforce_policy_on_all=False`) does not feed synthetic `resource_type='websocket'`
     # requests into a custom `refuse()` override, while the WebSocket tunnel (`enforce_policy_on_all=True`) does.
