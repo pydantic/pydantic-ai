@@ -374,11 +374,11 @@ class SqliteSessionStore:
         fragments: list[str] = []
         texts: list[str] = []
         for index in range(shared, len(messages)):
-            # Snapshot the message, so what is stored is what is hashed even if the caller changes it meanwhile.
+            # Snapshot the message before any await, so its stored JSON, digest and search text agree.
+            texts.append(conversation_text([messages[index]]))
             digest, fragment = await self._fragment(messages[index])
             digests.append(digest)
             fragments.append(fragment)
-            texts.append(conversation_text([messages[index]]))
         message_ends = list(written.message_ends[:shared]) if written else []
         prefix = (message_ends[-1] if message_ends else 0, text_ends[-1] if text_ends else 0)
         message_tail: list[str] = []

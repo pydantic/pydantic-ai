@@ -528,3 +528,23 @@ async def test_messages_changed_during_a_save_are_written_next(tmp_path: Path, m
     assert (await store.get(conversation_id=summary.id)).messages[1].parts == [TextPart('before')]
     with closing(sqlite3.connect(store.database)) as conn:
         assert conn.execute('SELECT search_text FROM conversations').fetchone() == ('assistant: before',)
+
+
+async def test_search_text_matches_a_message_changed_while_its_media_is_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: no model request is involved, only what the store keeps."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    part = UserPromptPart([BinaryContent(data=b'\xff' * 70000, media_type='image/png'), 'secret'])
+    externalize = conversations_module.externalize_media
+
+    async def change_meanwhile(node: object, *, media_store: MediaStore, threshold_bytes: int) -> object:
+        part.content = ['redacted']
+        return await externalize(node, media_store=media_store, threshold_bytes=threshold_bytes)
+
+    monkeypatch.setattr(conversations_module, 'externalize_media', change_meanwhile)
+    summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=[ModelRequest(parts=[part])])
+    stored = (await store.get(conversation_id=summary.id)).messages[0].parts[0]
+    assert isinstance(stored, UserPromptPart) and stored.content[1] == 'secret'
+    with closing(sqlite3.connect(store.database)) as conn:
+        assert conn.execute('SELECT search_text FROM conversations').fetchone() == ('user: secret',)
