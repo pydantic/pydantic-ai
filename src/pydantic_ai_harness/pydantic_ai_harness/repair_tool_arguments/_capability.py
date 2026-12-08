@@ -14,6 +14,8 @@ except ImportError as _import_error:
         'or `pydantic-ai-harness[repair-tool-arguments]` to use `RepairToolArguments` on its own.'
     ) from _import_error
 
+from pydantic_core import from_json
+
 from pydantic_ai import RunContext
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, RawToolArgs
@@ -54,6 +56,7 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         `provider_name`.
         """
         current = _repair_syntax(ctx, args) if isinstance(args, str) else args
+        repaired = current
         parsed = _load(current)
         if is_str_dict(parsed):
             schema = tool_def.parameters_json_schema
@@ -64,8 +67,11 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
             if decoded is not parsed:
                 with ctx.tracer.start_as_current_span('repair_tool_arguments'):
                     current = json.dumps(decoded, ensure_ascii=False) if isinstance(args, str) else decoded
-        if current is not args:
-            _write_back(call, original=args, repaired=current)
+                if args is call.args:
+                    repaired = current
+        # Arguments an earlier hook supplied (e.g. with a credential added) aren't written back, only syntax repairs.
+        if repaired is not args:
+            _write_back(call, original=args, repaired=repaired)
         return current
 
 
@@ -74,8 +80,8 @@ def _load(args: RawToolArgs) -> object:
     if not isinstance(args, str):
         return args
     try:
-        return json.loads(args)
-    except (ValueError, RecursionError):
+        return from_json(args)  # unlike `json.loads`, rejects lone surrogates, which `json.dumps` couldn't write back
+    except ValueError:
         return None
 
 
@@ -172,8 +178,8 @@ def _decode_items(value: list[Any], items_schema: dict[str, Any], schemas: _Sche
 def _load_kind(value: str, kind: type[dict[str, Any]] | type[list[Any]]) -> Any:
     """Parse the JSON string *value* if it holds a *kind*, else return it as it is."""
     try:
-        decoded = json.loads(value)
-    except (ValueError, RecursionError):
+        decoded = from_json(value)  # rejects lone surrogates: left as they are, the call fails validation and retries
+    except ValueError:
         return value
     return cast(Any, decoded) if isinstance(decoded, kind) else value
 

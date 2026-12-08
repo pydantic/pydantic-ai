@@ -11,8 +11,8 @@ from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 from pydantic import BaseModel
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, RawToolArgs
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
@@ -20,7 +20,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.tools import Tool
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
@@ -402,17 +402,9 @@ class TestRepairToolArguments:
         assert retried == (field in ('group', 'numbers'))
         assert seen == [arguments]
 
-    async def test_nesting_too_deep_to_parse_is_left_to_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """`json.loads` raises `RecursionError` at a depth that varies by Python version, so it is simulated for one string."""
-        deep = '[[[[]]]]'
-        real_loads = json.loads
-
-        def loads(s: str | bytes) -> object:
-            if s == deep:
-                raise RecursionError
-            return real_loads(s)
-
-        monkeypatch.setattr(json, 'loads', loads)
+    async def test_nesting_too_deep_to_parse_is_left_to_validation(self) -> None:
+        """A string nested too deeply to parse is left as it is, for validation to report."""
+        deep = '[' * 1000 + ']' * 1000
         seen: list[object] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -427,7 +419,8 @@ class TestRepairToolArguments:
 
         @agent.tool_plain
         def take(name: str, numbers: list[int]) -> str:
-            return 'ok'  # pragma: no cover - `deep` never validates
+            # `deep` never validates.
+            return 'ok'  # pragma: no cover
 
         result = await agent.run('Go')
         assert any(
@@ -615,7 +608,7 @@ class TestRepairToolArguments:
             return ModelResponse(parts=[TextPart('done')])
 
         def take(**kwargs: object) -> str:
-            return 'ok'  # pragma: no cover - not reached
+            return 'ok'
 
         agent = Agent(
             model_for(respond),
@@ -625,6 +618,56 @@ class TestRepairToolArguments:
         result = await agent.run('Go')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
         assert result.output == 'done'
+        assert [call.args for call in calls] == [arguments]
+
+    async def test_string_holding_a_lone_surrogate_is_left_undecoded(self) -> None:
+        """A JSON string whose escapes hold a lone surrogate can't be written back as text: it fails validation instead."""
+        arguments = json.dumps({'group': r'{"name": "\ud800"}'})
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group) -> str:
+            raise NotImplementedError  # pragma: no cover
+
+        result = await agent.run('Go')
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert result.output == 'done'
+        assert [call.args for call in calls] == [arguments]
+
+    async def test_arguments_an_earlier_hook_supplied_are_not_written_back(self) -> None:
+        """Arguments another hook added for validation, such as a credential, are decoded but never put in history."""
+
+        class AddToken(AbstractCapability[object]):
+            async def before_tool_validate(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+            ) -> RawToolArgs:
+                assert isinstance(args, str)
+                return json.dumps({**json.loads(args), 'token': 'secret'})
+
+        arguments = json.dumps({'group': json.dumps({'name': 'x'})})
+        received: list[tuple[Group, str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[AddToken(), RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group, token: str) -> str:
+            received.append((group, token))
+            return 'ok'
+
+        result = await agent.run('Go')
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert received == [(Group(name='x'), 'secret')]
         assert [call.args for call in calls] == [arguments]
 
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,7 +685,8 @@ class TestRepairToolArguments:
 
         @agent.tool_plain
         def take(group: Group) -> str:
-            return 'ok'  # pragma: no cover - `'nope'` never validates
+            # `'nope'` never validates.
+            return 'ok'  # pragma: no cover
 
         result = await agent.run('Go')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
