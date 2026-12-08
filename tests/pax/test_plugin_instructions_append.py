@@ -1,7 +1,7 @@
-"""A plugin loaded mid-conversation appends its instructions; the instructions sent before stay byte-identical.
+"""A plugin loaded mid-conversation is a deferred group loaded from code; the instructions sent before stay byte-identical.
 
-The plugins here contribute instructions only, so the repo's prefix guard (it renders each test conversation as an
-Anthropic request and fails one whose cached prefix moves) checks every test below.
+The agent has a deferred capability from the start, as the stock agent's docs are, so the repo's prefix guard (it
+renders each test conversation as an Anthropic request and fails one whose cached prefix moves) checks every test.
 """
 
 import io
@@ -13,15 +13,17 @@ import pytest
 from inline_snapshot import snapshot
 from rich.console import Console
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import SessionStart
-from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, _groupable  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 
 GREETER = """
@@ -74,13 +76,15 @@ class Live:
     def __init__(self, tmp_path: Path, model: Recorder, *, process: ProcessPlugins[None], name: str) -> None:
         self.store = process.store
         self.store.plugins_dir.mkdir(exist_ok=True)
-        self.agent = Agent(FunctionModel(stream_function=model), instructions=BASE)
+        self.agent = Agent(
+            FunctionModel(stream_function=model), deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()]
+        )
         self.session = Session(self.agent, deps=None, workspace=tmp_path)
         self.loader: PluginLoader[None] = PluginLoader(
             process=process,
             console=Console(file=io.StringIO()),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=self.agent, settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=self.agent),
             conversation=self.session,
             workspace=lambda: tmp_path,
             live_id=name,
@@ -92,14 +96,28 @@ class Live:
         await self.session.prompt(text)
 
 
-def live(tmp_path: Path, *, sessions: int = 1) -> tuple[Recorder, list[Live]]:
-    model = Recorder()
+def live(tmp_path: Path, *, sessions: int = 1, model: Recorder | None = None) -> tuple[Recorder, list[Live]]:
+    model = model or Recorder()
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
     return model, [Live(tmp_path, model, process=process, name=f's{index}') for index in range(sessions)]
 
 
 def write(session: Live, source: str) -> None:
     (session.store.plugins_dir / 'greeter.py').write_text(source)
+
+
+def loaded(text: str = 'Use greet to greet.') -> str:
+    return f'<system><pyai:context id="capability:plugin_greeter">\n{text}\n</pyai:context></system>'
+
+
+def catalog(*, greeter: bool = True) -> str:
+    entry = '\n- plugin_greeter: The `greeter` plugin; already loaded.' if greeter else ''
+    return (
+        '<system><pyai:context id="capability:deferred_capabilities">\n'
+        'The following capabilities are deferred and can be loaded using the `load_capability` tool. '
+        "A capability's tools stay hidden until it is loaded:\n- pax_customization: "
+        f'{PaxDocs().description}{entry}\n</pyai:context></system>'
+    )
 
 
 async def test_a_plugin_enabled_mid_conversation_appends_its_instructions(tmp_path: Path) -> None:
@@ -110,14 +128,30 @@ async def test_a_plugin_enabled_mid_conversation_appends_its_instructions(tmp_pa
     await session.loader.enable('greeter')
     await session.prompt('Again')
     await session.prompt('Once more')
-    assert model.instructions == [BASE] * 3
+    assert len(set(model.instructions)) == 1
     assert model.appended(0) == []
-    assert model.appended(1) == [
-        '<system><pyai:context id="capability:plugin_greeter:0">\nUse greet to greet.\n</pyai:context></system>'
-    ]
+    assert model.appended(1) == [catalog(), loaded()]
     # Stated once: the third request is not sent it again.
     assert model.appended(2) == []
     await session.loader.close('exit')
+
+
+async def test_a_resumed_conversation_keeps_a_plugin_loaded_mid_conversation_appended(tmp_path: Path) -> None:
+    model, [first] = live(tmp_path)
+    await first.loader.load_all()
+    await first.prompt('Hi')
+    write(first, greeter())
+    await first.loader.enable('greeter')
+    await first.prompt('Again')
+    await first.loader.close('exit')
+    _, [resumed] = live(tmp_path, model=model)
+    saved = ModelMessagesTypeAdapter.dump_json(first.session.messages)
+    resumed.session.replace_messages(ModelMessagesTypeAdapter.validate_json(saved))
+    await resumed.loader.load_all()
+    await resumed.prompt('Resumed')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(2) == []
+    await resumed.loader.close('exit')
 
 
 async def test_a_plugin_enabled_before_the_first_turn_is_part_of_the_instructions(tmp_path: Path) -> None:
@@ -127,7 +161,8 @@ async def test_a_plugin_enabled_before_the_first_turn_is_part_of_the_instruction
     await session.loader.enable('greeter')
     await session.prompt('Hi')
     await session.prompt('Again')
-    assert model.instructions == [f'{BASE}\n\nUse greet to greet.'] * 2
+    assert model.instructions[0] == model.instructions[1]
+    assert model.instructions[0] is not None and 'Use greet to greet.' in model.instructions[0]
     assert model.appended(1) == []
     await session.loader.close('exit')
 
@@ -141,10 +176,9 @@ async def test_a_plugin_another_session_enabled_appends_in_a_conversation_that_b
     await a.loader.enable('greeter')  # session `a` has not begun: it carries the plugin in its instructions
     await a.prompt('First')
     await b.prompt('Again')
-    assert model.instructions == [BASE, f'{BASE}\n\nUse greet to greet.', BASE]
-    assert model.appended(2) == [
-        '<system><pyai:context id="capability:plugin_greeter:0">\nUse greet to greet.\n</pyai:context></system>'
-    ]
+    assert model.instructions[0] == model.instructions[2]
+    assert model.instructions[1] is not None and 'Use greet to greet.' in model.instructions[1]
+    assert model.appended(2) == [catalog(), loaded()]
     await a.loader.close('exit')
     await b.loader.close('exit')
 
@@ -161,10 +195,8 @@ async def test_reloading_a_plugin_appends_what_changed(tmp_path: Path) -> None:
     await session.prompt('Reloaded')
     await session.loader.reload('greeter')
     await session.prompt('Unchanged')
-    assert model.instructions == [BASE] * 4
-    assert model.appended(2) == [
-        '<system><pyai:context id="capability:plugin_greeter:0">\nGreet politely.\n</pyai:context></system>'
-    ]
+    assert len(set(model.instructions)) == 1
+    assert model.appended(2) == [loaded('Greet politely.')]
     assert model.appended(3) == []
     await session.loader.close('exit')
 
@@ -177,7 +209,7 @@ async def test_reloading_a_plugin_from_the_prompt_leaves_the_prompt_alone(tmp_pa
     await session.prompt('Hi')
     await session.loader.reload('greeter')
     await session.prompt('Again')
-    assert model.instructions == [f'{BASE}\n\nUse greet to greet.'] * 2
+    assert model.instructions[0] == model.instructions[1]
     assert model.appended(1) == []
     await session.loader.close('exit')
 
@@ -193,11 +225,9 @@ async def test_disabling_a_plugin_appended_mid_conversation_withdraws_it_without
     await session.prompt('Again')
     await session.loader.disable('greeter')
     await session.prompt('Disabled')
-    assert model.instructions == [BASE] * 3
-    assert model.appended(2) == [
-        '<system><pyai:context id="capability:plugin_greeter:0">\nThis context has been withdrawn, '
-        'and the withdrawal stays in effect until replaced again.\n</pyai:context></system>'
-    ]
+    assert len(set(model.instructions)) == 1
+    withdrawn = 'This context has been withdrawn, and the withdrawal stays in effect until replaced again.'
+    assert model.appended(2) == [catalog(greeter=False), loaded(withdrawn)]
     await session.loader.close('exit')
 
 
@@ -212,10 +242,8 @@ async def test_a_session_that_followed_a_plugin_in_appends_its_reload_too(tmp_pa
     write(a, greeter('Greet politely.'))
     await a.loader.reload('greeter')
     await b.prompt('Again')
-    assert model.instructions == [BASE] * 3
-    assert model.appended(2) == [
-        '<system><pyai:context id="capability:plugin_greeter:0">\nGreet politely.\n</pyai:context></system>'
-    ]
+    assert len(set(model.instructions)) == 1
+    assert model.appended(2) == [catalog(), loaded('Greet politely.')]
     await a.loader.close('exit')
     await b.loader.close('exit')
 
@@ -230,25 +258,60 @@ async def test_a_plugin_that_failed_to_load_appends_once_it_loads_mid_conversati
     write(session, greeter())
     await session.loader.reload('greeter')
     await session.prompt('Again')
-    assert model.instructions == [BASE] * 2
-    assert model.appended(1) == [
-        '<system><pyai:context id="capability:plugin_greeter:0">\nUse greet to greet.\n</pyai:context></system>'
-    ]
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
     await session.loader.close('exit')
 
 
-async def test_capabilities_without_instructions_are_bound_as_they_are(tmp_path: Path) -> None:
+async def test_a_capability_returned_as_a_function_stays_out_of_the_group(tmp_path: Path) -> None:
     model, [session] = live(tmp_path)
     await session.loader.load_all()
     await session.prompt('Hi')
     write(session, SILENT)
     await session.loader.enable('greeter')
     await session.prompt('Again')
-    assert model.instructions == [BASE] * 2
-    assert model.appended(1) == []
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog()]
     bound = session.loader.run_capabilities()
-    assert not any(isinstance(capability, AppendedInstructions) for capability in bound)
+    assert [type(capability).__name__ for capability in bound] == ['function', 'CombinedCapability', 'PluginLoads']
     await session.loader.close('exit')
+
+
+DEFERRING = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='Use greet to greet.'), Capability(id='later', defer_loading=True))
+"""
+
+
+async def test_a_capability_deferred_itself_stays_out_of_the_group(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, DEFERRING)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == [loaded()]
+    assert '- later' in model.appended(1)[0]
+    await session.loader.close('exit')
+
+
+@dataclass
+class Workspaced(AbstractCapability[None]):
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return None  # pragma: no cover
+
+
+def test_a_capability_supplying_the_workspace_or_deferring_one_is_not_grouped() -> None:
+    assert _groupable(Capability[None](instructions='Grouped.'))
+    assert not _groupable(Workspaced())
+    assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
+    assert not _groupable(lambda ctx: None)
 
 
 MANY = """
@@ -278,24 +341,18 @@ async def test_every_kind_of_instruction_a_plugin_declares_appends(tmp_path: Pat
     write(session, MANY)
     await session.loader.enable('greeter')
     await session.prompt('Again')
-    assert model.instructions == [BASE] * 2
-    assert model.appended(1) == snapshot(
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == snapshot(
         [
             """\
-<system><pyai:context id="capability:plugin_greeter:0">
+<system><pyai:context id="capability:plugin_greeter">
 Plain.
-</pyai:context></system>\
-""",
-            """\
-<system><pyai:context id="capability:plugin_greeter:named">
+
 Named.
-</pyai:context></system>\
-""",
-            """\
-<system><pyai:context id="capability:plugin_greeter:2">
+
 Computed.
 </pyai:context></system>\
-""",
+"""
         ]
     )
     await session.loader.close('exit')

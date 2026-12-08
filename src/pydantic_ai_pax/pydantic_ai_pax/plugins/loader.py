@@ -6,11 +6,12 @@ What every session shares, the declarations, the change lock, and process-scoped
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
-from typing import Generic, Literal
+from typing import Any, Generic, Literal, TypeGuard, cast
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -18,9 +19,11 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, Hooks, WrapperCapability
+from pydantic_ai.messages import CapabilityLoadDeltaPart, ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_pax.commands import Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
@@ -65,7 +68,6 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.appended_instructions import AppendAnchor, AppendedInstructions
 from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
@@ -163,6 +165,35 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
         return f'enabled, failed: {self.error}' if self.error else 'enabled, not loaded'
 
 
+def group_id(name: str) -> str:
+    """The id of the deferred capability group a plugin loaded mid-conversation is bound as."""
+    return f'plugin_{name}'
+
+
+@dataclass
+class PluginLoads(AbstractCapability[DepsT]):
+    """Loads the groups of plugins loaded mid-conversation before a run's first request."""
+
+    groups: list[str] = field(default_factory=list[str])
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        for group in self.groups:
+            ctx.load_capability(group)
+
+
+_PASS_THROUGH = {AbstractCapability.get_workspace, WrapperCapability.get_workspace, CombinedCapability.get_workspace}
+
+
+def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
+    """Whether `capability` can join a deferred group: not a function, nothing in it deferred or supplying the workspace."""
+    if not isinstance(capability, AbstractCapability):
+        return False
+    root = cast('AbstractCapability[Any]', capability)
+    found = [root]
+    root.apply(found.append)
+    return not any(c.defer_loading or type(c).get_workspace not in _PASS_THROUGH for c in found)
+
+
 class SessionPlugins(Generic[DepsT]):
     """One live session's loaded plugins; its shell asks it for capabilities and renderers each turn.
 
@@ -258,14 +289,14 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
-        # Plugins loaded after the conversation began, whose instructions append to it rather than rewrite the
-        # prefix, with the wrapper built for each of their capabilities so a run's snapshot keeps its identity.
-        self._appending: set[str] = set()
-        self._wrapped: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
+        # Plugins loaded after the conversation began, bound as a deferred group loaded from code, so their
+        # instructions are appended to the conversation and the prompt prefix stays as it was.
+        self._deferred: set[str] = set()
+        self._groups: dict[str, tuple[list[AbstractCapability[DepsT]], CombinedCapability[DepsT]]] = {}
+        self._loads = PluginLoads[DepsT]()
         # The mode a plugin being loaded again keeps, so an unchanged reload leaves the prefix as it was.
         self._carried: dict[str, bool] = {}
         self._starting = False
-        self._anchor = AppendAnchor[DepsT]()
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
@@ -411,42 +442,63 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
         """
-        return [
-            self._anchor,
-            *(
-                self._appended(name, self._guarded(name, capability))
-                for name, capability in self._active_capabilities()
-            ),
-        ]
+        bound: list[AgentCapability[DepsT]] = []
+        groups: list[str] = []
+        for name, group in groupby(self._active_capabilities(), key=lambda item: item[0]):
+            capabilities = [self._guarded(name, capability) for _, capability in group]
+            members: list[AbstractCapability[DepsT]] = [
+                capability for capability in capabilities if _groupable(capability)
+            ]
+            # Without instructions or tools, binding it doesn't move the prefix, and a group would add the loader.
+            if name not in self._deferred or not any(
+                member.get_instructions() or member.get_toolset() is not None for member in members
+            ):
+                bound += capabilities
+                continue
+            bound += [capability for capability in capabilities if not any(capability is m for m in members)]
+            bound.append(self._group(name, members))
+            groups.append(group_id(name))
+        if groups:
+            if groups != self._loads.groups:
+                self._loads = PluginLoads[DepsT](groups)
+            bound.append(self._loads)
+        return bound
 
-    def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
-        """`capability` with its instructions appending, if `name` joined after the conversation began."""
-        if name not in self._appending or not isinstance(capability, AbstractCapability):
-            return capability
-        wrappers = self._wrapped.setdefault(name, {})
-        kept = wrappers.get(id(capability))
-        if kept is None:
-            # Only a capability with instructions is wrapped, so the others stay visible to policy checks.
-            wrapped = (
-                AppendedInstructions[DepsT](capability, key=f'plugin_{name}')
-                if capability._collect_instructions()  # pyright: ignore[reportPrivateUsage]
-                else capability
+    def _group(self, name: str, members: list[AbstractCapability[DepsT]]) -> CombinedCapability[DepsT]:
+        """`name`'s capabilities as one deferred group, kept while they are the same so a run's snapshot holds."""
+        kept = self._groups.get(name)
+        if kept is None or len(kept[0]) != len(members) or any(a is not b for a, b in zip(kept[0], members)):
+            kept = self._groups[name] = (
+                members,
+                CombinedCapability(
+                    members, id=group_id(name), description=f'The `{name}` plugin; already loaded.', defer_loading=True
+                ),
             )
-            kept = wrappers[id(capability)] = (capability, wrapped)
         return kept[1]
 
     def _note_mode(self, name: str) -> None:
-        """Record how `name`'s instructions reach the conversation: appended once it has begun, else in the prompt."""
+        """Defer `name` if it joins a conversation that began, or a resumed one whose history records its load."""
         carried = self._carried.pop(name, None)
-        late = carried if carried is not None else not self._starting and self._conversation_begun()
-        if late:
-            self._appending.add(name)
+        if carried is None:
+            carried = self._loaded_in_history(name) if self._starting else self._conversation_begun()
+        if carried:
+            self._deferred.add(name)
         else:
-            self._appending.discard(name)
+            self._deferred.discard(name)
 
     def _conversation_begun(self) -> bool:
         """Whether a request may already have gone out, so a change to the prefix would move the cached prompt."""
         return self.in_turn or (self._conversation is not None and bool(self._conversation.messages))
+
+    def _loaded_in_history(self, name: str) -> bool:
+        if self._conversation is None:
+            return False
+        return any(
+            isinstance(part, CapabilityLoadDeltaPart) and group_id(name) in part.loaded
+            for message in self._conversation.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
@@ -515,11 +567,16 @@ class SessionPlugins(Generic[DepsT]):
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
 
-        What loads here belongs to the prompt, also when a resumed conversation already has messages.
         """
+        with self.starting():
+            await self._load_all(fresh=fresh)
+
+    @contextmanager
+    def starting(self) -> Generator[None]:
+        """Load plugins as at startup: in the prompt, unless a resumed conversation's history records their load."""
         self._starting = True
         try:
-            await self._load_all(fresh=fresh)
+            yield
         finally:
             self._starting = False
 
@@ -862,8 +919,8 @@ class SessionPlugins(Generic[DepsT]):
         self._suspended.pop(entry.name, None)
         self._from_settings.pop(entry.name, None)
         self._guards.pop(entry.name, None)
-        self._appending.discard(entry.name)
-        self._wrapped.pop(entry.name, None)
+        self._deferred.discard(entry.name)
+        self._groups.pop(entry.name, None)
 
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
@@ -931,7 +988,7 @@ class SessionPlugins(Generic[DepsT]):
         try:
             if entry.loaded is not None and (again or not self.wanted(entry)):
                 if again:
-                    self._carried[name] = name in self._appending
+                    self._carried[name] = name in self._deferred
                 await self.unload(name)
             now = next((entry for entry in self.entries() if entry.name == name), None)
             if now is not None and self.wanted(now) and now.loaded is None and now.included_in is None:
@@ -1058,7 +1115,7 @@ class SessionPlugins(Generic[DepsT]):
     async def _load_again(self, name: str, *, fresh: bool = False) -> None:
         """Unload and load again, then load what it no longer includes, also when loading fails."""
         if self._entry(name).loaded is not None:
-            self._carried[name] = name in self._appending
+            self._carried[name] = name in self._deferred
         await self.unload(name)
         try:
             await self.load(name, fresh=fresh)
