@@ -502,33 +502,26 @@ ok</pyai:data></system>
     ) -> None:
         """A judge below `'operator'` can't tell the model to follow its feedback: there's no steering note, and the
         feedback carries the data note saying the judge wrote it and that it has no authority."""
-        done = asyncio.Event()
-        cap = TrajectoryJudge(model=_steer_model(), every=1, name='focus', on_verdict=lambda _: done.set())
-        cap = cap.with_authority(authority)
-        ctx = _ctx()
-        # As a run binds it: `for_run` builds a fresh instance, and the run keeps the ceiling on it.
-        run_cap = await cap._for_run_keeping_authority(ctx)  # pyright: ignore[reportPrivateUsage]
-        await run_cap.after_model_request(
-            ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
-        )
-        await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        delivered = asyncio.Event()
+        main_requests: list[str] = []
 
-        enqueued = ctx.enqueue.call_args.args
-        assert [type(part) for part in enqueued] == [JudgeFeedbackPart]
-        model = FunctionModel(
-            lambda _messages, _info: _text_response('unused'),
-            profile=ModelProfile(supports_inline_system_prompts=False),
-        )
-        queue_ctx = RunContext[None](
-            deps=None, model=model, usage=RunUsage(), prompt=None, messages=[], pending_messages=[]
-        )
-        queue_ctx.enqueue(*enqueued)
-        assert queue_ctx.pending_messages is not None
-        [request] = queue_ctx.pending_messages[0].messages
-        prepared = model.prepare_messages(
-            [*_hi_request(), _text_response('working'), request], ModelRequestParameters()
-        )
-        sent = repr(prepared[-1])
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            main_requests.append(_all_user_text(messages))
+            if len(main_requests) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return _text_response('done')
+
+        judge = TrajectoryJudge(model=_steer_model(), every=1, name='focus', on_verdict=lambda _: delivered.set())
+        agent = Agent(FunctionModel(main_fn), capabilities=[judge.with_authority(authority)])
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(delivered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        result = await agent.run('do the thing')
+        assert result.output == 'done'
+        sent = main_requests[1]
         assert 'follow it unless' not in sent
         assert 'course correction' not in sent
         assert (
