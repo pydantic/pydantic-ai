@@ -1157,7 +1157,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
         )
-        self.status.sub_agent = self.tasks.focused
+        self.status.subagent = self.tasks.focused
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
         def runnable() -> list[QueuedPrompt]:

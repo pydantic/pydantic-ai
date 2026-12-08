@@ -535,7 +535,7 @@ def test_the_browser_status_shows_the_known_window_before_a_request_measures_one
 def test_the_browser_activity_names_the_subagent_it_belongs_to() -> None:
     child = Status(agent='Explore [abcd1234]', activity='running: run_code')
     shown: list[Status] = [child]
-    status = Status(activity='running: delegate_task', sub_agent=lambda: shown[0] if shown else None)
+    status = Status(activity='running: delegate_task', subagent=lambda: shown[0] if shown else None)
     host = PluginHost[None](
         name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript(), status=status
     )

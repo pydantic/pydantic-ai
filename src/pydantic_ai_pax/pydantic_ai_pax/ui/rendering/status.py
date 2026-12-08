@@ -110,7 +110,7 @@ class Status:
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
     """The sub-agent these figures belong to, named after the activity; empty for the main conversation."""
-    sub_agent: 'Callable[[], Status | None]' = lambda: None
+    subagent: 'Callable[[], Status | None]' = lambda: None
     """The running sub-agent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
     FIT_STEPS: ClassVar[tuple[tuple[Literal['shorten', 'hide'], FooterField], ...]] = (
@@ -229,7 +229,7 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.sub_agent() or self
+        shown = self.subagent() or self
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
