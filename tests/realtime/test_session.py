@@ -9082,6 +9082,50 @@ async def test_a_first_send_that_fails_leaves_the_announcement_for_the_next_one(
     assert [type(item) for item in conn.sent] == [NoteContext, NoteContext, str]
 
 
+async def test_a_failed_send_after_the_announcement_doesnt_repeat_it() -> None:
+    """Once a send carried the announcement, a later one that fails doesn't give it back to the next."""
+
+    class FailsSecond(FakeRealtimeConnection):
+        texts = 0
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            if isinstance(content, str):
+                self.texts += 1
+                if self.texts == 2:
+                    raise RuntimeError('refused')
+            await super().send_input(content)
+
+    conn = FailsSecond([ResponseDone()])
+    agent: Agent[None, str] = Agent()
+
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        await session.send(LOOKALIKE)
+        with pytest.raises(RuntimeError, match='refused'):
+            await session.send(LOOKALIKE)
+        conn.sent.clear()
+        await session.send(LOOKALIKE)
+        _ = [event async for event in session]
+
+    assert [type(item) for item in conn.sent] == [NoteContext, str]
+
+
+async def test_a_fresh_reconnect_doesnt_announce_when_announcements_are_off() -> None:
+    """With `framing_announcement='never'`, a reconnect to a fresh conversation sends notes without an announcement."""
+    conn = FakeRealtimeConnection(
+        [ResponseDone(), RealtimeSessionReconnectEvent(state_restored=False), ResponseDone()],
+        reconnect_restores_in_flight_state=False,
+    )
+    agent: Agent[None, str] = Agent()
+
+    async with agent.realtime(FakeRealtimeModel(conn, settings={'framing_announcement': 'never'})).session() as session:
+        await session.send(LOOKALIKE)
+        async for event in session:
+            if isinstance(event, RealtimeSessionReconnectEvent):
+                await session.send(LOOKALIKE)
+
+    assert [type(item) for item in conn.sent] == [NoteContext, str, NoteContext, str]
+
+
 async def test_a_lookalike_note_says_it_describes_the_message_that_follows() -> None:
     """The note goes out ahead of the text, so it points forward at it."""
     conn = FakeRealtimeConnection([ResponseDone()])
