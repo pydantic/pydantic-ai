@@ -588,6 +588,7 @@ KnownRealtimeModelName = TypeAliasType(
         'google:gemini-3.1-flash-live-preview',
         'google:gemini-3.8-live',
         'google:gemini-3.8-live-extended-thinking',
+        'google:gemini-4-live',
     ],
 )
 """Known realtime model identifiers, surfaced for autocomplete and pinned to provider aliases by a sync test."""

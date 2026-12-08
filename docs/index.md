@@ -59,7 +59,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     pip/uv-add pydantic-ai "pydantic-ai-harness[coder]"
     ```
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - uses Coder from pydantic-ai-harness and opens an interactive CLI" lint="skip"}
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import WebSearch
     from pydantic_ai_harness import Advisor, Coder
@@ -77,7 +77,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
 
     [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) is a regular [combined capability](capabilities/custom.md#composition-and-middleware-semantics), not a black box: use it whole, or use the blocks it bundles directly; the two are equivalent:
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - fragment: FileSystem and the other blocks come from pydantic-ai-harness" lint="skip"}
     capabilities = [
         FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
         ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
@@ -181,7 +181,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     pip/uv-add "pydantic-ai[openai-realtime]"
     ```
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - voice session with your microphone and speaker; microphone_chunks and play_audio are placeholders" lint="skip"}
     import asyncio
 
     from pydantic_ai import Agent
@@ -407,7 +407,7 @@ Pydantic AI is [OpenTelemetry](https://opentelemetry.io/)-native: the [Instrumen
 
 Even a simple agent with just a handful of tools can result in a lot of back-and-forth with the LLM, making it nearly impossible to be confident of what's going on just from reading the code. To watch the runs above in action, run `uvx logfire-cli wizard --task pydantic-ai` once from your project. It [sets up Logfire](logfire.md#using-logfire) and has your coding agent add the following instrumentation:
 
-```python {title="bank_support_with_logfire.py" hl_lines="6-10" test="skip" lint="skip"}
+```python {title="bank_support_with_logfire.py" hl_lines="6-10" test="skip - abridged with ... from the bank support example" lint="skip"}
 ...
 from pydantic_ai import Agent, RunContext
 
