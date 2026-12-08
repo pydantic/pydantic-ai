@@ -240,7 +240,9 @@ def is_tool_call_cut_off(response: _messages.ModelResponse, call: _messages.Tool
         )
     if response.state != 'incomplete':
         return False
-    finished = _finished_tool_call_ids(response)
+    # The record is by id, so an id that two tool calls share can't certify either of them.
+    tool_call_ids = [part.tool_call_id for part in response.parts if isinstance(part, _messages.ToolCallPart)]
+    finished = {i for i in _finished_tool_call_ids(response) if tool_call_ids.count(i) == 1}
     return any(
         isinstance(part, _messages.ToolCallPart)
         and part.tool_call_id not in finished

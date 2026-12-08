@@ -66,6 +66,7 @@ from pydantic_ai import (
     WebCitationSource,
     capture_run_messages,
 )
+from pydantic_ai._output import is_tool_call_cut_off
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -20093,6 +20094,39 @@ async def test_cursorless_background_resume_stream_cancel_is_noop(allow_model_re
         assert request_stream.cancelled
 
     assert request_stream.cancelled
+
+
+async def test_cursorless_resume_of_a_pending_response_keeps_its_pending_call_cut_off(allow_model_requests: None):
+    """A cursor-less resume that retrieves a still-pending response doesn't certify its pending function call.
+
+    Mocked: no provider can be made to return a pending response without a `background` flag on demand. The
+    wrapper only copies the retrieved response, so the call stays cut off as `_process_response` decided.
+    """
+    pending = response_message(
+        [_function_call_item('fc_1', '{"city":"Paris"}').model_copy(update={'status': 'in_progress'})]
+    )
+    pending.id = 'resp_pending'
+    pending.status = 'in_progress'
+
+    mock_client = cast(AsyncOpenAI, MockOpenAIResponses(retrieve_responses=[pending]))
+    model = OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
+    suspended_history = ModelResponse(
+        parts=[],
+        model_name='gpt-4o',
+        provider_name='openai',
+        provider_response_id='resp_pending',
+        state='suspended',
+    )
+
+    async with model.request_stream(
+        messages=[ModelRequest(parts=[UserPromptPart(content='test')]), suspended_history],
+        model_settings=OpenAIResponsesModelSettings(openai_background=True),
+        model_request_parameters=ModelRequestParameters(),
+    ) as request_stream:
+        response = request_stream.get()
+
+    assert response.state == 'incomplete'
+    assert is_tool_call_cut_off(response)
 
 
 async def test_openai_responses_web_search_tool_external_web_access_default_omitted(allow_model_requests: None) -> None:

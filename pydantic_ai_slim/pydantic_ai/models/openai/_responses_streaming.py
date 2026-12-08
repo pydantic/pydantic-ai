@@ -122,6 +122,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
     _last_started_part: int = field(default=-1, init=False)
     """The index of the part the latest `PartStartEvent` started."""
     _finalized_function_calls: set[str] = field(default_factory=set[str], init=False)
+    _function_calls_with_disagreeing_args: set[str] = field(default_factory=set[str], init=False)
+    """Function call item ids whose done snapshot disagreed with the streamed arguments, which were kept."""
     _status: ResponseStatus | None = field(default=None, init=False)
     """The response's latest status, which decides whether its computer calls may run."""
     _history: Hasher | None = None
@@ -484,6 +486,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             # Replacing the part would emit a second `PartStartEvent` for the same call,
             # which UI event streams render as a duplicate tool call, so keep what streamed.
             self._finalized_function_calls.add(item_id)
+            self._function_calls_with_disagreeing_args.add(item_id)
             warnings.warn(
                 'The provider sent a `function_call_arguments.done`/`output_item.done` snapshot whose '
                 f'arguments differ from the streamed argument deltas for function call item {item_id!r} '
@@ -668,7 +671,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         else:
             yield from self._finalize_function_call(item_id, item.arguments)
         # A max-tokens cut sends `output_item.done` with status 'incomplete' before `response.incomplete`.
-        if item.status in (None, 'completed'):
+        # The retained arguments of a call that disagreed with the done snapshot aren't the ones it certifies.
+        if item.status in (None, 'completed') and item_id not in self._function_calls_with_disagreeing_args:
             self._parts_manager.mark_part_finished(item_id)
 
     def _map_code_interpreter_call_done(

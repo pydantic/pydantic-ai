@@ -27,7 +27,8 @@ class ModelResponseStreamedResponse(StreamedResponse):
         self.state = self._model_response.state
         self.metadata = self._model_response.metadata
         for index, part in enumerate(self._model_response.parts):
-            self._parts_manager.handle_part(vendor_part_id=index, part=part)
+            # The response already records which of its tool calls finished (in `metadata`), so don't infer it here.
+            self._parts_manager.handle_part(vendor_part_id=index, part=part, finished=False)
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         if False:  # pragma: no cover

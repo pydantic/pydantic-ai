@@ -838,6 +838,7 @@ class ModelResponsePartsManager:
         *,
         vendor_part_id: Hashable | None,
         part: ModelResponsePart,
+        finished: bool = True,
     ) -> ModelResponseStreamEvent:
         """Create or overwrite a ModelResponsePart.
 
@@ -845,6 +846,8 @@ class ModelResponsePartsManager:
             vendor_part_id: The vendor's ID for this tool call part. If not
                 None and an existing part is found, that part is overwritten.
             part: The ModelResponsePart.
+            finished: Whether the part arrived whole, so its block counts as finished (see `mark_part_finished`).
+                Pass `False` when completion is recorded elsewhere, as when copying an already-built response.
 
         Returns:
             ModelResponseStreamEvent: A `PartStartEvent` indicating that a new part
@@ -864,7 +867,7 @@ class ModelResponsePartsManager:
                 new_part_index = self._append_part(part)
             self._vendor_id_to_part_index[vendor_part_id] = new_part_index
         # A part handed over whole is as finished as it will get.
-        self._set_finished(new_part_index, True)
+        self._set_finished(new_part_index, finished)
         return PartStartEvent(index=new_part_index, part=part)
 
     def _set_finished(self, part_index: int, finished: bool) -> None:

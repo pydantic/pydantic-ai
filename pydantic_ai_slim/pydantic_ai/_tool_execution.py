@@ -876,7 +876,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if not self.ctx.state.is_incomplete_tool_call(call):
             return None
         if self.final_result is None and not any(
-            self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
+            not self.ctx.state.is_incomplete_tool_call(self.tool_calls[i])
+            and self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
             for i in self.output_indices
         ):
             raise self.ctx.state.incomplete_tool_call_error()

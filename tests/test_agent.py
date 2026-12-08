@@ -7116,6 +7116,75 @@ def test_incomplete_response_function_tool_call_after_a_valid_output_is_retried_
     )
 
 
+def test_incomplete_response_shared_tool_call_id_does_not_exempt_an_unfinished_call():
+    """A tool call id that two calls share can't certify either: only one of them may have finished.
+
+    Scripted `FunctionModel`, not VCR, as no provider can be made to end a stream before its terminal event on
+    demand. The finished record is by id, so an unfinished call after a finished one with the same id must not run.
+    """
+    ran: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Lyon", "population": 2}')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='dup'),
+                ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "population": 3}', tool_call_id='out'),
+                ToolCallPart('get_weather', '{"city": "Paris"}', tool_call_id='dup'),
+            ],
+            state='incomplete',
+            metadata=mark_tool_calls_finished(None, ['dup', 'out']),
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_City), end_strategy='graceful')
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        ran.append(city)
+        return 'sunny'
+
+    agent.run_sync('Hello')
+    assert ran == []
+
+
+def test_incomplete_response_exhaustive_does_not_validate_a_cut_off_output_call():
+    """Rejecting a cut-off function call doesn't run the output type's validators on a cut-off output call.
+
+    Scripted `FunctionModel`, not VCR, as no provider can be made to end a stream before its terminal event on
+    demand.
+    """
+    validated: list[str] = []
+
+    class _Recorded(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def record(cls, value: str) -> str:
+            validated.append(value)
+            return value
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='fn'),
+                ToolCallPart(info.output_tools[0].name, '{"name": "Paris"}', tool_call_id='out'),
+            ],
+            state='incomplete',
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_Recorded), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('The tool must not run.')  # pragma: no cover
+
+    with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        agent.run_sync('Hello')
+    assert validated == []
+
+
 def test_incomplete_response_with_only_text_is_unchanged():
     """A response with no tool calls that the stream ended on still returns its text.
 

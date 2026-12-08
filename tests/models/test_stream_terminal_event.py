@@ -526,3 +526,69 @@ async def test_openai_responses_stream_ended_after_function_call_item_done(
             with pytest.raises(IncompleteToolCall):
                 async with agent.run_stream('call a tool'):
                     pass  # pragma: no cover
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_openai_responses_done_item_that_disagrees_with_streamed_arguments_stays_cut_off(
+    allow_model_requests: None,
+):
+    """A completed `output_item.done` whose arguments differ from the streamed ones doesn't finish the call.
+
+    The streamed arguments are kept, so the call's record must not certify them: a stream that ends without its
+    terminal event leaves the call cut off.
+    """
+    item: dict[str, Any] = {
+        'id': 'fc_1',
+        'type': 'function_call',
+        'call_id': 'call_fc_1',
+        'name': 'lookup',
+        'arguments': '{"city":"Paris"}',
+        'status': 'completed',
+    }
+    body = ''.join(
+        (
+            _sse(
+                'response.created',
+                {'type': 'response.created', 'sequence_number': 0, 'response': _openai_response('in_progress', [])},
+            ),
+            _sse(
+                'response.output_item.added',
+                {
+                    'type': 'response.output_item.added',
+                    'sequence_number': 1,
+                    'output_index': 0,
+                    'item': {**item, 'arguments': '', 'status': 'in_progress'},
+                },
+            ),
+            _sse(
+                'response.function_call_arguments.delta',
+                {
+                    'type': 'response.function_call_arguments.delta',
+                    'sequence_number': 2,
+                    'item_id': 'fc_1',
+                    'output_index': 0,
+                    'delta': '{"city": "Pa',
+                },
+            ),
+            _sse(
+                'response.output_item.done',
+                {'type': 'response.output_item.done', 'sequence_number': 3, 'output_index': 0, 'item': item},
+            ),
+        )
+    ).encode()
+    transport = httpx2.MockTransport(
+        lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+    )
+    async with httpx2.AsyncClient(transport=transport) as http_client:
+        async with _openai_responses(http_client).request_stream(
+            [ModelRequest(parts=[UserPromptPart(content='call a tool')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        ) as streamed:
+            with pytest.warns(UserWarning, match='arguments differ'):
+                _ = [event async for event in streamed]
+
+        response = streamed.get()
+
+    assert response.state == 'incomplete'
+    assert is_tool_call_cut_off(response)
