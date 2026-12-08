@@ -217,9 +217,9 @@ result. A result the classifier finds nothing to score in, such as one with no t
 continues the run after an inference failure, and a report-only supplied defense after
 a load failure too. Tier 3 provider failures follow StackOne Defender's own handling.
 
-In every run, durable or not, a model load failure while classifying, or a `multihead`
-config the model can't serve, raises `UserError`, and any other classifier failure
-raises `RuntimeError`. With `semantic_detection=True` the model also loads at run
+Durable or not, a run that fails this way raises `UserError` for a model load failure
+while classifying or a `multihead` config the model can't serve, and `RuntimeError`
+for any other classifier failure. With `semantic_detection=True` the model also loads at run
 start, where a load failure raises the loader's own error. Durable engines do not
 retry a `UserError`. For a `RuntimeError`, the engine's retry policy applies to
 the `classify` operation, so the run fails once the attempts are exhausted. Temporal's
