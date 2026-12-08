@@ -49,6 +49,7 @@ from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once
+from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
@@ -1248,3 +1249,24 @@ async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(pgtask_db: PGTas
     task_id = await run_in_task(pgtask_db, body)
     assert outputs == ['done']
     assert any('.unit-' in name for name, _ in await checkpoints(pgtask_db, task_id))
+
+
+async def test_gathered_sub_agents_keep_their_own_steps_on_retry(pgtask_db: PGTaskDatabase) -> None:
+    """Gathered `DynamicWorkflow` sub-agents name their steps after their units, so a retry replays each its own.
+
+    Each call's steps are numbered within its unit, whatever order the calls' requests start in
+    (https://github.com/pydantic/pydantic-ai/issues/14500).
+    """
+    model_calls: list[str] = []
+    orchestrator = build_orchestrator(PGTaskDurability, summarize_model(model_calls))
+    outputs: list[str] = []
+
+    async def body(attempt: int) -> None:
+        outputs.append((await orchestrator.run('Summarize alpha and beta')).output)
+
+    task_id = await run_in_task(pgtask_db, body, attempts=2)
+    assert outputs == [EXPECTED, EXPECTED]
+    # The retry replayed every sub-agent request.
+    assert sorted(model_calls) == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
+    scopes = {name.split('.unit-')[1] for name, _ in await checkpoints(pgtask_db, task_id) if '.unit-' in name}
+    assert len(scopes) == 2

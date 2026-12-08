@@ -233,11 +233,11 @@ one model response at the same time, pass `parallel_execution_mode='parallel_ord
 events are sent in the order the model asked for the calls, once all of them finish. Plain
 `'parallel'` isn't supported, because the step numbers have to come out the same after a crash.
 
-Each call then names its steps after its own unit (`<step>.unit-<hash>`), so concurrent calls' steps are
-numbered apart and replay to their own checkpoints whatever order they start in. A task in flight across the upgrade
-that introduced this runs those steps again, so let in-flight tasks finish before deploying it.
-Output tools and `durable=False` tools aren't scoped that way, so in a task they run one at a time, and
-so do the calls a tool makes itself, such as `CodeMode`'s.
+Each call then names its steps after its own unit (`<step>.unit-<hash>`), so
+concurrent calls' steps are numbered apart and replay to their own checkpoints whatever order they
+start in. Changing which tool calls run concurrently changes their step names, so let in-flight tasks
+finish before deploying such a change. Output tools and `durable=False` tools aren't scoped that way,
+so in a task they run one at a time, as do the calls a tool makes itself, such as `CodeMode`'s.
 
 Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
 suspension ends the run, which would cancel background tasks and lose their results.

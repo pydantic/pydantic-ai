@@ -1661,7 +1661,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             # `prepare_tools` runs them one at a time instead.
             self._undispatched_runs.add(ctx.run_id)
             return node
-        if manager.get_parallel_execution_mode() == 'sequential' or not self._isolates_tool_calls(ctx):
+        if manager.get_parallel_execution_mode() == 'sequential' or not self.isolates_tool_calls(ctx):
             return node
         concurrent = [
             (call, tool_def)
@@ -1698,7 +1698,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         That's every tool of a run resumed before its calls could be dispatched, and a `durable=False` tool, which
         runs in the run's own container.
         """
-        if not self.in_durable_context or not self._isolates_tool_calls(ctx):
+        if not self.in_durable_context or not self.isolates_tool_calls(ctx):
             return tool_defs
         resumed = ctx.run_id in self._undispatched_runs
         return [
@@ -1710,14 +1710,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:
         """Run output tools one at a time where tool calls are isolated: they aren't dispatched as units."""
-        if not self.in_durable_context or not self._isolates_tool_calls(ctx):
+        if not self.in_durable_context or not self.isolates_tool_calls(ctx):
             return tool_defs
         return [replace(tool_def, sequential=True) for tool_def in tool_defs]
 
-    def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether the run dispatches tool calls that run alongside each other as units of their own.
 
-        Only an engine that scopes units does, in a durable context, so another engine's calls run as they always have.
+        An engine that scopes units overrides this to opt in, in a durable context. Its run's concurrent function and
+        approval-required tool calls are then dispatched as units; output tools, `durable=False` tools and the calls a
+        tool makes itself, such as `CodeMode`'s, run one at a time. Here, they run as they always have.
         """
         return False
 
@@ -1752,7 +1754,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
         token = _executing_tool_call.set(ctx.run_id)
         try:
-            with run_tool_calls_sequentially(ctx.run_id) if self._isolates_tool_calls(ctx) else nullcontext():
+            with run_tool_calls_sequentially(ctx.run_id) if self.isolates_tool_calls(ctx) else nullcontext():
                 if not dispatched:
                     return await handler(args)
                 return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))

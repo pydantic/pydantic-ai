@@ -6,8 +6,10 @@ import gc
 import uuid
 import weakref
 from collections.abc import Generator
+from dataclasses import replace
 from pathlib import Path
 
+import anyio
 import pytest
 
 try:
@@ -34,6 +36,7 @@ from pydantic_ai_harness.guardrails import (
     ToolResultInfo,
 )
 from pydantic_ai_harness.guardrails._exceptions import InputBlocked, ToolBlocked
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 
 pytestmark = pytest.mark.anyio
@@ -355,3 +358,43 @@ async def test_a_carried_guard_error_does_not_outlive_its_run() -> None:
     gc.collect()
 
     assert error_ref is not None and error_ref() is None
+
+
+class _StartOrderDurability(RecordingDurability):
+    """Identifies units by start order and can't scope them, as AWS Lambda."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
+
+
+@pytest.mark.parametrize('durability', [RecordingDurability, _StartOrderDurability])
+async def test_a_parallel_input_guard_runs_first_where_units_cant_be_scoped(
+    durability: type[RecordingDurability],
+) -> None:
+    """Without units, a start-order engine runs the guard before the model request instead of racing them."""
+    order: list[str] = []
+    model_started = anyio.Event()
+
+    async def guard(prompt: str) -> GuardrailResult:
+        order.append('guard started')
+        if durability is RecordingDurability:
+            # Racing, the guard waits until the model request has started.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await model_started.wait()
+        order.append('guard finished')
+        return GuardrailResult.allow()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        order.append('model')
+        model_started.set()
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='guarded',
+        capabilities=[InputGuardrail(guard=guard, parallel=True, id='guard'), durability()],
+    )
+    assert (await agent.run('go')).output == 'done'
+    if durability is _StartOrderDurability:
+        assert order == ['guard started', 'guard finished', 'model']
+    else:
+        assert order == ['guard started', 'model', 'guard finished']

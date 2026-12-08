@@ -489,7 +489,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     # --- Capability hooks ---
 
-    def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         # Only where a tool's steps are known to interleave with another's: workspace calls are steps. Other parallel
         # tools keep running in the run's workflow, as documented.
         return self.in_durable_context and ctx.workspace.attached

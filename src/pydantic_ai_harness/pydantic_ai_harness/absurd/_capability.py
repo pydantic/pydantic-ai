@@ -131,7 +131,7 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
     async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
         return True
 
-    def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         return self.in_durable_context
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
