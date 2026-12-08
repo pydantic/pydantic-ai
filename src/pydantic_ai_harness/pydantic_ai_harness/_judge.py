@@ -30,11 +30,13 @@ JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str, Any]
 """The `ToolSelector` forms an agent spec can express. A predicate is code-only."""
 
-# The `<` of every opening or closing `judged_tool_call` tag, with backslashes before the slash: the arguments
+# The `<` of every opening or closing `judged_tool_call` or `conversation_entry` tag, with backslashes before the slash: the arguments
 # are JSON, where `\/` is a standard escape for `/`, which `wrap` doesn't see. For the same reason a tag name
 # followed by `"` or `\` counts as cut off: in JSON that is the end of the string or the start of an
 # escape such as `\n`, either of which a reader may take as the tag's end.
-_BLOCK_TAG_OPENER = re.compile(r'<(?=\s*(?:\\*/\s*)?judged_tool_call(?=[\s/>"\\]|$))', re.IGNORECASE)
+_BLOCK_TAG_OPENER = re.compile(
+    r'<(?=\s*(?:\\*/\s*)?(?:judged_tool_call|conversation_entry)(?=[\s/>"\\]|$))', re.IGNORECASE
+)
 
 JUDGED_TOOL_CALL = register_tag('judged_tool_call')
 """The tag of the tool call under review. Registered, so a conversation entry can't close it or forge another."""
@@ -94,7 +96,7 @@ def tool_call_prompt(
 def _neutralize_tags(text: str) -> str:
     r"""Escape the `<` of every opening or closing framework tag as `&lt;`, and leave everything else.
 
-    That covers `tool_call` and `conversation`, including a closer with backslashes before its slash
+    That covers `judged_tool_call` and `conversation_entry`, including a closer with backslashes before its slash
     (`<\/tool_call>`), and every Pydantic AI framing tag.
     """
     return _BLOCK_TAG_OPENER.sub('&lt;', neutralize_tags(text))
