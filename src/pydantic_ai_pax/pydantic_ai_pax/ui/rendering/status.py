@@ -75,6 +75,8 @@ class Status:
     updates: Callable[[], str] = lambda: ''
     live: Callable[[], str] = lambda: ''
     queued: Callable[[], int] = lambda: 0
+    queued_at: Callable[[], float | None] = lambda: None
+    """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
     model: str = 'agent default'
@@ -84,6 +86,8 @@ class Status:
     """Whether you trust the session's directory, painted after it; hidden for `None`, as for a host that decides."""
     permissions: Callable[[], PermissionMode | None] = lambda: None
     """The session's `/permissions` mode, read on each paint; hidden for `None`, as for a host without one."""
+    unwrapped: Callable[[], bool] = lambda: False
+    """Whether commands run straight in the session's directory, with no sandbox around them; `auto` says so."""
     plan_mode: Callable[[], bool] = lambda: False
     """Whether plan mode is active, painted in the permissions slot while on."""
     context_tokens: int | None = None
@@ -105,7 +109,7 @@ class Status:
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
-    """The subagent these figures belong to, painted before the model; empty for the main conversation."""
+    """The subagent these figures belong to, named after the activity; empty for the main conversation."""
     subagent: 'Callable[[], Status | None]' = lambda: None
     """The running subagent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
@@ -126,8 +130,8 @@ class Status:
     """How a footer too wide for the terminal gives way, first step first.
 
     `workspace` shortens to its last folder and `context` to its bare figure. `activity` is never
-    hidden, nor is `context`'s figure: they say whether Pax is working and how full the conversation
-    is. `model` goes last because it names a focused subagent whose figures are shown.
+    hidden, nor is `context`'s figure: they say whether Pax is working, for which agent, and how
+    full the conversation is. `model` goes last because it says whose model the figures measure.
     """
 
     def clear_conversation(self) -> None:
@@ -173,6 +177,11 @@ class Status:
             self.last_text_at = float(saved)
         else:
             self.last_text_at = response.timestamp.timestamp()
+
+    @property
+    def agent_activity(self) -> str:
+        """`activity`, followed by the subagent it belongs to, such as `running: grep (Explore [abcd1234])`."""
+        return f'{self.activity} ({self.agent})' if self.agent else self.activity
 
     @property
     def window(self) -> int | None:
@@ -229,19 +238,17 @@ class Status:
             output = f'{shown.output_tokens:,}'
             output_label = 'output tokens'
         cost = '' if shown.cost is None else f'{">=" if shown.cost_is_lower_bound else ""}{format_cost(shown.cost)}'
-        named = [(theme.INFO, shown.agent)] if shown.agent else []
-        if shown.agent and shown.model:
-            named.append((theme.MUTED, ': '))
         activity = [(theme.MUTED, shown.activity)]
         if shown.activity.startswith(('tool: ', 'running: ')):
             label, _, tool = shown.activity.partition(': ')
             activity = [(theme.MUTED, label + ': '), (theme.THINKING, tool)]
+        if shown.agent:
+            activity += [(theme.MUTED, ' ('), (theme.INFO, shown.agent), (theme.MUTED, ')')]
         age = (
             'last text: ' + format_duration(self.clock() - self.last_text_at, started_at=self.last_text_at)
             if self.last_text_at is not None
             else ''
         )
-        queued = self.queued()
         # A POSIX path can contain terminal controls; sanitize it on every painter.
         path = _short_path(terminal_text(shown.workspace, keep=''))
         folder = f'…/{PurePath(path).name}'
@@ -254,7 +261,7 @@ class Status:
             'context': [figure],
         }
         return {
-            'model': [*named, (theme.MUTED, shown.model)],
+            'model': [(theme.MUTED, shown.model)],
             'workspace': _workspace_with_trust(path, trust_parts),
             'context': [(theme.MUTED, 'context: '), figure, (theme.MUTED, ' tokens')],
             'output': [(theme.LITHIUM, output), (theme.MUTED, f' {output_label}')],
@@ -263,10 +270,20 @@ class Status:
             'plugins': self._plugin_fragments(),
             'updates': [(theme.MUTED, self.updates())],
             'live': [(theme.MUTED, self.live())],
-            'queued': [(theme.MUTED, f'queued: {queued}' if queued else '')],
+            'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
-            'permissions': _permission_fragments(self.permissions(), plan_mode=self.plan_mode()),
+            'permissions': _permission_fragments(
+                self.permissions(), plan_mode=self.plan_mode(), unwrapped=self.unwrapped
+            ),
         }, shorter
+
+    def _queued_text(self) -> str:
+        """The queued count, with the oldest entry's wait in whole minutes once it reaches one."""
+        if not (count := self.queued()):
+            return ''
+        if (queued_at := self.queued_at()) is None or (waited := self.clock() - queued_at) < 60:
+            return f'queued: {count}'
+        return f'queued: {count}, oldest waiting {format_duration(waited // 60 * 60)}'
 
     def _plugin_fragments(self) -> list[tuple[str, str]]:
         """Plugin fragments separated by ` | `: plain text runs as one fragment, and each link as its own, keeping its URL."""
@@ -410,12 +427,20 @@ class StatusLine:
 _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 'auto mode', 'read-only': 'read-only'}
 
 
-def _permission_fragments(mode: PermissionMode | None, *, plan_mode: bool = False) -> list[tuple[str, str]]:
-    """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning."""
+def _permission_fragments(
+    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False
+) -> list[tuple[str, str]]:
+    """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning.
+
+    `auto` adds `(no sandbox)` while commands run straight in the session's directory: the commands it runs
+    without asking then reach the whole machine.
+    """
     if plan_mode:
         return [(theme.ACCENT, 'plan mode')]
     if mode is None:
         return []
+    if mode == 'auto' and unwrapped():
+        return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
     return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
 
 
