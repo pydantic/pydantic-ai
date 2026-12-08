@@ -13422,7 +13422,7 @@ async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approv
     def look_up_balance() -> str:
         return 'balance'
 
-    async def ask_a_person(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+    async def ask_a_person(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         return DeferredToolResults(approvals={call.tool_call_id: await answer for call in requests.approvals})
 
     conn = FakeRealtimeConnection(
