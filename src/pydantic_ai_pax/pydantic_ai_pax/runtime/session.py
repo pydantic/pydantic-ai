@@ -1450,11 +1450,10 @@ class Session(Generic[DepsT, OutputT]):
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
             )
         ) is None:
-            # The agent's own `LocalWorkspace` on the folder Pax picked takes the answer too, for this run.
+            # The `LocalWorkspace` on the folder Pax picked takes the answer too, for this run: the agent's own and a
+            # caller's, whose settings (`read_only`) the lowered copy keeps, and the one that wins stays the last.
             capabilities.extend(
-                lowered_folder_workspaces(
-                    agent_capabilities(self.agent) or (), folder_pax_picked(Path(self.workspace)), authority
-                )
+                lowered_folder_workspaces(configured, folder_pax_picked(Path(self.workspace)), authority)
             )
             return False
         capabilities.append(local)

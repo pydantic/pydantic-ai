@@ -304,6 +304,40 @@ async def test_the_launch_directory_workspace_before_the_agents_sandbox_is_lower
         await shell.close('exit')
 
 
+async def test_a_read_only_workspace_a_caller_passes_stays_read_only_when_the_folder_is_untrusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lowered copy of the workspace that wins keeps its access settings, so "No" never makes it writable."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    seen: list[tuple[bool, str]] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append((ctx.workspace.read_only, await ctx.workspace.authority_of('AGENTS.md')))
+
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[LocalWorkspace('.')])
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(LocalWorkspace('.', read_only=True), Probe()),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('undecided')
+        assert seen == [(True, 'none')]
+    finally:
+        await shell.close('exit')
+
+
 async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

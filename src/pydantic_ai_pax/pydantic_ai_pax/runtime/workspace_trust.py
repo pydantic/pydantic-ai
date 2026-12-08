@@ -162,15 +162,39 @@ def lowered_folder_workspaces(
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    lowered: list[AbstractCapability[Any]] = []
-    for original, workspace in _local_workspaces(capabilities):
-        if not _is_pax_pick(workspace, launch_directory):
-            continue
-        before = registered[: registered.index(original)] if original in registered else []
-        earlier = tuple(capability for capability in before if _supplies_workspace_itself(capability))
-        copy = _rebuilt(original, workspace, replace(workspace, authority=authority))
-        lowered.append(_YieldsToEarlier(copy, earlier=earlier) if earlier else copy)
-    return lowered
+    # Of the workspaces sharing an `id`, the last wins when the run combines them, so that is the one that is lowered:
+    # lowering another would be replaced by it, and one a caller passed keeps the access settings it declared.
+    found = _local_workspaces(capabilities)
+    winners = {workspace.id: original for original, workspace in found}
+    return [
+        _lowered_copy(original, workspace, registered, authority)
+        for original, workspace in found
+        if winners[workspace.id] is original and _is_pax_pick(workspace, launch_directory)
+    ]
+
+
+def _lowered_copy(
+    original: AbstractCapability[Any],
+    workspace: LocalWorkspace[Any],
+    registered: Sequence[AbstractCapability[Any]],
+    authority: Authority,
+) -> AbstractCapability[Any]:
+    """`original` with `workspace` at `authority`, giving way to a workspace the agent lists before it."""
+    before = registered[: registered.index(original)] if original in registered else []
+    earlier = tuple(
+        capability
+        for capability in before
+        if _supplies_workspace_itself(capability) and not _same_workspace(capability, workspace)
+    )
+    copy = _rebuilt(original, workspace, replace(workspace, authority=authority))
+    return _YieldsToEarlier(copy, earlier=earlier) if earlier else copy
+
+
+def _same_workspace(capability: AbstractCapability[Any], workspace: LocalWorkspace[Any]) -> bool:
+    """Whether `capability` is a `LocalWorkspace` with the `id` of `workspace`, which the run combines with it."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return isinstance(capability, LocalWorkspace) and capability.id == workspace.id
 
 
 def _rebuilt(
