@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, cast
@@ -193,9 +194,7 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Wait for external events in the flow, durably, instead of refusing them."""
-        if not self.in_durable_context:
-            return await super().wrap_run(ctx, handler=handler)
-        with external_event_scope(PrefectExternalEventWaiter(self.name)):
+        with external_event_scope(PrefectExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext():
             return await super().wrap_run(ctx, handler=handler)
 
     def get_durable_operation_backend(self) -> DurableOperationBackend[TaskConfig]:
