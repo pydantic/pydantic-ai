@@ -1,6 +1,6 @@
 """Drive a local Chrome or Chromium tab with raw Chrome DevTools Protocol commands (`browser_cdp`), loaded on demand.
 
-The built-in `cdp_browser` plugin: harness `CDPBrowser` registered with `defer_loading=True`, so its tool schema
+The built-in `cdp_browser` plugin, off by default so the agent never drives a browser you didn't turn on: harness `CDPBrowser` registered with `defer_loading=True`, so its tool schema
 stays out of context and no browser starts until the model loads the capability and calls `browser_cdp`. If Chrome
 or Chromium is unavailable, loading the capability returns a clear, actionable error instead of failing Pax startup.
 """
