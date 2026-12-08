@@ -75,6 +75,7 @@ def test_skips_say_why(page: Path) -> None:
 
 
 def test_unexplained_skips(tmp_path: Path) -> None:
+    """No model call, so nothing to record; this pins the reasonless forms no real page has any more."""
     fence = '```python {test="skip"}'
     page = tmp_path / 'page.md'
     page.write_text(
