@@ -3622,7 +3622,7 @@ class TestSummarizingCompactionModel:
         definitions = AgentSpec.model_json_schema_with_capabilities([SummarizingCompaction])['$defs']
 
         properties = set(definitions['spec_params_SummarizingCompaction']['properties'])
-        assert {'model', 'keep_messages', 'summary_prompt', 'incremental_instruction', 'id'} <= properties
+        assert {'model', 'keep_messages', 'summary_prompt', 'id'} <= properties
 
     async def test_model_inherits_from_the_request_when_none(self):
         comp = SummarizingCompaction(

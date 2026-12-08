@@ -1107,9 +1107,8 @@ not a default. The handler receives the summary run's own `RunContext` and event
 `Agent.run(...)` handler is not inherited and never sees the summary's token deltas.
 
 `incremental=True` (the default) updates the newest existing summary as an anchor rather than
-regenerating it, with the `incremental_instruction` wording (see
-[below](#anchored-incremental-summarization-and-the-cross-model-bridge)). `keep_tokens` and
-`keep_messages=0` work as on `SlidingWindowCompaction` above.
+regenerating it (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)).
+`keep_tokens` and `keep_messages=0` work as on `SlidingWindowCompaction` above.
 
 ```python
 from pydantic_ai import Agent

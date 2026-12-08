@@ -160,8 +160,8 @@ _DEFAULT_INSTRUCTIONS = (
 
 # Anchored-incremental update instruction (opencode mechanism): the previous summary is fed
 # back as an anchor to update in place rather than a summary to re-summarize, which avoids
-# summary-of-summary decay. The default of `SummarizingCompaction.incremental_instruction`.
-DEFAULT_INCREMENTAL_INSTRUCTION = (
+# summary-of-summary decay.
+_INCREMENTAL_UPDATE_INSTRUCTION = (
     'An anchored summary from earlier compaction is provided below in <previous-summary>. '
     'Update it using the conversation above: preserve still-true details, remove stale '
     'details, and merge in new facts.  Keep the same section structure.'
@@ -742,18 +742,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     incremental: bool = True
     """When `True`, feed any existing summary from a prior compaction back as an anchored
-    `<previous-summary>` block with `incremental_instruction` (preserve still-true, remove stale,
+    `<previous-summary>` block with an update instruction (preserve still-true, remove stale,
     merge new) so it is updated in place rather than re-summarized -- avoiding
     summary-of-summary decay.
-    """
-
-    incremental_instruction: str = field(default=DEFAULT_INCREMENTAL_INSTRUCTION, kw_only=True)
-    """The instruction sent when an earlier summary is being extended, with `incremental`.
-
-    It follows the summary prompt, and the earlier summary follows it in a `<previous-summary>` element, so say
-    how to update it: by default, to keep what's still true, drop what's stale and merge in the new facts, in the
-    same sections. It's also what a summary written in several requests, for a history larger than the summarizer's
-    context window, is extended with.
     """
 
     bridge_prefix: bool = False
@@ -1405,7 +1396,7 @@ class _SummaryRequests(Generic[AgentDepsT]):
             prompt = f'{prompt}\n\nGive particular weight to: {_neutralize_transcript_tags(self.focus)}'
         if summary is not None:
             prompt = (
-                f'{prompt}\n\n{self.summarizer.incremental_instruction}\n\n'
+                f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
                 f'<previous-summary>\n{_neutralize_transcript_tags(summary)}\n</previous-summary>'
             )
         if (budget := self.summarizer.max_summary_tokens) is not None:

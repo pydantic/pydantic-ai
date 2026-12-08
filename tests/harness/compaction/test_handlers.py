@@ -48,7 +48,7 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
-from pydantic_ai_harness.compaction._summarizing_compaction import DEFAULT_INCREMENTAL_INSTRUCTION
+from pydantic_ai_harness.compaction._summarizing_compaction import _INCREMENTAL_UPDATE_INSTRUCTION
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
@@ -538,29 +538,17 @@ class _Counted(FunctionModel):
         return RequestUsage(input_tokens=10)
 
 
-class TestIncrementalInstruction:
-    async def test_extends_the_previous_summary_with_the_default_instruction(self) -> None:
+class TestIncrementalSummary:
+    async def test_extends_the_previous_summary_with_the_update_instruction(self) -> None:
         prompts: list[str] = []
         strategy = SummarizingCompaction(_summarizer(prompts), keep_messages=1)
-        assert strategy.incremental_instruction == DEFAULT_INCREMENTAL_INSTRUCTION
         agent = Agent(TestModel(), capabilities=[strategy])
         first = await agent.compact_history(_tool_turns(2))
         history = [*first.all_messages(), _user('more'), _reply('ok ' * 300)]
         await agent.compact_history(history)
-        assert DEFAULT_INCREMENTAL_INSTRUCTION not in prompts[0]
-        assert DEFAULT_INCREMENTAL_INSTRUCTION in prompts[1]
+        assert _INCREMENTAL_UPDATE_INSTRUCTION not in prompts[0]
+        assert _INCREMENTAL_UPDATE_INSTRUCTION in prompts[1]
         assert '<previous-summary>\nSummary 1.\n</previous-summary>' in prompts[1]
-
-    async def test_a_custom_instruction_replaces_the_default(self) -> None:
-        prompts: list[str] = []
-        strategy = SummarizingCompaction(
-            _summarizer(prompts), keep_messages=1, incremental_instruction='Rewrite the summary below from scratch.'
-        )
-        agent = Agent(TestModel(), capabilities=[strategy])
-        first = await agent.compact_history(_tool_turns(2))
-        await agent.compact_history([*first.all_messages(), _user('more'), _reply('ok ' * 300)])
-        assert 'Rewrite the summary below from scratch.' in prompts[1]
-        assert DEFAULT_INCREMENTAL_INSTRUCTION not in prompts[1]
 
     async def test_the_summary_prompt_asks_to_carry_the_original_request(self) -> None:
         prompts: list[str] = []
