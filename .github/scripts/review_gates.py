@@ -1477,6 +1477,10 @@ def main() -> int:
         lane = next(lane for lane in AREA_LANES if lane.fingerprint == 'durable-manifest')
         labelled = lane.label is not None and any(label.name == lane.label for label in pull.labels)
         result = github.classify_durable_exec(pull, labelled=labelled)
+        # `--touched` lists the live head's files; reading the head again binds that listing to the head it names.
+        if github.pull_request().head.sha != pull.head.sha:
+            print('The PR head moved while it was classified; nothing classified.')
+            return 1
         classification = DurableExecClassification(
             head=pull.head.sha, touched=result.touched, signed_off=result.signed_off, detail=result.detail
         )
