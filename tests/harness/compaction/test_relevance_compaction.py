@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Callable, Mapping
 from typing import Any, get_type_hints
 
 import httpx2
@@ -31,15 +30,13 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.system_one import SystemOneProvider
-from pydantic_ai.realtime import RealtimeModel, RealtimeModelSettings
-from pydantic_ai.realtime.codec import RealtimeConnection
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -1000,7 +997,7 @@ Say more.
         assert not any(span['name'] == 'agent run' and 'relevance_compaction' in str(span) for span in spans)
 
 
-class _FakeRealtimeModel(RealtimeModel):
+class _FakeRealtimeModel(AbstractModel):
     """A realtime model, which has no token window to compact toward."""
 
     # Required by the ABC, never read here.
@@ -1012,15 +1009,6 @@ class _FakeRealtimeModel(RealtimeModel):
     @property
     def system(self) -> str:  # pragma: no cover
         return 'openai'
-
-    def connect(
-        self,
-        *,
-        messages: Sequence[ModelMessage],
-        model_settings: RealtimeModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> AbstractAsyncContextManager[RealtimeConnection]:
-        raise NotImplementedError  # pragma: no cover
 
 
 async def test_does_not_compact_a_realtime_run() -> None:

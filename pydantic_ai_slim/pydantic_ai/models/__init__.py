@@ -46,7 +46,6 @@ from typing import (
     ParamSpec,
     Self,
     TypeAlias,
-    TypeGuard,
     TypeVar,
     assert_never,
     cast,
@@ -234,7 +233,6 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
 
     from ..agent.abstract import AbstractAgent
-    from ..realtime import RealtimeModel
     from ..usage import RunUsage, UsageLimits
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
 else:
@@ -4196,16 +4194,6 @@ def _decisions_model(
             return CloudflareDecisionsModel(model_name, provider=provider)
         case _:
             assert_never(model_kind)
-
-
-def is_realtime_model(model: AbstractModel | str) -> TypeGuard[RealtimeModel]:
-    """Whether `model` is a [`RealtimeModel`][pydantic_ai.realtime.RealtimeModel].
-
-    A model name is never considered realtime, since it is not resolved.
-    """
-    from ..realtime import RealtimeModel
-
-    return isinstance(model, RealtimeModel)
 
 
 def infer_model(  # noqa: C901
