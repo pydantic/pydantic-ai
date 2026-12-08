@@ -218,8 +218,8 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
 
 _MEDIA_THRESHOLD = 64 * 1024
 _MESSAGE = TypeAdapter(ModelMessage, config=ConfigDict(ser_json_bytes='base64'))
-_WRITTEN_CONVERSATIONS = 64
-"""How many conversations' last writes a store remembers, so a long-lived store doesn't grow with them."""
+_WRITTEN_MESSAGES = 100_000
+"""How many messages, plus one per conversation, a store remembers the last writes of, oldest forgotten first."""
 
 
 def _message_json(message: ModelMessage) -> bytes:
@@ -333,7 +333,7 @@ class SqliteSessionStore:
             result = await self._write(summary.revision, updated, messages, None)
             assert result is not None
         saved, self._written[summary.id] = result
-        while len(self._written) > _WRITTEN_CONVERSATIONS:
+        while sum(len(w.digests) + 1 for w in self._written.values()) > _WRITTEN_MESSAGES:
             self._written.popitem(last=False)
         return saved
 
@@ -596,6 +596,7 @@ class SqliteSessionStore:
     async def delete(self, *, source: ConversationSummary) -> None:
         """Delete the expected content revision; concurrent writers cannot be silently erased."""
         await run_sync(self._delete, source)
+        self._written.pop(source.id, None)
 
     def _delete(self, source: ConversationSummary) -> None:
         ensure_inactive(source)

@@ -401,7 +401,7 @@ async def test_saving_more_messages_keeps_the_saved_ones_out_of_memory(tmp_path:
 
 @pytest.mark.parametrize('encoding', ['UTF-8', 'UTF-16le'])
 async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str) -> None:
-    monkeypatch.setattr(conversations_module, '_WRITTEN_CONVERSATIONS', 1)
+    monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 4)
     with closing(sqlite3.connect(tmp_path / 'sessions.db')) as conn:
         conn.execute(f"PRAGMA encoding='{encoding}'")
         conn.execute('CREATE TABLE created (x)')
