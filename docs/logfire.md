@@ -505,7 +505,7 @@ The `gen_ai.tool.definitions` attribute (tool name, description, and parameters)
 
 ### Excluding message history from model request spans
 
-By default, each model request span's `gen_ai.input.messages` holds the whole message history, so a long conversation repeats it on every span. Set `include_message_history=False` to record only the current request, the messages sent since the previous response. The agent run span's `pydantic_ai.all_messages` still holds the whole history:
+By default, each model request span's `gen_ai.input.messages` holds the whole message history, so a long conversation repeats it on every span. Set `include_message_history=False` to record only the current request, the messages sent since the previous response. The agent run span's `pydantic_ai.all_messages` still holds the run's stored history, but when history processors or capabilities rewrite earlier messages before sending them, the history as sent is no longer recorded; keep the default when you need to see exactly what the model received:
 
 ```python {title="excluding_message_history.py"}
 from pydantic_ai import Agent

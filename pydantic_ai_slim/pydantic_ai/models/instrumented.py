@@ -142,7 +142,8 @@ class InstrumentationSettings:
             include_message_history: Whether each model request span's `gen_ai.input.messages` holds the whole
                 message history. Defaults to `True`. Set to `False` to record only the current request (the
                 messages sent since the previous response), so long conversations don't repeat their history on
-                every span. The agent run span's `pydantic_ai.all_messages` still holds the whole history.
+                every span. The agent run span's `pydantic_ai.all_messages` still holds the stored history, but if
+                history processors rewrite earlier messages, the history as sent is no longer recorded.
             version: Version of the data format. This is unrelated to the Pydantic AI package version.
                 Defaults to version 5. Versions 2, 3, and 4 are deprecated compatibility formats
                 and emit a `PydanticAIDeprecationWarning` when used.

@@ -331,9 +331,9 @@ async def test_model_spans_leave_out_earlier_history(recorder: Recorder) -> None
 async def test_span_queue_is_bounded_unless_configured(
     recorder: Recorder, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], queue_size: int
 ) -> None:
-    """A stalled exporter holds at most `SPAN_QUEUE_SIZE` spans, unless `OTEL_BSP_MAX_QUEUE_SIZE` is set.
+    """The export queue size: `SPAN_QUEUE_SIZE`, raised to a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or `OTEL_BSP_MAX_QUEUE_SIZE`.
 
-    Logfire's own export queue is a `DynamicBatchSpanProcessor`, which keeps its first queue past its warm-up spans.
+    Reads the size of the queue Logfire's `DynamicBatchSpanProcessor` keeps past its warm-up spans, not span drops.
     """
     for name in ('OTEL_BSP_MAX_QUEUE_SIZE', 'OTEL_BSP_MAX_EXPORT_BATCH_SIZE'):
         monkeypatch.delenv(name, raising=False)

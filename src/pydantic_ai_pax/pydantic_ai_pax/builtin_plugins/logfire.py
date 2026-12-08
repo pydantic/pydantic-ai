@@ -151,6 +151,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         api_key = _variables_key(settings, host)
         private_dir = logfire_dir()
         propagator = get_global_textmap()
+        # Logfire has no queue size option, so the OTel variable is set process-wide only while it configures.
         bounded = _bound_span_queue()
         try:
             self.instance = logfire.configure(
