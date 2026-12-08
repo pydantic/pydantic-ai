@@ -173,17 +173,21 @@ Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` 
 
 A strategy's `compact` needs a `RunContext`, which an application doesn't have *between* runs, such as when a user types `/compact`. `compact_now` builds a throwaway one so a command handler can run the agent's strategy:
 
-```python {test="skip"}
+```python
+from pydantic_ai import ModelMessage
 from pydantic_ai_harness import SummarizingCompaction
 from pydantic_ai_harness.compaction import compact_now
 
 strategy = SummarizingCompaction(max_fraction=0.9, keep_messages=20)
-history = await compact_now(
-    strategy,
-    history,
-    model='{{ anthropic:medium }}',
-    focus='the auth refactor, not the earlier CSS work',
-)
+
+
+async def compact_command(history: list[ModelMessage]) -> list[ModelMessage]:
+    return await compact_now(
+        strategy,
+        history,
+        model='{{ anthropic:medium }}',
+        focus='the auth refactor, not the earlier CSS work',
+    )
 ```
 
 `compact_now` applies no trigger, so an unconditional `compact` runs at any history size. A strategy's own stop condition still applies: `TieredCompaction` returns a history already under its target unchanged; pass the tier directly to run it regardless.
