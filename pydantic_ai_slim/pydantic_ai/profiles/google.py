@@ -312,8 +312,9 @@ _REALTIME_MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]
 _NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
 """Image models whose ids don't say `image`.
 
-Unlike the `*-image` models, they call function tools (on the Gemini API only) and think by default. They don't honor
-JSON mode. They read video input on the Gemini API and Vertex `global` (verified live 2026-12-08).
+Like the `*-image` models, they take no function tools: Google's model pages mark function calling and structured
+outputs not supported. Unlike them, they think by default and read video input (verified live 2026-12-08 on the Gemini
+API and Vertex `global`).
 """
 
 
@@ -427,8 +428,8 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
         supports_image_output=is_image_model or is_nano_banana,
         supports_json_schema_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
         supports_json_object_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
-        supports_tools=not is_image_model,
-        supports_tool_return_schema=not is_image_model,
+        supports_tools=not (is_image_model or is_nano_banana),
+        supports_tool_return_schema=not (is_image_model or is_nano_banana),
         supports_video_input=not is_image_model,
         supports_thinking=supports_thinking,
         thinking_always_enabled=thinking_always_enabled,

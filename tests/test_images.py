@@ -2423,6 +2423,18 @@ def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, n
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image'])
+async def test_google_8k_image_size_raises_on_other_models(model_name: str, allow_model_requests: None):
+    """Not a VCR test: the error is raised before any request is sent."""
+    model = GoogleImageGenerationModel(model_name, provider=GoogleProvider(api_key='mock-api-key'))
+
+    with pytest.raises(UserError, match='Only `gemini-nano-banana-3` supports the 8K image size'):
+        await ImageGenerator(model).generate(
+            'A banana', settings=GoogleImageGenerationSettings(google_image_config={'image_size': '8K'})
+        )
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 @pytest.mark.vcr
 @pytest.mark.parametrize(
     ('model_name', 'dimensions'),

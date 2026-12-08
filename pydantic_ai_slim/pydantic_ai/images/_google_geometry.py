@@ -143,6 +143,9 @@ def resolve_google_geometry(
         if profile is not None and profile.default_size is not None and not provider_size_is_set:
             image_size = profile.default_size
 
+    if image_size == '8K' and 'gemini-nano-banana-3' not in model_name:
+        raise UserError(f'Only `gemini-nano-banana-3` supports the 8K image size, not {model_name!r}.')
+
     return _GoogleGeometry(aspect_ratio=aspect_ratio, image_size=image_size, conflicts=conflicts)
 
 

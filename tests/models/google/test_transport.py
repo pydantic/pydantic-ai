@@ -12,15 +12,18 @@ inspect the body — so a recording would replay green through a regression in e
 
 from __future__ import annotations as _annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 from pytest_mock import MockerFixture
 
-from pydantic_ai import UploadedFile
-from pydantic_ai.exceptions import UserError
+from pydantic_ai import Agent, BinaryImage, UploadedFile
+from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -32,7 +35,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.native_tools import ImageGenerationTool, WebSearchTool
 from pydantic_ai.profiles.google import GoogleModelProfile, GoogleThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 
@@ -42,6 +45,7 @@ with try_import() as imports_successful:
     from google.genai import Client
 
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -450,22 +454,51 @@ def test_nano_banana_thinking_levels_by_transport(
 
 @pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-nano-banana-3'])
 @pytest.mark.parametrize(
-    ('make_provider', 'supports_tools'),
+    'make_provider',
     [
-        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), True, id='gemini_api'),
-        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), False, id='google_cloud'),
+        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), id='gemini_api'),
+        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), id='google_cloud'),
     ],
 )
-def test_nano_banana_tools_follow_the_client_transport(
-    model_name: str, make_provider: Callable[[], Provider[Client]], supports_tools: bool
+async def test_nano_banana_function_tool_raises(
+    allow_model_requests: None, model_name: str, make_provider: Callable[[], Provider[Client]]
 ) -> None:
-    """Only the Gemini API takes function tools for the Nano Banana models.
+    """A function tool on a Nano Banana model fails before any request is sent, so there is nothing to record."""
+    agent = Agent(GoogleModel(model_name, provider=make_provider()))
 
-    Not a VCR test: with the flags off no tool request is ever sent.
+    @agent.tool_plain
+    def favorite_color() -> str:
+        return 'teal'  # pragma: no cover
+
+    with pytest.raises(UserError, match='Tools are not supported by this model'):
+        await agent.run('Call `favorite_color`.')
+
+
+@pytest.mark.parametrize('model_class', ['GoogleModel', 'GoogleInteractionsModel'])
+async def test_google_image_generation_8k_size_is_sent(allow_model_requests: None, model_class: str) -> None:
+    """`'8K'` reaches the wire on both Google model classes, whose SDK literals don't list it yet.
+
+    A mock transport rather than a recording: an 8K response is about 29 MB. Both requests were verified live on
+    `gemini-nano-banana-3`.
     """
-    m = GoogleModel(model_name, provider=make_provider())
-    assert m.profile.get('supports_tools') is supports_tools
-    assert m.profile.get('supports_tool_return_schema') is supports_tools
+    bodies: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(request.content.decode())
+        return httpx2.Response(400, json={'error': {'code': 400, 'message': 'stop here', 'status': 'INVALID_ARGUMENT'}})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleProvider(api_key='mock-api-key', http_client=http_client)
+        model_classes = {'GoogleModel': GoogleModel, 'GoogleInteractionsModel': GoogleInteractionsModel}
+        agent = Agent(
+            model_classes[model_class]('gemini-nano-banana-3', provider=provider),
+            capabilities=[NativeTool(ImageGenerationTool(size='8K'))],
+            output_type=BinaryImage,
+        )
+        with pytest.raises(ModelHTTPError, match='stop here'):
+            await agent.run('A banana on a plate')
+
+    assert re.findall(r'"(?:image_size|imageSize)": ?"(\w+)"', bodies[0]) == ['8K']
 
 
 @pytest.mark.parametrize(

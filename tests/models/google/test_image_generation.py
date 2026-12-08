@@ -15,7 +15,6 @@ from typing import Any
 
 import pytest
 from cassetter import Cassette
-from dirty_equals import Contains, IsPartialDict
 from pydantic import BaseModel
 from pytest_mock import MockerFixture
 
@@ -53,7 +52,6 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.models.google import GoogleModel
-    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 
 pytestmark = [
@@ -420,54 +418,6 @@ async def test_google_2_5_flash_image_ignores_thinking(
     assert result.output == snapshot('Hi!')
     body = request_capture.body(':generateContent')
     assert body['generationConfig'] == snapshot({'responseModalities': ['TEXT', 'IMAGE']})
-
-
-@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-nano-banana-3'])
-async def test_google_nano_banana_calls_tools_and_returns_an_image(
-    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture, model_name: str
-):
-    """Nano Banana models call function tools and output images, and `thinking='low'` snaps to a level they accept."""
-    provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=120))
-    agent = Agent(
-        GoogleModel(model_name, provider=provider), output_type=BinaryImage, model_settings={'thinking': 'low'}
-    )
-
-    @agent.tool_plain
-    def favorite_color() -> str:
-        return 'teal'
-
-    result = await agent.run('Call `favorite_color`, then draw a kite in that color.')
-
-    assert result.output.media_type == 'image/jpeg'
-    first, second = request_capture.bodies()
-    assert first['tools'] == snapshot(
-        [
-            {
-                'functionDeclarations': [
-                    {
-                        'description': '',
-                        'name': 'favorite_color',
-                        'parameters_json_schema': {'additionalProperties': False, 'properties': {}, 'type': 'object'},
-                    }
-                ]
-            }
-        ]
-    )
-    assert first['toolConfig'] == snapshot({'functionCallingConfig': {'mode': 'VALIDATED'}})
-    tool_return = IsPartialDict(functionResponse=IsPartialDict(response={'return_value': 'teal'}))
-    assert second == IsPartialDict(contents=Contains({'role': 'user', 'parts': [tool_return]}))
-    assert [body['generationConfig'] for body in request_capture.bodies()] == snapshot(
-        [
-            {
-                'responseModalities': ['IMAGE'],
-                'thinkingConfig': {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
-            },
-            {
-                'responseModalities': ['IMAGE'],
-                'thinkingConfig': {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
-            },
-        ]
-    )
 
 
 THOUGHT_IMAGE_PROMPT = 'Create a labeled infographic of the axolotl life cycle, with four stages and a title banner.'
@@ -856,21 +806,13 @@ async def test_google_image_generation_resolution_with_aspect_ratio(gemini_api_k
     assert image_config == {'aspect_ratio': '16:9', 'image_size': '4K'}
 
 
-async def test_google_image_generation_8k_size() -> None:
-    """`'8K'` reaches the image config on both Google model classes, whose SDK literals don't list it yet.
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image'])
+async def test_google_image_generation_8k_size_raises_on_other_models(model_name: str) -> None:
+    model = GoogleModel(model_name, provider=GoogleProvider(api_key='mock-api-key'))
+    params = ModelRequestParameters(native_tools=[ImageGenerationTool(size='8K')])
 
-    Not a VCR test: an 8K recording is about 29 MB. Both requests were verified live on `gemini-nano-banana-3`.
-    """
-    provider = GoogleProvider(api_key='mock-api-key')
-    params = ModelRequestParameters(native_tools=[ImageGenerationTool(size='8K')], allow_text_output=False)
-
-    generate_content = GoogleModel('gemini-nano-banana-3', provider=provider)
-    _, image_config = generate_content._get_native_tools(params)  # pyright: ignore[reportPrivateUsage]
-    assert image_config == snapshot({'image_size': '8K'})
-
-    interactions = GoogleInteractionsModel('gemini-nano-banana-3', provider=provider)
-    _, response_format = interactions._map_tools(params)  # pyright: ignore[reportPrivateUsage]
-    assert response_format == snapshot({'type': 'image', 'image_size': '8K'})
+    with pytest.raises(UserError, match="Only `gemini-nano-banana-3` supports `size='8K'`"):
+        model._get_native_tools(params)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_google_image_generation_unsupported_size_raises_error(gemini_api_key: str) -> None:

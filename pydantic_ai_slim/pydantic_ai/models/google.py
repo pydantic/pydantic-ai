@@ -646,6 +646,17 @@ def _batch_module():
     return _google_batch
 
 
+def _validate_image_size(size: str, model_name: str) -> str:
+    if size not in _GOOGLE_IMAGE_SIZES:
+        raise UserError(
+            f'Google image generation only supports `size` values: {_GOOGLE_IMAGE_SIZES}. '
+            f'Got: {size!r}. Omit `size` to use the default (1K).'
+        )
+    if size == '8K' and 'gemini-nano-banana-3' not in model_name:
+        raise UserError(f"Only `gemini-nano-banana-3` supports `size='8K'`, not {model_name!r}.")
+    return size
+
+
 @dataclass(init=False)
 class GoogleModel(Model[Client]):
     """A model that uses Gemini via `generativelanguage.googleapis.com` API.
@@ -744,8 +755,6 @@ class GoogleModel(Model[Client]):
 
         Batch Mode is the Gemini API's: Google Cloud runs batch prediction jobs from Cloud Storage or BigQuery instead.
 
-        The Nano Banana models lose function tools and tool return schemas on Google Cloud, which rejects them there.
-
         `google_supports_computer_use` is turned off on Google Cloud, where Google's computer use tool is unverified. A
         user who has checked it there can turn it back on with `profile=`.
 
@@ -764,10 +773,6 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
-            # Verified live 2026-12-08 on Vertex `global`: a function declaration gets a 400 from both models, while
-            # the Gemini API accepts it, with or without a return schema.
-            if self._model_name.startswith(('gemini-nano-banana-2.1', 'gemini-nano-banana-3')):
-                profile = merge_profile(profile, ModelProfile(supports_tools=False, supports_tool_return_schema=False))
             return _with_google_cloud_media_types(profile)
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)
@@ -1049,12 +1054,7 @@ class GoogleModel(Model[Client]):
             image_config['aspect_ratio'] = tool.aspect_ratio
 
         if tool.size is not None:
-            if tool.size not in _GOOGLE_IMAGE_SIZES:
-                raise UserError(
-                    f'Google image generation only supports `size` values: {_GOOGLE_IMAGE_SIZES}. '
-                    f'Got: {tool.size!r}. Omit `size` to use the default (1K).'
-                )
-            image_config['image_size'] = tool.size
+            image_config['image_size'] = _validate_image_size(tool.size, self._model_name)
 
         if not self._is_google_cloud:
             return image_config
