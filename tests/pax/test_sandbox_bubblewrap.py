@@ -365,6 +365,12 @@ async def test_the_command_needs_a_session(folder: Path, monkeypatch: pytest.Mon
         await plugin_of(load(folder)).command(['bubblewrap', 'on'])
 
 
+def chosen_auto(store: SettingsStore) -> SettingsStore:
+    """`store` with `auto` chosen: these tests are about the sandbox footer, and an untrusted folder otherwise reads `read-only`."""
+    store.set('run.permissions', 'auto')
+    return store
+
+
 def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path: Path) -> None:
     """`auto mode (no sandbox)` while commands run straight in the folder; bubblewrap or a `/sandbox` drops it."""
 
@@ -376,7 +382,7 @@ def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path
             usage_limits=None,
             console=Console(file=io.StringIO(), force_terminal=False, width=200),
             settings=Settings(model='test', permissions='auto', footer_fields=['permissions']),
-            store=SettingsStore(tmp_path / f'config-{len(list(tmp_path.iterdir()))}.db'),
+            store=chosen_auto(SettingsStore(tmp_path / f'config-{len(list(tmp_path.iterdir()))}.db')),
             builtin_plugins=(),
             project=ProjectSettings(),
             headless=True,
@@ -431,7 +437,7 @@ async def test_the_footer_of_a_session_with_the_shipped_plugins(
         usage_limits=None,
         console=Console(file=io.StringIO(), force_terminal=False, width=200),
         settings=Settings(model='test', permissions='auto', footer_fields=['permissions']),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=chosen_auto(SettingsStore(tmp_path / 'config.db')),
         builtin_plugins=STOCK_PLUGINS,
         project=ProjectSettings(),
         headless=True,
