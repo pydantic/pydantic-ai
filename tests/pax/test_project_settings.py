@@ -245,7 +245,7 @@ def plugin_loader(store: SettingsStore, project: ProjectSettings, output: io.Str
         store=store,
         console=Console(file=output, width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         project=project.plugins,
     )
 

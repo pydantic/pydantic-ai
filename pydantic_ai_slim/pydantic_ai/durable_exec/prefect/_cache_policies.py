@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
     CapabilitySource,
+    InstructionDeltaPart,
     ModelResponse,
     RunInstructionSource,
     ToolsetInstructionSource,
@@ -214,6 +215,9 @@ _INSTRUCTION_SOURCE_TYPES = (
     RunInstructionSource,
 )
 
+_OPERATOR_AUTHORITY_EXCLUDED_FIELDS = frozenset({'authority'})
+"""An instruction change's `authority` at its default, left out so the keys of changes recorded before it was added hold."""
+
 _SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
 """The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
 
@@ -244,6 +248,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         excluded_fields |= _MODEL_RESPONSE_EXCLUDED_FIELDS
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
+    elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
+        # A lowered authority changes how the block is rendered, so it stays in the key.
+        excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
     elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
@@ -251,6 +258,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     elif isinstance(obj, ModelRequestParameters) and not obj._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
         # Left out while unset, as for `ui_visibility`: a run that unforced the tool choice sends a different request.
         excluded_fields |= {'_unforced_tool_choice'}
+    if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
+        # Left out while unset, for the same reason: keys stay what they were before the field was added.
+        excluded_fields |= {'pricing_provider'}
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}

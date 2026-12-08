@@ -347,7 +347,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert loaded.plugin.has_render
+    assert '1 renderer' in loaded.summary()
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )

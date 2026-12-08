@@ -387,7 +387,7 @@ async def test_your_own_table_is_the_hooks_builtin_settings(tmp_path: Path) -> N
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=builtin,
         workspace=lambda: tmp_path,
     )
@@ -426,7 +426,7 @@ def project_loader(store: SettingsStore, workspace: Path, output: io.StringIO) -
         store=store,
         console=Console(file=output, width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         project=load_project_settings(workspace).plugins,
         workspace=lambda: workspace,
     )

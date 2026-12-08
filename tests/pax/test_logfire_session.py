@@ -73,8 +73,8 @@ async def test_session_root_groups_turns_tools_and_nested_runs(
     provider = TracerProvider(shutdown_on_exit=False)
     with provider.get_tracer('caller').start_as_current_span('unrelated caller') as caller:
         if previous is not None:
-            await previous.dispatch(SessionStart(agent=agent, settings=Settings()))
-        await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+            await previous.dispatch(SessionStart(agent=agent))
+        await plugin.dispatch(SessionStart(agent=agent))
         try:
             for prompt in ('first', 'second'):
                 with telemetry.span('command'):
@@ -162,7 +162,7 @@ async def test_user_tag_chooses_the_root_email_and_only_git_email_runs_git(
         name='observability', console=Console(file=io.StringIO()), settings=settings, session_id=lambda: 'session-1'
     )
     plugin = load_logfire(host)
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     await close(plugin)
     assert looked_up is (settings.get('user_tag') == 'git-email')
     root = next(span for span in recorder.spans() if span.name == 'Pax session')
@@ -393,7 +393,7 @@ async def test_background_run_keeps_nested_agents_and_threaded_ui_in_its_convers
         return (await nested.run('nested', capabilities=plugin.capabilities)).output
 
     try:
-        await plugin.dispatch(SessionStart(agent=background, settings=Settings()))
+        await plugin.dispatch(SessionStart(agent=background))
         await background_session.prompt('fork')
         telemetry.record('foreground UI')
     finally:
@@ -447,7 +447,7 @@ async def test_roots_end_within_their_lifetime_even_when_idle_until_exit(
         telemetry.record('during run')
         return (await nested.run('nested', capabilities=plugin.capabilities)).output
 
-    await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=agent))
     try:
         # Ended before startup selects the conversation: it is not bound to it, a new root is.
         await ended(1)
