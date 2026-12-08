@@ -832,7 +832,7 @@ Available sub-agents:
         await Agent(model, capabilities=[coder]).run('go', workspace=LocalWorkspaceBackend(tmp_path))
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert ("that it loads as instructions are already in your context; don't search for them" in text) is loaded
+        assert ("are already in your context; don't search for them" in text) is loaded
         assert ("A subdirectory's instruction files are added to your context" in text) is nested
 
     @pytest.mark.parametrize(('authority', 'said'), [('operator', True), ('user', False), ('none', False)])
@@ -845,8 +845,38 @@ Available sub-agents:
         await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert ("that it loads as instructions are already in your context; don't search for them" in text) is said
+        assert ("are already in your context; don't search for them" in text) is said
         assert ("A subdirectory's instruction files are added to your context" in text) is said
+
+    async def test_an_operator_run_that_loads_every_instruction_file_keeps_the_plain_sentence(
+        self, tmp_path: Path
+    ) -> None:
+        """The wording, and so the cached prefix, is unchanged when nothing is withheld."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator')
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert (
+            "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+            in text
+        )
+        assert 'that it loads as instructions' not in text
+
+    async def test_the_sentence_names_only_the_files_loaded_as_instructions_when_one_is_withheld(
+        self, tmp_path: Path
+    ) -> None:
+        """Per-path authority keeps `AGENTS.md` from being loaded as instructions, so the sentence is qualified."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'none'},
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert "if any, that it loads as instructions are already in your context; don't search for them." in text
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
@@ -854,10 +884,7 @@ Available sub-agents:
         await Agent(model, capabilities=[coder]).run('go', workspace=LocalWorkspaceBackend(tmp_path))
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert (
-            'Instruction files (RULES.md) for the project, if any, that it loads as instructions are already in your context'
-            in text
-        )
+        assert 'Instruction files (RULES.md) for the project, if any, are already in your context' in text
 
     @pytest.mark.parametrize('repo_context', [True, False])
     async def test_repo_context_is_optional(self, tmp_path: Path, repo_context: bool) -> None:

@@ -14,6 +14,7 @@ from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace
 from pydantic_ai_harness.coder._instructions import (
@@ -164,8 +165,17 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
 
     When there are any, they can differ between models, so running on a `FallbackModel` gets a warning.
     """
+    withheld_guidance: tuple[str, str] | None = None
+    """The same two texts with the instruction-file sentence naming only the files loaded as instructions.
+
+    For an `'operator'` run where per-path authority withholds one of the configured files, or sends it as data. `None`
+    when the texts carry no such sentence.
+    """
+    filenames: tuple[str, ...] = ()
+    """The instruction file names whose authority decides whether `withheld_guidance` applies."""
     delegate: bool = False
     lowered: bool = False
+    withheld: bool = False
 
     def __post_init__(self) -> None:
         self.id = 'coder_instructions'
@@ -174,10 +184,9 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         guidance, delegated_guidance = (
             self.bare_guidance
             if self.lowered and self.bare_guidance
-            else (
-                self.guidance,
-                self.delegated_guidance,
-            )
+            else self.withheld_guidance
+            if self.withheld and self.withheld_guidance
+            else (self.guidance, self.delegated_guidance)
         )
         return [delegated_guidance if self.delegate else guidance, *self.model_specific]
 
@@ -186,10 +195,19 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
         lowered = self.bare_guidance is not None and ctx.workspace.authority != 'operator'
+        withheld = not lowered and self.withheld_guidance is not None and await self._withholds(ctx.workspace)
         delegate = delegation_depth() > 1
-        if not lowered and not delegate:
+        if not lowered and not withheld and not delegate:
             return self
-        return replace(self, delegate=delegate, lowered=lowered)
+        return replace(self, delegate=delegate, lowered=lowered, withheld=withheld)
+
+    async def _withholds(self, workspace: Workspace) -> bool:
+        """Whether per-path authority puts a configured instruction file in the working directory below `'operator'`."""
+        # Without any `path_authority` there is nothing to look up, so a plain run asks the workspace nothing.
+        if not any(path_authority for _, path_authority in workspace._authority_layers()):  # pyright: ignore[reportPrivateUsage]
+            return False
+        root = (await workspace.working_dir()).rstrip('/')
+        return any([await workspace.authority_of(f'{root}/{name}') != 'operator' for name in self.filenames])
 
 
 _FALLBACK_MODEL_WARNING = (
@@ -257,11 +275,19 @@ def _delegation(
 
 def _guidance(
     autonomy: Autonomy, extra: str | None, repo_context: RepoContext[AgentDepsT] | None
-) -> tuple[tuple[str, str], tuple[str, str] | None]:
-    """The guidance texts for `repo_context`, and the same without its instruction-file sentences (`None` if it has none)."""
+) -> tuple[tuple[str, str], tuple[str, str] | None, tuple[str, str] | None]:
+    """The guidance texts for `repo_context`, the same without its instruction-file sentences, and with the sentence qualified.
+
+    The last two are `None` when `repo_context` has no such sentence (the qualified one, when it doesn't autoload).
+    """
     guidance = coder_instructions(autonomy=autonomy, extra=extra, repo_context=repo_context)
     bare = coder_instructions(autonomy=autonomy, extra=extra) if repo_context_sentences(repo_context) else None
-    return guidance, bare
+    qualified = (
+        coder_instructions(autonomy=autonomy, extra=extra, repo_context=repo_context, withheld=True)
+        if repo_context is not None and repo_context.autoload_instructions
+        else None
+    )
+    return guidance, bare, qualified
 
 
 @dataclass(init=False)
@@ -372,7 +398,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             if repo_context
             else None
         )
-        (guidance, delegated_guidance), bare_guidance = _guidance(autonomy, instructions, bundled_repo_context)
+        (guidance, delegated_guidance), bare_guidance, withheld_guidance = _guidance(
+            autonomy, instructions, bundled_repo_context
+        )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
             RequireWorkspace[AgentDepsT]('Coder'),
             _CoderGuidance[AgentDepsT](
@@ -384,6 +412,8 @@ class Coder(CombinedCapability[AgentDepsT]):
                         autonomy=autonomy, delegate_tool=delegation.tool_name if delegation is not None else None
                     )
                 ),
+                withheld_guidance=withheld_guidance,
+                filenames=tuple(bundled_repo_context.filenames) if bundled_repo_context is not None else (),
             ),
             _file_system(unrestricted=unrestricted_filesystem, max_image_side=max_image_side),
             Shell[AgentDepsT](
