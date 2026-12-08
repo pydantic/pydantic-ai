@@ -4531,3 +4531,48 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
     assert "from the user: the application attached it on the user's behalf" in sent
     assert '<capability_instructions>' in sent
     assert '<system><pyai:context id="capability:notes">' not in sent
+
+
+async def test_deferred_group_member_instructions_are_not_sent_once_history_processing_removes_the_load():
+    """A `ProcessHistory` that drops the group's load exchange leaves its members' instructions unstated.
+
+    The load is in persisted history when the instructions resolve, so the gate passes, but the processed history
+    the request sends no longer loads the group.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
+        kept: list[ModelMessage] = []
+        for message in messages:
+            parts = [
+                part
+                for part in message.parts
+                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
+            ]
+            if parts:
+                kept.append(replace(message, parts=parts))
+        return kept
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, ProcessHistory[object](processor=drop_load_exchange)]).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
