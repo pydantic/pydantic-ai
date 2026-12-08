@@ -521,7 +521,9 @@ class TestMyEngine(DurableEngineSuite):
   scenario's name, as a [`Support`][pydantic_ai.durable_exec.conformance.Support]:
     - `'limited'`: the cell works with a limit, which its `check` asserts on the run, its `reason` documents, and
       its `issue` tracks.
-    - `'refused'`: your engine raises a `UserError` matching `match` before the refused operation records anything.
+    - `'refused'`: your engine raises a `UserError` matching `match` before the refused operation records a result.
+      It may still record the operation's inputs and the failure; see
+      [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
     - `'broken'`: your engine runs it and gets it wrong; `match` names the symptom, and `issue` the bug tracking it.
 - A cell you don't list must be supported. Set `unlisted = 'pending'` to report a failing unlisted cell as an
   expected failure instead, so a case a new release adds doesn't fail your CI until you declare its support.
@@ -551,7 +553,7 @@ themselves always fails. The cases that need one are:
 | `MCP` | the `fastmcp` package, whose server `pydantic-ai-slim[mcp]` doesn't include |
 | `CodeMode` | `pydantic-ai-harness[code-mode]` |
 | `Coder` | `pydantic-ai-harness[coder]` |
-| `IPythonCodeMode` | `pydantic-ai-harness[ipython]` |
+| `IPythonCodeMode` | `pydantic-ai-harness[ipython]`; it starts a real IPython kernel, on the profile `IPYTHONDIR` names |
 | `PromptInjectionDefender` | `pydantic-ai-harness[prompt-injection-defender]` |
 | `RepairToolArguments` | `pydantic-ai-harness[repair-tool-arguments]`, or `[coder]` |
 | `Skills` | `pydantic-ai-harness[skills]` |
