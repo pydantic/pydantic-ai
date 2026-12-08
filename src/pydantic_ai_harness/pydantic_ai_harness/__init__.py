@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
-    from .file_system import READ_ONLY_TOOL_NAMES, FileSystem
+    from .file_system import FILE_SYSTEM_TOOL_NAMES, READ_ONLY_TOOL_NAMES, FileSystem
     from .firecrawl import FirecrawlSearch
     from .github import GitHub
     from .goal import Goal, GoalVerifier
@@ -74,7 +74,10 @@ if TYPE_CHECKING:
         OutputGuardrailFunc,
         StreamGuardrail,
         StreamGuardrailFunc,
+        ToolBlocked,
         ToolGuardrail,
+        ToolGuardrailFunc,
+        ToolResultGuardrailFunc,
     )
     from .ipython_code_mode import IPythonCodeMode
     from .keenable import KeenableSearch
@@ -113,7 +116,7 @@ if TYPE_CHECKING:
     from .report_tool_errors import ReportToolErrors
     from .require_verification import DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS, RequireVerification
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, Shell
+    from .shell import LLM_API_KEY_ENV_PATTERNS, SHELL_TOOL_NAMES, Shell
     from .skills import Skills
     from .slack import Slack
     from .smart_search import SmartSearch
@@ -191,6 +194,7 @@ __all__ = [
     'ExaAgent',
     'ExaSearch',
     'FallbackCompaction',
+    'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
     'FirecrawlSearch',
     'GitHub',
@@ -262,6 +266,7 @@ __all__ = [
     'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
+    'SHELL_TOOL_NAMES',
     'Shell',
     'Skills',
     'SlidingWindowCompaction',
@@ -283,9 +288,12 @@ __all__ = [
     'TieredCompaction',
     'ToolBridge',
     'ToolBudgets',
+    'ToolBlocked',
     'ToolCallJudge',
     'ToolGuardrail',
+    'ToolGuardrailFunc',
     'ToolOutputLimits',
+    'ToolResultGuardrailFunc',
     'TrajectoryJudge',
     'WarnNearLimits',
     'WarnOnCacheBusts',
@@ -350,6 +358,7 @@ _LAZY_EXPORTS = {
     'ExaAgent': 'exa',
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
+    'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
     'FirecrawlSearch': 'firecrawl',
     'GitHub': 'github',
@@ -417,6 +426,7 @@ _LAZY_EXPORTS = {
     'ResetCompaction': 'compaction',
     'Slack': 'slack',
     'Timers': 'timers',
+    'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
@@ -440,9 +450,12 @@ _LAZY_EXPORTS = {
     'TieredCompaction': 'compaction',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
+    'ToolBlocked': 'guardrails',
     'ToolCallJudge': 'tool_call_judge',
     'ToolGuardrail': 'guardrails',
+    'ToolGuardrailFunc': 'guardrails',
     'ToolOutputLimits': 'tool_output_limits',
+    'ToolResultGuardrailFunc': 'guardrails',
     'TrajectoryJudge': 'trajectory_judge',
     'WarnNearLimits': 'compaction',
     'WarnOnCacheBusts': 'warn_on_cache_busts',

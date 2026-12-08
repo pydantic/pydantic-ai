@@ -102,6 +102,20 @@ def test_lazy_import_llm_api_key_env_patterns():
     assert 'OPENAI_*' in LLM_API_KEY_ENV_PATTERNS
 
 
+def test_root_exports_guardrail_types_and_tool_name_constants():
+    from pydantic_ai_harness import file_system, guardrails, shell
+
+    for name, module in [
+        ('FILE_SYSTEM_TOOL_NAMES', file_system),
+        ('SHELL_TOOL_NAMES', shell),
+        ('ToolBlocked', guardrails),
+        ('ToolGuardrailFunc', guardrails),
+        ('ToolResultGuardrailFunc', guardrails),
+    ]:
+        assert name in pydantic_ai_harness.__all__
+        assert getattr(pydantic_ai_harness, name) is getattr(module, name)
+
+
 def test_lazy_import_unknown():
     with pytest.raises(AttributeError, match='has no attribute'):
         pydantic_ai_harness.__getattr__('Nonexistent')
