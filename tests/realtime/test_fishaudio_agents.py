@@ -55,6 +55,7 @@ from pydantic_ai.realtime.codec import (
     TextContext,
     ToolResult,
 )
+from pydantic_ai.realtime.lifecycle import RealtimeFrame
 from pydantic_ai.settings import ToolOrOutput
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -1435,7 +1436,7 @@ async def test_explicit_interrupt_and_transcript_tail_timeout(monkeypatch: pytes
     )
     transport.push(_AgentStateEvent(state='listening'))
 
-    frames: list[Any] = []
+    frames: list[RealtimeFrame] = []
     done_count = 0
     sent_cancel = False
     async for frame in conn.frames():
@@ -2504,7 +2505,7 @@ async def test_explicit_interrupt_followed_by_new_client_tool_calls(
     )
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
-    frames: list[Any] = []
+    frames: list[RealtimeFrame] = []
     sent_cancel = False
     async for frame in conn.frames():
         frames.append(frame)
@@ -2533,7 +2534,7 @@ async def test_explicit_interrupt_during_mid_filler_tool_call_cancels_response_a
     transport.push(_AgentStateEvent(state='listening'))
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
-    frames: list[Any] = []
+    frames: list[RealtimeFrame] = []
     sent_cancel = False
     async for frame in conn.frames():
         frames.append(frame)

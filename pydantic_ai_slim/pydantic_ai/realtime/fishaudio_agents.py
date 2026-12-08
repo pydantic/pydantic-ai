@@ -375,7 +375,7 @@ class _SessionCreateResponse(BaseModel):
     session_id: str
     transport: str
     livekit_url: str | None = None
-    token: str | None = None
+    token: str | None = Field(default=None, repr=False)
     max_duration_seconds: int | None = None
 
 
@@ -453,7 +453,7 @@ class _LiveKitSession:
 
     session_id: str
     livekit_url: str
-    token: str
+    token: str = field(repr=False)
 
 
 @dataclass(frozen=True)
