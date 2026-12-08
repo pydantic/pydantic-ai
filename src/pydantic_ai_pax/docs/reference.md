@@ -2785,25 +2785,31 @@ refresh with the next request; `/compact` alone does not change them.
 
 Compaction replaces older messages with a summary, or drops them, so an exact detail such as a file
 path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
-each turn's steps are recorded before the next compaction. With `search_history` set to `true` (in
-`/plugins configure compaction`), the model gets harness
-[`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
-tool over those records, and a line in its instructions saying the tool exists, so it can look up
-what the summary left out.
+each turn's steps are recorded before the next compaction.
 
-The search covers the current conversation only: turns saved under its session ID, including ones
-from before a `/resume` and ones a `/rewind` undid. It never reaches another session, so no other
-conversation's text is sent to the model. A fork is a session of its own, so it searches what it
-inherited and what it adds, not what its parent compacted before the fork. Without saved sessions
-there is nothing to search, and the tool is not added. The records come from the built-in
+In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+searches both the current conversation's saved steps and earlier sessions in the same repository.
+When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
+search without cross-session recall — setting `search_history` to `true` (in
+`/plugins configure compaction`) gives the model harness
+[`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
+tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`
+(or another plugin's `ConversationSearch`) is active, `compaction` yields to it and `search_history`
+has no effect.
+
+When `compaction`'s search is active, it covers the current conversation only: turns saved under its
+session ID, including ones from before a `/resume` and ones a `/rewind` undid, and never reaches
+another session. A fork is a session of its own, so it searches what it inherited and what it adds,
+not what its parent compacted before the fork. Without saved sessions there is nothing to search, and
+the tool is not added. The records come from the built-in
 [`persistence`](#storage-and-recovery-limits) plugin, so with it disabled the search finds only turns recorded
 before.
 
-The tool and its instruction line are part of every request while the setting is on, whether or not
-the conversation has compacted yet, so turning it on or off changes the requests that follow. It is
-off by default, which leaves requests as they were. A turn that runs more than eight steps keeps only
-its latest eight checkpoints, so what that turn said in earlier steps and then compacted within the
-same turn may not be found.
+When active, the tool and its instruction line are part of every request, whether or not the
+conversation has compacted yet, so turning `search_history` on or off changes the requests that
+follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
+so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
 #### Background compaction (experimental)
 

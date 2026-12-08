@@ -1,6 +1,6 @@
 """The compatibility matrix: plugins another plugin already includes, so the two never run together."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai_harness.ask_user import AskUser
@@ -12,6 +12,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
@@ -65,6 +66,15 @@ AGENT_INCLUDED: Mapping[str, Binds] = {
 }
 """Factory of a plugin a supplied agent already provides, to the capability classes the agent must bind."""
 
+YIELDS: Mapping[str, Binds] = {
+    COMPACTION_FACTORY: ConversationSearch,
+}
+"""Factory of a plugin, to the capability classes it drops when another loaded plugin factory already binds them.
+
+Used when two plugins still run together and only one optional capability overlaps (for example,
+`compaction`'s `search_history` yields to `coder`'s `session_recall` `ConversationSearch`).
+"""
+
 
 def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | None:
     """The name of a loaded plugin that includes `factory`, given loaded plugin names to the factories each includes."""
@@ -86,6 +96,31 @@ def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
             pending.append(part.wrapped)
         part.apply(pending.append)
     return False
+
+
+def filter_yielded(
+    active: Sequence[tuple[str, AgentCapability[DepsT]]],
+    factory_of: Callable[[str], str | None],
+) -> list[tuple[str, AgentCapability[DepsT]]]:
+    """Drop capabilities listed in `YIELDS` for a plugin's factory when another plugin factory already binds them."""
+    bound: list[tuple[str | None, AbstractCapability[DepsT]]] = [
+        (factory_of(name), capability) for name, capability in active if isinstance(capability, AbstractCapability)
+    ]
+    by_id = {id(capability): capability for _, capability in bound}
+    result: list[tuple[str, AgentCapability[DepsT]]] = []
+    for name, capability in active:
+        factory = factory_of(name)
+        kind = None if factory is None else YIELDS.get(factory)
+        abstract = by_id.get(id(capability))
+        if (
+            kind is not None
+            and abstract is not None
+            and binds(abstract, kind)
+            and any(other_factory != factory and binds(other_cap, kind) for other_factory, other_cap in bound)
+        ):
+            continue
+        result.append((name, capability))
+    return result
 
 
 def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:

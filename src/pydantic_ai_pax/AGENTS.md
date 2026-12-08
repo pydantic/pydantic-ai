@@ -278,7 +278,11 @@ including plugin off loads them again. Add a row there; do not special-case ids.
 a supplied agent's own capabilities (`the agent` as owner): when the agent binds
 a capability class listed in `AGENT_INCLUDED` (walked via shared `binds`),
 startup skips the matching plugin once per process with `agent_skip_notice` and
-`/plugins` greys it out and refuses to enable it.
+`/plugins` greys it out and refuses to enable it. `YIELDS` and `filter_yielded`
+handle per-capability overlap when two plugins still run together: a factory listed
+in `YIELDS` drops those capability classes whenever another loaded plugin factory
+already binds them (`compaction`'s `search_history` yields `ConversationSearch` to
+`coder`'s `session_recall`).
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
 (or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and

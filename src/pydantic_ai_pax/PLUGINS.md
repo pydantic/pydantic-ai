@@ -1604,7 +1604,10 @@ propagate. With the experimental `background_compaction` on, the chain also gets
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds
 harness `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
-can search what compaction dropped from the current conversation, and never another session's.
+can search what compaction dropped from the current conversation only; while `coder`'s `session_recall` (on by
+default) or another plugin already binds `ConversationSearch`, `compaction` yields to it via
+`plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when `coder` or its `session_recall`
+is off.
 `/plugins disable compaction` turns automatic compaction,
 `/compact`, and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
