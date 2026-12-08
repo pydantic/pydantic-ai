@@ -122,6 +122,8 @@ _SCRUBBED_AWS_ACCOUNT_ID = r'\g<1>123456789012\2'
 _CLOUDFLARE_ACCOUNT_ID_IN_PATH = re.compile(r'/accounts/[^/]+/')
 _BEDROCK_HOST = re.compile(r'bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com')
 _VERTEX_HOST = re.compile(r'[a-z0-9-]+-aiplatform\.googleapis\.com')
+# The global Vertex AI host and the regional ones.
+_VERTEX_HOST_NAME = re.compile(r'(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com')
 _VERTEX_LOCATION = re.compile(r'/locations/[a-z0-9-]+/')
 _VERTEX_PROJECT = re.compile(r'/projects/[a-z0-9-]+/')
 # Anthropic SDKs before 2.3.0 hardcode `?beta=true` into beta endpoint paths; 2.3.0 stopped sending it,
@@ -146,7 +148,7 @@ def scrub_cloudflare_account_id(uri: str) -> str:
 
 def scrub_vertex_project(uri: str) -> str:
     """Record a Vertex AI request under the `pydantic-ai` project, the `vertex_provider` fixture's default."""
-    if (urllib.parse.urlparse(uri).hostname or '').endswith('aiplatform.googleapis.com'):
+    if _VERTEX_HOST_NAME.fullmatch(urllib.parse.urlparse(uri).hostname or ''):
         return _VERTEX_PROJECT.sub('/projects/pydantic-ai/', uri, count=1)
     return uri
 

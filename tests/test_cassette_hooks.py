@@ -262,8 +262,15 @@ def test_vertex_project_is_scrubbed_from_request_uri():
     assert before_record_request(_request(uri)).uri == snapshot(
         'https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-embedding-2:embedContent'
     )
-    uri = 'https://api.example.com/v1/projects/my-project-123/items'
-    assert before_record_request(_request(uri)).uri == uri
+    regional = 'https://us-central1-aiplatform.googleapis.com/v1/projects/my-project-123/locations/us-central1/x'
+    assert before_record_request(_request(regional)).uri == snapshot(
+        'https://us-central1-aiplatform.googleapis.com/v1/projects/pydantic-ai/locations/us-central1/x'
+    )
+    for uri in (
+        'https://api.example.com/v1/projects/my-project-123/items',
+        'https://notaiplatform.googleapis.com/v1/projects/my-project-123/items',
+    ):
+        assert before_record_request(_request(uri)).uri == uri
 
 
 def test_normalize_uri_erases_region_project_and_account():
