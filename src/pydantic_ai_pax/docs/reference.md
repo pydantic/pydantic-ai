@@ -559,6 +559,10 @@ keeps the tools and hooks it started with, because the agent binds them when a
 run begins; the change reaches the agent on your next prompt, and Pax says so.
 A plugin turned off mid-turn finishes its cleanup when the turn ends. While a
 delegated task is running, `/plugins` still refuses changes, as between turns.
+A plugin turned on or reloaded after the conversation's first request has its
+instructions appended to the conversation, so the cached part of the prompt stays
+the same, also on `--resume`; one loaded before the first request is part of the
+instructions. See [PLUGINS.md](../PLUGINS.md#where-plugins-live) for the details.
 
 `run.tool_retries` sets the default retry budget per tool call, starting at `3`.
 Use a non-negative integer; `0` disables retries. Changes apply to the next turn.
