@@ -1542,7 +1542,7 @@ slash commands labeled `Command:`; in next-checkpoint mode they read
 execution order and disappear as each submission starts. Long or multiline messages
 have a single-line preview; large queues show a `+N more queued` summary to leave
 room for the editor. The original message text is unchanged. The footer also shows
-the number waiting when the `queued` footer field is visible, excluding the entry held for editing. Press F4 for visible
+the number waiting when the `queued` footer field is visible, excluding the entry held for editing, and, once the oldest has waited a minute, how long (`queued: 3, oldest waiting 21m`). Press F4 for visible
 **Edit**, **Remove**, **Steer**, and **Delivery** controls.
 Up/Down chooses an entry; `e` edits, `d` removes, `s` steers, and Esc closes without
 interrupting. Any other key closes the panel and acts as it would without it, so typing keeps its letters. Edit shows **Editing - won't send while you edit it**.
@@ -2133,17 +2133,17 @@ Every field is independently selectable and reorderable:
 
 | Field | Shows |
 |---|---|
-| `model` | Selected model, including the focused subagent's name and short task ID when its figures are shown |
+| `model` | Selected model, or the focused subagent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
 | `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only` |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs |
+| `activity` | Current activity, including the tool name while one runs and the subagent it belongs to |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
-| `queued` | Queued-input count; hidden when zero |
+| `queued` | Queued-input count and, after a minute, the oldest's wait; hidden when zero |
 | `assistant_age` | Time since the main assistant last emitted nonempty text; hidden until text exists, and off by default |
 
 Reordering preserves each field's colours and conditional visibility. Plugin
@@ -2208,15 +2208,16 @@ After `/compact`, the footer keeps the previous figure until the next turn;
 `/cost` and `/usage` read the retained history immediately.
 
 While the main run waits on a subagent, the footer shows that subagent's own
-figures instead: its name and short task ID, the model it is using, its context
-over that model's window, its streamed output estimate, and its activity, such
-as `Explore [abcd1234]: claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204
-streamed tokens | running: grep`. The newest such subagent wins, so a nested
-child takes the row from its parent. When it settles, the row returns to the
-next one still running, then to the main conversation, with its figures as they
-were. Background tasks, and children below one, stay in the task panel and
-leave the footer to the main run. A subagent's figures show `?` until its model
-reports them.
+figures instead: the model it is using, its context over that model's window,
+its streamed output estimate, and its activity followed by its name and short
+task ID, such as `claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204 streamed
+tokens | running: grep (Explore [abcd1234])`. An activity with no name is the
+main run's own, and the web UI's activity names a subagent the same way. The
+newest such subagent wins, so a nested child takes the row from its parent.
+When it settles, the row returns to the next one still running, then to the
+main conversation, with its figures as they were. Background tasks, and
+children below one, stay in the task panel and leave the footer to the main
+run. A subagent's figures show `?` until its model reports them.
 
 The shell owns a pinned editor below a Termflow live transcript panel. It uses
 Termflow's cell buffer and changed-cell painter, not a second terminal canvas or
