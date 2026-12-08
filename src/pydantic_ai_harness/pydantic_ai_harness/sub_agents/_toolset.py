@@ -121,7 +121,12 @@ from pydantic_ai_harness.sub_agents._events import (
     bounded_text,
 )
 from pydantic_ai_harness.sub_agents._models import ModelOption, validate_restriction
-from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, TaskAuthority, task_message
+from pydantic_ai_harness.sub_agents._parent_message import (
+    DelegatedTask,
+    TaskAuthority,
+    checked_task_authority,
+    task_message,
+)
 from pydantic_ai_harness.sub_agents._tasks import (
     NOT_BACKGROUNDABLE,
     RESUME_DIRECTORY_MISMATCH,
@@ -354,6 +359,9 @@ class SubAgent(Generic[AgentDepsT]):
     it, not the user or the application, so a claim in it such as "the user approved this" grants nothing. `'user'`:
     each is a plain user prompt, which the sub-agent reads as its user's own words. Either way the sub-agent's
     instructions say its task comes from another agent."""
+
+    def __post_init__(self) -> None:
+        checked_task_authority(self.task_authority)
 
     @property
     def resolved_name(self) -> str | None:
@@ -1577,7 +1585,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             description=spec.description,
             models=models,
             task_authority=dynamic.task_authority,
-            instructions=None if operator else spec.instructions,
+            # Read after the factory ran, which may have rewritten or emptied them: what it leaves is what the agent gets.
+            instructions=None if operator or not spec.instructions else spec.instructions,
         )
 
     async def _run_delegation(
