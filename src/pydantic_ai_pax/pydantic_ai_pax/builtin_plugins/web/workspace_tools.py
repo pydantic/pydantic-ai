@@ -267,6 +267,8 @@ class WorkspaceTools:
         async with self._locks[workspace], service.workspace_locks[workspace]:
             await self.disconnect(workspace)
             destroyed = await self.workspaces().destroy(workspace, live=service.live)
+        if (work := self._turns.get(workspace)) is not None:
+            work.cancel()  # Forgotten: a kept checkout's session goes on, untracked.
         del self._locks[workspace], service.workspace_locks[workspace]
         service.hub.publish(SessionsChanged())
         kept = 'removed' if destroyed.teardown == 'remove' else 'kept'

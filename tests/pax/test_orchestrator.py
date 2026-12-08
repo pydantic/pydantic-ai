@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import anyio
@@ -59,7 +59,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.service import WebService
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import SessionAnswer, WorkspaceTools, summarize
 from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts, open_workspace, required_workspaces
-from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, WorktreeKind
+from pydantic_ai_pax.builtin_plugins.workspaces import Workspace, Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -360,7 +360,9 @@ async def test_a_runs_session_turns_are_its_in_flight_work(tmp_path: Path, repos
         assert taken.state == 'cancelled' and tools.links == {}, 'no longer tracked'
 
 
-async def test_a_sessions_turn_outlives_the_run_that_started_it(tmp_path: Path, repository: Path) -> None:
+async def test_a_sessions_turn_outlives_the_run_that_started_it(
+    tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A run that ends while its session is busy leaves the work live, and it settles once that session is idle."""
     async with parent(tmp_path) as made:
         workspace = await created(made.tools, repository)
@@ -390,6 +392,23 @@ async def test_a_sessions_turn_outlives_the_run_that_started_it(tmp_path: Path, 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await turn.wait()
         assert turn.state == 'succeeded'
+
+        await made.tools.session_send(made.ctx, workspace, 'block')
+        [tracked] = made.ctx.in_flight.live()
+        picked = ToolReturnPart(
+            tool_name='ask_user_question', content={'Destroy?': [f'Destroy {workspace}']}, tool_call_id='asked'
+        )
+        confirmed = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), messages=[ModelRequest(parts=[picked])]
+        )
+        get = Workspaces.get
+
+        async def kept(self: Workspaces, workspace_id: str) -> Workspace:
+            return replace(await get(self, workspace_id), teardown='keep')
+
+        monkeypatch.setattr(Workspaces, 'get', kept)
+        assert 'was kept' in await made.tools.workspace_destroy(confirmed, workspace)
+        assert tracked.state == 'cancelled', "a forgotten workspace's session goes on, untracked"
 
 
 def destroy_question(workspace: str) -> dict[str, object]:
