@@ -34,6 +34,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timedelta
 from difflib import get_close_matches
 from functools import cache, cached_property, partial, wraps
+from itertools import groupby
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -82,6 +83,7 @@ from .._framing import (
     CONVERSATION_SUMMARY_TAG,
     LookalikeSource,
     escape_sealed_copies,
+    escape_sealed_copies_across,
     frame,
     in_second_model_prompt,
     lookalike_frame_note,
@@ -140,6 +142,7 @@ from ..messages import (
     BaseToolReturnPart,
     BinaryContent,
     BinaryImage,
+    CachePoint,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
@@ -2822,19 +2825,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             and any(source == 'user' for source, _ in sources)
         ):
             return part
-        content: str | list[UserContent]
-        if isinstance(part.content, str):
-            content = escape_sealed_copies(part.content)
-        else:
-            content = []
-            for item in part.content:
-                match item:
-                    case TextContent():
-                        content.append(replace(item, content=escape_sealed_copies(item.content)))
-                    case str():
-                        content.append(escape_sealed_copies(item))
-                    case _:
-                        content.append(item)
+        content = (
+            escape_sealed_copies(part.content)
+            if isinstance(part.content, str)
+            else _items_with_sealed_copies_escaped(part.content)
+        )
         # The stored part and anything it holds but text are left as they are; the part itself when nothing changes.
         return part if content == part.content else replace(part, content=content)
 
@@ -5682,6 +5677,28 @@ def _user_prompt_lookalike_texts(
         yield 'user', text
     for item in items:
         yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
+
+
+def _items_with_sealed_copies_escaped(items: Sequence[UserContent]) -> list[UserContent]:
+    """A user prompt's `items` with copied sealing tags escaped; adjacent text items as one text, as a host joins them.
+
+    A cache marker sends no text of its own, so the text on either side of it joins up too.
+    """
+    escaped: list[UserContent] = []
+    for is_text, group in groupby(items, key=lambda item: isinstance(item, str | TextContent | CachePoint)):
+        run = list(group)
+        if not is_text:
+            escaped.extend(run)
+            continue
+        for item, text in zip(run, escape_sealed_copies_across([_text_of(item) or '' for item in run])):
+            match item:
+                case TextContent():
+                    escaped.append(replace(item, content=text))
+                case str():
+                    escaped.append(text)
+                case _:
+                    escaped.append(item)
+    return escaped
 
 
 def _text_of(item: object) -> str | None:
