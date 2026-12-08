@@ -298,6 +298,7 @@ class SessionPlugins(Generic[DepsT]):
             changed=lambda: self._process.live.changed(self.live_session),
             inputs=inputs,
             forks=forks,
+            consoles=lambda: (session.live_session.host.console for session in self._process.sessions),
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
 

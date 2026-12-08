@@ -870,6 +870,33 @@ async def test_a_process_scoped_plugin_using_host_console_opens_the_picker_for_a
         assert await desk.run(body) == 'exit'
 
 
+async def test_terminal_answerer_keeps_an_explicit_non_session_console_when_composer_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit custom `Console` is not replaced by the handled session's console when `composer` is set."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home = desk.home
+    private = io.StringIO()
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            await settle(lambda: home.editor is not None)
+            answerer = TerminalAnswerer(
+                full_screen=home.screen.full, console=Console(file=private), composer=home.ask_in_composer
+            )
+            qpipe.send_text('\r')
+            with handling(home.live_session):
+                response = await answerer(question_request())
+            assert not response.cancelled
+            assert 'Which approach?' in private.getvalue()
+            assert 'Which approach?' not in desk.shown()
+            home.live_session.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
 async def test_a_picker_entering_during_a_pending_release_backs_off_instead_of_blocking_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

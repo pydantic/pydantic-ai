@@ -57,8 +57,9 @@ class TerminalAnswerer:
         """Use the shell handoff for exclusive input ownership, not an alternate screen.
 
         With `composer`, usually `host.ask_in_composer`, a request goes to the session's composer instead, and to
-        the picker only when no composer serves the session. Pass a callable `console` when one answerer serves
-        several sessions, so the picker always prints to the requesting session's console.
+        the picker only when no composer serves the session. When `composer` is set and `console` is a Pax session
+        console (`host.console`), it resolves to the asking session's console across focus switches; any other
+        explicit `Console` is kept as given, and a callable `console` resolves dynamically on each prompt.
         """
         self._full_screen = full_screen
         self._console: Console | Callable[[], Console] = console if console is not None else Console()
@@ -69,7 +70,11 @@ class TerminalAnswerer:
     def _resolve_console(self) -> Console:
         if callable(self._console):
             return self._console()
-        if self._composer is not None and (session := handled_session()) is not None:
+        if (
+            self._composer is not None
+            and (session := handled_session()) is not None
+            and (is_hidden(self._console) or session.owns_console(self._console))
+        ):
             return session.host.console
         return self._console
 
