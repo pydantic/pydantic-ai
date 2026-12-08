@@ -667,7 +667,9 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             self._finalized_function_calls.add(item_id)
         else:
             yield from self._finalize_function_call(item_id, item.arguments)
-        self._parts_manager.mark_part_finished(item_id)
+        # A max-tokens cut sends `output_item.done` with status 'incomplete' before `response.incomplete`.
+        if item.status in (None, 'completed'):
+            self._parts_manager.mark_part_finished(item_id)
 
     def _map_code_interpreter_call_done(
         self, item: responses.ResponseCodeInterpreterToolCall
