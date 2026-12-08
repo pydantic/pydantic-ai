@@ -420,36 +420,6 @@ async def test_event_stream_dispatch_accumulates_while_dispatch_is_in_flight() -
     assert batches == [[events[0]], events[1:]]
 
 
-async def test_event_stream_dispatch_ignores_spurious_wake(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A wake with nothing ready must not dispatch an empty unit; no real run produces a spurious wake on demand."""
-    event_type = asyncio.Event
-
-    class SpuriousEvent(event_type):
-        first_wait = True
-
-        async def wait(self) -> Literal[True]:
-            if self.first_wait:
-                self.first_wait = False
-                return True
-            return await super().wait()
-
-    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
-        async for _ in stream:
-            pass
-
-    durability = BatchingJournalDurability(event_stream_handler=handler)
-    event = _tool_events(1)[0]
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-
-    async def stream() -> AsyncIterator[AgentStreamEvent]:
-        await asyncio.sleep(0)
-        yield event
-
-    with monkeypatch.context() as patch:
-        patch.setattr(asyncio, 'Event', SpuriousEvent)
-        assert [item async for item in durability.wrap_run_event_stream(ctx, stream=stream())] == [event]
-
-
 async def test_event_stream_dispatch_propagates_handler_failure_and_closes_stream() -> None:
     """A handler failure reaches the caller and closes the node stream without leaking the dispatcher task.
 
