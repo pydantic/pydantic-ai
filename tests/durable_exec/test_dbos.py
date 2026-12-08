@@ -5694,6 +5694,40 @@ async def test_dbos_durability_fallback_moved_to_other_registered_wrapper_keeps_
 
 
 @dataclass
+class _SwapToFirstLabelCapability(AbstractCapability[str]):
+    """Swaps the request to a registered wrapper around the run's model."""
+
+    async def before_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.model = _first_label
+        return request_context
+
+
+@pytest.mark.parametrize('per_run', [False, True])
+async def test_dbos_durability_swap_to_registered_wrapper_of_run_model_keeps_hook_choice(
+    dbos: DBOS, per_run: bool
+) -> None:
+    """A hook that swaps to a registered wrapper around the run's model is served by that wrapper, not the run's ID."""
+    hook = _SwapToFirstLabelCapability()
+    agent = Agent(
+        _labelled_inner,
+        name=f'durability_swap_to_registered_wrapper_{per_run}',
+        deps_type=str,
+        capabilities=[
+            *([] if per_run else [hook]),
+            DBOSDurability(models={'inner': _labelled_inner, 'first': _first_label}),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('hi', model='inner', deps='acme', capabilities=[hook] if per_run else None)).output
+
+    assert await run_agent() == 'first'
+
+
+@dataclass
 class _RetryOnAliasCapability(AbstractCapability[str]):
     """Moves a failed request to the 'tenant-model' alias, as a fallback does."""
 

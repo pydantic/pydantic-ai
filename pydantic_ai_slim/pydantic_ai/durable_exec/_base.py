@@ -2783,7 +2783,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # A durable run always targets a regular `Model`, never a realtime model, so `ctx.model`
         # (typed as the wider `AbstractModel`) is a `Model` here; the guard narrows it for `unwrap_model`.
         run_model = ctx.model
-        request_model = unwrap_model(request_context.model)
         # Set when `provenance` is a `RetryModelRequest`'s string, to the model that string was resolved to.
         resolved_to = request_context._model_id_resolved_to  # pyright: ignore[reportPrivateUsage]
         if (
@@ -2797,7 +2796,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if (
             run_provenance is not None
             and isinstance(run_model, Model)
-            and request_model is unwrap_model(cast('Model[Any]', run_model))
+            and self._still_targets(request_context.model, unwrap_model(cast('Model[Any]', run_model)))
         ):
             return run_provenance
         resolved = self._resolved_request_model(request_context.model)
