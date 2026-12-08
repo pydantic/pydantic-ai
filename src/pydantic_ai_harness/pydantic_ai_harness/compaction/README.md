@@ -615,7 +615,9 @@ left as it was), recorded on a `compact_messages` span with `compaction.skipped=
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on a `'threshold'` or `'model_requested'` compaction it isn't
-made when it would leave no request after the one it precedes (`'request_limit'`). A compaction
+made when it would leave no request after the one it precedes (`'request_limit'`). A record a
+`FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
+against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
 
 ## `RelevanceCompaction`: keep what the task still needs

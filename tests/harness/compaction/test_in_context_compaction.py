@@ -109,6 +109,15 @@ class Summarize(AbstractCapability[AgentDepsT]):
         return CompactionResult(messages=[opening, request.messages[-1]], part=part, handler='summarize')
 
 
+def _rejects_records(response: ModelResponse) -> bool:
+    """A `FallbackModel` response handler rejecting every compaction record."""
+    return '<summary>' in (response.text or '')
+
+
+def _rejects_the_first_record(response: ModelResponse) -> bool:
+    return _rejects_records(response) and response.model_name == 'a'
+
+
 def sent_parts(messages: list[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
     return [part for message in messages for part in message.parts]
 
@@ -286,6 +295,45 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
         assert [record.handler for record in result.compactions] == ['summarize']
+
+    @pytest.mark.parametrize('limits', [None, UsageLimits(total_tokens_limit=1_000)], ids=['counted', 'over_the_limit'])
+    async def test_records_a_fallback_model_rejected_count_in_the_run(self, limits: UsageLimits | None):
+        """A `FallbackModel` that rejects every record leaves the request to the next handler, but they were billed."""
+        recorder = Recorder(record='<summary>s</summary>')
+        summarize = Summarize()
+        model = FallbackModel(
+            FunctionModel(recorder, model_name='a'),
+            FunctionModel(recorder, model_name='b'),
+            fallback_on=_rejects_records,
+        )
+        agent = Agent(model, capabilities=[InContextCompaction(), summarize])
+
+        if limits is not None:
+            with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 1000'):
+                await agent.run('next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits)
+            assert summarize.calls == 0, 'the next handler did not run past the limit'
+            return
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert [record.handler for record in result.compactions] == ['summarize']
+        # Both rejected records' tokens, but no request: like core, a rejected attempt isn't one.
+        assert result.usage.input_tokens >= 2 * 900
+        assert result.usage.requests == 1
+
+    async def test_a_record_after_a_rejected_one_counts_both(self):
+        recorder = Recorder(record='<summary>s</summary>')
+        model = FallbackModel(
+            FunctionModel(recorder, model_name='a'),
+            FunctionModel(recorder, model_name='b'),
+            fallback_on=_rejects_the_first_record,
+        )
+        agent = Agent(model, capabilities=[InContextCompaction()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert [record.handler for record in result.compactions] == ['in_context']
+        assert result.usage.output_tokens >= 2 * 60
+        assert result.usage.requests == 2
 
     async def test_manual_raises_a_failed_record_request(self):
         recorder = Recorder(record=ModelAPIError('function', 'overloaded'))

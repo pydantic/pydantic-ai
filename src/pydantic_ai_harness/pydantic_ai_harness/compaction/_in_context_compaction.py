@@ -18,6 +18,7 @@ from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     RetryFeedbackPart,
     SystemPromptPart,
@@ -341,6 +342,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
                 instrument=False,
             )
         except (ModelAPIError, FallbackExceptionGroup) as error:
+            if isinstance(error, FallbackExceptionGroup):
+                _count_attempts(ctx, error.attempts)
             if is_manual(request.reason):
                 raise
             record_failed_compaction(
@@ -348,6 +351,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             )
             return None
         ctx.usage.requests += 1
+        _count_attempts(ctx, response.failed_attempts)
         if response.state == 'suspended':
             # A background job this handler won't wait for.
             await model.cancel_suspended_response(response)
@@ -373,6 +377,23 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
     ctx.usage.incr(usage)
+    # An agent run always has usage limits.
+    if ctx.usage_limits is not None:  # pragma: no branch
+        ctx.usage_limits.check_tokens(ctx.usage)
+        ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
+
+
+def _count_attempts(ctx: RunContext[AgentDepsT], attempts: Sequence[ModelRequestAttempt] | None) -> None:
+    """Count the tokens and cost of the attempts a fallback model moved on from, as core does for a run's request.
+
+    A response a `FallbackModel` rejected was billed, so it counts, and is checked against the run's usage limits
+    before the next handler or request runs. Like core, it isn't counted as a request.
+    """
+    billed = [attempt.usage for attempt in attempts or () if attempt.usage is not None]
+    if not billed:
+        return
+    for usage in billed:
+        ctx.usage.incr(usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
