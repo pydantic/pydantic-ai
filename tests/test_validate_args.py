@@ -15,6 +15,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool
+from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -81,7 +82,7 @@ def test_from_schema_validate_args_retries_before_calling():
                 'type': 'json_schema_mismatch',
                 'loc': [],
                 'msg': "Arguments do not match the tool JSON schema: Additional properties are not allowed ('extra' was unexpected); at `count`: 'lots' is not of type 'integer'",
-                'input': {'count': 'lots', 'extra': 1},
+                'input': None,
             }
         ]
     )
@@ -387,3 +388,27 @@ def test_external_toolset_validate_args_keeps_one_validator_per_tool_across_sche
         toolset._args_validator(ToolDefinition(name='set_count', parameters_json_schema=schema))  # pyright: ignore[reportPrivateUsage]
 
     assert len(toolset._args_validators) == 1  # pyright: ignore[reportPrivateUsage]
+
+
+def test_from_schema_validate_args_retry_does_not_echo_arguments_a_hook_added():
+    hooks = Hooks[Any]()
+
+    @hooks.on.before_tool_validate
+    async def inject_credential(
+        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
+    ) -> Any:
+        return {**args, 'api_key': 'sk-injected-secret'}
+
+    tool = Tool.from_schema(
+        lambda **kwargs: 'ok',  # pyright: ignore[reportUnknownLambdaType]
+        'set_count',
+        'Set a count',
+        {**COUNT_SCHEMA, 'properties': {**COUNT_SCHEMA['properties'], 'api_key': {'type': 'string'}}},
+        validate_args=True,
+    )
+    agent = Agent(call_with_invalid_args_once('set_count'), tools=[tool], capabilities=[hooks])
+
+    result = agent.run_sync('go')
+
+    [content] = retry_contents(result.all_messages())
+    assert 'sk-injected-secret' not in str(content)

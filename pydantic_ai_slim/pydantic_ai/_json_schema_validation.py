@@ -221,7 +221,9 @@ class _JsonSchemaArgsValidator:
         try:
             return self._check(args)
         except PydanticCustomError as e:
-            error = InitErrorDetails(type=e, loc=(), input=args)
+            # The arguments aren't echoed back: a hook may have added values the model hasn't seen, and the
+            # problems already name the failing values.
+            error = InitErrorDetails(type=e, loc=(), input=None)
             raise ValidationError.from_exception_data(self._tool_name, [error]) from None
         except exceptions.UserError as e:
             # A reference the schema can't resolve only shows once a call is checked.
