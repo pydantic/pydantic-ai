@@ -10,7 +10,8 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from stackone_defender import DefenseResult, PromptDefense
+from stackone_defender import DefenseResult, MultiheadConfig, PromptDefense
+from stackone_defender.classifiers.tier2_classifier import Tier2Classifier
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
@@ -141,6 +142,71 @@ async def test_before_run_skips_warmup_without_semantic(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(PromptDefense, 'warmup_tier2', fail_if_called)
     await PromptInjectionDefender(_observe()).before_run(_make_ctx())
+
+
+# --- Classifier failures --------------------------------------------------
+
+PLAIN = {'note': 'The quarterly report is attached for your review.'}
+
+
+def _broken_inference(*args: object) -> list[float]:
+    raise ValueError('simulated inference')
+
+
+@requires_onnx
+async def test_supplied_defense_load_failure_fails_the_run() -> None:
+    defense = PromptDefense(block_high_risk=True, tier2_config={'onnx_model_path': '/nonexistent'})
+    with pytest.raises(Exception, match='No such file'):
+        await _run(PromptInjectionDefender(defense), PLAIN)
+
+
+@requires_onnx
+@pytest.mark.parametrize('supplied', [False, True])
+async def test_inference_failure_fails_the_run(monkeypatch: pytest.MonkeyPatch, supplied: bool) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    cap: PromptInjectionDefender[object] = (
+        PromptInjectionDefender(PromptDefense(block_high_risk=True))
+        if supplied
+        else PromptInjectionDefender(block_high_risk=True, semantic_detection=True)
+    )
+    with pytest.raises(RuntimeError, match='Inference error: simulated inference'):
+        await _run(cap, PLAIN)
+
+
+@requires_onnx
+async def test_multihead_mismatch_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    def single_head(*args: object) -> list[tuple[float, float | None]]:
+        return [(0.1, None)]
+
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch_pair', single_head)
+    defense = PromptDefense(tier2_config={'multihead': MultiheadConfig(main_threshold=0.5, aux_threshold=0.5)})
+    with pytest.raises(RuntimeError, match='multihead configured'):
+        await _run(PromptInjectionDefender(defense), PLAIN)
+
+
+@requires_onnx
+async def test_inference_failure_in_report_only_mode_passes_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    assert await _run(PromptInjectionDefender(semantic_detection=True), PLAIN) == PLAIN
+
+
+@requires_onnx
+@pytest.mark.parametrize('result', [{'count': 1}, {'note': 'ok'}])
+async def test_result_without_classifiable_text_passes_through(result: dict[str, object]) -> None:
+    assert await _run(PromptInjectionDefender(block_high_risk=True, semantic_detection=True), result) == result
+
+
+async def test_supplied_defense_without_onnx_runtime_uses_patterns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def find_spec(name: str) -> None:
+        return None
+
+    def unavailable(self: PromptDefense) -> None:  # pragma: no cover
+        raise AssertionError('must not load without ONNX Runtime')
+
+    monkeypatch.setattr(importlib.util, 'find_spec', find_spec)
+    monkeypatch.setattr(PromptDefense, 'warmup_tier2', unavailable)
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(PromptDefense(block_high_risk=True))
+    assert await _run(cap, PLAIN) == PLAIN
 
 
 # --- Classify / block / observe ------------------------------------------

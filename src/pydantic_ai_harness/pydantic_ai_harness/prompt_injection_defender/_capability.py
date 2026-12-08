@@ -40,12 +40,34 @@ _ESCALATED_RISKS = ('high', 'critical')
 """Risk levels that indicate the defender escalated beyond its `'medium'` starting level."""
 
 
+_NOTHING_TO_CLASSIFY = frozenset(
+    {
+        'No strings found in tier2_fields',
+        'No strings extracted from tool result',
+        'All strings skipped by classifier',
+        'Text below minTextLength',
+        'No classifiable sentences',
+    }
+)
+"""`tier2_skip_reason` parts that mean there was no text to classify. Any other reason is a classifier failure."""
+
 OnDetection = Callable[[RunContext[AgentDepsT], ToolCallPart, DefenseResult], None | Awaitable[None]]
 """Signature of the `on_detection` callback.
 
 Called for each flagged verdict. A `ToolReturn` can produce separate verdicts for its
 return value and additional content. May be sync or async. Raising fails the run.
 """
+
+
+def _has_onnx_runtime() -> bool:
+    return importlib.util.find_spec('onnxruntime') is not None
+
+
+def _classifier_failed(verdict: DefenseResult) -> bool:
+    reason = verdict.tier2_skip_reason
+    if reason is None:
+        return False
+    return not _NOTHING_TO_CLASSIFY.issuperset(reason.removeprefix('All strings skipped by classifier: ').split('; '))
 
 
 def _flagged(verdict: DefenseResult) -> bool:
@@ -142,6 +164,10 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
+
+    When ONNX Runtime is installed, a supplied defense's classifier is loaded before it classifies,
+    and a load failure fails the run. With `block_high_risk=True` or a supplied `defense`, a
+    classifier failure on a result the defense would otherwise allow fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -251,7 +277,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 )
             self._defense = self.defense
         else:
-            if self.semantic_detection and importlib.util.find_spec('onnxruntime') is None:
+            if self.semantic_detection and not _has_onnx_runtime():
                 # The ML extra skips ONNX Runtime on 3.15, which it has no wheels for yet (tracked in #9455).
                 # A conditional expression rather than an `if`, so branch coverage doesn't need one interpreter
                 # to take both arms of this version check.
@@ -317,10 +343,21 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], payloads: list[object], tool_name: str
     ) -> list[DefenseResult]:
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
+        # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
+        # durable histories gain no operation. A no-op once loaded or without Tier 2.
+        if _has_onnx_runtime():
+            await anyio.to_thread.run_sync(self._defense.warmup_tier2)
         return await self._defend(payloads, tool_name)
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
-        return [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
+        verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
+        # Report-only mode has nothing to withhold. A supplied defense doesn't expose its blocking setting, so it
+        # counts as blocking. Without ONNX Runtime it runs pattern detection only.
+        if (self.block_high_risk or self.defense is not None) and _has_onnx_runtime():
+            for verdict in verdicts:
+                if verdict.allowed and _classifier_failed(verdict):
+                    raise RuntimeError(f'Semantic prompt injection detection failed: {verdict.tier2_skip_reason}')
+        return verdicts
 
     async def _notify(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, verdict: DefenseResult) -> None:
         _trace(ctx, call, verdict)

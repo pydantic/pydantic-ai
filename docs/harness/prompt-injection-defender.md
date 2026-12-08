@@ -167,8 +167,8 @@ A replay reuses the recorded verdict. `on_detection` and the span run from the
 hook, so a replay repeats them.
 With distributed workers, as on Temporal, the `warmup` activity may load the
 model on a different worker from the one that later runs `classify`, which then
-loads it on first use. To guarantee a warm classifier, supply a `defense` and
-call `defense.warmup_tier2()` at worker startup.
+loads it before classifying. To load it ahead of the first tool call, supply a
+`defense` and call `defense.warmup_tier2()` at worker startup.
 
 A durable operation is addressed by the capability's `id`, and
 `PromptInjectionDefender` has no default one, because several scoped defenders
@@ -198,9 +198,22 @@ defense = create_prompt_defense(
 capability = PromptInjectionDefender(defense)
 ```
 
-A supplied defense owns its blocking and detection configuration. If it uses the
-local ML classifier, call `defense.warmup_tier2()` during application startup (on
-the worker, under durable execution) to load the model before the first tool result.
+A supplied defense owns its blocking and detection configuration. If it enables the
+local ML classifier and ONNX Runtime is installed, the capability loads the model
+before classifying, and a load failure fails the run. Without ONNX Runtime, the
+defense runs pattern detection only. To pay the load time before the first tool
+result, call `defense.warmup_tier2()` during application startup (on the worker,
+under durable execution).
+
+## Classifier failures
+
+With `block_high_risk=True` or a supplied `defense`, the run fails with a
+`RuntimeError` when ONNX Runtime is installed, the semantic classifier cannot
+classify a result, and the defense would otherwise allow it. A supplied defense is
+treated this way whether or not it blocks. A result with no text to classify is not
+a failure. Report-only mode with `semantic_detection=True` continues the run after
+an inference failure. Tier 3 provider failures follow StackOne Defender's own
+handling.
 
 ## Further reading
 
