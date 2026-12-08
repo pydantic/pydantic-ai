@@ -50,9 +50,6 @@ with try_import() as imports_successful:
     from ._simulation import FindingReproduced, SessionOptions, Simulation
     from ._wire import SendFault
 
-with try_import() as fishaudio_imports_successful:
-    from ._fishaudio_agents import FishAudioAgentsMachine, FishAudioAgentsOptions, FishAudioAgentsSimulation
-
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider SDKs or hypothesis not installed')
 
 
@@ -80,7 +77,6 @@ def exploration_settings() -> settings:
         pytest.param(GeminiMachine, id='gemini'),
         pytest.param(LiveMachine, id='gpt-live'),
         pytest.param(ElevenLabsAgentsMachine, id='elevenlabs-agents'),
-        *([pytest.param(FishAudioAgentsMachine, id='fishaudio-agents')] if fishaudio_imports_successful() else []),
     ]
     if imports_successful()
     else [],
@@ -3346,6 +3342,15 @@ def test_elevenlabs_agents_parallel_tool_calls_are_one_response() -> None:
 
 
 # --- Fish Audio Agents ------------------------------------------------------------------------------
+
+with try_import() as fishaudio_imports_successful:
+    from ._fishaudio_agents import FishAudioAgentsMachine, FishAudioAgentsOptions, FishAudioAgentsSimulation
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+@pytest.mark.slow(reason='explores 50 randomized sessions of up to 25 steps against the Fish Audio simulator')
+def test_exploration_fishaudio_agents() -> None:
+    test_exploration(FishAudioAgentsMachine)
 
 
 @pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')

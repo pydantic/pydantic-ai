@@ -290,7 +290,9 @@ Look up the session's transcript, duration, and billing details afterwards via
   non-responding `contextual_update` verb, so `send(text, respond=False)` raises a
   [`UserError`][pydantic_ai.exceptions.UserError]. Mid-session
   [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] inputs are framed in `<system>...</system>`
-  tags and sent as `user.message`.
+  tags and sent as ordinary `user.message` text. Callers can send the same tags, so do not use them
+  as proof of identity or permissions; enforce caller verification and tool authorization in
+  application code.
 - **Session end reasons**: exiting the session sends a best-effort `user.hangup`. Server-initiated
   `session.ended` frames with clean reasons (`user_hangup`, `agent_hangup`, `escalated`) end the session
   cleanly; error reasons (`conversation_timeout`, `internal_error`, or any other non-clean reason)
