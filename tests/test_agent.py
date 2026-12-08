@@ -7140,7 +7140,7 @@ def test_incomplete_response_shared_tool_call_id_does_not_exempt_an_unfinished_c
     agent = Agent(FunctionModel(respond), output_type=ToolOutput(_City), end_strategy='graceful')
 
     @agent.tool_plain
-    def get_weather(city: str) -> str:
+    def get_weather(city: str) -> str:  # pragma: no cover
         ran.append(city)
         return 'sunny'
 
@@ -7161,7 +7161,7 @@ def test_incomplete_response_exhaustive_does_not_validate_a_cut_off_output_call(
 
         @field_validator('name')
         @classmethod
-        def record(cls, value: str) -> str:
+        def record(cls, value: str) -> str:  # pragma: no cover
             validated.append(value)
             return value
 
