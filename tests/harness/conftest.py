@@ -112,6 +112,14 @@ def pixeltable_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
         yield
 
 
+@pytest.fixture(scope='session', autouse=True)
+def ipython_profile(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Keep every IPython kernel a test launches off the developer's profile, its startup scripts and its history."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
+        yield
+
+
 @pytest.fixture(scope='session')
 def anyio_backend() -> str:
     """The harness suite is asyncio-only: capabilities lean on `asyncio.create_task`, Temporal, Monty and

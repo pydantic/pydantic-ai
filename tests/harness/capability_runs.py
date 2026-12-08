@@ -117,11 +117,11 @@ def seen_part(part: object, *, with_content: bool = False) -> Seen:
     if not isinstance(part, CapabilityPart):
         return Seen(type(part).__name__)
     source = part.source
-    if isinstance(source, CapabilitySource):
-        source = replace(source, capability_id=_stable(source.capability_id))
     return Seen(
         part.kind,
-        source,
+        replace(source, capability_id=_stable(source.capability_id))
+        if isinstance(source, CapabilitySource)
+        else source,
         None if part.capability_id is None else _stable(part.capability_id),
         part.source.authority,
         (part.rendering.voice, part.rendering.tag),
