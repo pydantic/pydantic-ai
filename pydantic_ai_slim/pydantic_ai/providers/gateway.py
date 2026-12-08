@@ -459,9 +459,13 @@ def _logfire_api_key(base_url: str | None) -> str | None:
     A Logfire key may be set for observability alone, so it isn't sent to a custom Gateway base URL.
     """
     api_key = os.getenv('LOGFIRE_API_KEY')
-    if not api_key or base_url is None:
-        return api_key
-    if _PYDANTIC_TOKEN_PATTERN.match(api_key) and base_url.rstrip('/') == _infer_base_url(api_key):
+    if not api_key:
+        return None
+    has_region = _PYDANTIC_TOKEN_PATTERN.match(api_key) is not None
+    if base_url is None:
+        # Without a region the key can't name a Gateway, so it isn't a Gateway credential at all.
+        return api_key if has_region else None
+    if has_region and base_url.rstrip('/') == _infer_base_url(api_key):
         return api_key
     raise UserError(
         'A custom Pydantic AI Gateway base URL needs the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or'
