@@ -1333,8 +1333,10 @@ class PlaywrightBrowserSession:
             )
             self._context = context
             await self._install_guards(context)
+            # On before the page exists, so the page's own requests are paused from the start.
+            await self._check_every_request([])
             pages = [await self._bounded(context.new_page())]
-            await self._check_every_request(pages)
+            await self._track_pages(pages)
         for page in pages:
             self._wire_page(page)
             self.pages.append(page)
@@ -1459,8 +1461,8 @@ class PlaywrightBrowserSession:
         """Ask the policy about HTTP requests at the browser target, alongside the route guard.
 
         The route handler covers only what Playwright asks it about, while interception at the
-        browser target pauses each URL Chromium loads through it. `pages` are tracked first, so the
-        session can tell which paused requests are its own from the first one.
+        browser target pauses each URL Chromium loads through it. `pages`, the ones already open, are
+        tracked first, so the session can tell which paused requests are its own from the first one.
         """
         if not self.policy.enforced():
             return

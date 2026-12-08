@@ -6011,10 +6011,7 @@ class TestBrowserWideRequestCheck:
 
         assert browser.cdp.sent[-1][0] == 'Fetch.continueRequest'
 
-    @pytest.mark.parametrize('cdp_context', ['new', 'default'])
-    async def test_the_context_is_known_before_requests_are_paused(
-        self, cdp_context: Literal['new', 'default'], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_inherited_tabs_are_known_before_requests_are_paused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         methods: list[str] = []
         send = _FakeCDPSession.send
 
@@ -6023,7 +6020,7 @@ class TestBrowserWideRequestCheck:
             return await send(cdp, method, params)
 
         monkeypatch.setattr(_FakeCDPSession, 'send', recording)
-        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example', cdp_context=cdp_context):
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example', cdp_context='default'):
             pass
 
         assert methods.index('Target.getTargetInfo') < methods.index('Fetch.enable')

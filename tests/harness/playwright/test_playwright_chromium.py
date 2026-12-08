@@ -361,6 +361,25 @@ async def test_another_context_is_left_alone_while_the_session_starts(server: _S
     assert 'theirs' not in recorded
 
 
+@pytest.mark.parametrize('attached', [False, True], ids=['launched', 'attached'])
+async def test_the_first_page_applies_policy_to_each_url(
+    attached: bool, server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, forward = _urls(server, 307)
+    # `no-cors`, so the initial blank page follows the URL on without a CORS header on the way.
+    script = f'fetch({json.dumps(forward)}, {{mode: "no-cors"}}).then(() => "sent").catch(() => "failed")'
+    policy = _POLICIES['blocklist']
+    if attached:
+        async with _shared_browser('--host-resolver-rules=MAP *.test 127.0.0.1') as (endpoint, _):
+            async with PlaywrightBrowserSession(policy=policy, cdp_url=endpoint) as session:
+                await PlaywrightBrowserToolset[None](session=session).execute_js(script)
+    else:
+        async with _browser(policy, monkeypatch) as toolset:
+            await toolset.execute_js(script)
+
+    assert server.requests == ['GET /forward']
+
+
 @pytest.mark.parametrize('cdp_context', ['new', 'default'])
 async def test_a_frame_inside_an_embedded_frame_is_checked(cdp_context: CdpContextMode, server: _Server) -> None:
     inner = "<body><script>fetch('/forward?status=307')</script>"
