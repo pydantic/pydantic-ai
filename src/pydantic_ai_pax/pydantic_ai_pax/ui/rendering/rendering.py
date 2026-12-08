@@ -792,14 +792,21 @@ class StreamRenderer:
         self._buffer = ''
         if self._compact is not None:
             await self._drain()
-        else:
-            await self.finish()
-        self._index, self._thinking = index, thinking
-        self._start_part(continuation)
-        if self._compact is not None:
+            self._index, self._thinking = index, thinking
             if buffer and self._provisional_texts and self._provisional_texts[-1].text.endswith(buffer):
                 self._provisional_texts[-1].text = self._provisional_texts[-1].text.removesuffix(buffer)
-            self._provisional_texts.append(_ProvisionalText(text=buffer, block=self._block))
+            if self._can_stream_compact_text():
+                self._start_part(continuation)
+                self._provisional_texts.append(_ProvisionalText(text=buffer, block=self._block))
+                self._buffer = buffer
+                assert self._block is not None
+                self._block.extend(buffer)
+            else:
+                self._provisional_texts.append(_ProvisionalText(text=buffer))
+            return
+        await self.finish()
+        self._index, self._thinking = index, thinking
+        self._start_part(continuation)
         self._buffer = buffer
         if self._block is not None:
             self._block.extend(buffer)
@@ -918,6 +925,7 @@ class StreamRenderer:
                     item.block.clear()
             elif item.text:
                 self._write_compact_text(item.text)
+                live_shown = False
         if live_shown:
             self.console.print()
         self._provisional_texts.clear()

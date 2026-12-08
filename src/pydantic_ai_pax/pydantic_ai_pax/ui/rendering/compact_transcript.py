@@ -357,8 +357,6 @@ def _collapsed_lines(state: _ProcessState) -> list[Text]:
     rows = _collapse(state.entries)
     if not rows:
         notes = [entry for entry in state.entries if isinstance(entry, _NoteEntry)]
-        if not notes:
-            return []
         muted = theme.color(theme.MUTED)
         preview = terminal_text(_first_line(notes[-1].text), keep='')
         label = _plural(len(notes), 'intermediate note', 'intermediate notes')
@@ -501,7 +499,7 @@ class CompactTranscript:
     @property
     def has_entries(self) -> bool:
         """Whether the open turn has any visible collapsed rows."""
-        return bool(_collapsed_lines(self._state))
+        return bool(self._state.entries)
 
     def follow_console(self) -> None:
         """Detach from an earlier surface or materialize accumulated entries on a newly attached surface."""

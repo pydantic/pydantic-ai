@@ -1148,3 +1148,29 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
         Text.from_ansi(attached4.transcript.frame(width=100, height=20).rows[0]).get_style_at_offset(console4, 0).color
     )
     assert dot4 == console4.get_style(theme.ERROR).color
+
+    # 5. PromptSurface -> NOWHERE -> PromptSurface mid-TextPart keeps order, writes nothing to NOWHERE,
+    #    and emits a single trailing blank line.
+    surf5, renderer5 = _live(width=100)
+    hidden5 = io.StringIO()
+    await renderer5.on_stream_event(PartStartEvent(index=0, part=TextPart('Line 1\nPart ')))
+    renderer5.console.file = hidden5
+    await renderer5.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='middle ')))
+    renderer5.console.file = surf5
+    await renderer5.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='tail.')))
+    await renderer5.on_stream_event(PartEndEvent(index=0, part=TextPart('Line 1\nPart middle tail.')))
+    await renderer5.finish()
+    assert hidden5.getvalue() == ''
+    assert _rows(surf5, width=100) == ['Line 1', 'Part middle tail.']
+    assert surf5.transcript.printed(width=100) == 'Line 1\nPart middle tail.\n\n'
+
+    # 6. PromptSurface A -> PromptSurface B mid-TextPart continues streaming onto surface B.
+    surf6_a, renderer6 = _live(width=100)
+    surf6_b = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    await renderer6.on_stream_event(PartStartEvent(index=0, part=TextPart('On A\n')))
+    renderer6.console.file = surf6_b
+    await renderer6.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='On B')))
+    await renderer6.on_stream_event(PartEndEvent(index=0, part=TextPart('On A\nOn B')))
+    await renderer6.finish()
+    assert _rows(surf6_a, width=100) == ['On A']
+    assert _rows(surf6_b, width=100) == ['On B']
