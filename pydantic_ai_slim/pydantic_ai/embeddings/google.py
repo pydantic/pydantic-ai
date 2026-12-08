@@ -352,7 +352,8 @@ def _map_usage(
     """Map Google embedding response to RequestUsage.
 
     Note: The Gemini API doesn't return token usage information.
-    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics.
+    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics, or for several texts in
+    the response's usage metadata.
     """
     total_tokens = 0
     usage_reported = provider != 'google'
@@ -362,5 +363,15 @@ def _map_usage(
                 # Requires Vertex AI.
                 total_tokens += int(emb.statistics.token_count)  # pragma: lax no cover
                 usage_reported = True
+    # google-genai 3 sends several texts on Google Cloud to `:batchEmbedContents`, which reports their tokens once, in
+    # `usage_metadata`, not per embedding. google-genai 2.x has no `usage_metadata` field.
+    usage_metadata = getattr(response, 'usage_metadata', None)
+    if (
+        provider != 'google'
+        and not total_tokens
+        and usage_metadata is not None
+        and usage_metadata.prompt_token_count is not None
+    ):
+        total_tokens = usage_metadata.prompt_token_count  # pragma: lax no cover
 
     return RequestUsage(input_tokens=total_tokens, unmeasured_requests=int(not usage_reported))

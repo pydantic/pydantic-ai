@@ -88,6 +88,7 @@ with try_import() as bedrock_imports_successful:
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as google_imports_successful:
+    from google.genai import __version__ as google_genai_version
     from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse
 
     from pydantic_ai.embeddings import google as google_embeddings
@@ -2190,7 +2191,7 @@ class TestGoogle:
     async def test_vertex_query(
         self, allow_model_requests: None, vertex_provider: GoogleProvider
     ):  # pragma: lax no cover
-        model = GoogleEmbeddingModel('gemini-embedding-001', provider=vertex_provider)
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
         embedder = Embedder(model)
         result = await embedder.embed_query('Hello, world!')
         assert result == snapshot(
@@ -2198,8 +2199,8 @@ class TestGoogle:
                 embeddings=IsList(IsList(IsFloat(), length=3072), length=1),
                 inputs=['Hello, world!'],
                 input_type='query',
-                usage=RequestUsage(input_tokens=4),
-                model_name='gemini-embedding-001',
+                usage=RequestUsage(input_tokens=11),
+                model_name='gemini-embedding-2',
                 timestamp=IsDatetime(),
                 provider_name='google-cloud',
             )
@@ -2208,24 +2209,27 @@ class TestGoogle:
     @pytest.mark.skipif(
         not os.getenv('CI', False), reason='Requires properly configured local google vertex config to pass'
     )
+    @pytest.mark.skipif(
+        google_imports_successful() and int(google_genai_version.split('.', 1)[0]) < 3,
+        reason='google-genai 2.x refuses several texts for `gemini-embedding-2` on Google Cloud',
+    )
     @pytest.mark.vcr()
     async def test_vertex_documents(
         self, allow_model_requests: None, vertex_provider: GoogleProvider
     ):  # pragma: lax no cover
         """Several documents on Google Cloud report their input tokens.
 
-        google-genai 3 sends them to `:batchEmbedContents`, where 2.x sends `:predict`. The cassette holds one
-        recording from each, so the lowest-versions leg replays the `:predict` one.
+        google-genai 3 sends them to `:batchEmbedContents`, which reports the tokens once for the request.
         """
-        model = GoogleEmbeddingModel('gemini-embedding-001', provider=vertex_provider)
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
         result = await Embedder(model).embed_documents(['Hello, world!', 'Goodbye, world!'])
         assert result == snapshot(
             EmbeddingResult(
                 embeddings=IsList(IsList(IsFloat(), length=3072), length=2),
                 inputs=['Hello, world!', 'Goodbye, world!'],
                 input_type='document',
-                usage=RequestUsage(),
-                model_name='gemini-embedding-001',
+                usage=RequestUsage(input_tokens=20),
+                model_name='gemini-embedding-2',
                 timestamp=IsDatetime(),
                 provider_name='google-cloud',
             )
