@@ -129,10 +129,11 @@ class DurabilityEngineSpec:
 
     This tells a capability that runs its own code in the durable container whether that code must not
     branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
-    replay would make them diverge. Temporal, Azure Durable Task, DBOS, AWS Lambda, Absurd, and pgtask
-    set it: each re-runs the container's code on recovery and matches its durable units to the recorded
-    ones in order. Prefect keeps the default because it caches task results by input rather than by
-    position, and Render because a retried run starts over with no recorded progress.
+    replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd,
+    and pgtask set it: each re-runs the container's code on recovery and matches its durable units to
+    the recorded ones by position, or for Absurd by name and occurrence count. Prefect keeps the
+    default because it caches task results by input rather than by position, and Render because a
+    retried run starts over with no recorded progress.
     """
 
     thread_wakeable_loop: bool = True
@@ -144,19 +145,18 @@ class DurabilityEngineSpec:
     whether to call that work through a blocking portal instead: a helper thread with an ordinary loop,
     while the container's thread waits for each call. An engine that sets
     [`accepts_cancellation_token`][pydantic_ai.durable_exec.DurabilityEngineSpec.accepts_cancellation_token]
-    has such a loop, so it sets this to `False`.
+    has such a loop, so it sets this to `False`. This isn't checked: an engine spec written before this
+    field existed keeps its default of `True`.
     """
 
-    bounds_blocking_orchestrator_code: bool = False
-    """Whether the engine stops durable-container code that blocks without yielding to its event loop.
+    _steps_identified_by_start_order: bool = False
+    """Private: whether the engine identifies each recorded unit by the order units start in, and a replay returns
+    recorded units without reproducing when they completed.
 
-    Set this when the engine fails a durable container whose code holds the worker thread for too
-    long, so a runaway synchronous computation can't hold the worker forever. Temporal sets it: its
-    deadlock detector fails the workflow task when workflow code doesn't yield for 2 seconds. This
-    tells a capability that runs code in the durable container whether it can rely on the engine to
-    bound that code. It matters only where
-    [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]
-    is `True`, since only there must that code run without a wall-clock limit of its own.
+    Work running alongside such a run, through [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight], could then
+    start its units in a different order on recovery than the run's own, and read their recorded results, so
+    `ctx.in_flight` refuses it (#14500). Set on DBOS, AWS Lambda, Absurd and pgtask. The last three also suspend a
+    run by ending it, which would stop such work too (#14493).
     """
 
     def __post_init__(self) -> None:

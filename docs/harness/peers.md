@@ -37,7 +37,7 @@ flowchart TB
 
 [InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] connects sessions in one application. Pass it to each agent's [Peers][pydantic_ai_harness.peers.Peers] capability: the agent joins the network under its `name` when it is built, and receives in a new [LocalPeerInbox][pydantic_ai_harness.peers.LocalPeerInbox].
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import Peers
 from pydantic_ai_harness.peers import InMemoryPeerNetwork
@@ -49,6 +49,7 @@ bob = Agent('{{ anthropic:large }}', name='bob', capabilities=[Peers(network)])
 alice.run_sync('Use list_peers to find bob, then send_message with your findings about the migration.')
 result = bob.run_sync('Review the migration findings sent by alice.')
 print(result.output)
+#> The migration findings look sound.
 ```
 
 Handles are unique within a network, and an agent with no `name` raises `UserError` when it is built. Binding `Peers(network)` to the same agent again, as a run capability or from a capability function, keeps its handle and inbox; passing another inbox raises `UserError`. Pass `Peers(network, handle='alice')` to join under another handle, or `Peers(network, inbox=LocalPeerInbox(path=...))` to keep incoming messages in a file.
@@ -69,7 +70,7 @@ With a sequential `InputGuardrail`, the guard checks the user prompt before queu
 
 To set the `workspace` or `title` that `list_peers` shows, or to join a peer that is not one agent, call `join()` yourself. It returns this peer's [PeerConnection][pydantic_ai_harness.peers.PeerConnection]; pass it to `Peers` together with the same inbox. Joining without an inbox is send-only: incoming messages are refused.
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import Peers
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox
@@ -123,7 +124,7 @@ Find peer messages in history by type or with [read_peer_message(part)][pydantic
 
 Unlike [Subagents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does not create a child run, forward dependencies or usage, or wait for another agent's result. Its tools use core's tool-call spans. Delivered peer content is part of the conversation and follows core's content-capture setting. Delivery is observable through [EnqueuedMessagesEvent][pydantic_ai.messages.EnqueuedMessagesEvent]; the host can inspect [LocalPeerInbox.pending()][pydantic_ai_harness.peers.LocalPeerInbox.pending] for outstanding messages. The capability adds no per-message or persistence spans, leaving transport admission and inbox telemetry to the host instead of duplicating message records.
 
-`Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] when the agent is constructed.
+`Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] when the agent is constructed, and so does wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`.
 
 ## API reference
 

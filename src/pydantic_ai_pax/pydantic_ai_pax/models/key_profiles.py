@@ -57,6 +57,8 @@ KEY_VARIABLES = {
     'azure-responses': ('AZURE_OPENAI_API_KEY',),
     'bedrock': ('AWS_BEARER_TOKEN_BEDROCK',),
     'bedrock-mantle': ('AWS_BEARER_TOKEN_BEDROCK',),
+    'cloudflare': ('CLOUDFLARE_API_TOKEN',),
+    'cloudflare-decisions': ('CLOUDFLARE_API_TOKEN',),
     'cohere': ('CO_API_KEY',),
     'google': ('GOOGLE_API_KEY', 'GEMINI_API_KEY'),
     'google-decisions': ('GOOGLE_API_KEY', 'GEMINI_API_KEY'),

@@ -80,7 +80,7 @@ agent = Agent(
 ```
 
 Non-matching tools remain regular tool calls. Some tools always stay native even with `tools='all'`:
-framework control tools, undiscovered deferred (`defer_loading=True`) tools, `requires_approval=True` and external tools, native fallbacks, and other
+tools annotated `ToolAnnotations(model_facing=True)` (`search_tools`, `load_capability`, `ComputerUse`'s `computer`; `model_facing=False` sandboxes even those kinds), undiscovered deferred (`defer_loading=True`) tools, `requires_approval=True` and external tools, native fallbacks, and other
 code-execution tools (any tool with `code_arg_name` metadata) -- including `Shell`'s `run_command`, `start_command`, and `shell`, and `CapabilityCreation`'s
 `author_capability`. `Shell`'s `check_command`/`stop_command` and all `FileSystem` tools are folded in.
 Provider-native tools (`native=True`) execute server-side and never reach `run_code`.
@@ -238,9 +238,8 @@ CodeMode(
 `CodeMode` works next to `TemporalDurability()` (install `pydantic-ai-harness[codemode,temporal]`), but
 `run_code` executes in workflow code and is re-run on replay. Keep snippets deterministic: put external
 reads, writes, and clock access in wrapped tools (which become activities), not in `mount`/`os_access`.
-Under an engine whose reruns must take the recorded path (all but Prefect and Render Workflows) `max_duration_seconds` is
-disabled for code run in workflow code (memory and suspension caps still apply), because an elapsed timer could make a replay take a
-different path. Inside a Temporal workflow a workflow task that does
+Under any durable engine `max_duration_seconds` is disabled for code run in workflow code (memory and suspension
+caps still apply), because an elapsed timer could make a replay take a different path. Inside a Temporal workflow a workflow task that does
 not yield within 2 seconds fails, so move heavy computation into a tool. A replay that diverges from the recorded
 steps fails the run, even inside a snippet's `try`/`except`: with `DBOSUnexpectedStepError` under DBOS and
 `NonDeterministicExecutionError` under AWS Lambda (SDK 2.0 and later). Other engines raise no such error into `run_code`, so

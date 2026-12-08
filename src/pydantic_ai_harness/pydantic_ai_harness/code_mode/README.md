@@ -78,7 +78,7 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 ## In practice
 
-Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, the [harness Quick start](../../README.md#quick-start) agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
+Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, an agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
 
 See [the full Logfire
 trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
@@ -135,7 +135,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model
@@ -300,14 +300,11 @@ it removes the time, sleep, and memory caps, but Monty's default suspension budg
 `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
 warning.
 
-When snippets run in workflow code the engine replays, as under Temporal, Azure Durable Task, DBOS,
-AWS Lambda, Absurd, and pgtask, `CodeMode` disables `max_duration_seconds`, even an explicit
-override: measuring elapsed time could make replay diverge from the recorded workflow. Prefect and
-Render Workflows don't need a rerun to take the recorded path (Prefect caches task results by input,
-and a retried Render run starts over), so the limit applies there. Turns that run as activities keep
-it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable
-Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still
-apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
+In durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables
+`max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay
+diverge from the recorded workflow. Turns that run as Temporal activities keep it (see [Remote turns
+as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply,
+but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
 `request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
@@ -683,7 +680,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(monty_sandbo
 ```
 
 The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of
-`max_duration_seconds` outside replayed workflow code. In replayed workflow code, Code Mode disables the execution
+`max_duration_seconds` outside durable workflow code. In durable workflow code, Code Mode disables the execution
 timer for deterministic replay, and the transport deadline still applies. When turns run as
 activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again
 and the factory is called once per turn, so return a new pool from each call.
@@ -838,8 +835,8 @@ Durable Task replays the orchestrator from the start each time an activity finis
 that ran in orchestrator code couldn't have a time limit: measuring elapsed time could make replay
 diverge from the recorded history. Unlike Temporal, whose deadlock detector fails a workflow task
 that doesn't yield within 2 seconds, Durable Task also never stops orchestrator code that blocks, so
-nothing would stop a model-written `while True: pass`. Code Mode therefore never runs a snippet in
-orchestrator code. It runs each turn as an activity, as in [Remote turns as
+nothing would stop a model-written `while True: pass`. Under Azure Durable Task, Code Mode therefore never
+runs a snippet in orchestrator code. It runs each turn as an activity, as in [Remote turns as
 activities](#remote-turns-as-activities), where `max_duration_seconds` and `max_memory` apply, and
 that needs:
 
@@ -854,7 +851,8 @@ that needs:
 Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the
 changes it needs, and so does a server that stores no sessions. Nested tool calls are activities,
 which `asyncio.gather` schedules concurrently, a sandbox sleep is a durable timer, and replay reads
-each turn's result from history. Turns use the `capability_options` retry policy you pass to
+each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable Task only, until Monty has a
+deterministic step budget ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the `capability_options` retry policy you pass to
 `AzureDurableTaskDurability`. Durable Task doesn't stop a running activity, so `max_duration_seconds`
 is what bounds a turn; with `resource_limits='unlimited'`, only a pool factory's own
 `request_timeout` does.
@@ -1105,7 +1103,9 @@ Code runs inside [Monty](https://github.com/pydantic/monty), a sandboxed Python 
   toolset wrapped with `.approval_required()` or a tool that raises `ApprovalRequired` or
   `CallDeferred` from its body (both keep `kind='function'`), needs a `HandleDeferredToolCalls` (or
   equivalent) capability to resolve it inline; without one, it raises an error the model sees as a
-  retry
+  retry. In a durable run, such as a DBOS workflow, a `UserError` from a sandboxed call fails the
+  run instead of reaching the model, as it does for a direct tool call. This covers the error for a
+  call no handler resolved and an engine's refusal to wait for a handler's answer
 - Tool results arrive in the JSON shape of their generated stub, which comes from the tool's JSON
   schema: `Decimal`, `UUID`, and `datetime` arrive as strings, and mapping keys are stringified
   (`{1: 'a'}` arrives as `{'1': 'a'}`). `bytes` and `bytearray` cross unchanged, since Monty carries

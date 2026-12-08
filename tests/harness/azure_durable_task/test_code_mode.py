@@ -262,3 +262,14 @@ def test_dynamic_workflow_is_refused(durable_worker: InMemoryWorker) -> None:
     message = _refusal(durable_worker, agent)
     assert "`DynamicWorkflow` can't run scripts in this Azure Durable Task orchestration" in message
     assert 'https://github.com/pydantic/pydantic-ai/issues/14974' in message
+
+
+def test_snippets_run_outside_an_orchestration() -> None:
+    """Only a run inside an Azure Durable Task orchestration is gated; this config would be refused there."""
+    agent = Agent(
+        _model('1 + 1'),
+        deps_type=type(None),
+        name='code_mode',
+        capabilities=[CodeMode(), AzureDurableTaskDurability()],
+    )
+    assert agent.run_sync('go').output == '2'

@@ -75,7 +75,7 @@ try:
     import boxlite as _boxlite
 except ImportError as _import_error:
     raise ImportError(
-        'Install `pydantic-ai-harness[boxlite]` to use BoxLiteSandbox. BoxLite has wheels for macOS 14 or newer on '
+        'Install `pydantic-ai-harness[boxlite]` to use BoxLiteSandbox. BoxLite has CPython wheels for macOS 14 or newer on '
         'Apple silicon and for Linux on x86_64 and aarch64 (glibc 2.28 or newer).'
     ) from _import_error
 
