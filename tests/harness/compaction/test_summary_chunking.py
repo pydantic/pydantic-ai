@@ -116,6 +116,7 @@ def _compaction(
     summary_prompt: str = SummarizingCompaction.summary_prompt,
     incremental: bool = True,
     incremental_instruction: str | None = None,
+    max_summary_tokens: int | None = None,
 ) -> SummarizingCompaction[None]:
     """A compaction that summarizes all of a history with *summarizer* when the next prompt is added."""
     return SummarizingCompaction(
@@ -130,6 +131,7 @@ def _compaction(
         summary_prompt=summary_prompt,
         incremental=incremental,
         incremental_instruction=incremental_instruction,
+        max_summary_tokens=max_summary_tokens,
     )
 
 
@@ -289,6 +291,16 @@ class TestSummarizingCompaction:
 
         assert all(tokens <= _WINDOW - 1_200 for tokens in summarizer.request_tokens)
         assert len(summarizer.prompts) == snapshot(12)
+
+    async def test_a_smaller_max_summary_tokens_sets_the_reserve(self) -> None:
+        history = _turns(12)
+        summarizer = _Summarizer(settings=ModelSettings(max_tokens=1_200))
+        agent = _agent(_compaction(summarizer, max_summary_tokens=500))
+
+        await agent.run('next', message_history=history)
+
+        assert all(tokens <= _WINDOW - 500 for tokens in summarizer.request_tokens)
+        assert len(summarizer.prompts) == snapshot(4)
 
     async def test_a_message_larger_than_a_chunk_has_its_tool_output_cut_to_fit(self) -> None:
         summarizer = _Summarizer()
