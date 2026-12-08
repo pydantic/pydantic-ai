@@ -301,7 +301,8 @@ workflows have distinct job names because GitHub matches required checks by job 
 workflows and event types.
 
 `Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
-`SECURITY.md` or `THREAT_MODEL.md` (`PROTECTED_ROOT_FILES`), or renames one of them away, unless its
+`SECURITY.md` or `THREAT_MODEL.md`, or the durable-exec classifier `scripts/durable_exec_contract.py` or its manifest
+`scripts/durable_exec_contract.json` (`PROTECTED_FILES`), or renames one of them away, unless its
 author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
@@ -315,14 +316,12 @@ change, move it to a branch a maintainer pushes, and restoring the file also cle
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
 `area: <id>` statuses from `PR Review Gates` are the area lanes, one per `AreaLane` in `AREA_LANES`
-(`.github/scripts/pr_review_checks.py`). A pull request is in a lane when its diff matches the lane's floor, or when
-it carries the lane's label; the floor is recomputed on every run, so removing the label never leaves a lane the diff
-matches. A lane that does not apply reports "Not touched." Otherwise the status fails until a sign-off covers the
-fingerprint of the pull request's own changes, at every size. `area: durable-exec` is the first lane: its floor is the
-`scripts/durable_exec_contract.json` entries `--touched` finds, and the reviewer comments the `--signoff-marker` line
-and removes `needs-durable-exec-review`, which re-runs the gate. A `patch` lane fingerprints the patch of the files
-matching its `paths`, and takes a marker comment `<!-- area-signoff area=<id> fingerprint=<sha256> head=<sha> by=<agent> -->`
-on a line of its own, newest from a `User` with write access. Area statuses are judged at admission only, like the
+(`.github/scripts/pr_review_checks.py`). A lane that the pull request does not touch reports "Not touched."
+Otherwise the status fails until a sign-off covers the fingerprint of the pull request's own changes, at every size.
+`area: durable-exec` is the only lane so far: the `scripts/durable_exec_contract.json` entries `--touched` finds put a
+pull request in it, and the reviewer comments the `--signoff-marker` line and removes `needs-durable-exec-review`,
+which re-runs the gate. The classifier decides what the status requires, so the `.github` gate guards it and its
+manifest. Area statuses are judged at admission only, like the
 douwebot and disposition statuses, and block a merge once they are required checks.
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot

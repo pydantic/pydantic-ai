@@ -34,9 +34,6 @@ class ChangedFile(BaseModel):
     filename: str
     # Set on a rename, which changes the old path as surely as an edit in place.
     previous_filename: str | None = None
-    # What an area gate fingerprints; `patch` is absent for a binary or very large diff.
-    status: str = ''
-    patch: str | None = None
 
 
 class Label(BaseModel):

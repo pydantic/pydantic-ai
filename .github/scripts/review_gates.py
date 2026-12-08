@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
-import hashlib
 import json
 import os
 import re
@@ -52,10 +50,13 @@ def admission_only_gates() -> list[ReviewGate]:
     return ['douwebot', 'dispositions', *(lane.id for lane in AREA_LANES)]
 
 
-# The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
-# `.github/` gate guards them as well.
-PROTECTED_ROOT_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md'})
-PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
+# The security policy and the threat model decide what counts as a vulnerability and how one is reported, and the
+# durable-exec classifier and its manifest decide what the `area: durable-exec` status requires, so the `.github/`
+# gate guards them as well. Each sits at the root or one directory below it, which `protected_files` relies on.
+PROTECTED_FILES = frozenset(
+    {'SECURITY.md', 'THREAT_MODEL.md', 'scripts/durable_exec_contract.py', 'scripts/durable_exec_contract.json'}
+)
+PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md`, `THREAT_MODEL.md` or the durable-exec classifier'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
@@ -317,17 +318,8 @@ class ReviewGitHub(Protocol):
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
     def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
-    def issue_comments(self) -> list[IssueComment]: ...
-    def durable_exec_signoff(self, pull: ReviewPullRequest, *, labelled: bool) -> DurableExecSignoff: ...
+    def durable_exec_signoff(self, pull: ReviewPullRequest) -> DurableExecSignoff: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
-
-
-class IssueComment(BaseModel):
-    """A top-level comment on the pull request."""
-
-    id: int
-    user: ReviewUser | None = None
-    body: str | None = None
 
 
 class DurableExecSignoff(NamedTuple):
@@ -347,103 +339,23 @@ class DurableExecClassification(BaseModel):
     detail: str
 
 
-_LOGIN = re.compile(r'[A-Za-z0-9-]{1,39}')
-_WRITE_PERMISSIONS = frozenset({'admin', 'maintain', 'write'})
-
-
-def area_marker(lane: AreaLane, digest: str, head: str, by: str = 'agent') -> str:
-    """The comment line that signs off the changes of fingerprint `digest` at `head`, for a lane with an `area-signoff` marker."""
-    return f'<!-- area-signoff area={lane.id} fingerprint={digest} head={head} by={by} -->'
-
-
-def area_signoff_fingerprint(lane: AreaLane, body: str) -> str | None:
-    """The fingerprint of the last line of `body` that is exactly the lane's sign-off marker, or `None` if no line is."""
-    pattern = re.compile(
-        rf'<!-- area-signoff area={re.escape(lane.id)} fingerprint=([0-9a-f]{{64}}) head=[0-9a-f]{{40}} by=[A-Za-z0-9._-]+ -->'
-    )
-    found: str | None = None
-    # Only `\n` ends a line, and leading spaces stay, so a marker that is quoted or indented does not count.
-    for line in body.split('\n'):
-        if marker := pattern.fullmatch(line.rstrip()):
-            found = marker[1]
-    return found
-
-
-def latest_area_signoff(github: ReviewGitHub, lane: AreaLane) -> tuple[str, str] | None:
-    """The fingerprint and author of the newest of the lane's markers whose author is a `User` who can write to the repo."""
-    can_write: dict[str, bool] = {}
-    for comment in sorted(github.issue_comments(), key=lambda comment: comment.id, reverse=True):
-        # A bot's comments can carry text someone else wrote.
-        if comment.user is None or comment.user.type != 'User' or not _LOGIN.fullmatch(comment.user.login):
-            continue
-        if comment.body is None or (digest := area_signoff_fingerprint(lane, comment.body)) is None:
-            continue
-        login = comment.user.login
-        if login not in can_write:
-            can_write[login] = github.permission(login) in _WRITE_PERMISSIONS
-        if can_write[login]:
-            return digest, login
-    return None
-
-
-def patch_fingerprint(files: list[ChangedFile]) -> str:
-    """The sha256 of each file's path, status and patch, sorted by path."""
-    records: list[tuple[str, str | None, str, str]] = []
-    for file in files:
-        if file.patch is None:
-            raise GateError(f'GitHub left out the patch of {file.filename!r}, so it cannot be signed off.')
-        records.append((file.filename, file.previous_filename, file.status, file.patch))
-    records.sort()
-    return hashlib.sha256(json.dumps(records).encode()).hexdigest()
-
-
-def _matches_lane(lane: AreaLane, file: ChangedFile) -> bool:
-    return any(
-        fnmatch.fnmatchcase(path, pattern)
-        for path in (file.filename, file.previous_filename)
-        if path is not None
-        for pattern in lane.paths
-    )
-
-
 def area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> Verdict:
-    """The lane's status: a pull request in the lane needs a sign-off that covers the fingerprint of its own changes.
+    """The lane's status: a pull request that touches the lane needs a sign-off that covers its changes.
 
-    A pull request is in the lane when the floor, recomputed from the diff on every run, matches, or when it carries
-    the lane's label. Removing the label never takes a pull request out of the floor.
+    `scripts/durable_exec_contract.py` decides what the `durable-exec` lane's changes are and whether a sign-off
+    covers them; it is the only lane so far.
     """
-    labelled = lane.label is not None and any(label.name == lane.label for label in pull.labels)
-    summary: list[str] = []
-    if lane.fingerprint == 'durable-manifest':
-        result = github.durable_exec_signoff(pull, labelled=labelled)
-        if not (result.touched or labelled):
-            return Verdict(description='Not touched.')
-        if result.signed_off:
-            return Verdict(summary=[result.detail], description=result.detail)
-        # The status description keeps only 140 characters, so the next step must fit in them.
-        # Removing the label wakes the gate: `PR Review Gates Events` fires on `unlabeled`, not on a comment.
-        next_step = (
-            f'A reviewer with write access comments the `--signoff-marker` line, then removes `{DURABLE_EXEC_LABEL}`.'
-        )
-        return Verdict(failures=[f'{lane.id} lacks a sign-off. {next_step}'])
-    files = github.changed_files()
-    matched = [file for file in files if _matches_lane(lane, file)]
-    if not (matched or labelled):
+    result = github.durable_exec_signoff(pull)
+    if not result.touched:
         return Verdict(description='Not touched.')
-    digest = patch_fingerprint(matched or files)
-    signoff = latest_area_signoff(github, lane)
-    if signoff is not None and signoff[0] == digest:
-        detail = f'Signed off by {signoff[1]}.'
-        return Verdict(summary=[detail], description=detail)
-    summary.append(
-        f'Comment this line, with `by=` naming you, on its own line: {area_marker(lane, digest, pull.head.sha)}'
+    if result.signed_off:
+        # The status description keeps only 140 characters, so the script's own words go to the summary.
+        return Verdict(summary=[result.detail], description=f'A {lane.id} sign-off covers these changes.')
+    # Removing the label wakes the gate: `PR Review Gates Events` fires on `unlabeled`, not on a comment.
+    next_step = (
+        f'A reviewer with write access comments the `--signoff-marker` line, then removes `{DURABLE_EXEC_LABEL}`.'
     )
-    return Verdict(
-        summary=summary,
-        failures=[
-            f'{lane.id} lacks a sign-off. A reviewer with write access comments the marker from the gate summary, then relabels.'
-        ],
-    )
+    return Verdict(failures=[f'{lane.id} lacks a sign-off. {next_step}'])
 
 
 def _area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> tuple[Verdict, bool]:
@@ -491,7 +403,7 @@ def review_verdicts(
 
 def is_protected(path: str) -> bool:
     """Whether only a maintainer may change `path`."""
-    return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
+    return path.startswith('.github/') or path in PROTECTED_FILES
 
 
 def protected_paths(files: list[ChangedFile]) -> set[str]:
@@ -507,7 +419,7 @@ def protected_paths(files: list[ChangedFile]) -> set[str]:
 def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile] | None = None) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
-    The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
+    The same holds for `PROTECTED_FILES`, which define the security boundary. A pull request runs its own copy
     of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
     author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
     an app pushes branches into this repository without holding write access, and `author_association` misreports
@@ -983,7 +895,6 @@ def publish_verdicts(
                 summary.write(report + '\n')
 
 
-_ISSUE_COMMENT_PAGES = TypeAdapter(list[list[IssueComment]])
 _DURABLE_EXEC_MANIFEST = TypeAdapter(dict[str, dict[str, object]])
 
 
@@ -1104,7 +1015,7 @@ def merge_protected_files(remote: str, number: int, head_sha: str, before: str, 
         if head != head_sha:
             raise GateError(f'The pull request head moved from {head_sha} to {head}.')
         tree = git('merge-tree', '--write-tree', f'--merge-base={merge_base}', before, head).splitlines()[0]
-        listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_ROOT_FILES))
+        listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_FILES))
         files: dict[str, str] = {}
         for line in listing.split('\0'):
             if line:
@@ -1329,8 +1240,18 @@ class ReviewGhCli(GhCli):
         files = {
             entry.path: f'{entry.mode} {entry.sha}'
             for entry in root.tree
-            if entry.path in PROTECTED_ROOT_FILES and entry.type != 'tree'
+            if entry.path in PROTECTED_FILES and entry.type != 'tree'
         }
+        for directory in sorted({path.rpartition('/')[0] for path in PROTECTED_FILES} - {''}):
+            subtree = next((entry.sha for entry in root.tree if entry.path == directory and entry.type == 'tree'), None)
+            if subtree is None:
+                continue
+            listing = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{subtree}'))
+            files |= {
+                f'{directory}/{entry.path}': f'{entry.mode} {entry.sha}'
+                for entry in listing.tree
+                if f'{directory}/{entry.path}' in PROTECTED_FILES and entry.type != 'tree'
+            }
         directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
         if directory is None:
             return files
@@ -1351,13 +1272,7 @@ class ReviewGhCli(GhCli):
             raise
         return issue.created_at
 
-    def issue_comments(self) -> list[IssueComment]:
-        pages = _ISSUE_COMMENT_PAGES.validate_json(
-            self._api('--paginate', '--slurp', f'{self._issue}/comments?per_page=100')
-        )
-        return [comment for page in pages for comment in page]
-
-    def durable_exec_signoff(self, pull: ReviewPullRequest, *, labelled: bool) -> DurableExecSignoff:
+    def durable_exec_signoff(self, pull: ReviewPullRequest) -> DurableExecSignoff:
         """The `durable-exec-classify` job's verdict for this head; a missing, unreadable or stale one raises.
 
         The classifier runs a script that is not under `.github/`, so it runs in a job that holds no token.
@@ -1370,7 +1285,7 @@ class ReviewGhCli(GhCli):
             raise GateError(f'The durable-exec classification is for {result.head}, not {pull.head.sha}.')
         return DurableExecSignoff(result.touched, result.signed_off, result.detail)
 
-    def classify_durable_exec(self, pull: ReviewPullRequest, *, labelled: bool) -> DurableExecSignoff:
+    def classify_durable_exec(self, pull: ReviewPullRequest) -> DurableExecSignoff:
         """Run the default branch's classifier on the pull request; anything it cannot classify raises."""
         script = Path(__file__).resolve().parents[2] / 'scripts' / 'durable_exec_contract.py'
         arguments = [f'{self._owner}/{self._name}', str(self._number), pull.base.sha, pull.head.sha]
@@ -1392,7 +1307,7 @@ class ReviewGhCli(GhCli):
         except ValidationError as error:
             raise GateError('`durable_exec_contract.py --touched` printed no manifest.') from error
         count = sum(len(entries) for entries in manifest.values())
-        if not (count or labelled):
+        if not count:
             return DurableExecSignoff(0, False, '')
         signoff = classify('--signed-off')
         return DurableExecSignoff(count, signoff.returncode == 0, signoff.stdout.strip())
@@ -1474,9 +1389,7 @@ def main() -> int:
         if pull.state != 'open' or pull.head.sha != env['EXPECTED_HEAD_SHA']:
             print('Observed PR head is no longer open/current; nothing classified.')
             return 1
-        lane = next(lane for lane in AREA_LANES if lane.fingerprint == 'durable-manifest')
-        labelled = lane.label is not None and any(label.name == lane.label for label in pull.labels)
-        result = github.classify_durable_exec(pull, labelled=labelled)
+        result = github.classify_durable_exec(pull)
         # `--touched` lists the live head's files; reading the head again binds that listing to the head it names.
         if github.pull_request().head.sha != pull.head.sha:
             print('The PR head moved while it was classified; nothing classified.')

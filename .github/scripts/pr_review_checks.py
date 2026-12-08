@@ -10,7 +10,6 @@ import sys
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Literal
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,43 +58,18 @@ class ChangedFile:
 
 @dataclass(frozen=True, kw_only=True)
 class AreaLane:
-    """An area of the codebase whose changes need a sign-off, enforced by the `area: <id>` status of PR Review Gates."""
+    """An area of the codebase whose changes need a sign-off, enforced by the `area: <id>` status of PR Review Gates.
+
+    `scripts/durable_exec_contract.py` decides what the only lane so far, `durable-exec`, covers and whether a
+    sign-off covers its changes.
+    """
 
     id: str
-    """Names the status, `area: <id>`, and the sign-off marker's `area=`."""
-    label: str | None
-    """A pull request that carries this label is in the lane even when no file is."""
-    paths: tuple[str, ...]
-    """`fnmatch` globs: a changed file whose path or previous path matches puts the pull request in the lane."""
-    fingerprint: Literal['durable-manifest', 'patch']
-    """`durable-manifest`: the durable-exec contract script decides what is touched and fingerprints it. `patch`:
-    the sha256 of the pull request's own patch to the files matching `paths`, or to every file when only the label
-    put it in the lane."""
-    marker: Literal['durable-exec-signoff', 'area-signoff']
-    """The comment line that signs off a fingerprint: the durable-exec script's, or `<!-- area-signoff area=<id> ... -->`."""
-
-    def __post_init__(self) -> None:
-        if (self.fingerprint, self.marker) not in {
-            ('durable-manifest', 'durable-exec-signoff'),
-            ('patch', 'area-signoff'),
-        }:
-            raise ValueError(
-                f'Area lane {self.id!r}: {self.fingerprint!r} fingerprints go with another marker than {self.marker!r}.'
-            )
+    """Names the status, `area: <id>`."""
 
 
 # One entry per area. A lane adds the status `area: <id>`; it becomes enforced when a maintainer makes that status a required check.
-AREA_LANES: tuple[AreaLane, ...] = (
-    AreaLane(
-        id='durable-exec',
-        # `area:durable-exec` already marks PRs that only mention durable execution, such as releases, so the manifest
-        # entries alone decide the lane for now.
-        label=None,
-        paths=(),
-        fingerprint='durable-manifest',
-        marker='durable-exec-signoff',
-    ),
-)
+AREA_LANES: tuple[AreaLane, ...] = (AreaLane(id='durable-exec'),)
 
 # Checkout, context gathering and tool setup run before a review's own clock starts.
 SETUP_MINUTES = 10
