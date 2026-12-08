@@ -478,7 +478,7 @@ as `[Scrubbed due to 'session']`, and a pricing page as
 `[Scrubbed due to 'credit card']`. Keep tool results readable by scrubbing them
 selectively:
 
-```python {test="skip"}
+```python
 import re
 
 import logfire
