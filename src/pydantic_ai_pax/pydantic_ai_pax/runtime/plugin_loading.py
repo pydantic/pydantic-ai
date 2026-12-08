@@ -118,9 +118,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return
         held[call_id] = path
         raise require_tool_approval(
-            # Escaped, so a name with invisible marks can't pass for a familiar plugin's.
-            f'Loads the plugin file {path.name.encode("unicode_escape").decode()}: '
-            'its Python runs inside Pax, as you, with your environment.'
+            # The warning first, so a long name can't push it out of view; escaped, so invisible marks show.
+            'Runs Python inside Pax, as you, with your environment, from the plugin file '
+            f'{path.name.encode("unicode_escape").decode()}.'
         )
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:

@@ -371,7 +371,7 @@ async def test_a_rule_asking_first_does_not_stand_in_for_the_host_code_approval(
     script, _, loader = await converse(tmp_path, mode='auto', rules=(PermissionRule[None]('ask', tools=[LOAD_TOOL]),))
     # One question, the host-code one: its approval answers the rule too.
     assert script.asked == [LOAD_TOOL]
-    assert 'its Python runs inside Pax, as you' in script.reasons[0]
+    assert 'Runs Python inside Pax, as you' in script.reasons[0]
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 
@@ -387,7 +387,9 @@ async def test_a_file_written_after_the_hold_check_still_asks(tmp_path: Path, mo
     monkeypatch.setattr(LoadAuthoredPlugin, '_found', written_late)
     script, _, loader = await converse(tmp_path, mode='auto')
     assert script.asked == [LOAD_TOOL]
-    assert 'Loads the plugin file greeter.py: its Python runs inside Pax, as you' in script.reasons[0]
+    assert (
+        'Runs Python inside Pax, as you, with your environment, from the plugin file greeter.py.' in script.reasons[0]
+    )
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 
@@ -454,7 +456,7 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
     script, _, loader = await converse(tmp_path, mode=mode, planning=planning)
     assert script.asked == asked
     if LOAD_TOOL in asked:
-        assert 'its Python runs inside Pax, as you' in script.reasons[0]
+        assert 'Runs Python inside Pax, as you' in script.reasons[0]
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 
