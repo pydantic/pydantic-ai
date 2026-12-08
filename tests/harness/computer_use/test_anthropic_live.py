@@ -129,7 +129,7 @@ async def test_claude_sees_an_image_a_result_holds_beside_its_screenshot(
 
 @needs_anthropic
 @pytest.mark.vcr
-@pytest.mark.moves_cache_prefix(reason='loading the capability swaps the deferred `computer` tool for the toolset')
+@pytest.mark.moves_cache_prefix(reason="the load adds Claude's computer toolset to the tools block")
 async def test_claude_drives_the_screen_after_loading_a_deferred_computer(
     allow_model_requests: None, anthropic_api_key: str, request_capture: RequestCapture
 ) -> None:

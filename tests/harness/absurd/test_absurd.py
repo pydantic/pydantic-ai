@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -31,7 +31,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
@@ -113,10 +114,53 @@ def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicTo
     return DynamicToolset(build, id=id)
 
 
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    async def __aenter__(self) -> Self:  # pragma: no cover - the tests assert it's never entered
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with Absurd'
 
 
 class TestDurability:
+    def test_engine_spec_declares_how_task_code_runs(self) -> None:
+        """Task code replays against its checkpoints on an ordinary loop, and nothing stops it when it blocks.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = AbsurdDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+            True,
+            True,
+            False,
+        )
+
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
             Agent(_make_model(), capabilities=[AbsurdDurability()])
@@ -458,6 +502,18 @@ class TestDurability:
 
         assert tool_calls['calls'] == 1
         assert replayed.output == first.output == 'done'
+
+    async def test_a_deferred_capability_toolset_loads_and_is_never_entered(self, absurd: AsyncAbsurd) -> None:
+        toolset = _EnterCountingToolset()
+        billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+        loading: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, AbsurdDurability()]
+        )
+
+        async with running_task_context(absurd, 'loading'):
+            assert (await loading.run('Was my invoice paid?')).output == 'Invoice paid.'
+        # Absurd's lifecycle for a function toolset is `enter-never`: the load lists and calls it without entering it.
+        assert toolset.enters == 0
 
     async def test_runtime_external_toolset_allowed(self, absurd: AsyncAbsurd) -> None:
         agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])
@@ -849,6 +905,31 @@ class TestParallelExecutionMode:
 
         assert returned(second.all_messages()) == returned(first.all_messages()) == [('r1', 'first'), ('r2', 'second')]
 
+    async def test_background_tools_are_refused_when_tools_run_concurrently(self, absurd: AsyncAbsurd) -> None:
+        # Suspending ends the run, which would cancel a background task and lose its result
+        # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
+            name='bg',
+            capabilities=[AbsurdDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def research() -> str:
+            return 'findings'  # pragma: no cover
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(UserError) as error:
+                await agent.run('go')
+        assert requests == {'calls': 0}
+        assert await checkpoints(absurd, ctx.task_id) == {}
+        assert str(error.value) == snapshot(
+            "`BackgroundTools` cannot run 'research' in the background under Absurd with tools running concurrently: "
+            'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
+            "engine's default `parallel_execution_mode='sequential'`, where background tools run in the foreground."
+        )
+
 
 class TestMcpSessions:
     async def test_replay_opens_no_mcp_session(self, absurd: AsyncAbsurd) -> None:
@@ -1146,3 +1227,35 @@ class TestRetryAfter:
             'unlimited__model.request.retry_after#2',
             'unlimited__model.request#3',
         ]
+
+
+@pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
+async def test_in_flight_is_refused(
+    absurd: AsyncAbsurd, mode: Literal['sequential', 'parallel_ordered_events']
+) -> None:
+    """Absurd identifies each step by the order it starts in, so either mode refuses."""
+    errors: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            with pytest.raises(UserError) as exc_info:
+                _ = ctx.in_flight
+            errors.append(str(exc_info.value))
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='in_flight',
+        deps_type=type(None),
+        capabilities=[StartsWork(), AbsurdDurability(parallel_execution_mode=mode)],
+    )
+
+    async with running_task_context(absurd):
+        assert (await agent.run('go')).output == 'done'
+
+    assert errors == [IN_FLIGHT_REFUSALS[mode]]
+
+
+IN_FLIGHT_REFUSALS = {
+    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+}

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._output import (
+    ObjectOutputProcessor,
     OutputSchema,
     OutputToolset,
     build_retried_tool_return,
@@ -36,6 +37,7 @@ from .exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from .in_flight import external_waits_apply_on_end
 from .messages import (
     _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ToolCallPart,
@@ -104,7 +106,23 @@ def _check_tool_definition_kind(tool_def: ToolDefinition) -> None:
             )
 
 
-def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
+async def _unloaded_tool_kinds(toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]) -> list[str]:
+    """The kinds deferred capabilities not yet loaded will offer, which only `_drop_superseded_tools` sees."""
+    from .toolsets._capability_owned import CapabilityOwnedToolset
+
+    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if isinstance(ts, CapabilityOwnedToolset):
+            owned.append(ts)
+
+    toolset.apply(collect)
+    return [kind for ts in owned for kind in await ts._unloaded_tool_kinds(ctx)]  # pyright: ignore[reportPrivateUsage]
+
+
+def _drop_superseded_tools(
+    tools: dict[str, ToolsetTool[AgentDepsT]], unloaded_kinds: Sequence[str] = ()
+) -> dict[str, ToolsetTool[AgentDepsT]]:
     """Leave out each tool whose `unless_tool_kind` names the kind of another tool that stays.
 
     Every collected tool counts, including deferred ones not yet revealed, so revealing a tool doesn't
@@ -115,21 +133,30 @@ def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[st
     every rule at once (A unless B, B unless C, C unless A). There a tool is never left out without a tool
     it names staying, so the rule given up is the other one: a tool can stay beside a tool it names. The
     result is deterministic from toolset order.
+
+    `unloaded_kinds` are the kinds of tools a deferred capability will offer once loaded. They supersede like any
+    tool's kind, so a tool a deferred tool would supersede isn't offered before the load, but they are not tools:
+    they are never left out and never part of the result.
     """
-    suppliers = _suppliers_of_named_kinds(tools)
+    unloaded = {f'\0unloaded:{i}': kind for i, kind in enumerate(unloaded_kinds)}
+    suppliers = _suppliers_of_named_kinds(tools, unloaded)
     if not suppliers:
         return tools
-    stays = _decide_which_tools_stay(list(tools), suppliers)
+    stays = _decide_which_tools_stay([*tools, *unloaded], suppliers)
     _restore_tools_without_a_replacement(stays, suppliers)
     return {name: tool for name, tool in tools.items() if stays[name]}
 
 
-def _suppliers_of_named_kinds(tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> dict[str, list[str]]:
+def _suppliers_of_named_kinds(
+    tools: Mapping[str, ToolsetTool[AgentDepsT]], unloaded: Mapping[str, str]
+) -> dict[str, list[str]]:
     """Map each tool whose `unless_tool_kind` names another tool's kind to those other tools, in toolset order."""
     names_by_kind: dict[str, list[str]] = {}
     for name, tool in tools.items():
         if (kind := tool.tool_def.tool_kind) is not None:
             names_by_kind.setdefault(kind, []).append(name)
+    for name, kind in unloaded.items():
+        names_by_kind.setdefault(kind, []).append(name)
 
     suppliers: dict[str, list[str]] = {}
     for name, tool in tools.items():
@@ -350,6 +377,9 @@ def _record_attempt(error: ToolRetryError, *, attempt: int | None, max_retries: 
     return error
 
 
+_UNKNOWN_TOOL_REFUSAL_KEY = '<unknown-tool>'
+"""What `ToolManager.availability_refused` holds for the run's one free refusal of an unknown tool name."""
+
 _UNLOADED_HINT = (
     '. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. '
     'Not loaded: {ids}.'
@@ -435,7 +465,7 @@ class ToolManager(Generic[AgentDepsT]):
     succeeded_tools: set[str] = field(default_factory=set[str])
     """Names of tools that succeeded in this run step."""
     availability_refused: set[str] = field(default_factory=set[str])
-    """Names of tools that have already spent their one free availability refusal this run.
+    """Names of tools that have already spent their one free availability refusal this run, and the key for the run's one free refusal of an unknown tool name.
 
     Kept apart from `retries` so a refusal — which is about the state of the run, not about the
     call's arguments — cannot consume the budget the tool needs for a real failure later. Spans
@@ -523,7 +553,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         tools = await toolset.get_tools(ctx)
         _check_tool_kinds(tools)
-        tools = _drop_superseded_tools(tools)
+        tools = _drop_superseded_tools(tools, await _unloaded_tool_kinds(toolset, ctx))
         new_tm = self.__class__(
             toolset=toolset,
             root_capability=self.root_capability,
@@ -1019,11 +1049,16 @@ class ToolManager(Generic[AgentDepsT]):
         # leave the tool with nothing left when it is later called properly and fails for real.
         # Later refusals of the same tool charge normally, so a model that never takes the
         # correction still ends the run.
+        #
+        # An unknown name is one free refusal for the whole run, not one per name, so a model can't keep a run going
+        # on fresh invalid names; and with no retries to spend, nothing is free.
+        refusal_key = _UNKNOWN_TOOL_REFUSAL_KEY if isinstance(error, _UnknownTool) else name
         attempt: int | None = None
         if (
-            isinstance(error, _ToolUnavailable) or (isinstance(error, _UnknownTool) and error.may_be_unloaded)
-        ) and name not in self.availability_refused:
-            self.availability_refused.add(name)
+            isinstance(error, _ToolUnavailable)
+            or (isinstance(error, _UnknownTool) and error.may_be_unloaded and max_retries > 0)
+        ) and refusal_key not in self.availability_refused:
+            self.availability_refused.add(refusal_key)
         else:
             attempt = self._check_max_retries(name, max_retries, cause)
             self.failed_tools.add(name)
@@ -1220,6 +1255,32 @@ class ToolManager(Generic[AgentDepsT]):
 
     # --- Output tool methods (output hooks, no tool hooks) ---
 
+    def _resolve_output_tool(
+        self, call: ToolCallPart, *, allow_partial: bool
+    ) -> tuple[str, ToolsetTool[AgentDepsT], RunContext[AgentDepsT], ObjectOutputProcessor[Any]]:
+        """Resolve the name, tool, run context and output processor that an output tool call is validated with."""
+        # Output tool names are pre-classified by _classify_tool_calls, so _resolve_tool
+        # should never fail here. The assert documents this invariant.
+        name, tool = self._resolve_tool(call)
+        assert isinstance(tool.toolset, OutputToolset), f'Expected output tool, got {type(tool.toolset).__name__}'
+        ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
+        return name, tool, ctx, tool.toolset.processors[name]
+
+    def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
+        """Whether an output tool call's arguments pass the output processor's own validation.
+
+        Only the processor's `hook_validate` runs. The capabilities' output validate hooks (`before_output_validate`,
+        `wrap_output_validate`, `after_output_validate`) that `validate_output_tool_call` wraps around it are skipped,
+        so a hook that repairs or rejects the arguments isn't taken into account. No output function or output
+        validator runs either, and no retry is counted or failed tool recorded.
+        """
+        try:
+            _name, _tool, ctx, processor = self._resolve_output_tool(call, allow_partial=False)
+            processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+        except (ValidationError, ModelRetry):
+            return False
+        return True
+
     async def validate_output_tool_call(
         self,
         call: ToolCallPart,
@@ -1241,14 +1302,7 @@ class ToolManager(Generic[AgentDepsT]):
             UnexpectedModelBehavior: If max retries exceeded.
         """
         assert self.ctx is not None
-        # Output tool names are pre-classified by _classify_tool_calls, so _resolve_tool
-        # should never fail here. The assert documents this invariant.
-        name, tool = self._resolve_tool(call)
-        assert isinstance(tool.toolset, OutputToolset), f'Expected output tool, got {type(tool.toolset).__name__}'
-        ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
-
-        toolset = tool.toolset
-        processor = toolset.processors[name]
+        name, tool, ctx, processor = self._resolve_output_tool(call, allow_partial=allow_partial)
         output_context = processor.get_output_context(schema, mode='tool', tool_call=call, tool_def=tool.tool_def)
 
         # Output hooks see the semantic value (what the model was asked to produce), not the
@@ -1639,7 +1693,11 @@ class ToolManager(Generic[AgentDepsT]):
         """
         if self.root_capability is None or self.ctx is None:
             return None
-        results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
+
+        # A handler that waits for an external event in a durable run applies the run's in-flight work's `on_end`.
+        # Read via `__dict__`, like `RunContext.in_flight`: the registry never crosses a durable boundary.
+        with external_waits_apply_on_end(self.ctx.__dict__.get('_in_flight')):
+            results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
         return filter_deferred_results(requests, results) if results is not None else None
 
     async def _resolve_single_deferred(

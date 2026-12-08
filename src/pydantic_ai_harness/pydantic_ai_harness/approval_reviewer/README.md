@@ -102,7 +102,7 @@ Only calls that need approval reach the reviewer. A call needs approval when its
 | `{'risk': 'low'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for.
+Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises, the actions Gemini flags for a person under [`ComputerUse`](https://pydantic.dev/docs/ai/harness/computer-use/#safety), and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for. When the reviewer approves a flagged Gemini action, Gemini is told it was confirmed, although no person saw it, so leave `computer` out of `tools` to keep those for a person.
 
 ## What happens to the rest
 

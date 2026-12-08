@@ -251,7 +251,7 @@ def delete_note() -> str:
 
 def look_up_archive(topic: str) -> str:
     """Look a topic up in the archive."""
-    return 'Nothing archived.'  # pragma: no cover
+    return 'Nothing archived.'
 
 
 VARIANTS: dict[str, tuple[Fixture, Scenario]] = {

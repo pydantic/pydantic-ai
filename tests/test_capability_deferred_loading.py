@@ -762,6 +762,30 @@ async def test_load_capability_tool_name_conflict_raises() -> None:
     )
 
 
+async def test_deferred_tools_placeholder_tool_name_conflict_raises() -> None:
+    """The placeholder name some models declare in a run with a deferred capability is reserved, like `load_capability`."""
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def pydantic_ai_deferred_tools() -> str:
+        return 'user-defined'  # pragma: no cover
+
+    hidden = Capability[object](
+        id='hidden',
+        description='Hidden instructions.',
+        instructions='Hidden instructions.',
+        defer_loading=True,
+    )
+    agent = Agent(TestModel(), toolsets=[toolset], capabilities=[hidden])
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+
+    assert str(exc_info.value) == snapshot(
+        "Tool name 'pydantic_ai_deferred_tools' is reserved for the placeholder some models declare in runs with a deferred capability. Rename your tool to avoid conflicts."
+    )
+
+
 def test_duplicate_capability_ids_raise() -> None:
     """Capability ids are used as a run registry, so duplicates must fail loudly — at construction."""
     with pytest.raises(UserError) as exc_info:
@@ -4392,15 +4416,11 @@ async def test_load_capability_after_the_run_ended_raises() -> None:
         stored[0].load_capability('refunds')
 
 
-def _visible_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
-    return [tool for tool in body['tools'] if not tool.get('defer_loading')]
-
-
-async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_wire_is_unchanged():
+async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_tools_only_gain_the_loaded_ones():
     """The step's catalog is on `ModelRequestParameters.deferred_capabilities`, with whether each one is active.
 
-    The `load_capability` definition carries none of it, so the visible tools and the prefix a language model is
-    sent are byte-identical before and after a capability loads. The capability's own tools join as deferred entries.
+    The `load_capability` definition carries none of it, so the tools and the prefix a language model is sent are
+    byte-identical before and after a capability loads, except that the capability's own tools join as deferred entries.
 
     Not a VCR test: the promise is about every request body being identical, which is checked by rendering each
     request as `AnthropicModel` would send it, without a provider round trip.
@@ -4444,7 +4464,7 @@ async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_wire
     assert all(tool.metadata is None for tool in load_tools)
     first, second = render_anthropic_bodies(recorded)
     assert first is not None and second is not None
-    assert json.dumps(_visible_tools(first), sort_keys=True) == json.dumps(_visible_tools(second), sort_keys=True)
+    assert first['tools'] == [tool for tool in second['tools'] if tool['name'] != 'refund_status']
     assert json.dumps(first['system'], sort_keys=True) == json.dumps(second['system'], sort_keys=True)
     assert second['messages'][: len(first['messages'])] == first['messages']
 

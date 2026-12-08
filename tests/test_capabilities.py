@@ -415,11 +415,9 @@ async def test_is_tool_available_definition_survives_aggregator_fold() -> None:
             tools = await self.wrapped.get_tools(ctx)
             if 'lookup_refund' not in tools:  # the capability's toolset isn't listed until it's loaded
                 return tools
-            available = ctx.is_tool_available(tools['lookup_refund'].tool_def)
-            self.availability.append(available)
-            if available:
-                tools = {name: value for name, value in tools.items() if name != 'lookup_refund'}
-            return tools
+            # Listed only once loaded, so always available here: the fold drops it.
+            self.availability.append(ctx.is_tool_available(tools['lookup_refund'].tool_def))
+            return {name: value for name, value in tools.items() if name != 'lookup_refund'}
 
     folding_toolset: FoldingToolset | None = None
 
@@ -454,8 +452,9 @@ async def test_is_tool_available_definition_survives_aggregator_fold() -> None:
 
     assert result.output == 'done'
     assert folding_toolset is not None
-    # Not listed before the load, so not asked about then.
-    assert folding_toolset.availability == [True, True]
+    # Not listed before the load, so not asked about then: once for the load, which names what it reveals from the
+    # listing, and once for each of the two steps after it.
+    assert folding_toolset.availability == [True, True, True]
 
 
 @pytest.mark.moves_cache_prefix(

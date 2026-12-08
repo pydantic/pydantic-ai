@@ -14,7 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from ..exceptions import ContentFilterError, ModelHTTPError, UnexpectedModelBehavior, UserError
 from ..messages import BinaryImage, ImageUrl, UploadedFile
-from ..models import check_allow_model_requests, download_item
+from ..models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from ..providers._cloudflare_http import send_request
 from ..providers.cloudflare import CloudflareProvider
 from ._media_type import image_media_type_from_bytes, output_format_from_media_type
@@ -216,7 +216,7 @@ async def _reference_image(image: ImageGenerationInput) -> BinaryImage:
         case BinaryImage():
             return image
         case ImageUrl():
-            downloaded = await download_item(image, data_format='bytes', type_format='mime')
+            downloaded = await _download_item(image, data_format='bytes', type_format='mime')
             return BinaryImage(data=downloaded['data'], media_type=downloaded['data_type'])
         case UploadedFile():
             raise UserError('Cloudflare image generation requires image bytes or URLs, not uploaded file IDs.')

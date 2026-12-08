@@ -304,6 +304,26 @@ async def test_fallback_reprojects_openai_delta_to_anthropic_tool_addition(allow
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+def test_failed_attempt_span_records_provider_request_id(capfire: CaptureLogfire) -> None:
+    """The attempt span of a model `FallbackModel` moved past keeps the provider's request ID, since `chat` succeeded."""
+
+    def failure_with_request_id(_model_messages: list[ModelMessage], _agent_info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(
+            status_code=500, model_name='test-function-model', body=None, headers={'x-request-id': 'req_123'}
+        )
+
+    fallback_model = FallbackModel(FunctionModel(failure_with_request_id), success_model)
+    agent = Agent(model=fallback_model, capabilities=[Instrumentation(settings=InstrumentationSettings())])
+    agent.run_sync('hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [attempt] = [s for s in spans if s['name'].startswith('model request attempt ')]
+    assert attempt['attributes']['pydantic_ai.provider.request_id'] == 'req_123'
+    [chat] = [s for s in spans if s['name'].startswith('chat ')]
+    assert 'pydantic_ai.provider.request_id' not in chat['attributes']
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 def test_first_failed_instrumented(capfire: CaptureLogfire) -> None:
     fallback_model = FallbackModel(failure_model, success_model)
     agent = Agent(model=fallback_model, capabilities=[Instrumentation(settings=InstrumentationSettings())])
@@ -692,6 +712,7 @@ async def test_first_failed_instrumented_stream(capfire: CaptureLogfire) -> None
                     'gen_ai.usage.output_tokens': 2,
                     'gen_ai.response.model': 'function::success_response_stream',
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                     'logfire.json_schema': {
                         'type': 'object',
                         'properties': {

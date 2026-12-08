@@ -48,6 +48,8 @@ KnownModelName = TypeAliasType(
         'bedrock:global.openai.gpt-6-luna',
         'bedrock:global.openai.gpt-6.1-sol',
         'bedrock:global.openai.gpt-6.1-terra',
+        'bedrock:global.openai.gpt-6.2-astra',
+        'bedrock:global.openai.gpt-6.2-sol',
         'bedrock:global.xai.grok-4.7',
         'bedrock:global.zai.glm-5.3',
         'bedrock:google.gemma-3-27b-it',
@@ -125,6 +127,8 @@ KnownModelName = TypeAliasType(
         'gateway/bedrock:global.openai.gpt-6-luna',
         'gateway/bedrock:global.openai.gpt-6.1-sol',
         'gateway/bedrock:global.openai.gpt-6.1-terra',
+        'gateway/bedrock:global.openai.gpt-6.2-astra',
+        'gateway/bedrock:global.openai.gpt-6.2-sol',
         'gateway/bedrock:global.xai.grok-4.7',
         'gateway/bedrock:google.gemma-3-27b-it',
         'gateway/bedrock:minimax.minimax-m2.5',
@@ -316,4 +320,7 @@ KnownModelName = TypeAliasType(
 `KnownModelName` is provided as a concise way to specify a model. It lists the models to pick from, not every
 model a provider accepts: per provider and model line, the newest model of the newest generation and of the
 previous one. Any other `'<provider>:<model>'` string works too.
+
+Being listed here does not make a model a good choice for your agent. Choose one with the
+[Pydantic AI Model Registry](https://pydantic.dev/models/), which has each model's prices and benchmark scores.
 """

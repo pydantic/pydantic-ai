@@ -1,7 +1,7 @@
 """Tests for the `toolChoice` Bedrock Converse sends to OpenAI GPT models.
 
-Their profile enables forced tool choice for GPT-5.6 Sol, GPT-6 Sol and Astra, and GPT-6.1 Sol and Terra, and leaves it
-off for GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna.
+Their profile enables forced tool choice for GPT-5.6 Sol, GPT-6 Sol and Astra, GPT-6.1 Sol and Terra, and GPT-6.2 Sol
+and Astra, and leaves it off for GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna.
 """
 
 from __future__ import annotations as _annotations

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, TypeAlias, TypeVar, cast
 from uuid import uuid4
 
+import anyio
 from opentelemetry.trace import get_current_span
 
 from pydantic_ai import _utils
@@ -115,15 +116,20 @@ OnCancelFunc: TypeAlias = _CallbackFunc[RunCancelled, EventT]
 
 async def dispatch_callback(
     callback: _CallbackFunc[_CallbackArgT, EventT], arg: _CallbackArgT
-) -> AsyncIterator[EventT]:
-    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces."""
+) -> AsyncGenerator[EventT, None]:
+    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces.
+
+    The async iterator the callback returns is closed here, so a consumer that closes this generator finalizes the
+    callback's own generator too, rather than leaving it to the event loop's async generator finalizer.
+    """
+    events: AsyncIterator[EventT]
     if inspect.isasyncgenfunction(callback):
         # Fast path for the common `async def ... yield` form.
-        async for event in callback(arg):
-            yield event
+        events = callback(arg)
     elif _utils.is_async_callable(callback):
         # `async def ... return None`, or a callable object with a coroutine `__call__`.
         await callback(arg)
+        return
     else:
         # A plain callable can still return an async iterator or awaitable that neither
         # `isasyncgenfunction` nor `is_async_callable` detects (a `def` that returns an async
@@ -131,11 +137,19 @@ async def dispatch_callback(
         # off-thread in case it's blocking-sync, then honour whatever it returned so those
         # `Callable[..., AsyncIterator]` / `Callable[..., Awaitable]` forms aren't silently dropped.
         result = await _utils.run_in_executor(callback, arg)
-        if isinstance(result, AsyncIterator):
-            async for event in result:
-                yield event
-        elif inspect.isawaitable(result):
-            await result
+        if not isinstance(result, AsyncIterator):
+            if inspect.isawaitable(result):
+                await result
+            return
+        events = result
+    try:
+        async for event in events:
+            yield event
+    finally:
+        # Shielded: a cancelled `anyio` scope is level-triggered, so it would cut the callback's cleanup at its first
+        # checkpoint when the stream is closed inside one.
+        with anyio.CancelScope(shield=True):
+            await _utils.aclose_if_supported(events)
 
 
 @dataclass
@@ -322,13 +336,14 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         async for e in self.before_stream():
             yield e
 
-        # Each generator this method forwards from is closed with `aclosing`, so a consumer that abandons the
-        # stream unwinds them here, before the source stream is closed, rather than leaving them to the event
-        # loop's async generator finalizer.
+        # Each generator this method forwards from is closed here, so a consumer that abandons the stream unwinds
+        # them before the source stream is closed, rather than leaving them to the event loop's async generator
+        # finalizer. `events` is closed in `finally`, outside the `except`: an error an `on_complete` generator's
+        # cleanup raises when the consumer closes the stream can't be sent to the consumer, so it propagates.
+        events = self._transform_events(stream, on_complete)
         try:
-            async with aclosing(self._transform_events(stream, on_complete)) as events:
-                async for e in events:
-                    yield e
+            async for e in events:
+                yield e
         except Exception as exc:  # `exc` to avoid shadowing by `async for e in` below
             # Classify on the exception itself, not `from_cancellation()`: external cancellation is a
             # `CancelledError` (a `BaseException`) that never reaches this `except Exception` block, so
@@ -347,7 +362,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 # Warned only now, so a warning raised as an error can't take the place of the run's own error.
                 self._warn_once_on_hidden_tools()
         finally:
-            await _utils.aclose_if_supported(stream)
+            await _utils.aclose_all((events, stream))
 
         async for e in self._turn_to(None):
             yield e
@@ -418,8 +433,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 async for e in self._turn_to(None):
                     yield e
 
-                async for e in self._dispatch_on_complete(on_complete, result):
-                    yield e
+                async with aclosing(self._dispatch_on_complete(on_complete, result)) as complete_events:
+                    async for e in complete_events:
+                        yield e
             case FinalResultEvent():
                 self._final_result_event = event
             case ToolResultEvent():
@@ -559,13 +575,18 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             self._cancelled = cancelled
             callback_error: Exception | None = None
             if on_cancel is not None:
+                cancel_events = dispatch_callback(on_cancel, cancelled)
                 try:
-                    async for e in dispatch_callback(on_cancel, cancelled):
+                    async for e in cancel_events:
                         yield e
                 except Exception as error:
                     self._record_callback_error(error)
                     self._on_cancel_failed = True
                     callback_error = error
+                finally:
+                    # Closed outside the `except`: an error its cleanup raises when the consumer closes the stream
+                    # can't be sent to the consumer as `on_error`'s events, so it propagates from `aclose()`.
+                    await cancel_events.aclose()
             closing = self.on_cancelled(cancelled) if callback_error is None else self.on_error(callback_error)
         # `on_error` and `on_cancelled` are typed as async iterators, so `aclosing` can't take them, but an override's
         # generator still has to be closed here when the consumer closes the stream, not by the event loop's finalizer.
@@ -577,12 +598,13 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     async def _dispatch_on_complete(
         self, on_complete: OnCompleteFunc[EventT] | None, result: AgentRunResult[Any]
-    ) -> AsyncIterator[EventT]:
+    ) -> AsyncGenerator[EventT, None]:
         if on_complete is None:
             return
         try:
-            async for event in dispatch_callback(on_complete, result):
-                yield event
+            async with aclosing(dispatch_callback(on_complete, result)) as events:
+                async for event in events:
+                    yield event
         except Exception as complete_error:
             self._record_callback_error(complete_error)
             raise
