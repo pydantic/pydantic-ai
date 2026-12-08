@@ -385,15 +385,30 @@ async def test_an_instruction_change_after_the_compaction_follows_the_restatemen
     await agent.run(message_history=[compaction, first.all_messages()[0]])
 
     sent = get_mock_responses_kwargs(client)[-1]
-    assert sent['input'][-1] == snapshot(
-        {
-            'role': 'system',
-            'content': """\
+    assert sent['input'] == snapshot(
+        [
+            {'id': None, 'encrypted_content': 'answer-in-french', 'type': 'compaction'},
+            {'role': 'user', 'content': 'hi'},
+            {
+                'role': 'system',
+                'content': """\
+Be brief.
+
+<pyai:context id="agent:sign_off">
+Sign off as Team Alpha.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+            },
+            {
+                'role': 'system',
+                'content': """\
 <pyai:context id="agent:sign_off">
 This context has been withdrawn.
 </pyai:context>\
 """,
-        }
+            },
+        ]
     )
 
 
