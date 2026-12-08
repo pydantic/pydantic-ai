@@ -597,11 +597,19 @@ agent = Agent(
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
 follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
-output are dropped. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
-leaves the request to the next `compact_history` handler (`NativeCompaction` if registered;
-otherwise the history is left as it was), recorded on a `compact_messages` span with
-`compaction.skipped='no_record'`; a `'context_overflow'` is always left to it. A compaction emits a
-`compact_messages` span with the record request's input, cache-read and output tokens.
+output are dropped. The compacted history is the standing system prompt, the `CompactionPart`,
+pinned parts and the turn being answered: the summary carries the first user message.
+
+A failed record request (`ModelAPIError`, `FallbackExceptionGroup`) or a reply with no `<summary>`
+raises on a `'manual'` compaction and otherwise leaves the request to the next `compact_history`
+handler (a `SummarizingCompaction` or `NativeCompaction` listed after it; with none, the history is
+left as it was), recorded on a `compact_messages` span with `compaction.skipped='summary_failed'` or
+`'no_record'`. A result that isn't estimated smaller is left to it the same way (`'not_smaller'`),
+and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
+that holds a provider's compaction. The record request counts in `usage.requests` and against
+`request_limit`, like a summary's, and on a `'threshold'` or `'model_requested'` compaction it isn't
+made when it would leave no request after the one it precedes (`'request_limit'`). A compaction
+emits a `compact_messages` span with the record request's input, cache-read and output tokens.
 
 ## `RelevanceCompaction`: keep what the task still needs
 
@@ -683,7 +691,7 @@ instance by task and step content, so a later compaction with the same task judg
 the judge agent is built once at construction, changing `judge_capabilities` afterward has no
 effect. A compaction's judge requests count as one request against a `UsageLimits` request limit,
 checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
-against token and cost limits. Like `SummarizingCompaction`, it declines a `'threshold'` compaction
+against token and cost limits. Like `SummarizingCompaction`, it declines a `'threshold'` or `'model_requested'` compaction
 whose judge or summary request would leave no request after the one it precedes under
 `request_limit`, recording `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
 slow judge model it can take minutes.
@@ -1254,7 +1262,7 @@ catch a runaway compaction and request or iteration limiters count compaction ca
 cost are the compaction's `CompactionResult.usage`, which Pydantic AI adds to the run's usage and
 checks against its token and cost limits. The nested summary run inherits the parent usage limits,
 with a finite request limit reduced by one so it can't spend the slot approved for the pending
-parent request. On a `'threshold'` compaction, a summary that would leave no request after the one
+parent request. On a `'threshold'` or `'model_requested'` compaction, a summary that would leave no request after the one
 it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
 summarizing. The strategy then leaves the request to the next capability and records
 `compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
@@ -1313,7 +1321,7 @@ cardinality low:
 |---|---|---|
 | `gen_ai.conversation.compacted` | bool | `true` when the history was compacted, absent on a skipped attempt |
 | `compaction.strategy` | str | Stable identifier of the strategy whose span it is, such as `summarizing`, `tiered` or `fallback` (see "Events") |
-| `compaction.handler` | str | The handler id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset` or `tiered`; `FallbackCompaction` reports its strategy's. Absent on a skipped attempt |
+| `compaction.handler` | str | The handler id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset`, `tiered` or `in_context`; `FallbackCompaction` reports its strategy's. Absent on a skipped attempt |
 | `compaction.reason` | str | Why compaction was requested: `threshold`, `manual`, `model_requested`, `context_overflow`, or another reason core or a capability gave. Absent on a skipped attempt |
 | `compaction.messages_before` | int | Message count before compaction |
 | `compaction.messages_after` | int | Message count after compaction |
@@ -1321,8 +1329,8 @@ cardinality low:
 | `compaction.tokens_after` | int | Estimated token count after compaction |
 | `compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
 | `compaction.background` | str | Only with `background_start`: `used`, `stale`, or `failed`, what became of the background result |
-| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when a `'threshold'` compaction's model call would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
-| `error.type` | str | With `compaction.skipped='summary_failed'`: the exception's fully qualified class name |
+| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when a `'threshold'` or `'model_requested'` compaction's model call would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `error.type` | str | With `compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
 | `compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
 | `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
 | `compaction.target_tokens` | int | With `compaction.target_unreached`: the resolved target |

@@ -233,7 +233,7 @@ raises a failed summary (`UnexpectedModelBehavior`, `ModelAPIError`, `FallbackEx
 applies a summary that isn't smaller. Any other reason, `'model_requested'` included, returns `None`, leaving the request to the next
 handler (or uncompacted), with `compaction.skipped='summary_failed'` (plus `error.type`) or
 `'not_smaller'` on a `compact_messages` span. Usage limits and programming errors always propagate.
-On a `'threshold'` compaction it also declines (`compaction.skipped='request_limit'`) when its summary
+On a `'threshold'` or `'model_requested'` compaction it also declines (`compaction.skipped='request_limit'`) when its summary
 request plus the request it precedes would leave no request after it under `request_limit`: running out
 of room means wrapping up, not summarizing. Keep the default `id='summarizing_compaction'` under durable
 execution.
@@ -246,11 +246,15 @@ catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai
 `InContextCompaction(instruction=..., max_quotes=8, max_quote_chars=400)`: opt-in; a `compact_history`
 handler that asks the conversation's own model, with its settings and tools, for a record (a third-person
 summary and verbatim quotes) appended to the cached prefix, so it is cheap while the prompt cache is warm.
-The summary becomes a request-side `CompactionPart`; quotes follow it as unverified data. Pins and the
-standing system prompt are kept. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
-falls through to the next `compact_history` handler, such as `NativeCompaction` (harness summarizers aren't
-handlers until #16582); `'context_overflow'` always falls through. Each compaction emits a `compact_messages`
-span with the record's token usage, and each fall-through one with `compaction.skipped='no_record'`.
+The summary becomes a request-side `CompactionPart`; quotes follow it as unverified data. Only the standing
+system prompt goes ahead of it; pins and the turn being answered follow it. A failed record request or a reply
+with no `<summary>` raises on a `'manual'` compaction and otherwise falls through to the next `compact_history`
+handler, such as a `SummarizingCompaction` or `NativeCompaction` after it; so does a result that isn't smaller
+(applied on `'manual'`). `'context_overflow'` and a turn holding a provider's compaction always fall through.
+The record request counts in `usage.requests` and `request_limit`; on `'threshold'`/`'model_requested'` it
+declines (`compaction.skipped='request_limit'`) when it would leave no request after the one it precedes.
+Each compaction emits a `compact_messages` span with the record's token usage, and each fall-through one with
+`compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
 
 ### `RelevanceCompaction`
 
