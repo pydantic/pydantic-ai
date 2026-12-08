@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     ModelResponseRejectedEvent,
     OperatorSource,
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     SpeechPart,
+    SpeechTimestamp,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -48,6 +50,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
@@ -2540,6 +2543,32 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         kept = result.all_messages()[0].parts[0]
         assert isinstance(kept, SpeechPart) and kept.transcript == '[redacted]' and kept.audio is None
+
+    async def test_speech_the_guard_allows_reaches_the_model_as_its_transcript_only(self) -> None:
+        """The guard reads the transcript, so the model isn't sent a recording that could say something else."""
+        seen, guard = self._guard()
+        speech = SpeechPart(
+            speaker='user',
+            transcript='what is the weather',
+            audio=BinaryContent(b'x', media_type='audio/wav'),
+            timestamps=[SpeechTimestamp(text='what', start_ms=0, duration_ms=200)],
+        )
+        sent: list[ModelRequestPart] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.extend(part for message in messages if isinstance(message, ModelRequest) for part in message.parts)
+            return ModelResponse(parts=[TextPart('ok')])
+
+        model = FunctionModel(respond, profile=ModelProfile(supports_audio_input=True))
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+
+        result = await agent.run(None, message_history=[ModelRequest(parts=[speech])])
+
+        assert seen == ['what is the weather']
+        assert not any(isinstance(part, SpeechPart) and part.audio for part in sent)
+        assert [part.content for part in sent if isinstance(part, UserPromptPart)] == ['what is the weather']
+        kept = result.all_messages()[0].parts[0]
+        assert isinstance(kept, SpeechPart) and kept.audio is None and kept.timestamps is None
 
     async def test_speech_with_audio_and_no_transcript_cannot_be_screened_so_the_request_fails(self) -> None:
         seen, guard = self._guard()

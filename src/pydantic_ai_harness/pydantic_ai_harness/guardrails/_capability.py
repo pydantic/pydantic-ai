@@ -347,12 +347,21 @@ def _rewrite_part(part: _Screened, replacement: str) -> None:
     if isinstance(part, UserPromptPart):
         _replace_prompt(part, replacement)
     elif isinstance(part, SpeechPart):
-        # The recording and its word timings say the original too, and a model that takes audio is sent them instead.
         part.transcript = replacement
-        part.audio = None
-        part.timestamps = None
+        _keep_only_transcript(part)
     else:
         part.content = OperatorText(replacement)
+
+
+def _keep_only_transcript(part: _Screened) -> None:
+    """Drop the recording and word timings of speech the guard screened, so the model is sent the transcript it read.
+
+    A model that takes audio is sent the recording in place of the transcript, and the guard only reads text: a benign
+    transcript could come with a recording that says something else.
+    """
+    if isinstance(part, SpeechPart):
+        part.audio = None
+        part.timestamps = None
 
 
 def _copies_by_key(*histories: Sequence[ModelMessage]) -> dict[_ScreeningKey, list[_Screened]]:
@@ -617,6 +626,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             if key in self._replacements:
                 # A fresh copy of text the guard already redacted gets the same redaction, without asking again.
                 _rewrite_part(part, self._replacements[key])
+            elif key in self._screened:
+                _keep_only_transcript(part)
         unscreened = {key: part for part, key in entering if key not in self._screened}
         if not unscreened:
             return
@@ -630,6 +641,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         key = _screening_key(part)
         verdict, position = await self._screen(ctx, _screened_text(part))
         if verdict.action != 'replace':
+            for screened in (part, *copies):
+                _keep_only_transcript(screened)
             return
         replacement = _require_prompt_text(verdict.replacement, position)
         self._replacements[key] = replacement
