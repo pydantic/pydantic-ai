@@ -484,28 +484,26 @@ REVIEW_GATES_EVENTS = '.github/workflows/pr-review-gates-events.yml'
 
 
 @pytest.mark.parametrize(
-    ('event', 'run_event', 'path', 'conclusion', 'group', 'cancels'),
+    ('run_event', 'path', 'conclusion', 'group'),
     [
-        ('workflow_run', 'pull_request', BOTS, 'success', f'feature-{HEAD}', True),
-        ('workflow_run', 'pull_request', BOTS, 'skipped', f'feature-{HEAD}', True),
-        ('workflow_run', 'pull_request_review', REVIEW_GATES_EVENTS, 'failure', f'feature-{HEAD}', True),
-        ('workflow_run', 'pull_request_review', REVIEW_GATES_EVENTS, 'cancelled', 'run-456', True),
-        ('workflow_run', 'pull_request', REVIEW_CHECKS, 'success', f'feature-{HEAD}', True),
-        ('workflow_run', 'pull_request', REVIEW_CHECKS, 'skipped', 'run-456', True),
-        ('workflow_run', 'merge_group', REVIEW_CHECKS, 'success', 'run-456', True),
-        ('merge_group', '', '', '', 'run-456', False),
+        ('pull_request', BOTS, 'success', f'feature-{HEAD}'),
+        ('pull_request', BOTS, 'skipped', f'feature-{HEAD}'),
+        ('pull_request_review', REVIEW_GATES_EVENTS, 'failure', f'feature-{HEAD}'),
+        ('pull_request_review', REVIEW_GATES_EVENTS, 'cancelled', 'run-456'),
+        ('pull_request', REVIEW_CHECKS, 'success', f'feature-{HEAD}'),
+        ('pull_request', REVIEW_CHECKS, 'skipped', 'run-456'),
+        ('merge_group', REVIEW_CHECKS, 'success', 'run-456'),
+        ('merge_group', REVIEW_CHECKS, 'failure', 'run-456'),
+        ('merge_group', REVIEW_CHECKS, 'cancelled', 'run-456'),
     ],
 )
-def test_review_gate_wake_ups_collapse_per_head(
-    event: str, run_event: str, path: str, conclusion: str, group: str, cancels: bool
-):
+def test_review_gate_wake_ups_collapse_per_head(run_event: str, path: str, conclusion: str, group: str):
     workflow = TypeAdapter(dict[str | bool, object]).validate_python(
         yaml.safe_load((ROOT / '.github/workflows/pr-review-gates.yml').read_text())
     )
-    concurrency = TypeAdapter(dict[str, str]).validate_python(workflow['concurrency'])
+    concurrency = TypeAdapter(dict[str, str | bool]).validate_python(workflow['concurrency'])
     jobs = TypeAdapter(dict[str, dict[str, object]]).validate_python(workflow['jobs'])
     values: dict[str, str | bool | int] = {
-        'github.event_name': event,
         'github.event.workflow_run.event': run_event,
         'github.event.workflow_run.path': path,
         'github.event.workflow_run.conclusion': conclusion,
@@ -513,12 +511,13 @@ def test_review_gate_wake_ups_collapse_per_head(
         'github.event.workflow_run.head_sha': HEAD,
         'github.run_id': 456,
     }
-    prefix, expression = concurrency['group'].split('${{', 1)
+    prefix, expression = TypeAdapter(str).validate_python(concurrency['group']).split('${{', 1)
     assert prefix == 'pr-review-gates-'
     assert evaluate_expression(expression, values) == group
-    assert evaluate_expression(concurrency['cancel-in-progress'], values) == cancels
-    # A wake-up that skips the evaluation must not share, and so cancel, the head's group.
-    evaluates = event == 'merge_group' or group != 'run-456'
+    assert concurrency['cancel-in-progress'] is True
+    # A wake-up that skips the evaluation must not share, and so cancel, the head's group. A merge
+    # group's wake-up always evaluates, in a group of its own.
+    evaluates = run_event == 'merge_group' or group != 'run-456'
     assert evaluate_expression(TypeAdapter(str).validate_python(jobs['review-target']['if']), values) == evaluates
 
 

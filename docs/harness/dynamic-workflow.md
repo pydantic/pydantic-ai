@@ -259,7 +259,7 @@ workflow = DynamicWorkflow(agents=[reviewer], monty_sandbox='https://sandbox.exa
 
 It takes the same values as [Code Mode's `monty_sandbox`](code-mode.md#remote-workers). A URL with a path, query, or fragment, or a pool passed instead of a function, raises a `UserError` when `DynamicWorkflow` is built. A URL connects without a key. To send credentials or set other pool options, pass a sync or async function returning a `pydantic_monty.AsyncMontyRemote`, such as `logfire.agent_sandboxes` for Logfire Agent Sandboxes:
 
-```python {test="skip"}
+```python
 import logfire
 
 from pydantic_ai import Agent
