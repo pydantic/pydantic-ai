@@ -1039,9 +1039,8 @@ async def _lower_source(workspace: Workspace, context_file: ContextFile) -> Work
     path it appears under.
     """
     by_link = await WorkspaceSource.from_workspace(workspace, context_file.path.as_posix())
-    if context_file.real_path is None:
-        return by_link
-    by_target = await WorkspaceSource.from_workspace(workspace, context_file.real_path.as_posix())
+    target = context_file.real_path or context_file.path
+    by_target = await WorkspaceSource.from_workspace(workspace, target.as_posix())
     return min((by_link, by_target), key=lambda source: _AUTHORITY_RANK[source.authority])
 
 
