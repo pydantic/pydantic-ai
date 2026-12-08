@@ -120,21 +120,24 @@ class Command:
     raw: bool = False
     """Pass the argument text unparsed, as one element, so free-form prompts keep quotes and apostrophes."""
     during_turn: bool = False
-    """Open the bare command's menu as soon as it is entered, even while a turn streams.
+    """Run the bare command as soon as it is entered, even while a turn streams.
 
-    Only for menus whose changes the running turn cannot observe, such as settings that
-    take effect on the next turn. The run's output is held while the menu owns the screen.
-    With arguments the command still queues, keeping its order among queued follow-ups,
-    unless the only argument is one of `during_turn_subcommands` or `args_during_turn` is set.
+    Use this for a bare command that only reads state (such as status output), opens a menu
+    whose changes take effect on the next turn, or edits live settings that safely apply to
+    the running turn's next model request. When it opens a menu, the run's output is held
+    while the menu owns the screen. With arguments the command still queues, keeping its order
+    among queued follow-ups, unless the only argument is one of `during_turn_subcommands` or
+    `args_during_turn` is set.
     """
     args_during_turn: bool = False
     """Also run the command with any arguments as soon as it is entered mid-turn, instead of queueing it.
 
-    For commands whose every form applies as soon as it is safe, such as `/plugins`. The command
-    then runs ahead of queued follow-ups instead of in order among them.
+    For commands whose every form is safe mid-turn, such as read-only queries, `/plugins`,
+    or live settings controls like `/effort` and `/fast` whose edits apply to the next request.
+    The command then runs ahead of queued follow-ups instead of in order among them.
     """
     during_turn_subcommands: tuple[str, ...] = ()
-    """Subcommands, like `add` in `/model add`, whose bare form also opens its menu mid-turn."""
+    """Subcommands, like `add` in `/model add` or `list` in `/project list`, whose bare form also runs mid-turn."""
     ahead: bool = False
     """Run ahead of prompts queued since the last command, as `/compact` does so they run on the compacted context."""
     live: bool = False
