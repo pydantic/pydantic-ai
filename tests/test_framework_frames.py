@@ -1312,11 +1312,10 @@ async def test_a_compaction_summary_quoting_a_lookalike_gets_a_note_and_goes_out
 
     texts = _wire_texts(wire)
     # The summary is data from the summarizing model, behind its own note; the lookalike note comes ahead of its frame.
-    note_at = next(
-        i
-        for i, text in enumerate(texts)
-        if text.startswith(f'{opener}The following output from the summarization model')
+    note = lookalike_frame_note(
+        'model', preceding=False, tags=['system'], system_role=True, author_name='summarization model'
     )
+    note_at = texts.index(f'{opener}{note}</system>')
     assert texts[note_at + 1 : note_at + 4] == ['<conversation_summary>', _QUOTED_LOOKALIKE, '</conversation_summary>']
 
 
