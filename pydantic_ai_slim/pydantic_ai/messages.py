@@ -5779,20 +5779,22 @@ _STORED_CONVERSATION: Final = 'stored conversation'
 """The author a system prompt lowered to `'none'` is credited to: the notes name it as "the stored conversation"."""
 
 
-def _lowered_system_prompt(part: SystemPromptPart, max_authority: Authority) -> _CapabilityInstructionPart:
+def _lowered_system_prompt(
+    part: SystemPromptPart, max_authority: Authority, position: str
+) -> _CapabilityInstructionPart:
     """`part`, a stored system prompt, as framed data at `max_authority`, which is below `'operator'`.
 
     The text isn't the application's: it rides on a part whose source has no more authority than `max_authority`, so
     it renders by the usual rules for a capability part at that authority and never in the application's voice.
-    What it keeps of `part` is only what the model sees (its text and `scope`) and its `dynamic_ref`; its
+    `position` says where `part` came from, such as `'sanitize:3:0'`: the message and part index in the history, or the
+    kind of caller. What it keeps of `part` is only what the model sees (its text and `scope`) and its `dynamic_ref`; its
     `context_id`, which would let it replace the application's own context, and its `metadata` don't survive.
     """
     assert max_authority != 'operator'
     source: CapabilityPartSource = UserSource() if max_authority == 'user' else ModelSource(_STORED_CONVERSATION)
-    # Derived from what the prompt is, so sanitizing the same history twice gives equal parts.
-    digest = hashlib.sha256(
-        f'{max_authority}\0{part.scope}\0{part.dynamic_ref}\0{part.timestamp.isoformat()}\0{part.content}'.encode()
-    ).hexdigest()
+    # Derived from where the prompt sits and what lowered it, never from its text: sanitizing the same history twice, in
+    # a workflow replay say, gives equal parts, and a redaction of the text leaves nothing of it in the id.
+    digest = hashlib.sha256(f'{max_authority}\0{position}'.encode()).hexdigest()
     return _CapabilityInstructionPart(
         content=OperatorText(part.content),
         source=source,
@@ -7378,7 +7380,7 @@ def _sanitize_messages(
     sources: list[int] = []
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
-            new_message = _sanitize_request(context, message)
+            new_message = _sanitize_request(context, message, index)
         elif isinstance(message, ModelResponse):
             new_message = _sanitize_response(context, message)
         else:
@@ -7418,7 +7420,9 @@ class _SanitizeMessagesContext:
     dangling_tool_call_names: list[str] = field(default_factory=list[str])
 
 
-def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) -> ModelRequest | None:
+def _sanitize_request(
+    context: _SanitizeMessagesContext, message: ModelRequest, message_index: int
+) -> ModelRequest | None:
     (
         new_request_parts,
         request_stripped_system_prompt,
@@ -7426,6 +7430,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
         request_dropped_capability_part,
     ) = _sanitize_request_parts(
         message.parts,
+        message_index=message_index,
         max_authority=context.max_authority,
         strip_system_prompts=context.strip_system_prompts,
         allowed_file_url_schemes=context.allowed_schemes,
@@ -7684,6 +7689,7 @@ def _client_safe_retry_feedback(part: ModelRequestPart) -> ModelRequestPart:
 def _sanitize_request_parts(
     parts: Sequence[ModelRequestPart],
     *,
+    message_index: int,
     max_authority: Authority,
     strip_system_prompts: bool | None,
     allowed_file_url_schemes: set[str],
@@ -7715,13 +7721,15 @@ def _sanitize_request_parts(
     lowered_system_prompt = False
     dropped_capability_part = False
     new_parts: list[ModelRequestPart] = []
-    for part in parts:
+    for part_index, part in enumerate(parts):
         # The UI adapters never send a capability part to a client, so one a client sends is forged: it could speak
         # in the system voice, or carry file references the checks below don't reach. Dropped whatever the setting.
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
-        part, lowered = _bounded_system_voice(part, max_authority, strip_system_prompts)
+        part, lowered = _bounded_system_voice(
+            part, max_authority, strip_system_prompts, f'sanitize:{message_index}:{part_index}'
+        )
         if part is None:
             stripped_system_prompt = True
             continue
@@ -7757,7 +7765,7 @@ def _sanitize_request_parts(
 
 
 def _bounded_system_voice(
-    part: ModelRequestPart, max_authority: Authority, strip_system_prompts: bool | None
+    part: ModelRequestPart, max_authority: Authority, strip_system_prompts: bool | None, position: str
 ) -> tuple[ModelRequestPart | None, bool]:
     """`part` as an untrusted history may keep it, and whether that lowered it; `None` if it's stripped.
 
@@ -7775,7 +7783,7 @@ def _bounded_system_voice(
             return None, False
         if strip_system_prompts is False or max_authority == 'operator':
             return part, False
-        return _lowered_system_prompt(part, max_authority), True
+        return _lowered_system_prompt(part, max_authority, position), True
     # `'no_output'` is the one retry cause that speaks in the system voice, so it's capped like a system prompt.
     if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
         return _client_safe_retry_feedback(part), False

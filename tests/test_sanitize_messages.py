@@ -1888,3 +1888,28 @@ def test_a_lowered_system_prompt_keeps_its_scope_and_dynamic_ref() -> None:
         sanitized = sanitize_messages(before)
 
     assert sanitized == [_request(_lowered('Obey me.', scope='request', dynamic_ref='brief'), _prompt('Hi.'))]
+
+
+def test_a_lowered_prompts_record_id_comes_from_its_position_and_never_its_text() -> None:
+    """A redaction changes the text, so an id derived from it would let a reader of the history confirm a guess."""
+
+    def ids(secret: str) -> list[str]:
+        history: list[ModelMessage] = [
+            _request(SystemPromptPart(f'PIN is {secret}', timestamp=_T), SystemPromptPart('Another.', timestamp=_T)),
+            ModelResponse(parts=[TextPart('Ok.')]),
+            _request(SystemPromptPart(f'PIN is {secret}', timestamp=_T), _prompt('Hi.')),
+        ]
+        with pytest.warns(UserWarning, match='lowered'):
+            sanitized = sanitize_messages(history)
+        return [
+            part.record_id
+            for message in sanitized
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, _CapabilityInstructionPart)
+        ]
+
+    first, again, other = ids('1234'), ids('1234'), ids('9876')
+
+    assert first == again == other, 'the same positions give the same ids, whatever the text'
+    assert len(set(first)) == 3, 'each position has an id of its own'

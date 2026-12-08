@@ -302,8 +302,22 @@ def _entering_parts(messages: Sequence[ModelMessage]) -> list[_Screened]:
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
             pending = index > last_response
+            if pending:
+                _refuse_unscreenable(message.parts)
             found.extend(part for part in message.parts if _enters_as_user(part, pending=pending))
     return found
+
+
+def _refuse_unscreenable(parts: Sequence[ModelRequestPart]) -> None:
+    """Raise for a user's speech in the request being sent that has audio and no transcript, which a guard can't read."""
+    if any(
+        isinstance(part, SpeechPart) and part.speaker == 'user' and not part.transcript and part.audio for part in parts
+    ):
+        raise UserError(
+            "An InputGuardrail can't screen a user's speech that has no transcript: the guard reads text, and the "
+            'audio would reach the model unchecked. Send the speech with its transcript, or leave `InputGuardrail` off '
+            'the agent that handles this request.'
+        )
 
 
 def _enters_as_user(part: ModelRequestPart, *, pending: bool) -> TypeGuard[_Screened]:

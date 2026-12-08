@@ -2540,3 +2540,13 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         kept = result.all_messages()[0].parts[0]
         assert isinstance(kept, SpeechPart) and kept.transcript == '[redacted]' and kept.audio is None
+
+    async def test_speech_with_audio_and_no_transcript_cannot_be_screened_so_the_request_fails(self) -> None:
+        seen, guard = self._guard()
+        speech = SpeechPart(speaker='user', audio=BinaryContent(b'x', media_type='audio/wav'))
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+
+        with pytest.raises(UserError, match="can't screen a user's speech that has no transcript"):
+            await agent.run(None, message_history=[ModelRequest(parts=[speech])])
+
+        assert seen == []

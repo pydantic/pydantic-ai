@@ -340,15 +340,15 @@ def _lowered(messages: Sequence[ModelMessage], parts: Sequence[SystemPromptPart]
         return list(messages)
     index = _PartIndex(parts)
     lowered: list[ModelMessage] = []
-    for message in messages:
+    for message_index, message in enumerate(messages):
         if isinstance(message, ModelRequest) and any(part in index for part in message.parts):
             message = replace(
                 message,
                 parts=[
-                    _lowered_system_prompt(part, 'user')
+                    _lowered_system_prompt(part, 'user', f'reinject:{message_index}:{part_index}')
                     if isinstance(part, SystemPromptPart) and part in index
                     else part
-                    for part in message.parts
+                    for part_index, part in enumerate(message.parts)
                 ],
             )
         lowered.append(message)
