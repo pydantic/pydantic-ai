@@ -6,6 +6,7 @@ from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
@@ -76,6 +77,14 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     _catalog: list[DeferredCapabilityEntry] = field(
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
+    lowered_descriptions: dict[str, tuple[str, Authority]] = field(
+        default_factory=dict[str, tuple[str, Authority]], init=False, repr=False
+    )
+    """The descriptions of the deferred capabilities below `'operator'` authority, by id, with their authority.
+
+    They are no part of the catalog the application's instructions carry, nor of the entries the provider's own tool
+    search gets: a description a lower authority wrote is stated as data instead (see `_add_lowered_descriptions`).
+    """
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
@@ -97,6 +106,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
             return self._catalog
         active = ctx.active_capability_ids
         catalog: list[DeferredCapabilityEntry] = []
+        lowered: dict[str, tuple[str, Authority]] = {}
         for capability_id, capability in ctx.capabilities.items():
             if capability.defer_loading is not True:
                 continue
@@ -106,10 +116,16 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
                 description = await SystemPromptRunner[AgentDepsT](description).run(
                     ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
                 )
+            authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+            if authority != 'operator':
+                # What a lower authority wrote is never in the operator's prefix: only the id is.
+                if description:
+                    lowered[capability_id] = (description, authority)
+                description = None
             catalog.append(
                 DeferredCapabilityEntry(id=capability_id, description=description, active=capability_id in active)
             )
-        self._step, self._catalog = step, catalog
+        self._step, self._catalog, self.lowered_descriptions = step, catalog, lowered
         return catalog
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:

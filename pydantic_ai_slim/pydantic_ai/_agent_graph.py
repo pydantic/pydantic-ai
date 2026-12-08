@@ -2285,7 +2285,45 @@ async def _get_lowered_instructions(
         )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+    await _add_lowered_descriptions(ctx, run_context, parts, authorities)
     return parts, authorities
+
+
+async def _add_lowered_descriptions(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+    run_context: RunContext[DepsT],
+    parts: dict[str, list[_messages.InstructionPart]],
+    authorities: dict[str, _messages.Authority],
+) -> None:
+    """State the description of each deferred capability below `'operator'` as a block of data at its authority.
+
+    The catalog in the instruction prefix lists such a capability by id only, since the description is text a lower
+    authority wrote.
+    """
+    from .capabilities._deferred_capability_loader import DeferredCapabilityLoader
+
+    loader = next(
+        (
+            capability
+            for capability in ctx.deps.capabilities.values()
+            if isinstance(capability, DeferredCapabilityLoader)
+        ),
+        None,
+    )
+    if loader is None:
+        return
+    await loader.catalog(run_context)
+    for capability_id, (description, authority) in loader.lowered_descriptions.items():
+        block_id = f':deferred_description.{capability_id}'
+        parts[block_id] = [
+            _messages.InstructionPart(
+                content=description,
+                dynamic=True,
+                name='description',
+                id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name='description'),
+            )
+        ]
+        authorities[block_id] = authority
 
 
 def _split_loaded_instruction_parts(

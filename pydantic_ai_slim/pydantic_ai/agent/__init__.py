@@ -2980,7 +2980,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         bound = carrier._keep_authority(carrier.for_agent(self))  # pyright: ignore[reportPrivateUsage]
         previous = self._override_root_capability.get()
         injected = previous.value[1] if previous is not None else frozenset[int]()
-        return CombinedCapability([*self._effective_root_capability().capabilities, bound]), injected
+        # The root stays whole: rebuilding it from its children would drop the `get_instructions()` of a group in it.
+        return CombinedCapability([self._effective_root_capability(), bound]), injected
 
     def _override_root_capability_for(
         self,
@@ -3001,7 +3002,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         override_capability, injected = self._bind_override_capabilities(capabilities)
         if (carrier := resolved.instructions_capability) is not None:
             bound = carrier._keep_authority(carrier.for_agent(self))  # pyright: ignore[reportPrivateUsage]
-            override_capability = CombinedCapability([bound, *override_capability.capabilities])
+            override_capability = CombinedCapability([bound, override_capability])
         return override_capability, injected
 
     @contextmanager
@@ -6574,7 +6575,12 @@ def _spec_instructions_capability(
     """
     if authority == 'operator':
         return None
-    if spec_instructions := _instructions.normalize_instructions(spec.instructions):
+    # Literal text: a template would render against the run's `deps`, which a lower authority has no business reading.
+    spec_instructions = [
+        str(instruction) if isinstance(instruction, TemplateStr) else instruction
+        for instruction in _instructions.normalize_instructions(spec.instructions)
+    ]
+    if spec_instructions:
         return _SpecInstructions(spec_instructions, layer=layer).with_authority(authority)
     return None
 

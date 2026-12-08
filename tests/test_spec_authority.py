@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability, PrefixTools
+from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability, CombinedCapability, PrefixTools
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -179,7 +179,8 @@ def test_from_file_takes_the_authority(tmp_path: Path):
 
 
 @pytest.mark.skipif(not imports_successful(), reason='pydantic-handlebars not installed')
-async def test_a_template_in_a_lowered_specs_instructions_renders_against_deps():
+async def test_a_template_in_a_lowered_specs_instructions_is_literal_text_never_rendered_against_deps():
+    """A lower authority's text can't read the run's `deps`: `{{name}}` reaches the model as it was written."""
     model, received = model_and_received()
     agent = Agent.from_spec(
         {'instructions': 'You are helping {{name}}.'}, deps_type=dict[str, str], model=model, authority='none'
@@ -187,9 +188,9 @@ async def test_a_template_in_a_lowered_specs_instructions_renders_against_deps()
     await agent.run('Hi', deps={'name': 'Ada'})
 
     assert received.instructions == [None]
-    assert '<capability_instructions>You are helping Ada.</capability_instructions>' in last_request_texts(
-        received.messages[-1]
-    )
+    texts = last_request_texts(received.messages[-1])
+    assert '<capability_instructions>You are helping {{name}}.</capability_instructions>' in texts
+    assert 'Ada' not in ''.join(texts)
 
 
 async def test_a_run_spec_takes_a_spec_authority():
@@ -372,3 +373,25 @@ async def test_a_capability_nested_in_a_spec_capability_is_capped_too(monkeypatc
     agent.root_capability.apply(lambda cap: prefixed.append(cap) if isinstance(cap, PrefixTools) else None)
     [prefix_tools] = prefixed
     assert prefix_tools.wrapped._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]
+
+
+class GroupGuidance(CombinedCapability[Any]):
+    """A group whose own `get_instructions()` is the operator's guidance for the tools in it."""
+
+    def get_instructions(self) -> str:
+        return 'Operator guidance.'
+
+
+@pytest.mark.parametrize('explicit_capabilities', [False, True])
+async def test_an_instruction_only_override_keeps_a_parent_groups_instructions(explicit_capabilities: bool):
+    """The carrier is composed with the root as it is, so a group's own `get_instructions()` stays in force."""
+    model, received = model_and_received()
+    agent = Agent(model, capabilities=[GroupGuidance(capabilities=[Capability[Any](id='tools')])])
+
+    kwargs: dict[str, Any] = {'capabilities': [GroupGuidance(capabilities=[Capability[Any](id='tools')])]}
+    with agent.override(
+        spec={'instructions': 'Spec text.'}, spec_authority='none', **(kwargs if explicit_capabilities else {})
+    ):
+        await agent.run('Hi')
+
+    assert received.instructions == ['Operator guidance.']
