@@ -481,6 +481,15 @@ _BUILDS = 'builds the parts a run appends, which C1 checks on every route, rathe
 _FOREIGN = "builds a history from another protocol's or library's messages: there's no Pydantic AI history to compare"
 _NOT_SENT = 'its output is compared or indexed, never sent to a model'
 _DURABLE = 'a durable round trip, which D1 covers per case'
+_DURABLE_UNIT = (
+    "trims the history a durable model unit is given to what the adapter's own `_trim_before_compaction` keeps anyway, "
+    'so the recorded input stops growing; the request built from the result is the one built from the full history, '
+    'and the run keeps its own messages'
+)
+_COMPACTION_REQUEST = (
+    'builds the request an in-context compaction sends to the model: it goes through `Model.prepare_messages` and '
+    'never back into history'
+)
 _RUN_LEVEL = 'run-level: registered by `c4_transforms_runlevel.py` (cross-replay) as `{}`'
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet"
 
@@ -613,6 +622,19 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         _NOT_SENT,
     ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai.durable_exec.temporal._model.TemporalModel._durable_unit_messages',
+            'pydantic_ai.models.Model._durable_unit_messages',
+            'pydantic_ai.models.Model._trim_plain_history_before_compaction',
+            'pydantic_ai.models.anthropic.AnthropicModel._durable_unit_messages',
+            'pydantic_ai.models.fallback.FallbackModel._durable_unit_messages',
+            'pydantic_ai.models.openai._responses_model.OpenAIResponsesModel._durable_unit_messages',
+            'pydantic_ai.models.wrapper.WrapperModel._durable_unit_messages',
+        ],
+        _DURABLE_UNIT,
+    ),
+    'pydantic_ai_harness.compaction._in_context_compaction._with_instruction': _COMPACTION_REQUEST,
     **dict.fromkeys(
         [
             'pydantic_ai_harness.step_persistence._helpers.continue_run',
