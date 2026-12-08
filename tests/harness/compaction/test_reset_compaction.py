@@ -470,18 +470,10 @@ class TestResetCompaction:
             ]
         )
 
-    # Every compaction is a run, whose workspace a store without its own reads through.
-    @pytest.mark.parametrize('own_workspace', [True])
-    async def test_a_log_kept_in_a_workspace_is_read_only_through_one(
-        self, own_workspace: bool, tmp_path: Path
-    ) -> None:
-        """Outside a run there is no run workspace, so only a store with a workspace of its own confirms a call."""
-        store = WorkspaceWorkLogStore(LocalWorkspaceBackend(tmp_path) if own_workspace else None)
-        work_log = WorkLog[None](store)
-        if own_workspace:
-            history = await _recorded(work_log)
-        else:
-            history = await _recorded(WorkLog[None](InMemoryWorkLogStore()))
+    async def test_a_log_kept_in_a_workspace_of_its_own_is_read_through_it(self, tmp_path: Path) -> None:
+        """A compaction without a run workspace confirms a call from a store with a workspace of its own."""
+        work_log = WorkLog[None](WorkspaceWorkLogStore(LocalWorkspaceBackend(tmp_path)))
+        history = await _recorded(work_log)
         received: list[ResetNotice] = []
 
         def notice(facts: ResetNotice) -> str:
@@ -491,7 +483,7 @@ class TestResetCompaction:
         reset = ResetCompaction(work_log, keep_messages=1, notice=notice)
         await _compact_now(reset, history, model=Script().model(), conversation_id=_CONVERSATION)
 
-        assert [facts.work_log_incomplete for facts in received] == [not own_workspace]
+        assert [facts.work_log_incomplete for facts in received] == [False]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_log_kept_in_the_run_workspace_is_read_through_it(self, tmp_path: Path) -> None:
@@ -831,6 +823,52 @@ class TestResetCompaction:
         )
         [(_, text)] = _notices(compacted)
         assert text.endswith('read a file again before you edit it.')
+
+    async def test_a_first_prompt_the_tail_keeps_is_not_kept_ahead_of_it_too(self) -> None:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('Be brief.')]),
+            _call('Paris', 'c1'),
+            _returned('Paris', 'c1'),
+            ModelResponse(parts=[TextPart('Paris is sunny.')]),
+            ModelRequest(parts=[UserPromptPart('Plan the trip.')]),
+        ]
+
+        compacted = await _compact_now(
+            ResetCompaction(WorkLog[None](InMemoryWorkLogStore()), keep_messages=1), history, model=Script().model()
+        )
+
+        assert _shape(compacted) == snapshot(
+            ["request: system 'Be brief.', CompactionPart, notice #1", "request: user 'Plan the trip.'"]
+        )
+
+    @pytest.mark.parametrize('added', [pytest.param([], id='alone'), pytest.param(['Rome too.'], id='added-to')])
+    async def test_a_notice_an_earlier_release_kept_in_the_tail_is_replaced(self, added: list[str]) -> None:
+        """An earlier release wrote its notice in a request of its own, which an application may have added to."""
+        model = Script().model()
+        once = await _compact_now(ResetCompaction(WorkLog[None](InMemoryWorkLogStore())), _history(), model=model)
+        [earlier] = [part for message in once for part in message.parts if isinstance(part, ResetNoticePart)]
+        history: list[ModelMessage] = [
+            *_history(),
+            ModelRequest(parts=[earlier, *(UserPromptPart(text) for text in added)]),
+            _call('Rome', 'c2'),
+            _returned('Rome', 'c2'),
+            ModelResponse(parts=[TextPart('Rome is sunny.')]),
+        ]
+
+        compacted = await _compact_now(
+            ResetCompaction(WorkLog[None](InMemoryWorkLogStore()), keep_messages=4), history, model=model
+        )
+
+        # Only the new notice is left, and what the application added stays in the tail.
+        assert _shape(compacted) == [
+            "request: system 'Be brief.', CompactionPart, notice #2",
+            "request: pin 'The budget is 100 euros.'",
+            "request: user 'Plan the trip.'",
+            *(f'request: user {text!r}' for text in added),
+            'response: call lookup c2',
+            'request: return lookup c2',
+            "response: text 'Rome is sunny.'",
+        ]
 
     async def test_a_history_within_the_tail_is_left_as_it_is(self) -> None:
         history = _history()

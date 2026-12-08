@@ -48,13 +48,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned
-from pydantic_ai_harness.compaction._receipts import (
-    RECEIPT_EVENT_NAME,
-    drain_receipts,
-    is_receipt_part,
-    open_receipt_scope,
-    reset_receipt_scope,
-)
+from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 
 if TYPE_CHECKING:
@@ -249,15 +243,12 @@ async def compact_with_span(
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
     """
-    token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
     attributes_token = _pending_span_attributes.set(recorded_attributes)
     try:
         compacted = await compact()
-        receipts = drain_receipts()
     finally:
         _pending_span_attributes.reset(attributes_token)
-        reset_receipt_scope(token)
     if not _history_changed(messages, compacted):
         return messages
     with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
@@ -278,16 +269,6 @@ async def compact_with_span(
             if background is not None:
                 span.set_attribute('compaction.background', background)
             span.set_attributes(recorded_attributes)
-            for receipt in receipts:
-                attributes = {
-                    'compaction.receipt.strategy': receipt.strategy,
-                    'compaction.receipt.messages_dropped': receipt.dropped_messages,
-                    'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
-                    'compaction.receipt.by': receipt.by,
-                }
-                if receipt.handle is not None:
-                    attributes['compaction.receipt.handle'] = receipt.handle
-                span.add_event(RECEIPT_EVENT_NAME, attributes)
     return compacted
 
 
@@ -827,7 +808,7 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     -- so they are left alone, even when the placeholder happens to fit their shape.
 
     The cleared part is marked in its `metadata` when that is `None` or a `dict`, so
-    `is_cleared_return` recognizes it without trusting its model-visible content. A typed part with
+    `has_cleared_mark` recognizes it without trusting its model-visible content. A typed part with
     other metadata can't be marked, so it isn't cleared.
     """
     if not _has_clearable_type(part):
@@ -839,9 +820,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     elif is_str_dict(metadata):
         metadata = {**metadata, CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
-        # `is_cleared_return` only falls back to the content for plain parts, so a cleared typed part
-        # without the mark would go unrecognized, and `ClearToolResults` would count from the start of
-        # history again on every request.
+        # Only a plain part's clear is recognized by its content, so a cleared typed part without the mark
+        # would go unrecognized.
         return None
     return replace(part, content=placeholder, metadata=metadata)
 
@@ -851,31 +831,12 @@ def has_cleared_mark(part: ToolReturnPart) -> bool:
     return is_str_dict(part.metadata) and part.metadata.get(CLEARED_TOOL_RESULT_METADATA) is True
 
 
-def is_cleared_return(part: ToolReturnPart, placeholder: str) -> bool:
-    """Whether a compaction using *placeholder* cleared *part*.
-
-    The content must be *placeholder*, so another strategy's clears, which use their own placeholder,
-    don't count. A typed result must also carry the mark `cleared_return` leaves in its metadata, as
-    its content is the tool's output and may equal the placeholder by coincidence. A plain
-    `ToolReturnPart` counts without the mark: histories cleared before the mark existed only ever
-    cleared plain parts.
-    """
-    if str(part.content) != placeholder:
-        return False
-    return type(part) is ToolReturnPart or has_cleared_mark(part)
-
-
 PLACEHOLDER_FUNCTION_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'
 """Model-invisible `ToolReturnPart.metadata` key marking a result cleared with a placeholder function.
 
 Set next to `CLEARED_TOOL_RESULT_METADATA`, which other strategies set too: a function's output differs
-per result, so this key is what tells `ClearToolResults` which cleared results are its own.
+per result, so this key tells a result `ClearToolResults` cleared with one apart from other strategies' clears.
 """
-
-
-def is_cleared_by_placeholder_function(part: ToolReturnPart) -> bool:
-    """Whether a compaction with a placeholder function cleared *part*."""
-    return is_str_dict(part.metadata) and part.metadata.get(PLACEHOLDER_FUNCTION_METADATA) is True
 
 
 def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:

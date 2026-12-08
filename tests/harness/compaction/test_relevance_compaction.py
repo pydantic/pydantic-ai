@@ -50,11 +50,13 @@ from pydantic_ai_harness.compaction import (
     estimate_token_count,
     pin,
 )
+from pydantic_ai_harness.compaction._relevance_compaction import _Judgement  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
 from ...conftest import try_import
 from .._recording_durability import SerializedContextDurability
+from ._compact import handled
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -591,11 +593,8 @@ Say more.
         assert prompts == []
 
     async def test_judge_tokens_over_the_token_limit_stop_the_run_before_its_request(self) -> None:
-        requests: list[str] = []
-
         def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            requests.append('model')
-            return ModelResponse(parts=[TextPart('ok')])
+            raise AssertionError('the run made its request')  # pragma: no cover
 
         agent = Agent(
             FunctionModel(model),
@@ -612,14 +611,12 @@ Say more.
                 message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1],
                 usage_limits=UsageLimits(total_tokens_limit=5),
             )
-        assert requests == []
 
     async def test_the_summary_is_written_within_what_the_judge_left_of_the_token_limit(self) -> None:
         requests: list[str] = []
 
         def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            requests.append('model')
-            return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1, output_tokens=1))
+            raise AssertionError('the run made its request')  # pragma: no cover
 
         def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             requests.append('summary')
@@ -752,6 +749,71 @@ Say more.
             )
         assert judge.prompts == []
 
+    async def test_judges_a_compaction_without_usage_limits(self) -> None:
+        """A handler called with a context of its own, rather than in a run, has no limits to check the judge against."""
+        judge = _Judge()
+        compaction = RelevanceCompaction(judge.model, target_tokens=740, keep_tokens=10, truncated_result_chars=0)
+
+        result = await handled(compaction, _history('junk a ', 'junk b ', 'last c '))
+
+        assert len(judge.prompts) == 2
+        assert _shape(result)[:4] == snapshot(['system sys', 'summary', 'user do the task', 'call c0'])
+
+    async def test_a_failed_summary_counts_the_judging_once(self) -> None:
+        """Judging a failed compaction counts in the run; trying again reuses the judgements, which cost nothing."""
+
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('summarizer', 'unavailable')
+
+        judge = _Judge()
+        compaction = RelevanceCompaction(
+            judge.model,
+            summarizer=SummarizingCompaction(model=FunctionModel(broken)),
+            target_tokens=4_500,
+            keep_tokens=10,
+        )
+        history = _history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')
+        usage = RunUsage()
+
+        for _ in range(2):
+            with pytest.raises(ModelAPIError, match='unavailable'):
+                await compact_now(compaction, history, model=TestModel(), usage=usage)
+
+        assert len(judge.prompts) == 4
+        assert (usage.input_tokens, usage.output_tokens) == (40, 8)
+
+    async def test_a_provider_compaction_after_the_task_is_left_alone(self) -> None:
+        """Every model is sent the history from a provider's compaction on, so a note ahead of it would be hidden."""
+        judge = _Judge()
+        history: list[ModelMessage] = [
+            *_history('aaaaaaa ')[:3],
+            ModelResponse(parts=[CompactionPart(content=None, provider_name='anthropic'), TextPart('ok')]),
+            ModelRequest(parts=[UserPromptPart('go on')]),
+            *_step(1, 'bbbbbbb '),
+            *_step(2, 'ccccccc '),
+            ModelResponse(parts=[TextPart('done')]),
+            ModelRequest(parts=[UserPromptPart('next please')]),
+        ]
+
+        assert (
+            await compact_now(RelevanceCompaction(judge.model, keep_tokens=10), history, model=TestModel()) == history
+        )
+        assert judge.prompts == []
+
+    async def test_judgements_recorded_by_an_earlier_release_still_replay(self) -> None:
+        """A durable run recorded `judge` as a bare list of judgements, before their usage was returned with them."""
+
+        class _Recorded(RelevanceCompaction[None]):
+            async def _judge_steps(
+                self, ctx: RunContext[None], task: str, context: str, steps: list[str]
+            ) -> list[_Judgement]:
+                return [_Judgement(needed=0.05, matters=0.05, cached=False) for _ in steps]
+
+        compaction = _Recorded(_Judge().model, target_tokens=740, keep_tokens=10, truncated_result_chars=0)
+        result = await compact_now(compaction, _history('junk a ', 'junk b ', 'last c '), model=TestModel())
+
+        assert _shape(result)[:4] == snapshot(['system sys', 'summary', 'user do the task', 'call c0'])
+
     async def test_judge_error_propagates_unwrapped(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raise ModelAPIError('judge', 'unavailable')
@@ -760,6 +822,27 @@ Say more.
 
         with pytest.raises(ModelAPIError, match='unavailable'):
             await compact_now(compaction, _history('a ', 'b ', 'c ', 'd '), model=TestModel())
+
+    async def test_a_judge_error_skips_an_automatic_compaction(self) -> None:
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('judge', 'unavailable')
+
+        seen: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(_shape(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(FunctionModel(broken), keep_tokens=10)],
+        )
+        result = await agent.run('go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1])
+
+        # The run goes on with its history as it was.
+        assert result.output == 'ok'
+        assert result.compactions == []
+        assert 'return c0 3200' in seen[0]
 
     async def test_fallback_compaction_covers_a_judge_error(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -834,6 +917,27 @@ Say more.
         assert _notes(await compact_now(compaction, later, model=TestModel())) == snapshot(
             [
                 '[History before this point (6 messages, ~1434 tokens) was dropped by RelevanceCompaction. That context is no longer in the window; re-verify critical facts against primary sources.]'
+            ]
+        )
+
+    async def test_a_receipt_follows_the_summary(self) -> None:
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=_summarizer(),
+            target_tokens=4_500,
+            keep_tokens=10,
+            receipts=True,
+        )
+        history = _history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')
+
+        result = await compact_now(compaction, history, model=TestModel())
+
+        assert _shape(result)[:4] == snapshot(
+            [
+                'system sys',
+                'summary',
+                'receipt [History before this point (4 messages, ~1406 tokens) was summarized by RelevanceCompaction. The summary above is secondhand; re-verify critical facts against primary sources.]',
+                'call c0',
             ]
         )
 

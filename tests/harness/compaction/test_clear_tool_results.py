@@ -21,9 +21,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction import ClearToolResults, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import compacted
@@ -67,10 +64,6 @@ def _returns(messages: list[ModelMessage]) -> dict[str, ToolReturnPart]:
 
 def _contents(messages: list[ModelMessage]) -> dict[str, str]:
     return {tool_call_id: str(part.content) for tool_call_id, part in _returns(messages).items()}
-
-
-def _ctx() -> RunContext[None]:
-    return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
 def _recording_agent(capability: ClearToolResults[None]) -> tuple[Agent[None, str], list[list[ModelMessage]]]:

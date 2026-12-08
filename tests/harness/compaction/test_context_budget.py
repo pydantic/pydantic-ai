@@ -34,7 +34,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import AbstractModel, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
@@ -57,6 +57,7 @@ from pydantic_ai_harness.compaction import (
     estimate_token_count,
     resolve_context_window,
 )
+from pydantic_ai_harness.compaction._shared import resolve_token_trigger
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
 
 from ._compact import CompactPastMessages, compacted
@@ -1060,6 +1061,32 @@ class TestSummarizerMustWriteText:
                 content='Summary.', metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()}
             )
         ]
+
+
+class _FakeRealtimeModel(AbstractModel):
+    """A realtime model: an `AbstractModel` that is deliberately not a request-response `Model`."""
+
+    @property
+    def model_name(self) -> str:
+        return 'gpt-4o-realtime-preview'
+
+    @property
+    def system(self) -> str:
+        return 'openai'
+
+
+class TestRealtimeModel:
+    """A realtime session never compacts (its history can't change mid-run), so these are type-level guards."""
+
+    def test_a_realtime_model_resolves_to_no_trigger(self):
+        model = _FakeRealtimeModel()
+        assert model.model_id == 'openai:gpt-4o-realtime-preview'
+        assert resolve_token_trigger(None, 0.5, model) is None
+        assert resolve_token_trigger(1_000, None, model) is None
+
+    def test_a_request_response_model_still_resolves(self):
+        assert resolve_token_trigger(1_000, None, TestModel()) == 1_000
+        assert resolve_token_trigger(None, None, TestModel()) is None
 
 
 pytestmark = [pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')]

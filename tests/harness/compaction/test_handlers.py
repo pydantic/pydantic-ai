@@ -231,6 +231,29 @@ The following is a summary of the earlier conversation, written by a separate su
             }
         )
 
+    async def test_clearing_after_a_summary_adds_its_note_to_the_summary_and_leaves_earlier_results(self) -> None:
+        """What's ahead of the summary isn't sent, so only the results after it are cleared."""
+        before: list[ModelMessage] = [
+            ModelResponse(parts=[ToolCallPart('read', {'path': 'b.py'}, tool_call_id='old')]),
+            ModelRequest(parts=[ToolReturnPart('read', 'old contents ' * 200, tool_call_id='old')]),
+            _reply('read b.py'),
+        ]
+        history = [
+            _user('start'),
+            *before,
+            ModelRequest(parts=[CompactionPart(content='Earlier work.')]),
+            *_tool_turns(3)[1:],
+        ]
+        result = await Agent(TestModel(), capabilities=[ClearToolResults(keep_pairs=1)]).compact_history(history)
+        [record] = result.compactions
+        compacted = result.all_messages()
+        assert compacted[1:4] == before
+        assert record.part.content == snapshot("""\
+Earlier work.
+
+2 earlier tool results were cleared to save context. Call the tool again if you need its result.\
+""")
+
     async def test_reset_replaces_its_notice_and_needs_a_response_since_the_last(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
         agent = Agent(TestModel(), capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)])
@@ -270,6 +293,25 @@ class TestProviderCompactionInTheTail:
         compacted = result.all_messages()
         assert not any(part is provider for message in compacted for part in message.parts)
         assert compacted[record.kept_from :] == history[-2:]
+
+    @pytest.mark.parametrize(
+        'strategy',
+        [
+            pytest.param(ClearToolResults(keep_pairs=1), id='clear'),
+            pytest.param(DeduplicateFileReads(file_key=_file_key), id='dedup'),
+        ],
+    )
+    async def test_a_strategy_that_edits_in_place_declines_after_a_provider_compaction(
+        self, strategy: AbstractCapability[None]
+    ) -> None:
+        """Its note can't go after a provider's compaction in a response, and ahead of it the note would be hidden."""
+        history = [
+            _user('start'),
+            ModelResponse(parts=[CompactionPart(content=None, provider_name='anthropic'), TextPart('ok')]),
+            *_tool_turns(3),
+        ]
+        result = await Agent(TestModel(), capabilities=[strategy]).compact_history(history)
+        assert result.compactions == []
 
     @pytest.mark.parametrize('handler', ['sliding_window', 'reset', 'summarizing'])
     async def test_the_response_naming_the_workspace_is_not_left_out_with_a_provider_compaction(

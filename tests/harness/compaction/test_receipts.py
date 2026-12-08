@@ -148,8 +148,6 @@ def _strategy(name: str) -> tuple[AbstractCapability[None], list[ModelMessage]]:
             SlidingWindowCompaction(keep_messages=1, receipts=True, preserve_first_user_message=False),
             _long_history(),
         )
-    if name == 'summarizing':
-        return _summarizer(), _long_history()
     return (
         RelevanceCompaction(
             FunctionModel(_judge),

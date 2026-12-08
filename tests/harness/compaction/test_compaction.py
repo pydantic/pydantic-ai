@@ -398,16 +398,14 @@ def _kept(result: Sequence[ModelMessage]) -> list[ModelMessage]:
 
 @dataclass
 class _ChainMember(AbstractCapability[Any]):
-    """A `FallbackCompaction` chain member that raises `error`, or declines; it counts its calls."""
+    """A `FallbackCompaction` chain member that raises `error`; it counts its calls."""
 
-    error: BaseException | None = None
+    error: BaseException = dataclasses.field(default_factory=lambda: AssertionError('the chain went on'))
     calls: int = 0
 
     async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
         self.calls += 1
-        if self.error is not None:
-            raise self.error
-        return None
+        raise self.error
 
 
 def _prompt_recorder(reply: str = 'summary') -> tuple[FunctionModel, list[str]]:
@@ -4743,12 +4741,13 @@ def _receipt_parts(messages: list[ModelMessage]) -> list[str]:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, CompactionReceiptPart | CompactionPart | SystemPromptPart):
-                text = part.content or ''
-            elif isinstance(part, UserPromptPart):
-                text = _part_text(part)
-            else:
-                continue
+            text = (
+                _part_text(part)
+                if isinstance(part, UserPromptPart)
+                else part.content or ''
+                if isinstance(part, CompactionReceiptPart | CompactionPart | SystemPromptPart)
+                else ''
+            )
             if re.search(r'messages?, ~', text) and 'was ' in text:
                 receipts.append(text)
     return receipts

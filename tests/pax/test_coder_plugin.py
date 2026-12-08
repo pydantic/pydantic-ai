@@ -270,13 +270,8 @@ async def test_coder_and_compaction_plugins_wrap_up_instead_of_summarizing_with_
         LocalWorkspace(tmp_path),
     ]
 
-    summarized = False
-
     def summarize(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal summarized
-        assert not info.function_tools
-        summarized = True
-        return ModelResponse(parts=[TextPart('summary of earlier work')])
+        raise AssertionError('summarized with the penultimate request')  # pragma: no cover
 
     async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if (info.model_settings or {}).get('tool_choice') == 'none':
@@ -290,7 +285,6 @@ async def test_coder_and_compaction_plugins_wrap_up_instead_of_summarizing_with_
     )
     result = await agent.run('go', usage_limits=UsageLimits(request_limit=3))
 
-    assert not summarized
     assert result.output == 'wrapped up after compaction'
     assert result.usage.requests == 3
     assert wrapped_up_by(result.new_messages()) == 'request_limit'

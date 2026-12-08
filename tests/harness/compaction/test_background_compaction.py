@@ -1,7 +1,7 @@
 """`FallbackCompaction(background_start=...)`: summarize ahead of the trigger, swap the summary in when due."""
 
 import asyncio
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
@@ -12,7 +12,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, AgentRunResult, ModelHTTPError, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -29,8 +30,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, UsageLimits
-from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
+from pydantic_ai_harness.compaction import (
+    FallbackCompaction,
+    ResetCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+)
 from pydantic_ai_harness.compaction._fallback_compaction import MAX_BACKGROUND_COMPACTIONS
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 TRIGGER = 2_000
@@ -548,6 +555,66 @@ async def test_holds_a_bounded_number_of_conversations() -> None:
     await agent(Main([1_150]), compaction).run('next', message_history=other, conversation_id=conversations[3])
     assert compaction.background_conversations == frozenset(conversations[1:])
     await compaction.aclose()
+
+
+async def test_rejected_inside_a_durable_workflow() -> None:
+    class DBOSDurability(AbstractCapability[None]):
+        in_durable_context = True
+
+    DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+    compaction = chain(Summarizer())
+    with pytest.raises(UserError, match='durable workflow or flow'):
+        await agent(Main([]), compaction, before=(DBOSDurability(),)).run('hi')
+
+
+@dataclass
+class KeepLast(AbstractCapability[None]):
+    """A handler of the application's own: a note, then the last message."""
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='Earlier messages were left out.')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='keep_last', kept_from=1
+        )
+
+
+@pytest.mark.parametrize(
+    ('make', 'strategy'),
+    [
+        pytest.param(lambda: SlidingWindowCompaction(keep_messages=1, receipts=True), 'sliding_window', id='receipt'),
+        pytest.param(
+            lambda: ResetCompaction(WorkLog[None](InMemoryWorkLogStore()), keep_messages=1), 'reset', id='reset'
+        ),
+        pytest.param(KeepLast, 'keep_last', id='own-handler'),
+    ],
+)
+async def test_a_held_compaction_of_any_strategy_swaps_in(
+    make: Callable[[], AbstractCapability[None]], strategy: str
+) -> None:
+    """What a strategy records as it compacts in the background, like a receipt or a reset's number, isn't lost."""
+    first_in_chain = make()
+    compaction = FallbackCompaction(fallback_chain=[first_in_chain], max_tokens=TRIGGER, background_start=0.5)
+    before = (first_in_chain.work_log,) if isinstance(first_in_chain, ResetCompaction) else ()
+    # A short prompt, which a reset and a sliding window keep, then a long tool result they leave out.
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hi'),
+        ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', OLD, tool_call_id='old')]),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1_100)),
+    ]
+    with traced() as spans:
+        first = await agent(Main([1_150]), compaction, before=before).run(
+            'next', message_history=history, conversation_id='c'
+        )
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task.get_name() == 'background_compaction'))
+        second = await agent(Main([500]), compaction, before=before).run(
+            OVER, message_history=first.all_messages(), conversation_id='c'
+        )
+    [background] = named(spans, 'background_compaction')
+    assert background.attributes is not None and background.attributes['compaction.strategy'] == strategy
+    [compacted] = named(spans, 'compact_messages')
+    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == 'used'
+    assert [record.handler for record in second.compactions] == [strategy]
 
 
 @pytest.mark.parametrize('start', [0.0, 1.0])

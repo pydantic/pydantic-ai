@@ -287,10 +287,8 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Start a background compaction for the finished history, so it can finish before the next run."""
         if self.background_start is not None:
-            requested_with = self._requested_with.pop(ctx.conversation_id, None)
-            if requested_with is not None:
-                model, settings = requested_with
-                ctx = replace(ctx, model=model, model_settings=settings)
+            model, settings = self._requested_with.pop(ctx.conversation_id, (ctx.model, ctx.model_settings))
+            ctx = replace(ctx, model=model, model_settings=settings)
             trigger = resolve_token_trigger(
                 self.max_tokens, self.max_fraction, ctx.model, self.fallback_context_window, self.context_window
             )
@@ -310,8 +308,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         its owner: a side run, such as one started with an empty `message_history`, can share the
         conversation ID. Above `background_start` any mismatch is replaced by a fresh start.
         """
-        if self.background_start is None:
-            return
+        assert self.background_start is not None, 'only called with `background_start`'
         job = self._background.get(ctx.conversation_id)
         if job is not None and job.matches(messages, ctx.model):
             return

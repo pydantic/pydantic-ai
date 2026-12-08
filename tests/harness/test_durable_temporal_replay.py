@@ -35,7 +35,7 @@ from ._durable_cases import build_case, counting_requests, installed, journal_br
 
 pytest.importorskip('temporalio')
 
-from temporalio.client import Client, WorkflowFailureError
+from temporalio.client import Client
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
@@ -98,16 +98,14 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = f'{name}-{uuid.uuid4()}'
-    try:
-        output = await temporal.client.execute_workflow(
-            CaseWorkflow.run,
-            name,
-            id=workflow_id,
-            task_queue=TASK_QUEUE,
-            execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-        )
-    except WorkflowFailureError as error:
-        return [f'the workflow fails: {error.cause!r}']
+    # No case's workflow is expected to fail, so a failure fails the test as it is rather than as a break to declare.
+    output = await temporal.client.execute_workflow(
+        CaseWorkflow.run,
+        name,
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+        execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
+    )
     assert output == 'done'
     history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
 

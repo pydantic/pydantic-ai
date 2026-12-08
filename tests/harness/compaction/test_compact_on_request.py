@@ -134,6 +134,17 @@ class TestCompactOnRequest:
         assert refusal.startswith('Not compacted: the history is about ')
         assert refusal.endswith(' tokens, below the minimum of 10000, so compacting would save little.')
 
+    async def test_at_min_tokens_compaction_is_requested(self) -> None:
+        handler = Tail()
+        script = Script([ModelResponse(parts=[_compact()]), ModelResponse(parts=[TextPart('done')])])
+
+        result = await _agent(script, handler, CompactOnRequest(min_tokens=10)).run(
+            'continue', message_history=_history()
+        )
+
+        assert handler.calls == [('model_requested', None)]
+        assert _returns(result.all_messages()) == [SCHEDULED]
+
     async def test_requests_past_max_per_run_are_refused(self) -> None:
         handler = Tail()
         script = Script(

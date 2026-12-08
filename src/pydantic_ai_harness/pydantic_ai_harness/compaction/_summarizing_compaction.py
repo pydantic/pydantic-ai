@@ -433,16 +433,6 @@ def _harness_data_element(origin: str, content: str, max_chars: int | None) -> s
     return f'<harness_data origin="{html.escape(origin)}">\n{body}\n</harness_data>'
 
 
-def _is_user_turn_part(part: ModelRequestPart) -> bool:
-    """Whether *part* is a user prompt that is neither harness bookkeeping nor harness data."""
-    return (
-        isinstance(part, UserPromptPart)
-        and not is_pinned(part)
-        and not is_receipt_part(part)
-        and not is_harness_data(part)
-    )
-
-
 def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
     """Extract the most recent compaction summary from the message history.
 
@@ -1133,15 +1123,9 @@ async def write_summary(
     from pydantic_ai import Agent
 
     model = summarizer.model if summarizer.model is not None else ctx.model
-    # `ctx.model` is an `AbstractModel`; summarization needs a request-response model. A
-    # realtime run reaches here only when no summarizer `model=` was configured, so ask for
-    # one explicitly rather than handing `Agent` a model it cannot run with.
-    if is_realtime_model(model):
-        raise UserError(
-            'SummarizingCompaction needs a request-response model to write the summary, but '
-            f'the run uses {type(model).__name__}, which is not one. Set `model=` on '
-            'SummarizingCompaction to the model to summarize with when the run uses a realtime model.'
-        )
+    # `ctx.model` is an `AbstractModel`, but here it's the model of the request being compacted for, which is a
+    # request-response model: a realtime session never compacts.
+    assert not is_realtime_model(model), 'a compaction is for a request-response model'
     # Without `model=`, the summarizer is the run's model, which may be one that cannot write
     # text at all, such as a decision model. Say so here rather than letting the summary run
     # fail on core's generic "text output is not supported".
