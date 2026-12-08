@@ -5,7 +5,6 @@ import sys
 import types
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
-from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -76,14 +75,6 @@ def reset_sniffio_cvar() -> Iterator[None]:
 def test_cli_version(capfd: CaptureFixture[str]):
     assert cli(['--version']) == 0
     assert capfd.readouterr().out.startswith('clai - Pydantic AI CLI')
-
-
-@pytest.fixture
-def patient_mcp_config_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    # `load_mcp_toolsets` has no timeout setting, and a slow runner can take over the default 5s to start the server.
-    from pydantic_ai.mcp import MCPToolset
-
-    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', partial(MCPToolset, init_timeout=READINESS_WAIT_TIMEOUT))
 
 
 def test_invalid_model(capfd: CaptureFixture[str]):
@@ -195,6 +186,19 @@ def test_agent_flag_non_agent(
 def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv):
     assert cli(['--agent', 'bad_path', 'hello']) == 1
     assert 'Could not load agent from bad_path' in capfd.readouterr().out
+
+
+@pytest.fixture
+def patient_mcp_config_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `load_mcp_toolsets` has no timeout setting, and a slow runner can take over the default 5s to start the server.
+    from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
+
+    # A subclass, because the library passes the `MCPToolset` module global to `isinstance`.
+    class PatientMCPToolset(MCPToolset[None]):
+        def __init__(self, client: MCPToolsetClient, *, id: str | None = None):
+            super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
 
 
 @pytest.mark.usefixtures('patient_mcp_config_start')
