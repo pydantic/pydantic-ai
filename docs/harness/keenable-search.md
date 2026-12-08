@@ -51,7 +51,7 @@ from pydantic_ai_harness import KeenableSearch
 agent = Agent('{{ anthropic:medium }}', capabilities=[KeenableSearch()])
 result = agent.run_sync('What changed in the EU AI Act this year? Cite your sources.')
 print(result.output)
-#> The general-purpose AI obligations took effect.
+#> General-purpose AI obligations took effect in August (artificialintelligenceact.eu).
 ```
 
 The capability adds two tools:

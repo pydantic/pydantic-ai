@@ -1307,14 +1307,14 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Answer using the reference material.': 'The reference material covers this in its overview.',
     'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
     # docs/harness/keenable-search.md
-    'What changed in the EU AI Act this year? Cite your sources.': 'The general-purpose AI obligations took effect.',
+    'What changed in the EU AI Act this year? Cite your sources.': 'General-purpose AI obligations took effect in August (artificialintelligenceact.eu).',
     # docs/harness/peers.md
     'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
     'Review the migration findings sent by alice.': 'The migration findings look sound.',
     # docs/harness/smart-search.md
     'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
     # docs/harness/timers.md
-    'Check the deployment status in 5 minutes and report back.': 'I will check the deployment in 5 minutes.',
+    'Check the deployment status in 5 minutes and report back.': 'The deployment finished and all health checks pass.',
     # docs/native-tools.md
     'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
     'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',

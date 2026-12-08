@@ -22,7 +22,7 @@ from pydantic_ai_harness import Timers
 agent = Agent('{{ anthropic:large }}', capabilities=[Timers()])
 result = agent.run_sync('Check the deployment status in 5 minutes and report back.')
 print(result.output)
-#> I will check the deployment in 5 minutes.
+#> The deployment finished and all health checks pass.
 ```
 
 The capability gives the model three tools:
