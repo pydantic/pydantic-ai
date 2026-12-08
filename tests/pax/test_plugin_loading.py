@@ -28,7 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
@@ -181,6 +181,7 @@ class Script:
     broken_reload: bool = False
     retry_after_failure: bool = False
     unload_before_greet: PluginLoader[None] | None = None
+    operator: PluginLoader[None] | None = None
     asked: list[str] = field(default_factory=list[str])
     reasons: list[str] = field(default_factory=list[str])
     suspended: list[str] = field(default_factory=list[str])
@@ -202,6 +203,8 @@ class Script:
                 calls[1] = DeltaToolCall(name='exit_plan_mode', json_args='{}', tool_call_id='exit')
             yield calls
         elif step == 2:
+            if self.operator is not None:
+                await self.operator.reload(self.load)
             yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
         elif step == 3 and self.retry_after_failure:
             args = json.dumps({'path': str(self.plugin_file), 'content': GREETER})
@@ -247,6 +250,8 @@ async def converse(
     broken_reload: bool = False,
     retry_after_failure: bool = False,
     unload_before_greet: bool = False,
+    operator_loads: bool = False,
+    rules: tuple[PermissionRule[None], ...] = (),
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -275,6 +280,8 @@ async def converse(
     await loader.load_all()
     if unload_before_greet:
         script.unload_before_greet = loader
+    if operator_loads:
+        script.operator = loader
     builtin = loader.loaded('plugin_loading')
     assert builtin is not None
     [loading] = builtin.capabilities
@@ -282,10 +289,13 @@ async def converse(
     def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         script.asked.extend(call.tool_name for call in requests.approvals)
         script.reasons.extend(str(requests.metadata.get(call.tool_call_id, {})) for call in requests.approvals)
-        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+        return DeferredToolResults(
+            approvals={call.tool_call_id: True for call in requests.approvals},
+            metadata={call.tool_call_id: requests.metadata.get(call.tool_call_id, {}) for call in requests.approvals},
+        )
 
     extra = (
-        Permissions[None](mode=mode),
+        Permissions[None](mode=mode, rules=rules),
         HandleDeferredToolCalls[None](approve),
         *(() if planning is None else (PlanModeGuard[None](),)),
     )
@@ -350,6 +360,15 @@ async def test_a_served_toolsets_instructions_wait_for_the_next_prompt(tmp_path:
     assert script.instructions[:4] == [script.instructions[0]] * 4
     # A toolset's instructions aren't wrapped by `AppendedInstructions`: they join the instructions on the next prompt.
     assert 'Greet people with the greet tool.' in str(script.instructions[4])
+    await loader.close('exit')
+
+
+async def test_a_rule_asking_first_does_not_stand_in_for_the_host_code_approval(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, mode='auto', rules=(PermissionRule[None]('ask', tools=[LOAD_TOOL]),))
+    # One question, the host-code one: its approval answers the rule too.
+    assert script.asked == [LOAD_TOOL]
+    assert 'its Python runs inside Pax, as you' in script.reasons[0]
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 
 
@@ -516,7 +535,7 @@ async def test_a_plain_settings_built_capability_is_guarded_and_appended(tmp_pat
 
 
 class _Rejecting(PluginLoader[None]):
-    async def reload_here(self, name: str, *, by: object = None) -> None:
+    async def reload_here(self, name: str, *, by: object = None, refuse: object = None) -> None:
         raise PluginSettingsError(name, ValueError('token=sk-secret is invalid'))
 
 
@@ -540,8 +559,17 @@ async def test_a_failed_load_tells_the_model_without_settings_values(
 async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source, preload=True)
     assert returns(script.requests[2]) == [
-        'greeter hooks every run, so only the user reloads it, with /plugins reload greeter.'
+        'greeter hooks every run, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
     ]
+    await loader.close('exit')
+
+
+async def test_a_hooking_plugin_the_user_enabled_mid_run_is_left_to_the_user(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, source=AUDITED, operator_loads=True)
+    assert returns(script.requests[2]) == [
+        'greeter hooks every run, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
+    ]
+    assert loader.loaded('greeter') is not None
     await loader.close('exit')
 
 

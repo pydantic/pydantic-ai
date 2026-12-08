@@ -167,6 +167,12 @@ def require_tool_approval(reason: str) -> ApprovalRequired:
     return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
 
 
+def approved_as_held(ctx: RunContext[Any]) -> bool:
+    """Whether the user approved the call as `require_tool_approval` held it, not as another rule asked about it."""
+    metadata: object = ctx.tool_call_metadata
+    return ctx.tool_call_approved and isinstance(metadata, dict) and _TOOL_APPROVAL_KEY in metadata
+
+
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
     """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
 
@@ -207,12 +213,14 @@ async def _ask_tool_calls(requests: DeferredToolRequests, approve: Approver) -> 
     if not held:
         return None
     approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+    metadata: dict[str, dict[str, Any]] = {}
     for request in held:
         chosen = await approve(request)
-        approvals[request.call.tool_call_id] = (
-            ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
-        )
-    return DeferredToolResults(approvals=approvals)
+        call_id = request.call.tool_call_id
+        approvals[call_id] = ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
+        if chosen.approved:
+            metadata[call_id] = requests.metadata[call_id]
+    return DeferredToolResults(approvals=approvals, metadata=metadata)
 
 
 def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:

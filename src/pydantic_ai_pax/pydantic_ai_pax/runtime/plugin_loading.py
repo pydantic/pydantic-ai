@@ -13,7 +13,7 @@ failure leaves the session as it was and other live sessions are untouched. Then
   earlier requests were sent with stay the cached prefix; one that hooks the run binds as itself.
 
 Agent-written code runs as the user, so unless every bound `Permissions` is in `full` mode and plan mode is off, the
-call is held for approval (`require_tool_approval`): the TUI asks, and a headless run, which nobody can ask, denies it.
+call is held for approval (`require_tool_approval`), ahead of any `Permissions` rule: the TUI asks, and a headless run, which nobody can ask, denies it.
 """
 
 from collections.abc import Callable
@@ -25,9 +25,10 @@ from typing import Any
 from anyio import to_thread
 
 from pydantic_ai import AgentRunResult, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.capabilities.abstract import WrapRunHandler
-from pydantic_ai.messages import InstructionPart
+from pydantic_ai.messages import InstructionPart, ToolCallPart
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness.permissions import Permissions
@@ -36,7 +37,7 @@ from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
-from pydantic_ai_pax.runtime.permissions import require_tool_approval
+from pydantic_ai_pax.runtime.permissions import approved_as_held, require_tool_approval
 
 LOAD_TOOL = 'load_plugin'
 
@@ -84,6 +85,26 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     def get_toolset(self) -> AbstractToolset[DepsT]:
         return self._toolset
 
+    def get_ordering(self) -> CapabilityOrdering:
+        # Outside `Permissions`, so a rule asking about the call can't stand in for the approval below.
+        return CapabilityOrdering(wraps=[Permissions])
+
+    async def before_tool_execute(
+        self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        if (
+            tool_def.capability_id == self.id
+            and call.tool_name == LOAD_TOOL
+            and not (_full_access(ctx) or approved_as_held(ctx))
+            and isinstance(name := args.get('name'), str)
+            and not isinstance(found := await self._found(name), str)
+            and self._held_policy(name, self._mine(ctx.run_id or '', name)) is None
+        ):
+            raise require_tool_approval(
+                f'Loads the plugin file {found.name}: its Python runs inside Pax, as you, with your environment.'
+            )
+        return args
+
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         run = ctx.run_id or ''
         # What the run binds as it starts: its tools stay in the run, so a new version's would clash.
@@ -100,24 +121,17 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
         Its tools are callable from your next step; its instructions and hooks apply from the next prompt.
         """
-        entry = next((entry for entry in self.plugins.entries() if entry.name == name), None)
-        path = None if entry is None else entry.path
-        if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
-            return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
+        if isinstance(missing := await self._found(name), str):
+            return missing
         run = ctx.run_id or ''
-        # Only a policy a run has bound is at stake: one this run loaded itself enforces nothing yet.
-        if name in self._bound_at_start.get(run, ()) and self._enforces_policy(name):
-            return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
-        if not (_full_access(ctx) or ctx.tool_call_approved):
-            raise require_tool_approval(
-                f'Loads the plugin file {path.name}: its Python runs inside Pax, as you, with your environment.'
-            )
+        # Checked under the reload lock, against what this run loaded before the pop below.
+        refuse = partial(self._held_policy, name, self._mine(run, name))
         # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.
         loaded = self._loaded_in_run.setdefault(run, {})
         loaded.pop(name, None)
         self._serve(run)
         try:
-            await self.plugins.reload_here(name, by=self)
+            await self.plugins.reload_here(name, by=self, refuse=refuse)
         except PluginSettingsError:
             # Its message can quote a pasted secret.
             return f'{name} rejected its settings; nothing was loaded. /plugins shows why.'
@@ -136,15 +150,30 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
-    def _enforces_policy(self, name: str) -> bool:
-        """Whether `name` is loaded with a capability hooking the run or a `turn_start` handler (which can refuse a prompt).
+    async def _found(self, name: str) -> str | Path:
+        """The drop-in file of its own named `name`, or why there is none."""
+        entry = next((entry for entry in self.plugins.entries() if entry.name == name), None)
+        path = None if entry is None else entry.path
+        if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
+            return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
+        return path
 
-        Reloading unloads it first and puts it last, so a broken or reordered one would drop the policy it enforces.
+    def _mine(self, run: str, name: str) -> LoadedPlugin[DepsT] | None:
+        """The `LoadedPlugin` run `run` loaded as `name`: it enforces nothing yet, so the run may load it again."""
+        return self._loaded_in_run.get(run, {}).get(name, (None, []))[0]
+
+    def _held_policy(self, name: str, mine: LoadedPlugin[DepsT] | None) -> str | None:
+        """Why `name` is left to the user, if loaded (not as `mine`) with a policy: run hooks or a `turn_start` handler.
+
+        A `turn_start` handler can refuse a prompt. Reloading unloads it first and puts it last, so a broken or reordered
+        one would drop the policy it enforces.
         """
         loaded = self.plugins.loaded(name)
-        return loaded is not None and (
-            loaded.handles(TurnStart) or not all(is_plain(capability) for capability in loaded.capabilities)
-        )
+        if loaded is None or loaded is mine:
+            return None
+        if loaded.handles(TurnStart) or not all(is_plain(capability) for capability in loaded.capabilities):
+            return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
+        return None
 
     def _serve(self, run: str) -> None:
         self._served[run] = CombinedToolset[DepsT](
