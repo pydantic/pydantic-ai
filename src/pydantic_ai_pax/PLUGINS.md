@@ -479,8 +479,9 @@ command, queued prompt or command, background `/fork`, or delegated task
 (`host.process_idle`). It is `false` otherwise, rechecked every second, and removed when
 Pax exits. Unlike the `idle` *status*, which ignores queued input and background work, it
 is safe to restart on. It is a sample: input typed after it was written is not counted,
-so read it just before restarting. Check the directories as Pax does before trusting it
-(GNU `stat`):
+so read it just before restarting. It is also advisory: commands the agent runs as your
+user can write it too, so isolate them, as in a sandbox, if that matters. Check the
+directories as Pax does before trusting it (GNU `stat`):
 
 ```sh
 base=/tmp/aoe-hooks-$(id -u); dir=$base/<id>
