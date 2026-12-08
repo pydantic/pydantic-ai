@@ -398,8 +398,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         tool_id: str,
         max_matches: int,
         context_lines: int,
-        bm25_k1: float,
-        bm25_b: float,
+        bm25_k1: float = DEFAULT_BM25_K1,
+        bm25_b: float = DEFAULT_BM25_B,
         scope: SearchScope | None = None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
     ) -> None:

@@ -153,7 +153,7 @@ User: first\
         # `Agent.run` always assigns a conversation id, so only a direct toolset call reaches this.
         source = _IndexedSource()
         toolset = ConversationSearchToolset[None](
-            source, tool_id='t', max_matches=1, context_lines=0, bm25_k1=1.5, bm25_b=0.75, scope='conversation'
+            source, tool_id='t', max_matches=1, context_lines=0, scope='conversation'
         )
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
 
