@@ -489,7 +489,7 @@ class LoadedInstructionValues:
     doesn't restate it and its changes stay in effect across windows.
     """
 
-    _fold: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str], repr=False)
+    _fold: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str])
     """Each loaded capability's last statement, keyed by its registry id: a load's, or an instruction change's."""
 
     _loads: LoadExchanges = field(default_factory=LoadExchanges, repr=False)
@@ -760,7 +760,7 @@ class LoweredInstructions:
     block, and the next request states it again.
     """
 
-    fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId], repr=False)
+    fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId])
     """Each lowered block's last statement in the window, keyed by its id."""
 
     @classmethod
@@ -840,12 +840,12 @@ def update_lowered_instruction_history(
         if _loaded_block_capability_id(instruction_id) not in loaded
     }
     changes = [
-        _instruction_change(instruction_id, None, content, authority=authority)
+        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
         for instruction_id, (content, authority) in current.items()
         if _state.differs(recorded.get(instruction_id), content, authority)
     ]
     changes.extend(
-        _instruction_change(instruction_id, None, None, authority=statement.authority)
+        InstructionDeltaPart(id=instruction_id, content=None, authority=statement.authority)
         for instruction_id, statement in recorded.items()
         if instruction_id not in current
     )
