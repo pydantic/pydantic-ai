@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
@@ -37,7 +37,7 @@ from pydantic_monty import (
     OSAccess,
     OsFunction,
 )
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import (
     AbstractToolset,
@@ -5979,13 +5979,17 @@ async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object],
         return ToolReturnMsg(return_value=data, content=['The picture:', _PICTURE])
 
     result = await agent.run('go')
-    returns = [
+    returns: list[object] = [
         part.content
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
     ]
     return returns, seen
+
+
+def _is_sequence(value: object) -> TypeIs[list[object] | tuple[object, ...]]:
+    return isinstance(value, list | tuple)
 
 
 def _files_seen(messages: list[ModelMessage]) -> list[object]:
@@ -5995,11 +5999,7 @@ def _files_seen(messages: list[ModelMessage]) -> list[object]:
     items: list[object] = []
     for part in request.parts:
         content: object = part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None
-        if isinstance(content, list | tuple):
-            parts: Sequence[object] = content
-            items.extend(parts)
-        else:
-            items.append(content)
+        items.extend(content if _is_sequence(content) else [content])
     return [item for item in items if is_multi_modal_content(item)]
 
 
@@ -6109,6 +6109,6 @@ async def test_run_code_result_passes_files_kept_across_calls() -> None:
     data = _FILE_SHAPED_DATA['image_url']
     first, second = 'p = await picture()\nd = await record()\n"kept"', '[p, d]'
     returns, seen = await _run_snippets(first, second, data=data)
+    # The file compares equal only as the `ImageUrl` it is, not as the mapping it dumps as.
     assert returns == ['kept', [_PICTURE, data]]
-    assert isinstance(returns[1][0], ImageUrl)
     assert _files_seen(seen) == [_PICTURE]
