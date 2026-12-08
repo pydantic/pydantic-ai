@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +13,7 @@ from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._function_schema import call_args_validator
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -46,6 +46,7 @@ from .messages import (
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from .toolsets.abstract import AbstractToolset, ToolsetTool
+from .toolsets.function import _tool_var_positional_field  # pyright: ignore[reportPrivateUsage]
 from .usage import RunUsage
 
 if TYPE_CHECKING:
@@ -696,9 +697,12 @@ class ToolManager(Generic[AgentDepsT]):
 
         if tool.args_validator_func is not None:
             try:
-                result = tool.args_validator_func(ctx, **args_dict)
-                if inspect.isawaitable(result):
-                    await result
+                await call_args_validator(
+                    tool.args_validator_func,
+                    ctx,
+                    args_dict,
+                    var_positional_field=_tool_var_positional_field(tool),
+                )
             except (CallDeferred, ApprovalRequired) as e:
                 # Control flow, not a validation error: the arguments are valid and the validator
                 # deliberately chose to request approval or defer. Carry the validated arguments
