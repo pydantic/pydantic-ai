@@ -235,9 +235,17 @@ def _delegated_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
 
 
 def _sent_copies(messages: Sequence[ModelMessage], held: Sequence[_PromptPart]) -> list[_PromptPart]:
-    """The parts of `held` that are in `messages`, the request's own copies of them: delegated messages are screened as sent."""
-    held_ids = {id(part) for part in held}
-    return [cast('_PromptPart', part) for request in messages for part in request.parts if id(part) in held_ids]
+    """What this request sends for each part of `held`: its copies in `messages`, found by `record_id`, else the part itself.
+
+    A copy keeps the record id of the part it was made from, also across a save and load of the history, which an
+    object's identity doesn't survive; a held part no request carries is still screened.
+    """
+    sent: dict[str, list[_PromptPart]] = {}
+    for request in messages:
+        for part in request.parts:
+            if (record_id := getattr(part, 'record_id', None)) is not None:
+                sent.setdefault(record_id, []).append(cast('_PromptPart', part))
+    return [copy for part in held for copy in sent.get(getattr(part, 'record_id', ''), [part])]
 
 
 def _all_delegated(parts: Sequence[object]) -> bool:
@@ -496,8 +504,16 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return await handler(request_context)
         if _all_delegated(parts):
             # Messages a delegating agent sent: each is screened, and redacted, on its own.
+            held = {
+                getattr(part, 'record_id', ''): part
+                for part in _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
+            }
             for part in parts:
-                await self._run_guard(ctx, [part], None, _prompt_text(part.content), prompt_parts=1)
+                # A copy sent to the model is screened as sent, and the part in the history it was made from is redacted too.
+                original = held.get(getattr(part, 'record_id', ''))
+                await self._run_guard(
+                    ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
+                )
             return await handler(request_context)
         prompt = _prompt_text(content)
         if not self.parallel:

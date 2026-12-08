@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ImageUrl,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     ModelResponseRejectedEvent,
@@ -768,6 +769,44 @@ class TestInputGuardrailRedaction:
 
         assert seen_prompts == ['the task', 'also the secret']
         assert (task.content, steering.content) == ('the task', '[redacted]')
+
+    async def test_copies_of_delegated_messages_are_matched_by_record_id_across_a_round_trip(self):
+        """A copy made by saving and loading the history is screened as sent, and the stored original is redacted too."""
+        seen_prompts: list[str] = []
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        class RoundTrip(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                request_context.messages = ModelMessagesTypeAdapter.validate_json(
+                    ModelMessagesTypeAdapter.dump_json(request_context.messages)
+                )
+                return request_context
+
+        agent = Agent(FunctionModel(respond), capabilities=[RoundTrip(), InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert 'also the secret' not in sent[0]
+        assert steering.content == '[redacted]'
 
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
