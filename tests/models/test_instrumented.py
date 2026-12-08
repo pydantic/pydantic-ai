@@ -42,7 +42,7 @@ from pydantic_ai import (
     VideoUrl,
     _otel_messages,
 )
-from pydantic_ai._instrumentation import MessageJsonCache, has_stale_message_json
+from pydantic_ai._instrumentation import MessageJsonCache, has_stale_message_json, operational_setting_attributes
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability
@@ -3637,3 +3637,27 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
         TextPart('It is sunny in Paris.'),
         version,
     )
+
+
+@pytest.mark.parametrize(
+    'settings,expected',
+    [
+        pytest.param(
+            {'timeout': 30.0, 'diarize': True},
+            {'pydantic_ai.request.timeout': 30.0, 'pydantic_ai.request.diarize': True},
+            id='numbers_and_flags',
+        ),
+        pytest.param(
+            {'languages': ['en', 'nl'], 'timestamps': 'word'},
+            {'pydantic_ai.request.languages': ['en', 'nl'], 'pydantic_ai.request.timestamps': 'word'},
+            id='codes',
+        ),
+        pytest.param({'timeout': 'soon', 'diarize': 'please'}, {}, id='text_in_a_number_or_flag_setting'),
+        pytest.param({'languages': ['en', {'nested': 'x'}]}, {}, id='list_with_a_non_code'),
+        pytest.param({'keyterms': ['Pydantic'], 'prompt': 'secret'}, {}, id='other_settings'),
+        pytest.param(None, {}, id='no_settings'),
+    ],
+)
+def test_operational_setting_attributes(settings: dict[str, object] | None, expected: dict[str, object]):
+    """Only the shared operational settings go on a span without content, and only as numbers, flags or codes."""
+    assert operational_setting_attributes(settings) == expected

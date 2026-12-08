@@ -72,6 +72,40 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'frequency_penalty',
 )
 
+OPERATIONAL_SETTING_ATTRIBUTES: dict[str, str] = {
+    'timeout': 'pydantic_ai.request.timeout',
+    'truncate': 'pydantic_ai.request.truncate',
+    'languages': 'pydantic_ai.request.languages',
+    'timestamps': 'pydantic_ai.request.timestamps',
+    'diarize': 'pydantic_ai.request.diarize',
+}
+"""Operational settings every model kind's span records, with or without `include_content`, by the attribute they go in.
+
+For a setting that carries no content and that the OpenTelemetry GenAI conventions give no `gen_ai.request.*` attribute,
+so it goes in our own `pydantic_ai.request.*` namespace. One shared mapping for every model kind: never per model or
+profile.
+"""
+
+_CODE_VALUED_SETTINGS = frozenset({'languages', 'timestamps'})
+"""Operational settings whose value can be a short code, like a language or a timestamp granularity, or a list of them."""
+
+
+def operational_setting_attributes(settings: Mapping[str, object] | None) -> dict[str, AttributeValue]:
+    """The `OPERATIONAL_SETTING_ATTRIBUTES` for `settings`: a number or a flag, or for a code-valued setting, its codes."""
+    attributes: dict[str, AttributeValue] = {}
+    for key, name in OPERATIONAL_SETTING_ATTRIBUTES.items():
+        value = (settings or {}).get(key)
+        if isinstance(value, bool | int | float):
+            attributes[name] = value
+        elif key in _CODE_VALUED_SETTINGS and isinstance(value, str):
+            attributes[name] = value
+        elif key in _CODE_VALUED_SETTINGS and isinstance(value, list | tuple):
+            codes = [item for item in cast(Sequence[object], value) if isinstance(item, str)]
+            if len(codes) == len(cast(Sequence[object], value)):
+                attributes[name] = codes
+    return attributes
+
+
 UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
 """Settings a model's span never records, even with `include_content`: they can carry credentials or request content.
 

@@ -12,6 +12,7 @@ from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._instrumentation import (
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
+    operational_setting_attributes,
     record_uncaught_errors,
     recorded_settings,
     serialize_any,
@@ -85,6 +86,7 @@ class InstrumentedImageGenerationModel(WrapperImageGenerationModel):
             **self.model_attributes(self.wrapped),
             'prompt_length': len(prompt),
             'input_image_count': len(images),
+            **operational_setting_attributes(settings),
         }
 
         settings_to_record = (

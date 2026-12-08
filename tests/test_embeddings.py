@@ -2848,6 +2848,19 @@ async def test_instrumentation_records_no_settings_without_include_content(capfi
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_instrumentation_records_operational_settings_with_or_without_content(
+    capfire: CaptureLogfire, include_content: bool
+):
+    """An operational setting, like `truncate`, carries no content, so it's on the span either way."""
+    embedder = Embedder(TestEmbeddingModel(), instrument=InstrumentationSettings(include_content=include_content))
+    await embedder.embed_query('Hello, world!', settings={'truncate': True})
+
+    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert span['attributes']['pydantic_ai.request.truncate'] is True
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_instrumentation_embeddings_honor_include_content(capfire: CaptureLogfire, include_content: bool):
     """The embedding span carries the returned vectors only when content capture is on."""
     embedder = Embedder(

@@ -14,6 +14,7 @@ from pydantic_ai._instrumentation import (
     ANY_ADAPTER,
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
+    operational_setting_attributes,
     record_uncaught_errors,
     recorded_settings,
     server_attributes,
@@ -84,6 +85,7 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
             **self.model_attributes(self.wrapped),
             'input_type': input_type,
             'inputs_count': inputs_count,
+            **operational_setting_attributes(settings),
         }
 
         if settings_to_record := recorded_settings(settings, self.instrumentation_settings):
