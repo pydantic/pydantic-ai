@@ -28,8 +28,6 @@ from ...messages import (
     CompactionPart,
     FilePart,
     FileUrl,
-    InstructionBaselinePart,
-    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -71,10 +69,8 @@ from .. import (
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
-    _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
-    _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
     get_user_agent,
 )
@@ -703,10 +699,6 @@ class GoogleInteractionsModel(Model[Client]):
                 result, files = await self._map_tool_return(part, context)
                 context.steps.append(result)
                 context.tool_files.extend(files)
-            case InstructionBaselinePart() | InstructionDeltaPart():
-                raise _unprojected_instruction_delta_error()
-            case SpeechPart():
-                raise _unconverted_speech_part_error()
             case _:
                 assert_never(part)
 
@@ -872,7 +864,7 @@ class GoogleInteractionsModel(Model[Client]):
             case NativeToolCallPart() | NativeToolReturnPart():
                 steps.extend(self._map_native_part(message, part))
             case SpeechPart():
-                raise _unconverted_speech_part_error()
+                raise _unprepared_part_error(part)
             case _:
                 assert_never(part)
         return steps
