@@ -5882,6 +5882,12 @@ class EditingCap(AbstractCapability[Any]):
         self.edit('wrap_tool_validate', args)
         return await handler(args)
 
+    async def after_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.edit('after_tool_validate', args)
+        return args
+
     async def before_tool_execute(
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
@@ -5904,7 +5910,14 @@ class EditingCap(AbstractCapability[Any]):
 @pytest.mark.parametrize('defer', [False, True])
 @pytest.mark.parametrize(
     'where',
-    ['before_tool_validate', 'wrap_tool_validate', 'before_tool_execute', 'wrap_tool_execute', 'tool'],
+    [
+        'before_tool_validate',
+        'wrap_tool_validate',
+        'after_tool_validate',
+        'before_tool_execute',
+        'wrap_tool_execute',
+        'tool',
+    ],
 )
 async def test_tool_stages_work_on_own_copy_of_args(where: str, defer: bool):
     """Each tool stage works on its own copy of the call arguments, whether or not the call is then deferred."""
@@ -5926,6 +5939,7 @@ async def test_tool_stages_work_on_own_copy_of_args(where: str, defer: bool):
         if where == 'tool':
             o['items'].append('edited')
         seen.append(list(o['items']))
+        assert p is o['items']
         if defer:
             raise ApprovalRequired()
         return 'ok'
