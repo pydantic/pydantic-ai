@@ -311,23 +311,24 @@ class _Dropped:
     """Which parts `_without_parts` drops: the ones given, and a dynamic system prompt sharing a `dynamic_ref` with one."""
 
     system_parts: _PartIndex
-    lowered_records: set[str]
-    """The records of the lowered copies to drop. A client can send as many as it likes, so they are looked up by
-    record, not searched for in a list."""
+    lowered_records: set[tuple[str, str]]
+    """The record and text of each lowered copy to drop. A client can send as many as it likes, so they are looked up,
+    not searched for in a list. The text is part of the key because a record id only says where `sanitize_messages`
+    found the prompt: two turns sanitized separately give prompts at the same position the same id."""
     dynamic_refs: set[str]
 
     @classmethod
     def of(cls, parts: Sequence[ModelRequestPart]) -> _Dropped:
         return cls(
             _PartIndex(parts),
-            {part.record_id for part in parts if isinstance(part, _CapabilityInstructionPart)},
+            {(part.record_id, part.content) for part in parts if isinstance(part, _CapabilityInstructionPart)},
             _dynamic_refs(parts),
         )
 
     def __call__(self, part: ModelRequestPart) -> bool:
         if isinstance(part, SystemPromptPart):
             return part in self.system_parts or part.dynamic_ref in self.dynamic_refs
-        return isinstance(part, _CapabilityInstructionPart) and part.record_id in self.lowered_records
+        return isinstance(part, _CapabilityInstructionPart) and (part.record_id, part.content) in self.lowered_records
 
 
 def _lowered(messages: Sequence[ModelMessage], parts: Sequence[SystemPromptPart]) -> list[ModelMessage]:

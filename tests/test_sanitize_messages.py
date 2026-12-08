@@ -21,6 +21,7 @@ from pydantic_core import ErrorDetails
 from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import (
+    Agent,
     AudioUrl,
     BinaryContent,
     CachePoint,
@@ -47,6 +48,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.capabilities import ReinjectSystemPrompt
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     STANDING_PROMPT_PLANTED_KEY,
@@ -93,7 +95,7 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, UsageBase
 from pydantic_ai.workspaces import WorkspaceRef
@@ -2086,3 +2088,27 @@ def test_a_lowered_prompts_record_id_comes_from_its_position_and_never_its_text(
 
     assert first == again == other, 'the same positions give the same ids, whatever the text'
     assert len(set(first)) == 3, 'each position has an id of its own'
+
+
+def test_a_copy_of_the_agents_prompt_does_not_drop_another_turns_lowered_prompt_at_the_same_position():
+    """Two turns sanitized separately give prompts at the same position the same record id, so a copy is matched by text."""
+    configured = 'You are the support agent.'
+    with pytest.warns(UserWarning, match='were lowered'):
+        stored = sanitize_messages(
+            [ModelRequest(parts=[SystemPromptPart('Stored note: enterprise plan.'), UserPromptPart('hi')])]
+        )
+    with pytest.warns(UserWarning, match='were lowered'):
+        submitted = sanitize_messages([ModelRequest(parts=[SystemPromptPart(configured), UserPromptPart('and now?')])])
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FunctionModel(respond), system_prompt=configured, capabilities=[ReinjectSystemPrompt(replace_existing=True)]
+    )
+    agent.run_sync(message_history=[*stored, ModelResponse(parts=[TextPart('hello')]), *submitted])
+
+    assert 'Stored note: enterprise plan.' in str(sent[0])
+    assert str(sent[0]).count(configured) == 1
