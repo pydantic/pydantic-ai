@@ -177,6 +177,63 @@ async def check_orders_exist(ctx: RunContext[RefundDeps], output: list[Refund]) 
   A field nothing reads is noise the model spends tokens on, so drop it. See
   [Don't gate actions on model-reported confidence](https://pydantic.dev/docs/ai/core-concepts/output/#model-reported-confidence).
 
+## Give the Model a Way to Say It Doesn't Know
+
+When the model can't find what it needs (no matching help article, a missing field, an empty search result), it fills
+the gap with a vague, plausible reply unless the output type offers another way out. Put that way out in `output_type`
+so your code can route it, instead of parsing filler text like "the team will get back to you":
+
+```python
+from pydantic import BaseModel
+
+from pydantic_ai import Agent
+
+
+class Article(BaseModel):
+    id: str
+    body: str
+
+
+class Answer(BaseModel):
+    text: str
+    source_ids: list[str]
+
+
+class NeedsHuman(BaseModel):
+    missing_info: str  # what the model needed but didn't find
+
+
+agent = Agent(
+    'openai:gpt-5.2',
+    name='support_agent',
+    output_type=[Answer, NeedsHuman],
+    instructions='Answer only from the articles your tools return. If they do not cover the question, say what is missing.',
+)
+
+
+@agent.tool_plain
+def search_articles(query: str) -> list[Article]:
+    """Search the help center."""
+    return []  # your own search
+
+
+result = agent.run_sync('How do I rotate my API key?')
+if isinstance(result.output, NeedsHuman):
+    ...  # escalate to a person with result.output.missing_info
+```
+
+- A list of output types gives each member its own output tool, so the model picks `NeedsHuman` as deliberately as it
+  picks `Answer`, and `isinstance` narrows the type. For a single output type, an optional `missing_info: str | None`
+  field works too; check it before acting on the other fields.
+- Have the model name what is missing, not report a confidence number (see the confidence bullet above).
+- Say in the instructions when to use it ("answer only from tool results"), so it doesn't invent an answer.
+- Use `TestModel(seed=...)` or `FunctionModel` to test that your code handles a `NeedsHuman` output, such as the
+  escalation branch. Whether the model actually picks it when nothing is found is model behavior, so check that with an
+  eval case against a real model (see [Testing and Debugging](./TESTING-AND-DEBUGGING.md)), where the result should be
+  `NeedsHuman`, not a filler reply.
+
+See [Output data](https://pydantic.dev/docs/ai/core-concepts/output/#structured-output) for unions and output modes.
+
 ## Dependency Injection
 
 Use `deps_type=...` plus `RunContext[...]` when tools or instructions need app state.

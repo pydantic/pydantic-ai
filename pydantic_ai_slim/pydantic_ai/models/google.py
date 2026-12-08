@@ -15,6 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
+from .._file_input import files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -43,6 +44,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -1572,6 +1574,11 @@ class GoogleModel(Model[Client]):
             message_parts[after_last_response:after_last_response] = tool_return_media
 
         return _split_function_responses(message_parts)
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return files_outside_media_types(
+            part.files, self.profile.get('google_supported_mime_types_in_tool_returns', ())
+        )
 
     async def _map_tool_return(
         self, part: ToolReturnPart, computer_call: _google_computer.GeminiFunctionCall | None = None

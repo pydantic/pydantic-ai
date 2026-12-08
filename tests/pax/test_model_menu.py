@@ -302,7 +302,7 @@ async def test_saved_model_picker_and_completion(tmp_path: Path) -> None:
     original = context.settings.model
     assert original is not None
     context.store.add_model(name='test')
-    assert model_completions(context, ['']) == ['add', 'settings', 'chains', *sorted([original, 'test'])]
+    assert model_completions(context, ['']) == ['add', 'decision', 'settings', 'chains', *sorted([original, 'test'])]
     assert model_completions(context, ['settings', '']) == sorted([original, 'test'])
     assert 'openai-codex:' in model_completions(context, ['add', ''])
     assert model_completions(context, ['test', 'extra']) == []
@@ -368,7 +368,7 @@ def test_empty_model_picker(tmp_path: Path) -> None:
         store=SettingsStore(tmp_path / 'empty.db'),
         apply_setting=lambda key, settings: None,
     )
-    assert model_completions(context, []) == ['add', 'settings', 'chains']
+    assert model_completions(context, []) == ['add', 'decision', 'settings', 'chains']
     widget = build_model_picker(context)
     assert widget.highlighted is not None
     assert not widget.highlighted.disabled
@@ -728,7 +728,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert '/add_model: Deprecated: use /model add' in help_text
     assert '/model_settings: Deprecated: use /model settings' in help_text
     assert '/chain: Alias of /model chains' in help_text
-    assert completions('/model ') == ['add', 'settings', 'chains', 'test']
+    assert completions('/model ') == ['add', 'decision', 'settings', 'chains', 'test']
     assert completions('/model settings ') == completions('/model_settings ') == ['test']
     assert 'openai-codex:' in completions('/model add ') and completions('/model add ') == completions('/add_model ')
     mid_turn = ('/model', '/model add', '/model settings', '/model chains', '/add_model', '/model_settings', '/chain')

@@ -717,6 +717,7 @@ jobs:
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
   # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests.
+  # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
     needs: classify
@@ -765,6 +766,7 @@ jobs:
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
           tests/pax/test_docs_parity.py
+          tests/test_skill_examples.py
           -n logical --dist=loadgroup
 
   content-checks:
@@ -989,11 +991,10 @@ jobs:
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
-  # is none. Keep the shard counts in step with `SPLITS` in the jobs below (3.11's is briefly
-  # behind; see the fetch step). It runs alongside `classify`, not after it, to stay off the
-  # critical path, so it also runs (and its result goes unused) on content-only and clai2-only
-  # changes, where the sharded jobs are skipped. That costs a few API calls; don't add
-  # `needs: classify` to save them.
+  # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
+  # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
+  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs
+  # a few API calls; don't add `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -1045,10 +1046,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
-            # also accepts the three-shard `main` runs from before the split. It also accepts a run
-            # whose fourth shard is still going; raise this to 4 once `main` has four-shard runs.
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
+            # 3.11 runs four shards. `fetch` skips a run that has not uploaded all of them, such as
+            # one whose fourth shard is still going.
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they

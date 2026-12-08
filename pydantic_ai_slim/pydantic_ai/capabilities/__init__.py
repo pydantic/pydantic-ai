@@ -55,6 +55,7 @@ from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc
 from .model_fallback import ModelFallback
+from .model_instructions import ModelInstructions, ModelInstructionsFunc
 from .native_compaction import NativeCompaction
 from .native_or_local import NativeOrLocalTool
 from .native_tool import NativeTool
@@ -101,6 +102,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         LocalWorkspace,
         MCP,
         ModelFallback,
+        ModelInstructions,
         NativeCompaction,
         PrefixTools,
         PrepareTools,
@@ -174,6 +176,8 @@ __all__ = [
     'ResolveModelId',
     'RetryOnModelErrors',
     'ModelFallback',
+    'ModelInstructions',
+    'ModelInstructionsFunc',
     'SelectModel',
     'SetToolMetadata',
     'SourcedInstruction',

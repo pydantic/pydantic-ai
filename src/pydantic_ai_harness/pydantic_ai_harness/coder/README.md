@@ -169,7 +169,7 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
    in this one's place, such as to add personal folders, or `skills=False` to leave it out. When the run already binds
    another `Skills`, such as one next to `Coder`, the bundled one steps aside rather than offer the same skills twice.
-6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
+6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
    sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
    one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
@@ -223,7 +223,7 @@ these rules. Coder does not include planning or the `run_command` family.
 
 ## Sub-agents
 
-With `sub_agents=True` (the default), `Coder` adds [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`,
+With `sub_agents=True` (the default), `Coder` adds [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`,
 which gives the agent `delegate_task` and one delegate, `self`: a fresh run of the same agent `Coder` is bound
 to. The delegate starts without this conversation, so the agent passes it everything it needs, and it has
 everything the agent has: the same model, workspace, instructions, and capabilities, including an approval

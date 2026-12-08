@@ -2,8 +2,8 @@
 
 A held call is put to the user as an `ask_user` question with three choices, so the terminal picker and
 the browser's question card both answer it; a typed answer denies the call with that reason. Whichever
-plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` whose handler is
-harness `approval_ask`. A call no handler answered, as in a session no one can be asked in, is denied by
+plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
+harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
 `full` by `KeepDelegatesChecked`.
 """
@@ -12,12 +12,12 @@ import difflib
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -37,7 +37,6 @@ from pydantic_ai_harness.permissions import (
     PermissionMode,
     PermissionRequest,
     Permissions,
-    approval_ask,
     ask_permissions,
     permission_requests,
 )
@@ -58,6 +57,9 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+TOOL_UNANSWERED = (
+    'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
+)
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
@@ -104,6 +106,8 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
         if results is not None:
             for held in permission_requests(requests):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
+            for tool_call in _tool_call_requests(requests):
+                results.approvals[tool_call.call.tool_call_id] = ToolDenied(TOOL_UNANSWERED)
             for plan in plan_approval_requests(requests):
                 results.approvals[plan.call.tool_call_id] = ToolDenied(PLAN_UNANSWERED)
         return results
@@ -147,25 +151,90 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
+_TOOL_APPROVAL_KEY = 'pax_tool_approval'
+
+
+class _ToolApprovalMetadata(BaseModel):
+    reason: str
+
+
+class _ToolCallRequest(PermissionRequest):
+    """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
+
+
+def require_tool_approval(reason: str) -> ApprovalRequired:
+    """Hold a non-shell/non-write tool call for Pax's approval handler. Internal to built-ins, not plugin API."""
+    return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
+    """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
+
+    Internal to built-ins, not part of the `pydantic_ai_pax.plugins` contract.
+    """
+    return 'tool' if isinstance(request, _ToolCallRequest) else request.action
+
+
+def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:
+    found: list[_ToolCallRequest] = []
+    for call in requests.approvals:
+        meta = requests.metadata.get(call.tool_call_id)
+        if not isinstance(meta, dict) or _TOOL_APPROVAL_KEY not in meta:
+            continue
+        try:
+            parsed = _ToolApprovalMetadata.model_validate(meta[_TOOL_APPROVAL_KEY])
+        except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
+            continue
+        found.append(
+            _ToolCallRequest(
+                call=call,
+                action='command',
+                subject=f'{call.tool_name}({call.args_as_json_str()})',
+                reason=parsed.reason,
+            )
+        )
+    return found
+
+
+def _tool_call_denial(reason: str | None) -> str:
+    message = 'The user denied this tool call, so it did not run.'
+    return f'{message} Their reason: {reason}' if reason else message
+
+
+async def _ask_tool_calls(requests: DeferredToolRequests, approve: Approver) -> DeferredToolResults | None:
+    """Put each call held with `require_tool_approval` to `approve`, one at a time; `None` when there is none."""
+    held = _tool_call_requests(requests)
+    if not held:
+        return None
+    approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+    for request in held:
+        chosen = await approve(request)
+        approvals[request.call.tool_call_id] = (
+            ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
+        )
+    return DeferredToolResults(approvals=approvals)
+
+
 def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
-    """Answer the calls `Permissions` (and, when given, `PlanMode`) holds, leaving other deferred calls to later handlers."""
-    if approve_plan is None:
-        return ApprovalHandler[AgentDepsT](approval_ask(approve))
+    """Answer the calls `Permissions`, `require_tool_approval` and, when given, `PlanMode` hold.
+
+    Other deferred calls are left to later handlers.
+    """
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
         del ctx, token
-        permission_results = await ask_permissions(requests, approve)
-        plan_results = await ask_plan_approval(requests, approve_plan)
-        if permission_results is None and plan_results is None:
+        answered = [await ask_permissions(requests, approve), await _ask_tool_calls(requests, approve)]
+        if approve_plan is not None:
+            answered.append(await ask_plan_approval(requests, approve_plan))
+        results = [result for result in answered if result is not None]
+        if not results:
+            # Empty results, not `None`, which would make the run wait for a token no one will resolve.
             return requests.build_results()
         approvals: dict[str, bool | DeferredToolApprovalResult] = {}
         metadata: dict[str, dict[str, Any]] = {}
-        if permission_results is not None:
-            approvals.update(permission_results.approvals)
-            metadata.update(permission_results.metadata)
-        if plan_results is not None:
-            approvals.update(plan_results.approvals)
-            metadata.update(plan_results.metadata)
+        for result in results:
+            approvals.update(result.approvals)
+            metadata.update(result.metadata)
         return DeferredToolResults(approvals=approvals, metadata=metadata)
 
     return ApprovalHandler[AgentDepsT](ask)
@@ -207,19 +276,21 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
+    options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
+    if not isinstance(request, _ToolCallRequest):
+        options.append(
+            QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
+        )
+    options.append(
+        QuestionOption(label=DENY, description='Do not run it. Type a reason instead to send it to the model.')
+    )
     return AskUserRequest(
         id=request.call.tool_call_id,
         questions=(
             Question(
                 header=HEADER,
                 question=text,
-                options=(
-                    QuestionOption(label=APPROVE, description='Run it this once.'),
-                    QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.'),
-                    QuestionOption(
-                        label=DENY, description='Do not run it. Type a reason instead to send it to the model.'
-                    ),
-                ),
+                options=tuple(options),
             ),
         ),
     )
@@ -255,8 +326,13 @@ async def ask_call_approvals(
     Those are calls such as a `requires_approval=True` tool's; the ones `Permissions` holds are left to its handler.
     `None` when there is none.
     """
-    held = {request.call.tool_call_id for request in permission_requests(requests)} | {
-        request.call.tool_call_id for request in plan_approval_requests(requests)
+    held = {
+        request.call.tool_call_id
+        for request in (
+            *permission_requests(requests),
+            *_tool_call_requests(requests),
+            *plan_approval_requests(requests),
+        )
     }
     calls = [call for call in requests.approvals if call.tool_call_id not in held]
     if not calls:
@@ -280,6 +356,8 @@ def shown_in_full(request: PermissionRequest) -> bool:
 
 
 def _question_text(request: PermissionRequest) -> str:
+    if isinstance(request, _ToolCallRequest):
+        return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     if request.action == 'command':
         return printable(f'{request.reason} Run this command?\n{request.subject}')
     return printable(f'{request.reason} Write {request.subject}?')

@@ -142,6 +142,10 @@ fi
         ([('pydantic_ai_slim/README.md', '')], {'content_only': 'true', 'docs_changed': 'true'}),
         ([('src/pydantic_ai_harness/README.md', '')], {'content_only': 'true', 'docs_changed': 'true'}),
         ([('.agents/skills/review/SKILL.md', '')], {'content_only': 'true', 'docs_changed': 'false'}),
+        (
+            [('pydantic_ai_slim/pydantic_ai/.agents/skills/building-pydantic-ai-agents/references/TOOLS.md', '')],
+            {'content_only': 'true', 'docs_changed': 'true'},
+        ),
         ([('.macroscope/ignore.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.macroscope/correctness/review-discipline.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.macroscope/AGENTS.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
@@ -655,7 +659,7 @@ def test_python_test_jobs_use_content_only_output():
         assert job['if'] == "needs.classify.outputs.content_only != 'true'"
 
 
-def test_docs_checks_cover_harness_readmes():
+def test_docs_only_job_runs_docs_and_skill_example_tests():
     docs_job = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['docs-only'])
     snippet_steps = [step for step in docs_job['steps'] if step.get('name') == 'Test documentation snippets']
     assert len(snippet_steps) == 1
@@ -669,6 +673,8 @@ def test_docs_checks_cover_harness_readmes():
         'tests/harness/test_docs_parity.py',
         'tests/harness/test_doc_snippets.py',
         'tests/harness/test_workspace_quickstarts.py',
+        # A change to only the core skill's Markdown runs this job, not `test`.
+        'tests/test_skill_examples.py',
     ):
         assert test_path in command
 

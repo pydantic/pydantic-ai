@@ -43,6 +43,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
@@ -112,6 +113,18 @@ _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with pgtask'
 
 
 class TestConstruction:
+    def test_engine_spec_declares_how_task_code_runs(self) -> None:
+        """Task code replays against its checkpoints on an ordinary loop, and nothing stops it when it blocks.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = PGTaskDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+            True,
+            True,
+            False,
+        )
+
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
             Agent(_make_model(), capabilities=[PGTaskDurability()])
@@ -956,6 +969,38 @@ class TestParallelExecutionMode:
         assert (stored[(step, 0)], stored[(step, 1)]) == (
             {'result': 'first', 'kind': 'tool_return'},
             {'result': 'second', 'kind': 'tool_return'},
+        )
+
+    async def test_background_tools_are_refused_when_tools_run_concurrently(self, pgtask_db: PGTaskDatabase) -> None:
+        # Suspending ends the run, which would cancel a background task and lose its result
+        # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
+            name='bg',
+            capabilities=[PGTaskDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def research() -> str:
+            return 'findings'  # pragma: no cover
+
+        errors: list[UserError] = []
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(UserError) as error:
+                await agent.run('go')
+            errors.append(error.value)
+
+        task_id = await run_in_task(pgtask_db, body)
+        assert requests == {'calls': 0}
+        assert await checkpoints(pgtask_db, task_id) == {}
+        assert [str(error) for error in errors] == snapshot(
+            [
+                "`BackgroundTools` cannot run 'research' in the background under pgtask with tools running concurrently: "
+                'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
+                "engine's default `parallel_execution_mode='sequential'`, where background tools run in the foreground."
+            ]
         )
 
 

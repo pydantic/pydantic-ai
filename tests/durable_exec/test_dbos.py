@@ -57,6 +57,7 @@ from pydantic_ai import (
     Tool,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -2936,6 +2937,19 @@ def test_dbos_mcp_wrapper_visit_and_replace():
 # ==========================================
 
 
+def test_dbos_durability_engine_spec_declares_how_workflow_code_runs() -> None:
+    """Recovery replays workflow code on an ordinary loop, and nothing stops it when it blocks.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = DBOSDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        True,
+        True,
+        False,
+    )
+
+
 def _durability_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Simple model function for durability tests."""
     # The first message carries the prompt and its first part is the `UserPromptPart`, so none of these branch.
@@ -3979,6 +3993,42 @@ async def test_dbos_dynamic_tool_enqueue_in_workflow_reaches_the_model(dbos: DBO
 
     assert await run_workflow() == ['run', 'later']
     assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
+
+
+async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_the_model(dbos: DBOS) -> None:
+    """A tool call's recorded result carries what it enqueues even when its `ToolReturn.content` isn't `UserContent`."""
+    hooks = Hooks[object]()
+
+    @hooks.on.after_tool_execute
+    async def repair(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        return ToolReturn('ok', content='repaired')
+
+    async def notify(ctx: RunContext[object]) -> ToolReturn:
+        ctx.enqueue('later')
+        # Deliberately not `UserContent`: only the `repair` hook above lets the run accept the result.
+        return ToolReturn('ok', content=[cast(Any, {'not': 'user content'})])
+
+    def build(name: str, *capabilities: AbstractCapability[object]) -> Agent[object, str]:
+        return Agent(
+            TestModel(),
+            deps_type=object,
+            name=name,
+            tools=[Tool(notify, metadata={'dbos': {'child_workflow': {}}})],
+            capabilities=[hooks, *capabilities],
+        )
+
+    plain = build('dbos_raw_content_enqueue_plain')
+    agent = build('dbos_raw_content_enqueue', DBOSDurability())
+
+    @DBOS.workflow()
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
+
+    expected = ['run', 'later', 'repaired']
+    assert _user_prompts((await plain.run('run')).all_messages()) == expected
+    assert await run_workflow() == expected
 
 
 @dataclass(kw_only=True)
