@@ -1085,8 +1085,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def close(self, reason: SessionEndReason) -> None:
         """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
         dropped = [
-            *(f'{text} (steering)' for text in self.session.unread_steering),
-            *(entry.text for entry in self._queued_prompts()),
+            *((text, ' (steering)') for text in self.session.unread_steering),
+            *((entry.text, '') for entry in self._queued_prompts()),
         ]
         shown = self.process.live.shown_console
         out = self.console if self.terminal is not None or shown is None else shown
@@ -1094,7 +1094,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if dropped:
             lines = [
                 f'Input that never ran{where} is dropped:',
-                *(f'  {_preview(text)}' for text in dropped[:_DROPPED_SHOWN]),
+                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
             ]
             if len(dropped) > _DROPPED_SHOWN:
                 lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
