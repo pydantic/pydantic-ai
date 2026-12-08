@@ -78,7 +78,7 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 ## In practice
 
-Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, the [harness Quick start](../../README.md#quick-start) agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
+Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, an agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
 
 See [the full Logfire
 trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
@@ -135,7 +135,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model

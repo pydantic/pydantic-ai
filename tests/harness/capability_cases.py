@@ -64,6 +64,7 @@ from pydantic_ai_harness import (
     FileSystem,
     Goal,
     Grain,
+    InContextCompaction,
     InputGuardrail,
     KeenableSearch,
     LabelCrossModelHistory,
@@ -408,6 +409,10 @@ def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
+def _check_in_context(merged: InContextCompaction[None]) -> None:
+    assert merged.max_quotes == 5
+
+
 def _check_relevance(merged: RelevanceCompaction[None]) -> None:
     assert merged.keep_tokens == 7
 
@@ -717,6 +722,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_summarizing,
         ),
         build=lambda _: SummarizingCompaction(TestModel(), max_messages=6, keep_messages=2),
+    ),
+    'InContextCompaction': CapabilityCase(
+        Combines(
+            'two would each make a record request, the second compacting the first record',
+            lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
+            _check_in_context,
+        ),
     ),
     'ComputerUse': CapabilityCase(
         Combines(
@@ -1471,13 +1483,16 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
-        # this case in CI (`DURABLE_TEMPORAL` exempts it).
+        # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
+        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again
+        # (`DURABLE_DBOS` exempts it, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
+        # repeat). Temporal refuses it without `llm` (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
-            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
-            durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+            # Its stand-in browser agent's two requests, one per step, which `_durable_cases` counts under
+            # `UNPROMPTED_REQUEST`, the second one numbered.
+            durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
         ),
     ),
     'SmartSearch': CapabilityCase(

@@ -210,7 +210,7 @@ Use [`ModelSettings.extra_headers`][pydantic_ai.settings.ModelSettings.extra_hea
 `Converse`, `ConverseStream`, and `CountTokens` requests. This is useful for routing requests through an API gateway
 or proxy that requires custom headers:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.bedrock import BedrockModelSettings
 
@@ -261,7 +261,7 @@ Anthropic models reject a request where a one-hour cache point comes after a fiv
 
 Use `bedrock_cache_messages` to automatically cache the last user message:
 
-```python {test="skip"}
+```python {test="skip - prints Bedrock's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent
 from pydantic_ai.models.bedrock import BedrockModelSettings
 
@@ -289,7 +289,7 @@ print(f'Cache read: {result2.response.usage.cache_read_tokens}')
 
 Combine multiple cache settings for maximum savings:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
 
@@ -313,13 +313,14 @@ def search_docs(ctx: RunContext, query: str) -> str:
 
 result = agent.run_sync('Search for Python best practices')
 print(result.output)
+#> Follow PEP 8, write tests and use type hints.
 ```
 
 #### Example 3: Fine-Grained Control with CachePoint
 
 Use manual `CachePoint` markers to control cache locations precisely:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 
 agent = Agent(
@@ -334,13 +335,14 @@ result = agent.run_sync([
     'First question'
 ])
 print(result.output)
+#> The documentation answers it in its first section.
 ```
 
 #### Accessing Cache Usage Statistics
 
 Access cache usage statistics via [`RequestUsage`][pydantic_ai.usage.RequestUsage]:
 
-```python {test="skip"}
+```python {test="skip - prints Bedrock's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent, CachePoint
 
 agent = Agent('{{ bedrock:medium }}')
@@ -377,7 +379,7 @@ Each setting uses **at most 1 cache point**, but you can combine them. The excep
 
 When cache points from all sources (settings + `CachePoint` markers) exceed 4, Pydantic AI automatically removes the cache point after the append-mode instructions first (when another one ends the static instructions or system prompt), then excess cache points from **older message content** (keeping the most recent ones).
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.bedrock import BedrockModelSettings
 
@@ -405,6 +407,7 @@ result = agent.run_sync([
 ])
 # Final cache points: instructions + tools + Context 2 + Context 3 = 4
 print(result.output)
+#> The answer draws on the three most recent contexts.
 ```
 
 **Key Points**:
@@ -551,7 +554,7 @@ async def main():
 
 [Amazon Bedrock Mantle](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html) serves OpenAI GPT-5.x and GPT-OSS models through an OpenAI-compatible API. See [OpenAI model routes](#bedrock-openai-model-routes) for which models are also available through Converse. Use the `bedrock-mantle:` prefix:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 
 agent = Agent('bedrock-mantle:openai.gpt-5.6-luna')
@@ -577,7 +580,7 @@ GPT-OSS on the `/v1` Responses endpoint ignores the top-level `instructions` fie
 
 To use a custom Mantle origin (for example a proxy), pass a `base_url` to [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider]; its origin (with any `/openai/v1` or `/v1` suffix stripped) is used to route between the two endpoint families per model, just like `region_name`:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.bedrock_mantle import BedrockMantleResponsesModel
 from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
