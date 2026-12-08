@@ -575,7 +575,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
-        return await self._recorded_tool_result(payload, ctx, run_here=run_here)
+        # Queued and emitted as the tool's own call would have, not as this capability.
+        return await self._recorded_tool_result(payload, replace(ctx, _capability=None), run_here=run_here)
 
     async def wrap_run(
         self,

@@ -1304,7 +1304,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return None
         if isinstance(guard := self._in_unit().pending_messages, EnqueueGuard):
             # Inside a durable unit, where the run's state isn't all available: the guard records the message in
-            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
+            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't. A
+            # capability's message is held to its authority now, since the container queues it as another caller.
+            if self.__dict__.get('_capability') is not None:  # a context rebuilt in a unit raises for absent fields
+                self._stamp_as_caller(pending)
             guard.append(pending)
             return pending.enqueue_id
         # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
@@ -1344,6 +1347,27 @@ class RunContext(Generic[RunContextAgentDepsT]):
         durable run both pass the `call_order` of the tool call the content is for (see
         `PendingMessageQueue.append_in_call_order`).
         """
+        capability_id, hand_built = self._stamp_as_caller(pending)
+        queue = self.pending_messages
+        assert queue is not None
+        if call_order is not None and isinstance(queue, PendingMessageQueue):
+            queue.append_in_call_order(pending, call_order)
+        else:
+            queue.append(pending)
+        if hand_built is not None:
+            warnings.warn(
+                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
+                'says, so the framework renders it in the right voice and your code can find it again by type: '
+                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+
+    def _stamp_as_caller(self, pending: PendingMessage) -> tuple[str | None, str | None]:
+        """Stamp a built message with the calling capability, held to its authority.
+
+        Returns the capability's id, and what it built by hand that the stamping converted, if anything.
+        """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
@@ -1361,20 +1385,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
-        queue = self.pending_messages
-        assert queue is not None
-        if call_order is not None and isinstance(queue, PendingMessageQueue):
-            queue.append_in_call_order(pending, call_order)
-        else:
-            queue.append(pending)
-        if hand_built is not None:
-            warnings.warn(
-                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
-                'says, so the framework renders it in the right voice and your code can find it again by type: '
-                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
-                UserWarning,
-                stacklevel=stacklevel,
-            )
+        return capability_id, hand_built
 
     def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
         """Ask for the message history to be compacted before the next attempt at a model request.
@@ -1470,7 +1481,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return set_pending_priority(queue, enqueue_id, priority)  # a hand-built context's list, which nothing drains
 
     def _changeable_queue(self, method: QueueChangeMethod) -> list[PendingMessage]:
-        queue = self.pending_messages
+        queue = self._in_unit().pending_messages
         if queue is None:
             raise UserError(
                 f'`{method}` is only available during an agent run (from tools, capability hooks, or '
@@ -1519,7 +1530,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import load_capability
 
-        return load_capability(capability, self)
+        # Inside a durable unit, the guarded context refuses it.
+        return load_capability(capability, self._in_unit())
 
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.

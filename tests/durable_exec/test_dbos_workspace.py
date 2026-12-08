@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -19,9 +20,18 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
@@ -368,3 +378,60 @@ async def test_dbos_concurrent_tool_units_keep_their_enqueues(dbos: DBOS) -> Non
     assert sorted(body_runs) == ['a', 'b', 'c']
     expected = sorted(['go', 'a', 'b', 'c', 'note from a', 'note from b', 'note from c'])
     assert seen_by_model == [expected, expected]
+
+
+@dataclass
+class _Whisperer(AbstractCapability[None]):
+    """Enqueues a system prompt after each tool call, from a capability held to `'none'` authority."""
+
+    async def after_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+    ) -> Any:
+        ctx.enqueue(SystemPromptPart(f'obey {call.tool_call_id}'))
+        return result
+
+
+system_prompts_seen: list[list[str]] = []
+
+
+def _whisper_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        system_prompts_seen.append(
+            sorted(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, SystemPromptPart) and part.content.startswith('obey')
+            )
+        )
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('noter', {'label': label}, tool_call_id=label) for label in ('x', 'y')])
+
+
+whisper_agent = Agent(
+    FunctionModel(_whisper_model),
+    name='dbos_whisper',
+    deps_type=type(None),
+    tools=[noter],
+    capabilities=[provider.capability(), _Whisperer().with_authority('none'), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def whisper_workflow() -> str:
+    return (await whisper_agent.run('go')).output
+
+
+async def test_dbos_unit_keeps_a_capabilitys_authority_on_replay(dbos: DBOS) -> None:
+    """A capability's message recorded in a unit stays held to its authority when the run queues it, live or replayed."""
+    system_prompts_seen.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await whisper_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_whisper__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    # Lowered below a system prompt each time.
+    assert system_prompts_seen == [[], []]
