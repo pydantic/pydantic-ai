@@ -149,7 +149,7 @@ async def review_call(
     a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
     the user. Without a request-response model, `auto` stays rule-based and the command runs.
 
-    A cell's verdict is kept in `cells`, by the cell and the prompt, so its other commands reuse it.
+    The latest cell's verdict is kept in `cells`, by the cell and the prompt, so its other commands reuse it.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -175,6 +175,8 @@ async def review_call(
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
     if made is not call and cells is not None:
+        # Only the latest cell: its commands run back to back, and nothing older is needed.
+        cells.clear()
         cells[key] = cleared
     return cleared
 
