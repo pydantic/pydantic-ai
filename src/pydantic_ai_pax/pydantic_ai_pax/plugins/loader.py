@@ -69,7 +69,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by, parts
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -183,7 +183,7 @@ class PluginLoads(AbstractCapability[DepsT]):
 
 
 # What a deferred group's members can't do: core sets these up before the group loads, or never for a member.
-_RUN_SETUP = ('get_workspace', 'get_model', 'get_wrapper_model', 'wrap_run', 'before_run')
+_RUN_SETUP = ('get_workspace', 'get_model', 'get_wrapper_model', 'resolve_model_id', 'wrap_run', 'before_run')
 _PASS_THROUGH = {
     getattr(base, method)
     for base in (AbstractCapability, WrapperCapability, CombinedCapability)
@@ -195,11 +195,9 @@ def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapabili
     """Whether `capability` can join a deferred group: not a function, nothing in it deferred or setting up the run."""
     if not isinstance(capability, AbstractCapability):
         return False
-    root = cast('AbstractCapability[Any]', capability)
-    found = [root]
-    root.apply(found.append)
     return not any(
-        c.defer_loading or any(getattr(type(c), method) not in _PASS_THROUGH for method in _RUN_SETUP) for c in found
+        part.defer_loading or any(getattr(type(part), method) not in _PASS_THROUGH for method in _RUN_SETUP)
+        for part in parts(cast('AbstractCapability[Any]', capability))
     )
 
 
@@ -456,9 +454,13 @@ class SessionPlugins(Generic[DepsT]):
         bound: list[AgentCapability[DepsT]] = []
         groups: list[str] = []
         for name, group in groupby(self._active_capabilities(), key=lambda item: item[0]):
-            capabilities = [self._guarded(name, capability) for _, capability in group]
-            members: list[AbstractCapability[DepsT]] = [
-                capability for capability in capabilities if _groupable(capability)
+            raw = [capability for _, capability in group]
+            capabilities = [self._guarded(name, capability) for capability in raw]
+            # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
+            members = [
+                cast('AbstractCapability[DepsT]', guarded)
+                for capability, guarded in zip(raw, capabilities)
+                if _groupable(capability)
             ]
             # Without instructions or tools, binding it doesn't move the prefix, and a group would add the loader.
             if name not in self._deferred or not any(

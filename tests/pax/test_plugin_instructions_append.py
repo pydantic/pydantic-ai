@@ -16,10 +16,12 @@ from rich.console import Console
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
@@ -133,6 +135,24 @@ async def test_a_plugin_enabled_mid_conversation_appends_its_instructions(tmp_pa
     assert model.appended(1) == [catalog(), loaded()]
     # Stated once: the third request is not sent it again.
     assert model.appended(2) == []
+    await session.loader.close('exit')
+
+
+async def test_a_capability_built_from_settings_appends_its_instructions(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    session.store.save_plugin(
+        PluginSettings(
+            id='greeter',
+            factory='pydantic_ai.capabilities:Capability',
+            settings={'instructions': 'Use greet to greet.'},
+        )
+    )
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
     await session.loader.close('exit')
 
 
@@ -332,11 +352,19 @@ class Guard(AbstractCapability[None]):
         pass  # pragma: no cover
 
 
+@dataclass
+class ResolvesModels(AbstractCapability[None]):
+    async def resolve_model_id(self, ctx: ModelResolutionContext[None], *, model_id: str) -> Model | None:
+        return None  # pragma: no cover
+
+
 def test_a_capability_setting_up_the_run_or_deferring_one_is_not_grouped() -> None:
     assert _groupable(Capability[None](instructions='Grouped.'))
     assert not _groupable(Workspaced())
     assert not _groupable(Guard())
     assert _groupable(Capability[None](instructions='Wrapped.').prefix_tools('x'))
+    assert not _groupable(Guard().prefix_tools('x'))
+    assert not _groupable(ResolvesModels())
     assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
     assert not _groupable(lambda ctx: None)
 
