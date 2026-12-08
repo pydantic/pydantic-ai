@@ -1309,6 +1309,7 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     await a.loader.close('exit')
     await d.loader.fire(TurnEnd(text='hi', outcome='completed'))
     assert (c.text, d.text, off.text) == ('turn in d for conversation-d\n', '', ''), 'older holder c, not d or off'
+    assert host.status is c.loader.live_session.host.status, 'the status row follows the adopting session'
     await c.loader.close('exit')
     await d.loader.close('exit')
     host.console.print('fallback')

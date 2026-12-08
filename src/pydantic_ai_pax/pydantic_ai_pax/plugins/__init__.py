@@ -1161,7 +1161,7 @@ class PluginHost(Generic[DepsT]):
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
         and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
         check automated idle wake-up turns with no user prompt; see the methods and properties of the
-        same names. `commands` is the shell's registry, or a function returning it each time, which `complete` reads; `sessions` its saved
+        same names. `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a

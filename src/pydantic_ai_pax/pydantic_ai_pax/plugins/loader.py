@@ -644,7 +644,7 @@ class SessionPlugins(Generic[DepsT]):
             wake=(lambda: here().wake()) if process and wake else wake,
             can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
-            commands=(lambda: here_plugins()._commands) if process else self._commands,
+            commands=(lambda: binding.session._commands) if process else self._commands,
             sessions=self._sessions,
             setting=(lambda key: here().setting(key)) if process and setting else setting,
             plugins=_HerePlugins(here_plugins) if process else self,
