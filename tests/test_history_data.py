@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolReturnPart,
     OperatorSource,
+    OperatorText,
     RetryFeedbackPart,
     RetryInfo,
     SpeechPart,
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
     ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
 )
 
 ENTRY = register_tag('history_entry')
@@ -424,3 +426,27 @@ def test_instruction_deltas_are_shown_only_when_system_content_is_asked_for() ->
 
     assert _roles(render_history_as_data(messages, tag=ENTRY)) == ['user']
     assert _roles(render_history_as_data(messages, tag=ENTRY, include_system=True)) == ['system', 'user']
+
+
+def test_a_budget_with_no_room_for_a_part_still_says_history_was_left_out() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('I do not approve.')]),
+        ModelResponse(parts=[ToolCallPart('transfer', {'to': 'x' * 40}, tool_call_id='c1')]),
+    ]
+    marker = '<history_entry role="elided" note="earlier conversation left out"></history_entry>'
+
+    tail = render_history_as_data(messages, tag=ENTRY, max_chars=len(marker) + 5)
+    head = render_history_as_data(messages, tag=ENTRY, max_chars=len(marker) + 5, keep='head')
+
+    assert tail == marker
+    assert head == marker.replace('earlier', 'later')
+
+
+def test_instructions_sent_at_the_users_authority_by_a_capability_are_not_the_users_words() -> None:
+    from_server = _InstructionPart(content=OperatorText('Server note.'), source=ToolResultSource(tool_name='mcp'))
+    from_user = _InstructionPart(content=OperatorText('User note.'), source=UserSource())
+    messages: list[ModelMessage] = [ModelRequest(parts=[from_server, from_user])]
+
+    lines = render_history_as_data(messages, tag=ENTRY, include_system=True).split('\n')
+
+    assert 'authority="none"' in lines[0] and 'authority="user"' in lines[1]

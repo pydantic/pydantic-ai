@@ -30,6 +30,7 @@ from .messages import (
     ToolReturnPart,
     UserContent,
     UserPromptPart,
+    UserSource,
 )
 
 HISTORY_AS_DATA_NOTE = (
@@ -167,15 +168,24 @@ def _clamped(
     if keep == 'head':
         kept = _prefix(elements, budget)
         # Not even one element fits whole: keep the oldest, cut to the budget, inside its own element.
-        return '\n'.join([*kept, elision]) if kept else _truncated(elements[0], max_chars, from_end=False)
+        return (
+            '\n'.join([*kept, elision])
+            if kept
+            else _truncated(elements[0], max_chars, from_end=False) or _marker(elision, max_chars)
+        )
     head: list[str] = []
     if keep == 'head_and_tail':
         head = _prefix(elements, budget // 2)
     tail = _suffix(elements[len(head) :], budget - _joined_len(head) - (1 if head else 0))
     if not tail and not head:
         # Not even one element fits whole: keep the newest, cut to the budget, inside its own element.
-        return _truncated(elements[-1], max_chars, from_end=True)
+        return _truncated(elements[-1], max_chars, from_end=True) or _marker(elision, max_chars)
     return '\n'.join([*head, elision, *tail])
+
+
+def _marker(elision: str, max_chars: int) -> str:
+    """The element that says history was left out, when nothing else fits, if it fits."""
+    return elision if len(elision) <= max_chars else ''
 
 
 def _joined_len(elements: Sequence[str]) -> int:
@@ -317,7 +327,9 @@ def _describe_capability(
     text = _text(part.model_content())
     if base['authority'] == 'operator':
         return ('system', text, base) if include_system else None
-    return 'data', text, {**base, 'kind': part.kind}
+    # Who wrote it is not the authority the capability's ceiling sends it at: only the user's own source is the user's.
+    written = base if isinstance(part.source, UserSource) else {**base, 'authority': 'none'}
+    return 'data', text, {**written, 'kind': part.kind}
 
 
 def _cut(text: str, max_chars: int) -> str:
