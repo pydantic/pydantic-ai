@@ -10,11 +10,12 @@ without host credentials or writable host mounts: clone the repo inside it and e
 - Run `capture.sh <tape>` for only the tape you need: with no arguments it re-renders every README image. Use the
   tape that already shows the feature, or add one under `tapes/`. Commit a new tape only if a docs page shows it
   (then add it to the default list in `capture.sh`); otherwise delete it once the shot is taken.
-- For a before shot, run the same tape from a separate worktree of `main` (`git worktree add <dir> origin/main`,
-  then `make install` there), never by switching or stashing the PR's checkout.
-- `capture.sh` writes into `docs/images/`, overwriting the README images. Move your PNG out, then run
-  `git checkout -- src/pydantic_ai_pax/docs/images && git clean -f -- src/pydantic_ai_pax/docs/images` before
-  committing, so `docs/images/` matches `main`. With `PAX_SHOTS_KEEP=1`, the shot also stays in the kept temp
+- For a before shot, run `main`'s tape from a separate worktree of `main` (`git worktree add <dir> origin/main`,
+  then `make install` there), never by switching or stashing the PR's checkout. A tape from an untrusted PR runs
+  in the sandbox, even for the before shot: VHS runs its commands as you.
+- `capture.sh` writes into `docs/images/`, overwriting the README images. Keep the images of docs pages this PR
+  changes (they belong in the PR, as Docs parity in `AGENTS.md` says). Move any other PNG out, then restore the
+  rest: `git checkout -- <file>` for changed images and `git clean -f -- <file>` for new ones. With `PAX_SHOTS_KEEP=1`, the shot also stays in the kept temp
   directory's `shots/`.
 - For the web UI, capture only the `pax --web` page, leaving out the address bar (its URL carries the launch
   token) and terminal output, with no private data in the session.
@@ -29,7 +30,8 @@ number (`14730/picker.png`), and link it as
 SHA, not the branch, so a later push to `pr-assets` can't change what the PR shows.
 
 Commit it from a separate worktree, never by switching the PR's. Run `git fetch origin pr-assets` first, then
-`git worktree add <dir> pr-assets`; only if it doesn't exist on `origin`, `git worktree add --orphan -b pr-assets
+`git worktree add -B pr-assets <dir> origin/pr-assets` (starting from the remote, not a stale local branch); only
+if it doesn't exist on `origin`, `git worktree add --orphan -b pr-assets
 <dir>` so it doesn't carry `main`'s history. Never force-push `pr-assets`: it is shared and earlier PRs pin its
 commits.
 
