@@ -200,6 +200,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         except BaseException as error:
             # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
             # activated either way, and the cleanup is shielded so the cancellation can't skip it.
+            rollback_errors: list[Exception] = []
             with anyio.CancelScope(shield=True):
                 rollback_errors = await roll_back_activation(ctx, since=activated_before)
                 for toolset in owned:

@@ -665,6 +665,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         except BaseException as error:
             # Also a cancellation: what this call activated is deactivated either way, shielded so the cancellation
             # can't skip it.
+            rollback_errors: list[Exception] = []
             with anyio.CancelScope(shield=True):
                 rollback_errors = await _deactivate_in_order(reversed(newly_activated), ctx)
             if rollback_errors and isinstance(error, Exception):

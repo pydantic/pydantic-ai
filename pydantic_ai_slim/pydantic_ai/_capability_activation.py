@@ -48,7 +48,9 @@ async def roll_back_activation(ctx: RunContext[AgentDepsT], *, since: Collection
     so that none of them is skipped.
     """
     activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    errors: list[Exception] = []
     with anyio.CancelScope(shield=True):
-        return await _deactivate_in_order(
+        errors = await _deactivate_in_order(
             [capability for key, capability in reversed(activated.items()) if key not in since], ctx
         )
+    return errors
