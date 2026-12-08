@@ -298,10 +298,10 @@ class SqliteSessionStore:
             )
             conn.execute('CREATE TABLE IF NOT EXISTS conversation_writes (id TEXT PRIMARY KEY, token TEXT NOT NULL)')
             # Any other write of a conversation, also by a version of this store without tokens, drops its token.
-            for event in ('UPDATE OF messages', 'DELETE'):
+            for event, row in (('INSERT', 'new'), ('UPDATE OF messages', 'old'), ('DELETE', 'old')):
                 conn.execute(
                     f'CREATE TRIGGER IF NOT EXISTS "conversation_writes {event}" AFTER {event} ON conversations '
-                    'BEGIN DELETE FROM conversation_writes WHERE id = old.id; END'
+                    f'BEGIN DELETE FROM conversation_writes WHERE id = {row}.id; END'
                 )
             # `updated_at` is stored after the transcript, so ordering by it without an index reads every transcript.
             conn.execute('CREATE INDEX IF NOT EXISTS conversations_updated_at ON conversations (updated_at DESC, id)')

@@ -420,6 +420,11 @@ async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypa
 
     await other.delete(source=b)
     b = await other.save(summary=ConversationSummary(id=b.id, workspace='/w'), messages=second)
+    b, kept = await grow(b, second)
+    assert not kept
+
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.execute('INSERT OR REPLACE INTO conversations SELECT * FROM conversations WHERE id = ?', (b.id,))
     _, kept = await grow(b, second)
     assert not kept
 
@@ -462,6 +467,7 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -
         ModelRequest(parts=[ToolReturnPart('tool', {'__harness_external_media__': True}, tool_call_id='c')]),
     ]
     summary = await check(store, summary)
+    assert '__harness_external_literal__' in row(summary.id)[0]
     history += [
         ModelRequest(parts=[ToolReturnPart('tool', 'lone \ud800', tool_call_id='d')]),
         ModelRequest(parts=[UserPromptPart('more')]),
