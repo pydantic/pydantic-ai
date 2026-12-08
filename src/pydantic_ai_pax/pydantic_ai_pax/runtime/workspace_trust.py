@@ -91,7 +91,19 @@ def _local_workspaces(
 
 
 def _is_pax_pick(workspace: LocalWorkspace[Any], launch_directory: Path) -> bool:
-    return workspace.authority == 'operator' and Path(workspace.working_dir).resolve() == launch_directory.resolve()
+    """Whether `workspace` is the launch directory, or a link to something inside it, which "No" must still cover.
+
+    A root that is a link is looked at where it leads now: one that led to the launch directory and was retargeted to
+    a folder in it can't move the run out from under the answer. A root that goes through no link, and any root outside the
+    launch directory, is the agent code's choice and keeps what it declares.
+    """
+    if workspace.authority != 'operator':
+        return False
+    root = Path(workspace.working_dir)
+    launch = launch_directory.resolve()
+    target = root.resolve()
+    through_link = Path(os.path.normpath(root)) != target
+    return target == launch or (through_link and target.is_relative_to(launch))
 
 
 def needs_folder_trust(capabilities: Sequence[AgentCapability[Any]], launch_directory: Path) -> bool:

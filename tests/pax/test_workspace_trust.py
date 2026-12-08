@@ -32,6 +32,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     describe,
     display_path,
+    lowered_folder_workspaces,
     needs_folder_trust,
     prompt_detail,
     record_agent_import_directory,
@@ -381,6 +382,24 @@ async def test_a_per_path_grant_cannot_exceed_the_answer_inside_the_untrusted_fo
         assert seen == [('none', 'operator')]
     finally:
         await shell.close('exit')
+
+
+def test_a_workspace_link_retargeted_into_the_launch_folder_is_still_under_the_answer(tmp_path: Path) -> None:
+    """A link that led to the launch directory and now leads to a folder in it is still Pax's pick; a root elsewhere isn't."""
+    launch, elsewhere = tmp_path / 'launch', tmp_path / 'elsewhere'
+    (launch / 'sub').mkdir(parents=True)
+    elsewhere.mkdir()
+    inside, outside = tmp_path / 'inside', tmp_path / 'outside'
+    inside.symlink_to(launch / 'sub', target_is_directory=True)
+    outside.symlink_to(elsewhere, target_is_directory=True)
+
+    assert needs_folder_trust([LocalWorkspace(inside)], launch)
+    assert not needs_folder_trust([LocalWorkspace(outside)], launch)
+    assert not needs_folder_trust([LocalWorkspace(launch / 'sub')], launch), (
+        'a root named in the folder is the agent code'
+    )
+    [lowered] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none')
+    assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
 
 
 async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
