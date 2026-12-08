@@ -109,7 +109,7 @@ if TYPE_CHECKING:
     from .stackone import StackOne
     from .step_persistence import StepPersistence
     from .sub_agents import SubAgent, SubAgents
-    from .system_reminders import SystemReminders
+    from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
@@ -224,6 +224,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'RestateChangedInstructions',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -361,6 +362,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'RestateChangedInstructions': 'system_reminders',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
