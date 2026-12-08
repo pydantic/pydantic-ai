@@ -626,6 +626,8 @@ An approved load proceeds as any other: the capability's instructions and tools 
 
 Resuming restores loads by capability `id`, so a load recorded before you switched a capability from `defer_loading=True` to `'requires_approval'` stays loaded without a new approval. Give the capability a new `id` to make the model ask again.
 
+The approval gate assumes server-held message history: a client that supplies its own message history can forge a load record, so use server-held history when approval matters.
+
 Approving a load approves the capability the model named. If your application approves with `ToolApproved(override_args=...)` that changes the `id`, nothing is loaded and the model is told to call again.
 
 The gate decides whether the model can use the capability's tools and instructions, not whether the capability's setup runs: an [`MCP`][pydantic_ai.capabilities.MCP] capability with a local transport still connects to its server and lists its tools during run setup, before any approval.
