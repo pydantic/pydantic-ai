@@ -24,6 +24,7 @@ from pydantic_ai.messages import CapabilityLoadDeltaPart, ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_pax.commands import Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
@@ -192,13 +193,23 @@ _PASS_THROUGH = {
 
 
 def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
-    """Whether `capability` can join a deferred group: not a function, nothing in it deferred or setting up the run."""
+    """Whether `capability` can join a deferred group: not a function, nothing in it deferred, setting up the run, or giving tools.
+
+    A group member's tools name the group as their owner, which policy checks on a tool's capability don't expect.
+    """
     if not isinstance(capability, AbstractCapability):
         return False
     return not any(
-        part.defer_loading or any(getattr(type(part), method) not in _PASS_THROUGH for method in _RUN_SETUP)
+        part.defer_loading
+        or any(getattr(type(part), method) not in _PASS_THROUGH for method in _RUN_SETUP)
+        or (not isinstance(part, CombinedCapability | WrapperCapability) and _gives_tools(part))
         for part in parts(cast('AbstractCapability[Any]', capability))
     )
+
+
+def _gives_tools(capability: AbstractCapability[Any]) -> bool:
+    toolset = capability.get_toolset()
+    return toolset is not None and not (isinstance(toolset, FunctionToolset) and not toolset.tools)
 
 
 class SessionPlugins(Generic[DepsT]):
@@ -476,10 +487,8 @@ class SessionPlugins(Generic[DepsT]):
             for capability, guarded in zip(raw, capabilities)
             if _groupable(capability)
         ]
-        # Without instructions or tools, binding it doesn't move the prefix, and a group would add the loader.
-        if name not in self._deferred or not any(
-            member.get_instructions() or member.get_toolset() is not None for member in members
-        ):
+        # Without instructions, binding it doesn't move the prefix, and a group would add the loader.
+        if name not in self._deferred or not any(member.get_instructions() for member in members):
             return capabilities, None
         return [c for c in capabilities if not any(c is m for m in members)], self._group(name, members)
 

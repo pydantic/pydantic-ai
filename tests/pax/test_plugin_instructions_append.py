@@ -13,20 +13,23 @@ import pytest
 from inline_snapshot import snapshot
 from rich.console import Console
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
-from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, _groupable  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.plugins.loader import (
+    _RUN_SETUP,  # pyright: ignore[reportPrivateUsage]
+    PluginError,
+    PluginLoader,
+    _groupable,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 
@@ -46,7 +49,16 @@ from pydantic_ai_pax.plugins import NoSettings, Plugin
 
 class Greeter(Plugin[NoSettings, None]):
     def get_capabilities(self):
-        return (Capability(), lambda ctx: Capability())
+        return (Capability(),)
+"""
+FUNCTION = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='Use greet to greet.'), lambda ctx: Capability())
 """
 BASE = 'You are Pax.'
 
@@ -333,13 +345,26 @@ async def test_a_capability_returned_as_a_function_stays_out_of_the_group(tmp_pa
     model, [session] = live(tmp_path)
     await session.loader.load_all()
     await session.prompt('Hi')
+    write(session, FUNCTION)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
+    bound = session.loader.run_capabilities()
+    assert [type(capability).__name__ for capability in bound] == ['function', 'CombinedCapability', 'PluginLoads']
+    await session.loader.close('exit')
+
+
+async def test_a_plugin_without_instructions_or_tools_is_not_grouped(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
     write(session, SILENT)
     await session.loader.enable('greeter')
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
-    assert model.appended(1) == [catalog()]
-    bound = session.loader.run_capabilities()
-    assert [type(capability).__name__ for capability in bound] == ['function', 'CombinedCapability', 'PluginLoads']
+    assert model.appended(1) == []
+    assert [type(capability).__name__ for capability in session.loader.run_capabilities()] == ['Capability']
     await session.loader.close('exit')
 
 
@@ -367,31 +392,16 @@ async def test_a_capability_deferred_itself_stays_out_of_the_group(tmp_path: Pat
     await session.loader.close('exit')
 
 
-@dataclass
-class Workspaced(AbstractCapability[None]):
-    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        return None  # pragma: no cover
+@pytest.mark.parametrize('method', _RUN_SETUP)
+def test_a_capability_setting_up_the_run_is_not_grouped(method: str) -> None:
+    sets_up = type('SetsUp', (AbstractCapability,), {method: None})
+    assert not _groupable(sets_up())
+    assert not _groupable(sets_up().prefix_tools('x'))
 
 
-@dataclass
-class Guard(AbstractCapability[None]):
-    async def before_run(self, ctx: RunContext[None]) -> None:
-        pass  # pragma: no cover
-
-
-@dataclass
-class ResolvesModels(AbstractCapability[None]):
-    async def resolve_model_id(self, ctx: ModelResolutionContext[None], *, model_id: str) -> Model | None:
-        return None  # pragma: no cover
-
-
-def test_a_capability_setting_up_the_run_or_deferring_one_is_not_grouped() -> None:
-    assert _groupable(Capability[None](instructions='Grouped.'))
-    assert not _groupable(Workspaced())
-    assert not _groupable(Guard())
-    assert _groupable(Capability[None](instructions='Wrapped.').prefix_tools('x'))
-    assert not _groupable(Guard().prefix_tools('x'))
-    assert not _groupable(ResolvesModels())
+def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
+    assert _groupable(Capability[None](instructions='Grouped.').prefix_tools('x'))
+    assert not _groupable(Capability[None](instructions='Tooled.', tools=[Tool(lambda: '', name='t')]))
     assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
     assert not _groupable(lambda ctx: None)
 
