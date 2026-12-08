@@ -306,7 +306,10 @@ message is hidden from you too: to debug a tool, log the exception from inside i
 outside Pax. To tell the model something, raise `ModelRetry` (try
 again, within the tool's retries) or `ToolFailed` (this call failed for good) with the
 message. `CallDeferred`, `ApprovalRequired`, `SkipToolExecution`, `UsageLimitExceeded`,
-`UserError`, and cancelling the turn keep their usual meaning. A `tool_execute_error` hook
+`UserError`, `WorkspaceUnavailableError` (the turn stops, since a lost sandbox may already
+have run the command), and cancelling the turn keep their usual meaning. The message of a
+`ModelRetry` or `ToolFailed` reaches the model unchanged, including the error text an MCP
+server returns, so keep secrets out of MCP error responses. A `tool_execute_error` hook
 no longer sees the exceptions reported this way. This is harness
 [Report Tool Errors](../../docs/harness/report-tool-errors.md), bound to the agent `pax`
 builds. An agent you bring with `--agent` or `chat(agent)`, and `open_stock_agent`, leave

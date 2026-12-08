@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 
 __all__ = ['ReportToolErrors', 'ToolErrorInfo']
 
@@ -33,6 +34,7 @@ _PASS_THROUGH = (
     RunCancelled,
     UsageLimitExceeded,
     UserError,
+    WorkspaceUnavailableError,
 )
 """Signals a tool raises on purpose, a cancellation core already reports, and errors no retry can fix."""
 
