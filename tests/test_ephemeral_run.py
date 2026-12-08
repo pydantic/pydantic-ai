@@ -42,6 +42,7 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolDefinition,
+    ToolOutput,
     ToolReturnPart,
     UsageLimitExceeded,
     UsageLimits,
@@ -341,6 +342,17 @@ async def test_record_summary_callable_and_structured_output():
     assert isinstance(part, EphemeralTurnSummaryPart)
     assert isinstance(part.source, ModelSource)
     assert '"allowed":true' in part.content
+
+    # An output function's return value is the application's, so `True` records the model's arguments instead.
+    def lookup(allowed: bool, reason: str) -> str:
+        return f'PRIVATE-{reason}'
+
+    res_function = await agent.run_ephemeral('Is this safe?', output_type=ToolOutput(lookup), record_summary=True)
+    assert res_function.output == 'PRIVATE-safe'
+    function_part = res_function.new_messages()[0].parts[0]
+    assert isinstance(function_part, EphemeralTurnSummaryPart)
+    assert 'PRIVATE' not in function_part.content
+    assert '"reason":"safe"' in function_part.content
 
     # `record_summary` callable with typed output
     res_callable = await agent.run_ephemeral(

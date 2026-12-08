@@ -397,6 +397,22 @@ async def test_response_from_another_model_breaks_the_chain(allow_model_requests
     assert _user_texts(api.bodies[1]) == ['Hi', 'OK', 'Next', 'From another model', 'Again']
 
 
+async def test_side_turn_neither_creates_nor_continues_a_thread(allow_model_requests: None):
+    """A side turn sends the full history without a thread, leaving the parent's thread to continue."""
+    api = _Api()
+    async with _model(api) as model:
+        agent = Agent(model, instructions='Be brief.', model_settings=_SETTINGS)
+        first = await _run(agent, 'Hi', [], stream=False)
+        await agent.run_ephemeral('Aside', message_history=first)
+        await _run(agent, 'Again', first, stream=False)
+
+    create, side, cont = api.bodies
+    assert create['thread'] == {'type': 'create'}
+    assert 'thread' not in side
+    assert _user_texts(side) == ['Hi', 'OK', 'Aside']
+    assert cont['thread'] == {'type': 'continue', 'previous_message_id': 'msg_1'}
+
+
 async def test_off_by_default(allow_model_requests: None):
     """Without the setting, no thread is sent and responses record no fingerprint."""
     api = _Api()

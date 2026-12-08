@@ -11,8 +11,6 @@ from copy import copy, deepcopy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
-from pydantic_core import to_json
-
 from . import messages as _messages
 from ._run_context import EphemeralTurn, RunContext, get_current_run_context
 from .exceptions import ModelRetry, UserError
@@ -244,6 +242,20 @@ def _prompt_text(messages: Sequence[_messages.ModelMessage]) -> str | None:
     return ' '.join(text_parts) if text_parts else None
 
 
+def _model_answer(messages: Sequence[_messages.ModelMessage]) -> str | None:
+    """The side turn's final answer as the model wrote it: its output tool call's arguments, or its text.
+
+    Not the run's `output`: an output function's return value is the application's, and stays out of history.
+    """
+    response = next((m for m in reversed(messages) if isinstance(m, _messages.ModelResponse)), None)
+    if response is None:
+        return None
+    for part in response.parts:
+        if isinstance(part, _messages.ToolCallPart) and part.tool_kind == 'output':
+            return part.args_as_json_str()
+    return response.text
+
+
 def build_ephemeral_note(
     record_summary: bool | Callable[[Any], str],
     *,
@@ -265,7 +277,7 @@ def build_ephemeral_note(
         if not content.strip():
             raise UserError('`record_summary` must not be empty.')
     else:
-        answer = output if isinstance(output, str) else to_json(output, fallback=str).decode()
+        answer = _model_answer(side_messages) or ''
         prompt_text = _prompt_text(side_messages)
         content = f'Question: {prompt_text}\nAnswer: {answer}' if prompt_text else answer
     return _messages.ModelRequest(
