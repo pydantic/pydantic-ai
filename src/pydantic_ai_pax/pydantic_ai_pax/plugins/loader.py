@@ -211,6 +211,7 @@ class SessionPlugins(Generic[DepsT]):
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
+        append_to_draft: Callable[[str], bool] | None = None,
         agent_includes: frozenset[str] = frozenset(),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
@@ -224,7 +225,7 @@ class SessionPlugins(Generic[DepsT]):
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
         `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `interrupt`, `sessions`,
-        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, and `commands`
+        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, `append_to_draft`, and `commands`
         are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
@@ -257,6 +258,7 @@ class SessionPlugins(Generic[DepsT]):
         self._resolve_model = resolve_model
         self._model_settings = model_settings
         self._composer = composer
+        self._append_to_draft = append_to_draft
         self._project = canonical_plugin_declarations(project)
         self._entries: dict[str, PluginEntry[DepsT]] = {}
         self._loaded: dict[str, LoadedPlugin[DepsT]] = {}
@@ -299,6 +301,7 @@ class SessionPlugins(Generic[DepsT]):
             resolve_model=resolve_model,
             model_settings=model_settings,
             composer=composer,
+            append_to_draft=append_to_draft,
         )
         self.live_session = LiveRuntime(
             live_id=live_id or uuid4().hex,
@@ -666,6 +669,7 @@ class SessionPlugins(Generic[DepsT]):
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
+            append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
         )
         return host
 

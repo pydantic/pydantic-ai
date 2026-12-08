@@ -661,6 +661,10 @@ so the editor stays live while it runs: the working spinner shows, Esc or Ctrl+C
 cancels it, and Enter queues a follow-up. Leave it off for anything that reads
 keys or opens a menu; those need the suspended editor.
 
+Pass ahead=True for a command that queued prompts should run after, as /compact
+and /auto-compact do: it queues before the prompts entered since the last
+command or ! line, never before a command.
+
 For named validated fields, reuse FieldSource, FieldMenu and run_flow in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests

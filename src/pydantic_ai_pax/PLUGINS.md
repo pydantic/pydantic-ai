@@ -1299,9 +1299,10 @@ settings using the former import paths are redirected to the new modules.
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
 | `plugin_loading` | `pydantic_ai_pax.builtin_plugins.plugin_loading` | `{}` | `load_plugin(name)`: loads a drop-in plugin the model wrote, through the `/plugins reload` path, with its tools callable from the next step and its instructions from the next prompt (appended, for a capability with only tools and instructions); asks first outside `/permissions full`, denied headless; see [Loading a plugin the model wrote](docs/reference.md#loading-a-plugin-the-model-wrote) |
+| `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/sandbox bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-sandbox), [Bubblewrap](docs/reference.md#bubblewrap-sandbox-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
@@ -1526,7 +1527,10 @@ Saved settings that need features absent from this build use defaults; see
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
-`AGENTS.md` first and `CLAUDE.md` as the fallback. Its settings:
+`AGENTS.md` first and `CLAUDE.md` as the fallback. In a trusted folder, where it loads the
+working directory's file, it also tells the model the files are already in its context (and, with
+`nested_traversal` on and `nested_inject` set to `contents`, that a subdirectory's are added when it
+works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
 
 | Key | Default | Does |
 |---|---|---|
@@ -3151,7 +3155,7 @@ builds the handler, Tab completion, and usage error from a mapping of subcommand
 names to zero-argument sync or async callables. Pass `default='status'` to run
 that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
 `self.configure`), or `None` to show the usage line. Other `Command` options such
-as `during_turn`, `args_during_turn`, `available`, `live`, `overridable`, and
+as `during_turn`, `args_during_turn`, `ahead`, `available`, `live`, `overridable`, and
 `menu` pass through as keyword arguments. Call `await command.run(args)` to invoke
 any `Command`'s handler uniformly whether it returns `str` or `Awaitable[str]`.
 
@@ -3197,6 +3201,9 @@ class Standup(Plugin):
 
 `submit_prompt` raises `RuntimeError` on a host built without a shell, such as
 in a test, unless you pass `submit_prompt=` to `PluginHost`.
+
+`host.append_to_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
+`False` when no editor holds a draft, as in a headless run, or when the draft is a `!` or `/` line.
 
 ### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
@@ -4497,8 +4504,8 @@ What changes for a process-scoped plugin:
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
-  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
-  `ask_in_composer` act on
+  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`,
+  `interrupt`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin, or the
