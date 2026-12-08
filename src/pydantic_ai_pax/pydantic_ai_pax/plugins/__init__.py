@@ -361,6 +361,8 @@ class PluginInfo:
     status: PluginStatus
     included_in: str | None = None
     """The loaded plugin that includes this one, when `status` is `included`."""
+    yielded_to: str | None = None
+    """Another loaded plugin (or `the agent`) that already provides a capability listed in `YIELDS` for this plugin, so enabling that capability here yields to it."""
     error: str | None = None
     """Why it failed to load, when `status` is `failed`."""
     notice: str | None = None
