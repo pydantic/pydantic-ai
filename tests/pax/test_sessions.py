@@ -554,7 +554,7 @@ async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path
         return q
 
     result = await agent.run('start')
-    assert media.puts == 6  # full snapshots across 3 boundaries would serialize 11 parts
+    assert media.puts == 6  # full snapshots across 3 boundaries would serialize 9 parts (2 + 3 + 4)
     runs = await store.list_runs()
     latest = await store.latest_snapshot(run_id=runs[0].run_id)
     assert latest is not None
