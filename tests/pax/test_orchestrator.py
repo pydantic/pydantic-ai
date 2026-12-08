@@ -722,6 +722,7 @@ async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> N
         await made.tools.session_start(workspace, 'hi')
         sending = tools_module.reported(made.tools.session_send)
         assert (await sending(workspace, '/plugins add evil evil:Plugin')).startswith(refusal)
+        assert (await sending(workspace, ' Clear ')).startswith(refusal), 'a session runs bare `clear` as `/clear`'
         await made.tools.session_wait(workspace, timeout=10)
 
 

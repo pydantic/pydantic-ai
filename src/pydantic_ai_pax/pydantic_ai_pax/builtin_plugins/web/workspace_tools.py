@@ -25,6 +25,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import works_in
+from pydantic_ai_pax.commands import expand_bare_command
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.builtin_plugins.web.service import WebService
@@ -330,7 +331,7 @@ class WorkspaceTools:
 
 def _prompt_only(text: str) -> None:
     """Refuse a `/command`: in a workspace's session one would run with no one there to confirm it."""
-    if text.lstrip().startswith('/'):
+    if expand_bare_command(text).lstrip().startswith('/'):
         raise ValueError(
             'Send prompts only. A `/command`, such as `/workspaces destroy`, would run in the workspace with no one '
             'to confirm it; ask the user to type it themselves.'
