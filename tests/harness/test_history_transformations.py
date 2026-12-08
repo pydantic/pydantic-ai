@@ -690,6 +690,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.compaction._shared.CompactionStrategy.compact',
             'pydantic_ai_harness.compaction._shared.split_legacy_memory',
             'pydantic_ai_harness.compaction._shared.prepend_first_user_message',
+            'pydantic_ai_harness.compaction._shared.keep_standing_system_prompt',
             'pydantic_ai_harness.compaction._shared.rebuild_with_cleared',
             'pydantic_ai_harness.compaction._shared.replace_returns',
             'pydantic_ai_harness.compaction._tiered_compaction.TieredCompaction._escalate',
