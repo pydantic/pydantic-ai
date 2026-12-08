@@ -15,6 +15,8 @@ _MAX_ERRORS = 10
 _MAX_SCHEMA_VALUES = 1_000
 _MAX_SCHEMA_OPTIONS = 16
 _MAX_ENUM_VALUES = 64
+_MAX_ITEM_PROPERTIES = 64
+_MAX_SCHEMA_DEPTH = 32
 _MAX_SCHEMA_BYTES = 64_000
 _COMBINATORS = ('anyOf', 'allOf', 'oneOf')
 
@@ -78,13 +80,27 @@ def _scalar_bytes(value: object, remaining: int) -> int:
     return 0
 
 
-def _check_dict_limits(node: dict[object, object], options: int) -> int:
+def _item_property_count(node: dict[object, object]) -> int:
+    props = len(v) if _is_dict(v := node.get('properties')) else 0
+    req = len(v) if _is_list(v := node.get('required')) else 0
+    return props + req
+
+
+def _check_dict_limits(
+    node: dict[object, object], options: int, item_properties: int, *, in_items: bool
+) -> tuple[int, int]:
     if _is_list(enum := node.get('enum')) and len(enum) > _MAX_ENUM_VALUES:
         raise ValueError(f'an enum has more than {_MAX_ENUM_VALUES} values')
     options += sum(len(value) for key in _COMBINATORS if _is_list(value := node.get(key)))
     if options > _MAX_SCHEMA_OPTIONS:
         raise ValueError(f'it has more than {_MAX_SCHEMA_OPTIONS} anyOf, allOf and oneOf options')
-    return options
+    if in_items:
+        item_properties += _item_property_count(node)
+        if item_properties > _MAX_ITEM_PROPERTIES:
+            raise ValueError(
+                f'array item schemas have more than {_MAX_ITEM_PROPERTIES} properties and required entries'
+            )
+    return options, item_properties
 
 
 def _add_bytes(total: int, value: object) -> int:
@@ -100,27 +116,33 @@ def _add_keys_bytes(total: int, node: dict[object, object]) -> int:
     return total
 
 
+def _dict_children(node: dict[object, object], depth: int, in_items: bool) -> list[tuple[object, int, bool]]:
+    return [(value, depth + 1, in_items or key == 'items') for key, value in node.items()]
+
+
 def _check_size(schema: object) -> None:
     """Raise `ValueError` if `schema` is too big to process and validate against on the host, counting each reuse.
 
     A script can reuse one dict at many places, so a schema that is small in the sandbox can expand into
     exponentially many values once copied on the host. Every `anyOf`, `allOf` and `oneOf` option is checked
-    against the same output value, and each `enum` scans its entries per value, so their caps bound the
-    validation work per value.
+    against the same output value, each `enum` scans its entries per value, and array `items` re-check their
+    `properties` and `required` entries per element, so their caps bound the validation work per value.
     """
-    stack = [schema]
-    count = options = total_bytes = 0
+    stack: list[tuple[object, int, bool]] = [(schema, 0, False)]
+    count = options = item_properties = total_bytes = 0
     while stack:
         count += 1
         if count > _MAX_SCHEMA_VALUES:
             raise ValueError(f'it has more than {_MAX_SCHEMA_VALUES} values')
-        node = stack.pop()
+        node, depth, in_items = stack.pop()
+        if depth > _MAX_SCHEMA_DEPTH:
+            raise ValueError(f'it nests more than {_MAX_SCHEMA_DEPTH} levels deep')
         if _is_dict(node):
-            options = _check_dict_limits(node, options)
+            options, item_properties = _check_dict_limits(node, options, item_properties, in_items=in_items)
             total_bytes = _add_keys_bytes(total_bytes, node)
-            stack.extend(node.values())
+            stack.extend(_dict_children(node, depth, in_items))
         elif _is_list(node):
-            stack.extend(node)
+            stack.extend([(item, depth + 1, in_items) for item in node])
         else:
             total_bytes = _add_bytes(total_bytes, node)
 

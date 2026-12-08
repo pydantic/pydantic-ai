@@ -640,8 +640,8 @@ async def test_output_schema_is_shown_only_for_agents_that_allow_it() -> None:
     assert desc is not None
     assert 'A sub-agent with an `output_schema` overload can return a result in a shape you choose' in desc
     assert (
-        'Keep it within 1,000 values, 64,000 bytes, 16 `anyOf`/`allOf`/`oneOf` options in total,\n'
-        'and 64 entries per `enum`.'
+        'Keep it within 1,000 values, 64,000 bytes, 32 levels deep, 16 `anyOf`/`allOf`/`oneOf` options in total,\n'
+        '64 entries per `enum`, and 64 `properties`/`required` entries under `items`.'
     ) in desc
     assert desc.split('Available sub-agents:\n\n')[1] == snapshot("""\
 ```python
@@ -730,6 +730,10 @@ _POINTER_SCHEMA = '{"type": "object", "properties": {"a": {"type": "string"}, "b
             '{"type": "object", "properties": {"a": {"pattern": "a"}}}',
             'properties.a.pattern: Extra inputs are not permitted',
         ),
+        (
+            '{"type": "object", "properties": {"a": ' * 17 + '{"type": "string"}' + '}}' * 17,
+            'it nests more than 32 levels deep',
+        ),
     ],
     ids=[
         'not-a-dict',
@@ -739,6 +743,7 @@ _POINTER_SCHEMA = '{"type": "object", "properties": {"a": {"type": "string"}, "b
         'top-level-ref',
         'invalid-for-metaschema',
         'unsupported-keyword',
+        'too-deep',
     ],
 )
 @requires_jsonschema
@@ -779,10 +784,10 @@ _KITCHEN_SINK_SCHEMA = {
 @requires_jsonschema
 async def test_output_schema_reusing_a_dict_is_rejected_before_it_expands() -> None:
     ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)])
-    # 40 levels that each reuse the level below twice: tiny in the sandbox, 2**40 values once expanded.
+    # 12 levels that each reuse the level below twice: depth 25 (within the 32-level cap), 2**12 values once expanded.
     code = """\
 s = {'type': 'string'}
-for _ in range(40):
+for _ in range(12):
     s = {'type': 'object', 'properties': {'a': s, 'b': s}}
 await sub(task='x', output_schema=s)"""
     with pytest.raises(ModelRetry, match='output_schema is not usable: it has more than 1000 values'):
@@ -802,8 +807,20 @@ await sub(task='x', output_schema={'type': 'object', 'anyOf': options, 'properti
             "await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'enum': list(range(65))}}})",
             'output_schema is not usable: an enum has more than 64 values',
         ),
+        (
+            """\
+props = {f'k{i}': {'type': 'string'} for i in range(65)}
+await sub(task='x', output_schema={'type': 'object', 'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'properties': props}}}})""",
+            'output_schema is not usable: array item schemas have more than 64 properties and required entries',
+        ),
+        (
+            """\
+req = [f'k{i}' for i in range(65)]
+await sub(task='x', output_schema={'type': 'object', 'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'required': req}}}})""",
+            'output_schema is not usable: array item schemas have more than 64 properties and required entries',
+        ),
     ],
-    ids=['combinators', 'enum'],
+    ids=['combinators', 'enum', 'item-properties', 'item-required'],
 )
 @requires_jsonschema
 async def test_output_schema_with_too_many_options_is_rejected(code: str, match: str) -> None:
@@ -834,6 +851,48 @@ await researcher(task='x', output_schema={
     'required': ['status', 'severity', 'category'],
 })"""
     assert await _run_script(ts, code) == result
+
+
+@requires_jsonschema
+async def test_repeated_rejected_output_schemas_stop_compiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pydantic_ai_harness.dynamic_workflow._toolset as toolset_mod
+
+    compilations = 0
+    real_output_schema_type = toolset_mod.output_schema_type
+
+    def counting_output_schema_type(schema: object) -> Any:
+        nonlocal compilations
+        compilations += 1
+        return real_output_schema_type(schema)
+
+    monkeypatch.setattr(toolset_mod, 'output_schema_type', counting_output_schema_type)
+    ts = DynamicWorkflowToolset[object](
+        agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)], max_agent_calls=5
+    )
+    code = """\
+for _ in range(12):
+    try:
+        await sub(task='x', output_schema={'type': 'string'})
+    except (TypeError, RuntimeError):
+        pass
+'done'"""
+    out = await _run_script(ts, code)
+    assert isinstance(out, dict)
+    assert 'exhausted its sub-agent call budget' in out['error']
+    assert compilations == 8
+    assert ts._call_count == 0  # pyright: ignore[reportPrivateUsage]
+
+    # Once `max_agent_calls` is spent, further `output_schema` calls also skip compilation.
+    spent = DynamicWorkflowToolset[object](
+        agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)], max_agent_calls=1
+    )
+    spent_out = await _run_script(
+        spent,
+        "await sub(task='x')\ntry:\n    await sub(task='y', output_schema={'type': 'object'})\nexcept RuntimeError:\n    pass",
+    )
+    assert isinstance(spent_out, dict)
+    assert 'exhausted its sub-agent call budget' in spent_out['error']
+    assert compilations == 8
 
 
 @pytest.mark.parametrize(
@@ -2049,9 +2108,16 @@ async def test_reveal_of_an_agent_allowing_output_schema(baseline_allows: bool) 
     await ts.get_tools(ctx)
     announced = _enqueued_text(ctx)
     assert 'async def extra(*, task: str, output_schema: dict[str, Any]) -> dict[str, Any]:' in announced
-    # The frozen tool description explains `output_schema` only when a baseline agent allows it.
+    # The frozen tool description explains `output_schema` only when a baseline agent allows it;
+    # otherwise only the first opted-in revealed agent carries the explanation.
     explained = 'A sub-agent with an `output_schema` overload can return a result in a shape you choose'
     assert (explained in announced) is not baseline_allows
+    ctx_second = _ctx_with_queue()
+    workflow.reveal(WorkflowAgent(_review_agent({'claim': 'd'}, name='second'), allow_output_schema=True))
+    await ts.get_tools(ctx_second)
+    second_announced = _enqueued_text(ctx_second)
+    assert 'async def second(*, task: str, output_schema: dict[str, Any]) -> dict[str, Any]:' in second_announced
+    assert explained not in second_announced
     code = "r = await extra(task='x', output_schema={'type': 'object'})\nr['claim']"
     assert await _run_script(ts, code, ctx) == 'c'
 

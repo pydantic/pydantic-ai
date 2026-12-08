@@ -123,6 +123,7 @@ _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES = (UsageLimitExceeded,)
 # Matches `Agent._prepare_output_schema` in `pydantic_ai/agent/__init__.py`.
 _OUTPUT_VALIDATOR_CONFLICT = 'Cannot set a custom run `output_type` when the agent has output validators'
 _MAX_COMPLETED_DISPATCHES = 20
+_MAX_SCHEMA_ERRORS_PER_CALL = 8
 _MAX_TASK_PREVIEW_CHARS = 120
 _MAX_RESULT_PREVIEW_CHARS = 300
 _TRUNCATED_MARKER = ' ... [truncated]'
@@ -148,6 +149,27 @@ class _WorkflowArgs(TypedDict):
 _WORKFLOW_ARGS_ADAPTER = TypeAdapter(_WorkflowArgs)
 _WORKFLOW_ARGS_JSON_SCHEMA = _WORKFLOW_ARGS_ADAPTER.json_schema()
 _WORKFLOW_ARGS_VALIDATOR: SchemaValidatorProt = _WORKFLOW_ARGS_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
+
+
+class _CallSchemaGuard:
+    """Bounds rejected `output_schema` compilations within a single `run_workflow` call."""
+
+    def __init__(self, max_agent_calls: int) -> None:
+        self._max_agent_calls = max_agent_calls
+        self._failed_attempts = 0
+
+    def parse(
+        self, agent_name: str, kwargs: Mapping[str, object], *, allow_output_schema: bool, call_count: int
+    ) -> tuple[str, type[JsonSchemaValue] | None]:
+        has_schema = kwargs.get('output_schema') is not None
+        if has_schema and (call_count >= self._max_agent_calls or self._failed_attempts >= _MAX_SCHEMA_ERRORS_PER_CALL):
+            raise _BudgetExhaustedError(self._max_agent_calls)
+        try:
+            return _dispatched_call(agent_name, kwargs, allow_output_schema=allow_output_schema)
+        except TypeError:
+            if has_schema:
+                self._failed_attempts += 1
+            raise
 
 
 class _BudgetExhaustedError(RuntimeError):
@@ -203,8 +225,8 @@ _OUTPUT_SCHEMA_DESCRIPTION = """\
 A sub-agent with an `output_schema` overload can return a result in a shape you choose: pass a JSON
 schema with `"type": "object"`, and the call returns a dict validated against it instead of the
 agent's own output. Write nested objects inline. The schema can use only these keywords:
-{keywords}. Keep it within 1,000 values, 64,000 bytes, 16 `anyOf`/`allOf`/`oneOf` options in total,
-and 64 entries per `enum`.
+{keywords}. Keep it within 1,000 values, 64,000 bytes, 32 levels deep, 16 `anyOf`/`allOf`/`oneOf` options in total,
+64 entries per `enum`, and 64 `properties`/`required` entries under `items`.
 
 ```python
 finding = await researcher(task="...", output_schema={
@@ -936,14 +958,15 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 name = validate_workflow_agent(entry, set(self._by_name))
                 self._by_name[name] = entry
             self._in_flight_announcements.add(name)
+            catalog = self._catalog_through(name)
             try:
                 ctx.enqueue(
                     _reveal_announcement(
                         name,
-                        self._catalog_through(name),
+                        catalog,
                         self.tool_name,
                         explain_output_schema=entry.allow_output_schema
-                        and not any(self._by_name[known].allow_output_schema for known in self._baseline_names),
+                        and not any(other.allow_output_schema for known, other in catalog.items() if known != name),
                     )
                 )
             except UserError as exc:
@@ -1145,13 +1168,17 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         code = tool_args['code']
         budget_exhausted = False
         completed_dispatches: list[_CompletedDispatch] = []
+        schema_guard = _CallSchemaGuard(self.max_agent_calls)
 
         async def dispatch(agent_name: str, kwargs: dict[str, Any]) -> Any:
             nonlocal budget_exhausted
-            task, output_type = _dispatched_call(
-                agent_name, kwargs, allow_output_schema=self._by_name[agent_name].allow_output_schema
-            )
             try:
+                task, output_type = schema_guard.parse(
+                    agent_name,
+                    kwargs,
+                    allow_output_schema=self._by_name[agent_name].allow_output_schema,
+                    call_count=self._call_count,
+                )
                 output = await self._run_one(agent_name, task, ctx, branches, output_type)
             except _BudgetExhaustedError:
                 budget_exhausted = True
