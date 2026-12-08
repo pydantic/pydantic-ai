@@ -4899,11 +4899,12 @@ class TestEnforcedPolicyPageApis:
             "Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')",
             "Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target')",
             'attributes: true',
-            'Object.create(null)',
+            '__proto__: null',
         ):
             assert intrinsic in script
         assert 'node.matches(' not in script
         assert 'script.remove()' not in script
+        assert 'Object.assign(' not in script
 
     @pytest.mark.parametrize('cdp_url', [None, 'http://localhost:9222'], ids=['launched', 'cdp-new-context'])
     async def test_the_first_page_opens_with_the_script_in_place(
@@ -6382,7 +6383,7 @@ class TestBrowserWideRequestCheck:
         assert sent_method == method
         assert params is not None
         if method == 'Fetch.continueResponse':
-            assert (params['responseCode'], params['responseHeaders']) == (200, [])
+            assert (params['responseCode'], params['responsePhrase'], params['responseHeaders']) == (200, 'OK', [])
         else:
             assert list(params) == ['requestId']
 
@@ -6523,25 +6524,48 @@ class TestBrowserWideRequestCheck:
             assert [m for m, _ in browser.cdp.sent if m == 'Target.getTargets'] == []
 
     @pytest.mark.parametrize(
-        ('paused_extra', 'failing_method'),
+        ('paused_extra', 'failing_method', 'expected_fails'),
         [
-            ({}, 'Fetch.continueRequest'),
+            ({}, 'Fetch.continueRequest', 0),
             (
-                {'responseStatusCode': 200, 'responseHeaders': [{'name': 'Speculation-Rules', 'value': '"/r"'}]},
+                {'responseStatusCode': 299, 'responseHeaders': [{'name': 'Speculation-Rules', 'value': '"/r"'}]},
                 'Fetch.continueResponse',
+                1,
             ),
         ],
         ids=['continue-request', 'continue-response'],
     )
     async def test_paused_continue_transport_error_records_no_blocked_event(
-        self, paused_extra: dict[str, object], failing_method: str, monkeypatch: pytest.MonkeyPatch
+        self,
+        paused_extra: dict[str, object],
+        failing_method: str,
+        expected_fails: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         async with _cdp_browser(monkeypatch) as (session, browser):
             browser.cdp.fail_methods.add(failing_method)
             await browser.cdp.emit('Fetch.requestPaused', {**_paused('https://example.com/'), **paused_extra})
 
         assert [e for e in session.events if e.kind == 'request_blocked'] == []
-        assert [m for m, _ in browser.cdp.sent if m == 'Fetch.failRequest'] == []
+        assert len([m for m, _ in browser.cdp.sent if m == 'Fetch.failRequest']) == expected_fails
+
+    async def test_teardown_keeps_ownership_state_until_browser_disconnects(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        async with PlaywrightBrowserSession(cdp_url='http://cdp.example') as session:
+            await session.ensure_page()
+            browser = cm.driver.chromium.browser
+            assert browser is not None
+            original_close = browser.close
+
+            async def close_with_late_request() -> None:
+                await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='frame'))
+                await original_close()
+
+            monkeypatch.setattr(browser, 'close', close_with_late_request)
+
+        assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
 
     async def test_session_exit_clears_tracked_frames_and_targets_on_reentry(
         self, monkeypatch: pytest.MonkeyPatch

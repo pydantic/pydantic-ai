@@ -337,25 +337,29 @@ delete self.IdentityProvider;
   const getAddedNodes = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'addedNodes')?.get;
   const getTarget = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target')?.get;
   const getNodeListLength = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')?.get;
-  const stepDone = Object.assign(Object.create(null), { done: true });
-  const stepType = Object.assign(Object.create(null), { value: 'type', done: false });
-  const attributeFilter = Object.create(null);
-  attributeFilter[Symbol.iterator] = () => {
-    let sent = false;
-    return Object.assign(Object.create(null), {
-      next() {
-        if (sent) return stepDone;
-        sent = true;
-        return stepType;
-      },
-    });
+  const stepDone = { __proto__: null, done: true };
+  const stepType = { __proto__: null, value: 'type', done: false };
+  const attributeFilter = {
+    __proto__: null,
+    [Symbol.iterator]() {
+      let sent = false;
+      return {
+        __proto__: null,
+        next() {
+          if (sent) return stepDone;
+          sent = true;
+          return stepType;
+        },
+      };
+    },
   };
-  const observeOptions = Object.assign(Object.create(null), {
+  const observeOptions = {
+    __proto__: null,
     childList: true,
     subtree: true,
     attributes: true,
     attributeFilter,
-  });
+  };
   const disable = (script) => {
     apply(setAttribute, script, ['type', 'text/plain']);
     apply(remove, script, []);
@@ -1786,10 +1790,20 @@ class PlaywrightBrowserSession:
         if len(kept) == len(headers):
             await cdp.send('Fetch.continueRequest', {'requestId': event['requestId']})
             return
-        await cdp.send(
-            'Fetch.continueResponse',
-            {'requestId': event['requestId'], 'responseCode': event['responseStatusCode'], 'responseHeaders': kept},
-        )
+        try:
+            await cdp.send(
+                'Fetch.continueResponse',
+                {
+                    'requestId': event['requestId'],
+                    'responseCode': event['responseStatusCode'],
+                    'responsePhrase': str(event.get('responseStatusText') or 'OK'),
+                    'responseHeaders': kept,
+                },
+            )
+        except Exception:
+            # Fail closed so a rejected rewrite never leaves the response paused to resume with
+            # `Speculation-Rules` intact on disconnect, without recording a policy error.
+            await cdp.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'Failed'})
 
     async def _target(self, cdp: _CDPSession, frame_id: str) -> tuple[object, str] | None:
         """The `(browserContextId, type)` for the target whose id is `frame_id`, which a main frame shares with its page."""
@@ -1817,7 +1831,8 @@ class PlaywrightBrowserSession:
         if self._launch_timeout_ms == 0:
             return await awaitable
         try:
-            return await asyncio.wait_for(awaitable, self._launch_timeout_ms / 1000)  # noqa: TID251  (not converted to anyio yet)
+            async with asyncio.timeout(self._launch_timeout_ms / 1000):  # noqa: TID251  (not converted to anyio yet)
+                return await awaitable
         except TimeoutError as exc:
             # Raised as a Playwright timeout so the tools map it like any other
             # deadline they already handle.
@@ -2150,10 +2165,6 @@ class PlaywrightBrowserSession:
         driver_cm = self._driver_cm
         self._driver_cm = None
         self._driver = None
-        self._browser_context_id = None
-        self._frame_ids.clear()
-        self._targets.clear()
-        self._pending_child_replies.clear()
         # No deadline: the deprecated `TemporalAgent` wrapper runs `wrap_run` in the workflow, where
         # a deadline becomes a durable timer that breaks replay of earlier histories.
         with anyio.CancelScope(shield=True):
@@ -2176,6 +2187,13 @@ class PlaywrightBrowserSession:
                     try:
                         await browser.close()
                     finally:
+                        # Cleared only after `browser.close()` disconnects CDP so any late
+                        # `Fetch.requestPaused` event arriving during teardown still sees
+                        # accurate ownership state.
+                        self._browser_context_id = None
+                        self._frame_ids.clear()
+                        self._targets.clear()
+                        self._pending_child_replies.clear()
                         await driver_cm.__aexit__(None, None, None)
                 elif self._driver_entered:
                     await driver_cm.__aexit__(None, None, None)
