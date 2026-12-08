@@ -2109,6 +2109,30 @@ class TestRestateChangedInstructions:
         agent.run_sync('four', message_history=history)
         assert _request_scoped_texts(seen[-1][-1:]) == []
 
+    def test_restates_on_a_model_without_a_native_system_channel_as_a_system_framed_part(self):
+        # The default profile has no mid-conversation system channel, so the restatement is downgraded to the user
+        # channel, the shape `SystemReminders` uses on such models.
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        rules = {'rule': 'Reply only in English.'}
+        agent = Agent[None, str](
+            FunctionModel(respond), deps_type=type(None), capabilities=[RestateChangedInstructions[None]()]
+        )
+        agent.instructions(name='rule', on_change='append')(lambda: rules['rule'])
+
+        history = agent.run_sync('one').all_messages()
+        rules['rule'] = 'From now on, reply only in German.'
+        agent.run_sync('two', message_history=history)
+        last = seen[-1][-1]
+        assert isinstance(last, ModelRequest)
+        assert [getattr(part, 'content', None) for part in last.parts if isinstance(part, UserPromptPart)][-1:] == [
+            '<system>From now on, reply only in German.</system>'
+        ]
+
     def test_restates_an_instruction_added_after_the_baseline_until_the_instructions_are_reopened(self):
         rules = {'rule': 'A'}
         agent, seen = self._agent(rules)
