@@ -238,7 +238,7 @@ class TestOutcomes:
             return ModelResponse(parts=[TextPart('late')])
 
         worker = Agent(FunctionModel(slow), name='worker')
-        listener, _ = await _run(_delegate_once(), SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01)]))
+        listener, _ = await _run(_delegate_once(), SubAgents(agents=[SubAgent(worker, timeout=0.01)]))
 
         _, end = _pair(listener)
         assert end.outcome == 'timeout'
@@ -252,7 +252,7 @@ class TestOutcomes:
 
         worker = Agent(FunctionModel(boom), name='worker')
         listener, _ = await _run(
-            _delegate_once(), SubAgents(agents=[SubAgent(worker, timeout_seconds=60, contain_errors=True)])
+            _delegate_once(), SubAgents(agents=[SubAgent(worker, timeout=60, contain_errors=True)])
         )
 
         _, end = _pair(listener)
