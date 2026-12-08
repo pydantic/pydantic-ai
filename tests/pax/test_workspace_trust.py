@@ -308,6 +308,82 @@ async def test_the_launch_directory_workspace_before_the_agents_sandbox_is_lower
         await shell.close('exit')
 
 
+async def test_a_wrapper_with_its_own_id_before_the_launch_directory_workspace_keeps_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Core tells workspaces apart by the registered capability's `id`, so a wrapper with its own isn't the lowered one."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    seen: list[bool] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.workspace.read_only)
+
+    guarded = WrapperCapability[None](LocalWorkspace('.', read_only=True, authority='none'), id='guarded')
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[guarded, LocalWorkspace('.')]
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(Probe(),),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('undecided')
+        assert seen == [True]
+    finally:
+        await shell.close('exit')
+
+
+def test_wrappers_with_their_own_ids_are_lowered_apart(tmp_path: Path) -> None:
+    """Wrappers with different `id`s are different workspaces, even when the `LocalWorkspace`s in them share one.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
+    launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
+    launch.mkdir()
+    pinned.mkdir()
+
+    lowered = lowered_folder_workspaces(
+        [
+            WrapperCapability[None](LocalWorkspace(launch, id='w'), id='a'),
+            WrapperCapability[None](LocalWorkspace(pinned, id='w'), id='b'),
+        ],
+        launch,
+        'none',
+        lambda capability: False,
+    )
+
+    assert [copy.id for _, copy in lowered] == ['a']
+
+
+def test_a_grant_through_a_link_in_the_untrusted_folder_is_dropped(tmp_path: Path) -> None:
+    """`docs/../AGENTS.md` names the folder's own file, as the workspace collapses `..` first, wherever `docs` leads.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
+    launch, outside = tmp_path / 'launch', tmp_path / 'outside' / 'docs'
+    launch.mkdir()
+    outside.mkdir(parents=True)
+    (launch / 'docs').symlink_to(outside, target_is_directory=True)
+
+    [(_, lowered)] = lowered_folder_workspaces(
+        [LocalWorkspace(launch, path_authority={'docs/../AGENTS.md': 'operator'})], launch, 'none', lambda c: False
+    )
+
+    assert isinstance(lowered, LocalWorkspace) and lowered.path_authority is None
+
+
 async def test_a_read_only_workspace_a_caller_passes_stays_read_only_when_the_folder_is_untrusted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -404,7 +480,7 @@ def test_a_workspace_link_retargeted_into_the_launch_folder_is_still_under_the_a
     assert not needs_folder_trust([LocalWorkspace(launch / 'sub')], launch), (
         'a root named in the folder is the agent code'
     )
-    [lowered] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none', lambda capability: False)
+    [(_, lowered)] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none', lambda capability: False)
     assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
 
 
@@ -421,7 +497,7 @@ def test_a_pinned_workspace_is_left_alone_when_the_launch_directory_has_one_too(
         [LocalWorkspace(pinned, id='a'), LocalWorkspace(launch, id='b')], launch, 'none', lambda capability: False
     )
 
-    assert [(w.working_dir, w.authority) for w in lowered if isinstance(w, LocalWorkspace)] == [
+    assert [(w.working_dir, w.authority) for _, w in lowered if isinstance(w, LocalWorkspace)] == [
         (str(launch.resolve()), 'none')
     ]
 
@@ -439,7 +515,7 @@ def test_a_relative_grant_resolves_against_the_workspace_and_not_the_process_dir
     workspace = LocalWorkspace(launch, path_authority={'AGENTS.md': 'operator', str(elsewhere / 'x.md'): 'user'})
     monkeypatch.chdir(elsewhere)
 
-    [lowered] = lowered_folder_workspaces([workspace], launch, 'none', lambda capability: False)
+    [(_, lowered)] = lowered_folder_workspaces([workspace], launch, 'none', lambda capability: False)
 
     assert isinstance(lowered, LocalWorkspace)
     assert lowered.path_authority == {str(elsewhere / 'x.md'): 'user'}
@@ -472,7 +548,6 @@ async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was
     workspace = LocalWorkspace('.')
     monkeypatch.chdir(moved)
     assert not needs_folder_trust([workspace], moved), 'compared with the session folder, it looks pinned elsewhere'
-    monkeypatch.chdir(moved)
     shell, probe = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace, agent_folder=imported.resolve())
     try:
         assert shell.session.trust is not None
@@ -548,11 +623,15 @@ def test_two_workspaces_without_an_id_are_each_lowered(tmp_path: Path) -> None:
         [LocalWorkspace(launch, id=None), LocalWorkspace(link, id=None)], launch, 'none', lambda capability: False
     )
 
-    assert [w.authority for w in lowered if isinstance(w, LocalWorkspace)] == ['none', 'none']
+    assert [w.authority for _, w in lowered if isinstance(w, LocalWorkspace)] == ['none', 'none']
 
 
-async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_path: Path) -> None:
-    """The caller's `LocalWorkspace` wins at run time, so the trust decision is made for it, not for the agent's own."""
+@pytest.mark.parametrize('anonymous', [False, True])
+async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_path: Path, anonymous: bool) -> None:
+    """The caller's `LocalWorkspace` wins at run time, so the trust decision is made for it, not for the agent's own.
+
+    One without an `id` isn't combined with its lowered copy, so the copy takes its place in the run.
+    """
     launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
     launch.mkdir()
     pinned.mkdir()
@@ -563,7 +642,7 @@ async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_pa
     shell = create_shell(
         agent,
         deps=None,
-        plugins=(LocalWorkspace(launch), probe),
+        plugins=(LocalWorkspace(launch, id=None) if anonymous else LocalWorkspace(launch), probe),
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=Settings(model=None),

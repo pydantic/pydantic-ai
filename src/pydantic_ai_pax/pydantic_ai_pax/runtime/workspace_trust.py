@@ -60,16 +60,21 @@ def folder_pax_picked(session_folder: Path, agent_folder: Path | None = None) ->
     return session_folder if agent_folder is None else agent_folder
 
 
-def _local_workspaces(
-    capabilities: Sequence[AgentCapability[Any]],
-) -> list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]]:
-    """Each `LocalWorkspace` in `capabilities`, with the capability that registers it: itself, or its plain wrapper."""
+def _registered(capabilities: Sequence[AgentCapability[Any]]) -> list[AbstractCapability[Any]]:
+    """The capabilities `capabilities` register, in order."""
     registered: list[AbstractCapability[Any]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    return registered
+
+
+def _local_workspaces(
+    capabilities: Sequence[AgentCapability[Any]],
+) -> list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]]:
+    """Each `LocalWorkspace` in `capabilities`, with the capability that registers it: itself, or its plain wrapper."""
     found: list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]] = []
-    for capability in registered:
+    for capability in _registered(capabilities):
         inner = capability
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
@@ -144,29 +149,29 @@ def lowered_folder_workspaces(
     launch_directory: Path,
     authority: Authority,
     supplies_workspace: Callable[[AbstractCapability[Any]], bool],
-) -> list[AbstractCapability[Any]]:
-    """Copies of the agent's `LocalWorkspace`s that Pax picked (see `needs_folder_trust`), at `authority`.
+    *,
+    run: Sequence[AgentCapability[Any]] = (),
+) -> list[tuple[AbstractCapability[Any], AbstractCapability[Any]]]:
+    """`(registered, copy)` for each `LocalWorkspace` Pax picked (see `needs_folder_trust`), at `authority`.
 
     The copies keep their `id`, so adding them to a run replaces the agent's own: answering "No" reaches a workspace
     the agent supplies, as it does Pax's. It only lowers: nothing for `'operator'`, and a workspace the agent chose
-    keeps what it declared. A copy gives way to a workspace the agent lists before it, so the run stays where the agent
-    put it: `supplies_workspace` says whether a capability supplies the run's workspace, as the session decides it.
+    keeps what it declared. The agent's copy gives way to a workspace the agent lists before it, so the run stays where
+    the agent put it: `supplies_workspace` says whether a capability supplies the run's workspace, as the session
+    decides it. A copy of one in the `run`'s own capabilities takes its place there, so needs no such care.
     """
     if authority == 'operator':
         return []
-    registered: list[AbstractCapability[Any]] = []
-    for capability in capabilities:
-        if isinstance(capability, AbstractCapability):
-            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    registered = _registered(capabilities)
     # Of the workspaces sharing an `id`, the last wins when the run combines them, so that is the one that is lowered:
     # lowering another would be replaced by it, and one a caller passed keeps the access settings it declared. A
     # workspace without an `id` replaces nothing, so each one is lowered on its own.
-    found = _local_workspaces(capabilities)
-    winners = {workspace.id: original for original, workspace in found if workspace.id is not None}
+    found = _local_workspaces([*capabilities, *run])
+    winners = {original.id: original for original, _ in found if original.id is not None}
     return [
-        _lowered_copy(original, workspace, registered, authority, launch_directory, supplies_workspace)
+        (original, _lowered_copy(original, workspace, registered, authority, launch_directory, supplies_workspace))
         for original, workspace in found
-        if (workspace.id is None or winners[workspace.id] is original) and _is_pax_pick(workspace, launch_directory)
+        if (original.id is None or winners[original.id] is original) and _is_pax_pick(workspace, launch_directory)
     ]
 
 
@@ -179,11 +184,11 @@ def _lowered_copy(
     supplies_workspace: Callable[[AbstractCapability[Any]], bool],
 ) -> AbstractCapability[Any]:
     """`original` with `workspace` at `authority`, giving way to a workspace the agent lists before it."""
-    before = registered[: registered.index(original)] if original in registered else []
+    before = next((registered[:i] for i, capability in enumerate(registered) if capability is original), ())
     earlier = tuple(
         capability
         for capability in before
-        if supplies_workspace(capability) and not _same_workspace(capability, workspace)
+        if supplies_workspace(capability) and (original.id is None or capability.id != original.id)
     )
     grants = _grants_outside(workspace.path_authority, launch_directory, Path(workspace.working_dir))
     copy = _rebuilt(original, workspace, replace(workspace, authority=authority, path_authority=grants))
@@ -201,25 +206,18 @@ def _grants_outside(
     """
     if not path_authority:
         return None
-    launch = launch_directory.resolve()
+    launches = {Path(os.path.normpath(launch_directory)), launch_directory.resolve()}
+    base = working_dir.resolve()
     kept: dict[str, Authority] = {}
     for path, level in path_authority.items():
-        granted = (working_dir / Path(path).expanduser()).resolve()
-        if not (launch.is_relative_to(granted) or granted.is_relative_to(launch)):
+        named = Path(os.path.normpath(base / Path(path).expanduser()))
+        if not any(
+            launch.is_relative_to(granted) or granted.is_relative_to(launch)
+            for granted in (named, named.resolve())
+            for launch in launches
+        ):
             kept[path] = level
     return kept or None
-
-
-def _same_workspace(capability: AbstractCapability[Any], workspace: LocalWorkspace[Any]) -> bool:
-    """Whether `capability` is `workspace` itself or a `LocalWorkspace` with its `id`, which the run combines with it.
-
-    A workspace with no `id` replaces nothing, so it is only itself.
-    """
-    while isinstance(capability, WrapperCapability):
-        capability = capability.wrapped
-    return capability is workspace or (
-        isinstance(capability, LocalWorkspace) and workspace.id is not None and capability.id == workspace.id
-    )
 
 
 def _rebuilt(

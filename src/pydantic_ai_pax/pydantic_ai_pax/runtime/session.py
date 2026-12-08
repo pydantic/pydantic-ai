@@ -1458,17 +1458,32 @@ class Session(Generic[DepsT, OutputT]):
             )
         ) is None:
             # The `LocalWorkspace` on the folder Pax picked takes the answer too, for this run: the agent's own and a
-            # caller's, whose settings (`read_only`) the lowered copy keeps, and the one that wins stays the last.
-            capabilities.extend(
-                lowered_folder_workspaces(
-                    configured,
+            # caller's, whose settings (`read_only`) the lowered copy keeps. One the run lists is replaced where it is,
+            # as one without an `id` isn't combined with a copy; the agent's by adding the copy to the run.
+            pending = {
+                id(original): copy
+                for original, copy in lowered_folder_workspaces(
+                    agent_capabilities(self.agent) or (),
                     folder_pax_picked(Path(self.workspace), self.agent_folder),
                     authority,
                     lambda capability: _supplies_workspace(
                         [capability], include_dynamic=False, messages=self._messages
                     ),
+                    run=capabilities,
                 )
-            )
+            }
+            if pending:
+
+                def swap(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+                    return pending.pop(id(capability), capability)
+
+                capabilities[:] = [
+                    cast('AbstractCapability[DepsT]', capability).visit_and_replace(swap) or capability
+                    if isinstance(capability, AbstractCapability)
+                    else capability
+                    for capability in capabilities
+                ]
+                capabilities.extend(pending.values())
             return False
         capabilities.append(local)
         return True
