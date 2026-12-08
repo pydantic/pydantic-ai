@@ -28,7 +28,6 @@ from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
-    CapabilityOrdering,
     CombinedCapability,
     WrapperCapability,
 )
@@ -43,7 +42,6 @@ from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
-from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
@@ -62,13 +60,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.session import (
-    WRAP_UP_AFTER_COMPACTION,
-    ModelDefaults,
-    SessionModels,
-    resolve_model_name,
-    supports_local_workspace,
-)
+from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -429,19 +421,6 @@ class _ProjectSkills(WrapperCapability[DepsT]):
         return await super().for_run(ctx)
 
 
-@dataclass
-class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
-    """Order `WrapUpAtLimits` after history compaction so summary requests count before it decides.
-
-    The `WrapUpAtLimits` sits in a group rather than a subclass, so core still sees a plain
-    `WrapUpAtLimits` and combines it with another `WrapUpAtLimits` bound on the agent instead of
-    rejecting a class-crossing `id`.
-    """
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return WRAP_UP_AFTER_COMPACTION
-
-
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -597,12 +576,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if sub_agents is True and settings.task_control else None,
             detect_loops=False,
-            wrap_up_at_limits=False,
         )
-        capabilities: list[AgentCapability[DepsT]] = [
-            coder,
-            _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
-        ]
+        capabilities: list[AgentCapability[DepsT]] = [coder]
         if self._cache_monitor is not None:
             capabilities.append(self._cache_monitor)
         if settings.require_verification:

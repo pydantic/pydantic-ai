@@ -48,12 +48,6 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.compaction import (
-    FallbackCompaction,
-    RelevanceCompaction,
-    SummarizingCompaction,
-    TieredCompaction,
-)
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -185,21 +179,13 @@ def local_workspace_provider() -> str:
 
 _WRAP_UP_ID = 'wrap_up_at_limits'
 
-WRAP_UP_AFTER_COMPACTION = CapabilityOrdering(
-    wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
-)
-"""Order `WrapUpAtLimits` after history compaction so summary requests count before it decides."""
-
 
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
-    """Pax's run-level `WrapUpAtLimits`: runs after compaction and stands aside when another owns its `id`."""
+    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
 
     # No `id`, so core never lets this replace an agent-level or late-bound capability under `wrap_up_at_limits`.
     id: str | None = field(default=None, kw_only=True)
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return WRAP_UP_AFTER_COMPACTION
 
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
