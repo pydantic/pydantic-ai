@@ -120,6 +120,7 @@ _RESOURCE_LIMIT_KEYS = frozenset(WorkflowResourceLimits.__annotations__) - {'max
 # The backstop; no duration cap -- see `WorkflowResourceLimits.max_duration_seconds`.
 _DEFAULT_RESOURCE_LIMITS: WorkflowResourceLimits = {'max_memory': 256 * 1024 * 1024}
 _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES = (UsageLimitExceeded,)
+# Matches `Agent._prepare_output_schema` in `pydantic_ai/agent/__init__.py`.
 _OUTPUT_VALIDATOR_CONFLICT = 'Cannot set a custom run `output_type` when the agent has output validators'
 _MAX_COMPLETED_DISPATCHES = 20
 _MAX_TASK_PREVIEW_CHARS = 120

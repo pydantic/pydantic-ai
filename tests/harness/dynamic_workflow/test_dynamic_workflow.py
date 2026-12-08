@@ -785,15 +785,22 @@ await sub(task='x', output_schema=s)"""
         await _run_script(ts, code)
 
 
+@pytest.mark.parametrize(
+    'code',
+    [
+        """\
+options = [{'type': 'object'} for _ in range(9)]
+await sub(task='x', output_schema={'type': 'object', 'anyOf': options, 'properties': {'a': {'oneOf': options}}})""",
+        "await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'enum': list(range(17))}}})",
+    ],
+    ids=['combinators', 'enum'],
+)
 @requires_jsonschema
-async def test_output_schema_with_too_many_options_is_rejected() -> None:
+async def test_output_schema_with_too_many_options_is_rejected(code: str) -> None:
     # Every option is checked against the same output value, so their total bounds the work per value.
     ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)])
-    code = """\
-options = [{'type': 'object'} for _ in range(9)]
-await sub(task='x', output_schema={'type': 'object', 'anyOf': options, 'properties': {'a': {'oneOf': options}}})"""
     with pytest.raises(
-        ModelRetry, match='output_schema is not usable: it has more than 16 anyOf, allOf and oneOf options'
+        ModelRetry, match='output_schema is not usable: it has more than 16 anyOf, allOf, oneOf and enum options'
     ):
         await _run_script(ts, code)
 
