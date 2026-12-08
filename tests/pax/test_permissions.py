@@ -582,6 +582,32 @@ async def test_a_supplied_agents_writable_code_mode_mounts_follow_the_mode_permi
         await shell.close('exit')
 
 
+async def test_choosing_a_mode_never_lifts_the_untrusted_floor_before_the_mode_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool check on another thread reads the choice and the mode: it must never see the choice with the old mode."""
+    shell, _ = runtime(tmp_path, Agent(TestModel(call_tools=[])), trusted=False)
+    context, trust = shell.context, shell.session.trust
+    seen: list[PermissionMode] = []
+    original = context._apply  # pyright: ignore[reportPrivateUsage]
+
+    def apply(key: str, settings: Settings) -> None:
+        # The moment before the new mode is applied: the old `auto` must not be what a tool check sees.
+        seen.append(effective_permissions(context, trust))
+        original(key, settings)
+
+    monkeypatch.setattr(context, '_apply', apply)
+    try:
+        context.set_setting([PERMISSIONS_SETTING, 'read-only'])
+        assert seen == ['read-only']
+        assert effective_permissions(context, trust) == 'read-only'
+        context.set_setting([PERMISSIONS_SETTING, 'full'])
+        # The choice lifts the floor once the mode it chose applies.
+        assert effective_permissions(context, trust) == 'full'
+    finally:
+        await shell.close('exit')
+
+
 async def test_trusting_the_folder_makes_the_code_mode_mounts_writable_when_permissions_stops_asking(
     tmp_path: Path,
 ) -> None:

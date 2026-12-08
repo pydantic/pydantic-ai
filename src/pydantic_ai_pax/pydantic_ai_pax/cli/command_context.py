@@ -185,8 +185,10 @@ class CommandContext:
         with self.edits:
             value, settings = self.validate(key, raw)
             self.store.set(key, value)
-            self.chose_permissions = self.chose_permissions or key == PERMISSIONS_SETTING
             self._apply(key, settings)
+            # After the mode it applies: a tool check on another thread reads both, and a choice that showed first would
+            # lift the untrusted floor while the old mode, such as `auto`, still stood.
+            self.chose_permissions = self.chose_permissions or key == PERMISSIONS_SETTING
         return f'Saved {key}. ' + self._when(key)
 
     def validate(self, key: str, raw: str) -> tuple[JsonValue, Settings]:
