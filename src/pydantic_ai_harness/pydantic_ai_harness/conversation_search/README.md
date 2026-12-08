@@ -111,7 +111,7 @@ def build_agent(index: ChatIndex) -> Agent:
 
 What the source is responsible for:
 
-- **Scope.** Return only matches from `conversation_id` (`None` only under `scope='all'`) and, when given, `run_id`, and scope the lookup of the surrounding messages the same way. The search drops a match labeled with another conversation or run, which catches a mistake but cannot check what the messages contain.
+- **Scope.** Return only matches from `conversation_id` (`None` only under `scope='all'`) and, when given, `run_id`, and scope the lookup of the surrounding messages the same way. Under `scope='conversation'` the search drops a match whose `conversation_id` is not the calling run's, an unlabeled one included, and when a `run_id` is given it drops a match labeled with a different run. This catches a mistake but cannot check what the messages contain.
 - **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches. Ranking statistics an index computes across conversations, such as SQLite FTS5's `bm25()`, let other conversations change the order, so keep them inside the boundary that matters to you.
 - **Corpus.** The original messages, not compaction summaries. Index the text the model may recall rather than serialized messages, which also carry application-only fields such as `metadata`. The model sees text from the `messages` you return, not from your index, so anything you redact there must be redacted in the returned messages too, including the surrounding ones.
 - **Deletion.** The search does not check your primary store, so remove a message from the index when you delete or expire it.
