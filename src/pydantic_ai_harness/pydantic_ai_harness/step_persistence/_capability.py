@@ -425,7 +425,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             IncrementalSaveHint(
                 store=store,
                 snapshot=snapshot,
-                messages=snapshot.messages,
+                messages=tuple(snapshot.messages),
                 unchanged_prefix=unchanged_prefix,
                 parent_idempotency_key=parent_idempotency_key,
             )

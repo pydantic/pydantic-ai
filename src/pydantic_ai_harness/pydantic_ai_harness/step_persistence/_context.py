@@ -43,14 +43,14 @@ class IncrementalSaveHint:
     """Prefix-reuse hint passed from `StepPersistence` to `SqliteStepStore.save_snapshot`.
 
     Scoped to a single `save_snapshot` call via `incremental_save_hint`. `SqliteStepStore`
-    applies the hint only when `store`, `snapshot`, and `snapshot.messages` match by identity,
-    so wrapper subclasses keep the fast path while subclasses that replace the snapshot or its
-    messages fall back to a full save.
+    applies the hint only when `store`, `snapshot`, and every item in `snapshot.messages`
+    match by identity, so wrapper subclasses keep the fast path while subclasses that
+    replace or mutate the snapshot's message list fall back to a full save.
     """
 
     store: object
     snapshot: ContinuableSnapshot
-    messages: list[ModelMessage]
+    messages: tuple[ModelMessage, ...]
     unchanged_prefix: int
     parent_idempotency_key: str | None
 

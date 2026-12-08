@@ -39,7 +39,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import Coder
-from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     SqliteStepStore,
@@ -61,6 +60,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
 
@@ -545,20 +545,6 @@ async def test_step_store_still_raises_errors_other_than_a_lock(tmp_path: Path) 
 
 
 async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path: Path) -> None:
-    class CountingMediaStore(SqliteMediaStore):
-        puts = 0
-
-        async def put(self, data: bytes, *, context: MediaContext = MediaContext()) -> str:
-            self.puts += 1
-            return await super().put(data, context=context)
-
-    def lookup_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'x'}, tool_call_id='call-1')])
-        if len(messages) == 3:
-            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'y'}, tool_call_id='call-2')])
-        return ModelResponse(parts=[TextPart('done')])
-
     media = CountingMediaStore(database=tmp_path / 'media.db')
     store = SessionStepStore(database=tmp_path / 'sessions.db', media_store=media, media_threshold_bytes=1)
     agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])

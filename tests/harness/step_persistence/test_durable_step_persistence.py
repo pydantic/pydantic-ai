@@ -303,6 +303,9 @@ async def test_dbos_replay_keeps_a_retried_tool_call_failed(dbos: DBOS) -> None:
     assert await store.list_events(run_id=run.run_id) == events
 
 
+@pytest.mark.moves_cache_prefix(
+    reason='mutates the first user request in place so the forked run can be distinguished from the later checkpoint'
+)
 async def test_dbos_fork_does_not_copy_messages_from_a_later_checkpoint(dbos: DBOS, tmp_path: Path) -> None:
     """A DBOS fork replaying an earlier step must not reuse refs from the original run's later checkpoint."""
     store = SqliteStepStore(database=str(tmp_path / 'steps.sqlite'), media_store=None)

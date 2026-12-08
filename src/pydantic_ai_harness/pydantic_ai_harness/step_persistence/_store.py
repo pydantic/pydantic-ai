@@ -1505,7 +1505,13 @@ class SqliteStepStore:
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         hint = incremental_save_hint.get()
-        if hint is not None and hint.store is self and hint.snapshot is snapshot and hint.messages is snapshot.messages:
+        if (
+            hint is not None
+            and hint.store is self
+            and hint.snapshot is snapshot
+            and len(snapshot.messages) == len(hint.messages)
+            and all(actual is expected for actual, expected in zip(snapshot.messages, hint.messages))
+        ):
             parent = self._last_saved.get(snapshot.run_id)
             if parent is not None and parent[1] == hint.parent_idempotency_key:
                 await self._save(snapshot, hint.unchanged_prefix, parent[0])

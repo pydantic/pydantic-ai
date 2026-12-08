@@ -30,24 +30,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     InMemoryStepStore,
     SqliteStepStore,
     StepPersistence,
 )
-from tests.harness.step_persistence._histories import growing_histories, lookup_twice
-
-
-class CountingMediaStore(SqliteMediaStore):
-    """Counts the text parts the step store serializes, as each one at or over the threshold is put here."""
-
-    puts = 0
-
-    async def put(self, data: bytes, *, context: MediaContext = MediaContext()) -> str:
-        self.puts += 1
-        return await super().put(data, context=context)
+from tests.harness.step_persistence._histories import CountingMediaStore, growing_histories, lookup_twice
 
 
 class Counting:
@@ -417,8 +406,17 @@ class TestIncrementalSnapshots:
 
     @pytest.mark.parametrize(
         ('edit', 'expected'),
-        [(False, 6), (True, 7)],
-        ids=['unchanged', 'first-request-edited-in-place'],
+        [
+            pytest.param(False, 6, id='unchanged'),
+            pytest.param(
+                True,
+                7,
+                id='first-request-edited-in-place',
+                marks=pytest.mark.moves_cache_prefix(
+                    reason='mutates the first user request in place to verify incremental saves re-serialize an edited prefix'
+                ),
+            ),
+        ],
     )
     async def test_a_run_serializes_what_each_step_added_or_changed(
         self, tmp_path: Path, edit: bool, expected: int
@@ -501,6 +499,28 @@ async def test_a_subclass_replacing_snapshot_messages_falls_back_to_full_save(tm
     first = latest.messages[0]
     assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
     assert first.parts[0].content == 'replaced'
+
+
+async def test_a_subclass_editing_snapshot_messages_in_place_falls_back_to_full_save(tmp_path: Path) -> None:
+    class ReversingStore(SqliteStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            snapshot.messages[:] = list(reversed(snapshot.messages))
+            await super().save_snapshot(snapshot)
+
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    store = ReversingStore(database=tmp_path / 'runs.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool_plain
+    def lookup(q: str) -> str:
+        return q
+
+    result = await agent.run('start')
+    assert media.puts == 9  # every boundary serializes the reversed list in full (2 + 3 + 4 text parts)
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    assert latest.messages == list(reversed(result.all_messages()))
 
 
 async def test_a_subclass_save_snapshot_override_is_used(tmp_path: Path) -> None:
