@@ -1403,13 +1403,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         children's steps in order. The `before_model_request` pass follows once every capability has processed the
         history.
         """
-        if self._has_process_history:
-            previous = request_context.messages
-            messages = await self.process_history(ctx, list(previous))
-            request_context.messages = messages.copy()
-            ctx.messages[:] = messages
-            # A `before_model_request` may still append to history the deprecated way.
-            keep_mirroring(previous, request_context)
+        # Containers and wrappers only reach here for a capability that has its own `process_history`.
+        previous = request_context.messages
+        messages = await self.process_history(ctx, list(previous))
+        request_context.messages = messages.copy()
+        ctx.messages[:] = messages
+        # A `before_model_request` may still append to history the deprecated way.
+        keep_mirroring(previous, request_context)
         return request_context
 
     async def before_model_request(
