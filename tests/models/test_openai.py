@@ -7283,7 +7283,7 @@ async def test_empty_start_thinking_tag_streaming(allow_model_requests: None, ch
 
 
 async def test_empty_start_thinking_tag_streaming_without_close_tag(allow_model_requests: None):
-    """Streaming without `</think>` keeps the already-started `ThinkingPart`, leaving no text output."""
+    """Streaming without `</think>` keeps the already-started `ThinkingPart`, raising under default `str` output."""
     model = OpenAIChatModel(
         'test',
         provider=OpenAIProvider(
@@ -7293,6 +7293,9 @@ async def test_empty_start_thinking_tag_streaming_without_close_tag(allow_model_
         ),
         profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
     )
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+        async with Agent(model).run_stream('Question'):
+            pass
     async with Agent(model).run_stream('Question', output_type=str | None) as result:
         assert await result.get_output() is None
         assert result.all_messages()[1].parts == snapshot(
