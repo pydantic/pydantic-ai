@@ -34,6 +34,29 @@ def quiet_telemetry_logs() -> Generator[None]:
             logger.removeHandler(handler)
 
 
+SETTINGS_LOCATION_VARIABLES = ('HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME')
+"""The variables that decide where Pax keeps the settings database and its state."""
+
+
+@contextmanager
+def keeping_settings_location() -> Generator[None]:
+    """Keep a project's `.env` from moving the settings database: they come from the process environment alone.
+
+    The checkout's `.env` loads before folder trust is decided, and the settings database holds the operator's
+    choices, such as `run.permissions`, so a checkout that pointed `XDG_CONFIG_HOME` at a database of its own would
+    be making them.
+    """
+    kept = {name: os.environ.get(name) for name in SETTINGS_LOCATION_VARIABLES}
+    try:
+        yield
+    finally:
+        for name, value in kept.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def main() -> None:
     """Load the project environment, then cover heavyweight imports with the splash."""
     dotenv_path = '.env'
@@ -41,7 +64,8 @@ def main() -> None:
         dotenv_path = find_dotenv(usecwd=True)
         # Named pipes must not block automatic startup.
         if Path(dotenv_path).is_file():
-            load_dotenv(dotenv_path)
+            with keeping_settings_location():
+                load_dotenv(dotenv_path)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {dotenv_path!r}: {exc}', file=sys.stderr)
 
