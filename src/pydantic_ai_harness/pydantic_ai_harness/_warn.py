@@ -106,13 +106,14 @@ def warn_class_renamed(old: str, new: str, module: str, *, new_module: str | Non
     )
 
 
-def warn_argument_renamed(owner: str, old: str, new: str, *, stacklevel: int = 3) -> None:
+def warn_argument_renamed(owner: str, old: str, new: str, *, note: str = '', stacklevel: int = 3) -> None:
     """Emit a `HarnessDeprecationWarning` that `<owner>(<old>=...)` is now `<owner>(<new>=...)`.
 
-    For an argument accepted under its old name as an alias of the new one.
+    For an argument accepted under its old name as an alias of the new one. `note` follows the new name, such as
+    a unit change.
     """
     warnings.warn(
-        f'`{owner}({old}=...)` has been renamed to `{owner}({new}=...)`. '
+        f'`{owner}({old}=...)` has been renamed to `{owner}({new}=...)`{note}. '
         'Update the call; this deprecated alias will be removed in a future release.',
         category=HarnessDeprecationWarning,
         stacklevel=stacklevel_past_positional_shim(stacklevel),

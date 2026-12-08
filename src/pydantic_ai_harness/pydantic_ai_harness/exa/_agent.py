@@ -289,7 +289,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     poll_interval: int = 1000
     """Milliseconds between polls while resolving a run inline. Must be positive."""
 
-    timeout_ms: int = 3_600_000
+    timeout_ms: int | None = None
     """Deprecated: pass `timeout`, in seconds, instead."""
 
     guidance: str | None = None
@@ -324,11 +324,13 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         """Validate the inline polling bounds."""
         if self.poll_interval <= 0:
             raise ValueError(f'poll_interval must be positive, got {self.poll_interval}')
-        if self.timeout_ms != 3_600_000:
+        if self.timeout_ms is not None:
             if self.timeout != 3600.0:
                 raise TypeError('Pass `timeout` only: `timeout_ms` is its deprecated form, in milliseconds.')
-            warn_argument_renamed('ExaAgent', 'timeout_ms', 'timeout', stacklevel=4)
-            self.timeout, self.timeout_ms = self.timeout_ms / 1000, 3_600_000
+            warn_argument_renamed(
+                'ExaAgent', 'timeout_ms', 'timeout', note=', which takes seconds, not milliseconds', stacklevel=4
+            )
+            self.timeout, self.timeout_ms = self.timeout_ms / 1000, None
         if self.timeout <= 0:
             raise ValueError(f'timeout must be positive, got {self.timeout}')
 
@@ -503,7 +505,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         id: str | None = 'exa_agent',
         description: str | None = None,
         defer_loading: bool = False,
-        timeout_ms: int = 3_600_000,
+        timeout_ms: int | None = None,
     ) -> ExaAgent[AgentDepsT]:
         """Construct the capability from serializable spec options.
 

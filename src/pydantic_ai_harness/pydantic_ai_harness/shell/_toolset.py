@@ -14,9 +14,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import anyio
+from pydantic import AliasChoices, Field
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
@@ -213,8 +214,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 if name in ('run_command', PERSISTENT_TOOL_NAME):
                     metadata['temporal'] = {'start_to_close_timeout': timedelta(seconds=MAX_FOREGROUND_WAIT + 30)}
                 self.add_function(registrations[name], name=name, metadata=metadata or None)
-        if 'run_command' in self.tools:
-            del self.tools['run_command'].function_schema.json_schema['properties']['timeout_seconds']
 
     def _check_tool_options(self) -> None:
         if self._allowed_commands and self._denied_commands:
@@ -515,24 +514,21 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         command: str,
         *,
-        timeout: float | None = None,
-        timeout_seconds: float | None = None,
+        timeout: Annotated[float | None, Field(validation_alias=AliasChoices('timeout', 'timeout_seconds'))] = None,
     ) -> str:
         """Execute a shell command and return its output.
 
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout: Maximum seconds to wait (default: 30).
-            timeout_seconds: The former name of `timeout`, left out of the tool's schema but still accepted,
-                so a call recorded in history before the rename still validates.
+            timeout: Maximum seconds to wait (default: 30). Its former name, `timeout_seconds`, still validates,
+                so a call recorded in history before the rename does too.
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
         """
         self._check_command(command)
-        if timeout is None:
-            timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
+        timeout = timeout if timeout is not None else self._default_timeout
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False

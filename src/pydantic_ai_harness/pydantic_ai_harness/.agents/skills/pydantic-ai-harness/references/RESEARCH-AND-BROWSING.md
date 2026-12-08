@@ -115,7 +115,7 @@ head kept), `text_summary=False` (`True` or a format string prepends a `Summary:
 
 `ExaAgent` fields: `effort=None` (an `exa_py` `AgentEffort`, e.g. `'low'` or `'auto'`), `execution='inline'`
 (polls to completion inside the run) or `'external'`, `output_schema=None` (Pydantic model class, validated;
-or dict schema, not validated), `system_prompt=None`, `poll_interval=1000` ms and `timeout_ms=3_600_000`
+or dict schema, not validated), `system_prompt=None`, `poll_interval=1000` ms and `timeout=3600` s
 (both positive; the timeout applies to each run), `guidance=None`, `runs=None`.
 
 Gotchas:

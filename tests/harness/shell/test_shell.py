@@ -1143,8 +1143,15 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout_seconds=0.5)
+        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout=0.5)
         assert 'timed out after 0.5s' in result
+
+    def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        toolset = Shell[None]().get_toolset()
+        assert isinstance(toolset, ShellToolset)
+        schema = toolset.tools['run_command'].function_schema
+        assert set(schema.json_schema['properties']) == {'command', 'timeout'}
+        assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
         ts = ShellToolset(
