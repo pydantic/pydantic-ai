@@ -222,27 +222,30 @@ _WRITTEN_MESSAGES = 100_000
 """How many messages, plus one per conversation, a store remembers the last writes of, oldest forgotten first."""
 
 
-def _digests(messages: Sequence[ModelMessage]) -> tuple[bytes, ...]:
-    return tuple(blake2b(_message_json(message), digest_size=16).digest() for message in messages)
+def _digest(data: bytes) -> bytes:
+    return blake2b(data, digest_size=16).digest()
+
+
+def _digests(messages: Sequence[ModelMessage]) -> list[bytes]:
+    return [_digest(_message_json(message)) for message in messages]
 
 
 def _message_json(message: ModelMessage) -> bytes:
-    """`message` as JSON, escaping what UTF-8 can't encode, such as a lone surrogate."""
+    """`message` as ASCII JSON, which SQLite stores unchanged in any encoding."""
     try:
-        return _MESSAGE.dump_json(message)
+        return _MESSAGE.dump_json(message, ensure_ascii=True)
     except PydanticSerializationError:
         return json.dumps(_MESSAGE.dump_python(message, mode='json')).encode()
 
 
-def _extend_search_text(messages: Sequence[ModelMessage], ends: list[int]) -> tuple[str, int]:
-    """The search text of the messages after the first `len(ends)`, adding where each ends to `ends`.
+def _extend_search_text(texts: Sequence[str], ends: list[int]) -> tuple[str, int]:
+    """The search text appending messages whose own texts are `texts` to the first `len(ends)`, adding their ends to `ends`.
 
-    Also returns the index of the first message whose search text holds a NUL, or `len(messages)`.
+    Also returns the index of the first message whose search text holds a NUL, or the message count.
     """
     tail: list[str] = []
-    clean = len(messages)
-    for index in range(len(ends), len(messages)):
-        text = conversation_text([messages[index]])
+    clean = len(ends) + len(texts)
+    for index, text in enumerate(texts, len(ends)):
         end = ends[-1] if ends else 0
         if text:
             tail.append(('\n' if end else '') + text)
@@ -298,7 +301,7 @@ class SqliteSessionStore:
             )
             conn.execute('CREATE TABLE IF NOT EXISTS conversation_writes (id TEXT PRIMARY KEY, token TEXT NOT NULL)')
             # Any other write of a conversation, also by a version of this store without tokens, drops its token.
-            for event, row in (('INSERT', 'new'), ('UPDATE OF messages', 'old'), ('DELETE', 'old')):
+            for event, row in (('INSERT', 'new'), ('UPDATE OF messages, search_text', 'old'), ('DELETE', 'old')):
                 conn.execute(
                     f'CREATE TRIGGER IF NOT EXISTS "conversation_writes {event}" AFTER {event} ON conversations '
                     f'BEGIN DELETE FROM conversation_writes WHERE id = {row}.id; END'
@@ -364,15 +367,23 @@ class SqliteSessionStore:
             if new != old:
                 break
             shared += 1
-        fragments = [await self._fragment(message, _message_json(message)) for message in messages[shared:]]
-        message_ends = list(written.message_ends[:shared]) if written else []
         text_ends = list(written.text_ends[:shared]) if written else []
+        fragments: list[str] = []
+        # Kept messages past `text_ends` follow a NUL in the stored search text, so theirs is written again.
+        texts = [conversation_text([message]) for message in messages[len(text_ends) : shared]]
+        for index in range(shared, len(messages)):
+            # Snapshot the message, so what is stored is what is hashed even if the caller changes it meanwhile.
+            data = _message_json(messages[index])
+            digests[index] = _digest(data)
+            texts.append(conversation_text([messages[index]]))
+            fragments.append(await self._fragment(data))
+        message_ends = list(written.message_ends[:shared]) if written else []
         prefix = (message_ends[-1] if message_ends else 0, text_ends[-1] if text_ends else 0)
         message_tail: list[str] = []
         for index, fragment in enumerate(fragments, shared):
             message_tail.append(('[' if index == 0 else ',') + fragment)
             message_ends.append((message_ends[-1] if message_ends else 0) + len(message_tail[-1]))
-        text_tail, clean = _extend_search_text(messages, text_ends)
+        text_tail, clean = _extend_search_text(texts, text_ends)
         token = uuid4().hex
         saved = await run_sync(
             self._save,
@@ -389,18 +400,16 @@ class SqliteSessionStore:
         return saved, _Written(
             token=token,
             revision=saved.revision,
-            digests=digests,
+            digests=tuple(digests),
             message_ends=tuple(message_ends),
             text_ends=tuple(text_ends[:clean]),
         )
 
-    async def _fragment(self, message: ModelMessage, data: bytes) -> str:
-        """The stored JSON of `message`, whose JSON is `data`: with its large media and text in the media store."""
+    async def _fragment(self, data: bytes) -> str:
+        """The stored JSON of a message whose JSON is `data`: with its large media and text in the media store."""
         if not may_externalize(data, threshold_bytes=_MEDIA_THRESHOLD):
             return data.decode()
-        payload = await externalize_media(
-            _MESSAGE.dump_python(message, mode='json'), media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD
-        )
+        payload = await externalize_media(json.loads(data), media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD)
         return json.dumps(payload)
 
     def _save(

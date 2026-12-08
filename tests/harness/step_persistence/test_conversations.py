@@ -10,6 +10,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,6 +23,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextContent,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -383,6 +385,7 @@ def test_the_old_session_store_names_are_deprecated_aliases() -> None:
 
 
 async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: no model request is involved, only what the store rewrites."""
     monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 30)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     other = SqliteSessionStore(database=store.database)
@@ -423,14 +426,20 @@ async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypa
     b, kept = await grow(b, second)
     assert not kept
 
-    with closing(sqlite3.connect(store.database)) as conn, conn:
-        conn.execute('INSERT OR REPLACE INTO conversations SELECT * FROM conversations WHERE id = ?', (b.id,))
-    _, kept = await grow(b, second)
-    assert not kept
+    for statement in (
+        'INSERT OR REPLACE INTO conversations SELECT * FROM conversations WHERE id = ?',
+        "UPDATE conversations SET search_text = search_text || ' ' WHERE id = ?",
+    ):
+        with closing(sqlite3.connect(store.database)) as conn, conn:
+            conn.execute(statement, (b.id,))
+        b, kept = await grow(b, second)
+        assert not kept
+        assert (await other.get(conversation_id=b.id)).summary.revision == b.revision
 
 
 @pytest.mark.parametrize('encoding', ['UTF-8', 'UTF-16le'])
 async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -> None:
+    """Not a VCR test: no model request is involved, only the bytes SQLite stores."""
     with closing(sqlite3.connect(tmp_path / 'sessions.db')) as conn:
         conn.execute(f"PRAGMA encoding='{encoding}'")
         conn.execute('CREATE TABLE created (x)')
@@ -465,6 +474,7 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -
         ),
         ModelResponse(parts=[TextPart('first \0 nul')]),
         ModelRequest(parts=[ToolReturnPart('tool', {'__harness_external_media__': True}, tool_call_id='c')]),
+        ModelResponse(parts=[ToolCallPart('tool', {'arg': '\ufffe\uffff'}, tool_call_id='e')]),
     ]
     summary = await check(store, summary)
     assert '__harness_external_literal__' in row(summary.id)[0]
@@ -494,3 +504,27 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -
         )
     history.append(ModelRequest(parts=[UserPromptPart('after rewrite')]))
     await check(store, first)
+
+
+async def test_messages_changed_during_a_save_are_written_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: no model request is involved, only what the store keeps."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    part = TextPart('before')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart([BinaryContent(data=b'\xff' * 70000, media_type='image/png')])]),
+        ModelResponse(parts=[part]),
+    ]
+    externalize = conversations_module.externalize_media
+
+    async def change_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        part.content = 'during'
+        return await externalize(*args, **kwargs)
+
+    monkeypatch.setattr(conversations_module, 'externalize_media', change_meanwhile)
+    summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
+    monkeypatch.undo()
+    part.content = 'before'
+    summary = await store.save(summary=summary, messages=history)
+    assert (await store.get(conversation_id=summary.id)).messages[1].parts == [TextPart('before')]
+    with closing(sqlite3.connect(store.database)) as conn:
+        assert conn.execute('SELECT search_text FROM conversations').fetchone() == ('assistant: before',)
