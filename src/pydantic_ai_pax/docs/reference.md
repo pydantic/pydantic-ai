@@ -1930,6 +1930,10 @@ does not sit under its own header ends with the command or call it belongs to. A
 for the terminal is clipped at its end; a log path after it wraps instead, so it stays whole. Other shell
 output and grep results stay out of the terminal; the model still receives full tool results.
 Long summaries are clipped to the terminal width.
+Calls the provider runs itself, such as web search or an MCP server the model connects to, show like other calls,
+named with the provider: `web_search (anthropic)`, or `server/tool (provider)` with the tool's own arguments for MCP.
+Their result row is muted: the number of results and their domains for a search, or the MCP tool's text. The web UI and
+the `/tasks` transcript show them too.
 Use `/set display.tool_output true` to show shell and grep details, or
 `/set display.tool_output false` to hide those details without hiding file diffs. With `display.tool_output` on,
 `display.shell_lines` and `display.grep_lines` limit previews to 20 lines by
