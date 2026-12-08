@@ -2766,7 +2766,7 @@ tool `web_search`, and an agent with two tools of the same name fails its run.
 a real Chromium, without a window, that the model drives with high-level tools
 (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`, and the rest). Pick
 `browser` when you want high-level Playwright actions and a Playwright-managed
-Chromium; `cdp_browser`, which is on by default, sends raw DevTools Protocol
+Chromium; `cdp_browser`, also off until enabled, sends raw DevTools Protocol
 commands to your installed Chrome or Chromium without the `playwright` extra.
 Like `cdp_browser` and the hosted integrations, `browser` is deferred: the model
 sees one catalog line, `playwright_browser`, and loads the tools when a task
