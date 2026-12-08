@@ -70,7 +70,7 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from google.genai import Client, interactions as gi
+    from google.genai import Client, __version__ as google_genai_version, interactions as gi
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APITimeoutError
     from google.genai._gaos.utils.serializers import ALLOW_UNKNOWN_UNION_VARIANTS
     from google.genai.errors import ContinuationInterruptedError
@@ -236,9 +236,9 @@ async def test_caller_built_client_sends_numeric_timeouts(
 ):
     """A request through a caller's `Client` on an HTTPX2 client carries its timeout as numbers.
 
-    That is the `ModelSettings` or `HttpOptions` timeout when one is set, else the HTTPX2 client's read timeout, or the
-    default, in every phase. With none set, google-genai 2.x would build the request with legacy HTTPX's
-    `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
+    That is the `ModelSettings` or `HttpOptions` timeout when one is set. With none set, google-genai 3 applies the
+    HTTPX2 client's own timeout, while on 2.x the model sends the client's read timeout, or the default, in every phase:
+    2.x would build the request with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
     Not recorded: the claim is about the request's timeout extension.
     """
     timeouts: list[object] = []
@@ -265,7 +265,10 @@ async def test_caller_built_client_sends_numeric_timeouts(
     else:
         await model_request(model, messages, model_settings=settings)
 
-    assert timeouts == [{'connect': expected, 'read': expected, 'write': expected, 'pool': expected}]
+    if settings_timeout is None and http_options_timeout_ms is None and int(google_genai_version.split('.', 1)[0]) >= 3:
+        assert timeouts == [httpx2.Timeout(client_timeout).as_dict()]
+    else:
+        assert timeouts == [{'connect': expected, 'read': expected, 'write': expected, 'pool': expected}]
 
 
 async def test_caller_built_legacy_client_keeps_its_own_timeouts(allow_model_requests: None, mock_google: MockGoogle):
@@ -292,8 +295,8 @@ async def test_caller_built_legacy_client_keeps_its_own_timeouts(allow_model_req
 def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.MonkeyPatch):
     """On google-genai 3.x, which sends HTTPX2's own `USE_CLIENT_DEFAULT`, the model adds no timeout for a caller's `Client`.
 
-    Not recorded, and through the private `_http_options`: the locked google-genai is 2.x, so a request would go out
-    with its legacy default.
+    Not recorded, and through the private `_http_options` with the version patched, so it also runs on the
+    lowest-versions leg's google-genai 2.x, where a request would go out with its legacy default.
     """
     monkeypatch.setattr('pydantic_ai.models.google_interactions._genai_version', '3.0.0')
     client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=httpx2.AsyncClient()))
