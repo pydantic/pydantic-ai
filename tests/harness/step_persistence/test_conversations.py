@@ -423,6 +423,7 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pyt
             summary=ConversationSummary(workspace='/w'), messages=history
         )
         assert row(summary.id) == row(fresh.id)
+        assert row(summary.id)[1] == conversation_text(history)
         loaded = await saver.get(conversation_id=summary.id)
         assert dump(loaded.messages) == dump(history)
         return summary
