@@ -58,14 +58,18 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic, openai or fastmcp not installed')
 
 
-def _deltas(messages: list[ModelMessage]) -> list[list[str]]:
+def _delta_parts(messages: list[ModelMessage]) -> list[ToolAvailabilityDeltaPart]:
     return [
-        part.tools_added
+        part
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, ToolAvailabilityDeltaPart)
     ]
+
+
+def _deltas(messages: list[ModelMessage]) -> list[list[str]]:
+    return [part.tools_added for part in _delta_parts(messages)]
 
 
 def _unlock_then_call_later(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -651,21 +655,25 @@ async def test_continuation_establishes_fresh_tools_and_keeps_announced_ones_on_
 @pytest.mark.parametrize(
     ('native_tools', 'expected_deltas'),
     [
-        pytest.param([], [], id='no-native-tools'),
+        pytest.param([], [ToolAvailabilityDeltaPart(tools_removed=['unlock'])], id='no-native-tools'),
         # Anthropic doesn't support X search, so the optional tool is left out of the request: it must not
         # count as the plainly declared tool that would let the newcomer go deferred. The agent graph can't
         # tell it apart from a supported one, so it records the newcomer, which is harmless: the record
         # names a tool the request declares anyway.
-        pytest.param([XSearchTool(optional=True)], [['later']], id='unsupported-optional-native-tool'),
+        pytest.param(
+            [XSearchTool(optional=True)],
+            [ToolAvailabilityDeltaPart(tools_added=['later'], tools_removed=['unlock'])],
+            id='unsupported-optional-native-tool',
+        ),
     ],
 )
 async def test_rotating_out_every_visible_tool_establishes_the_newcomers(
-    allow_model_requests: None, native_tools: list[AbstractNativeTool], expected_deltas: list[list[str]]
+    allow_model_requests: None, native_tools: list[AbstractNativeTool], expected_deltas: list[ToolAvailabilityDeltaPart]
 ):
     """When every established tool leaves, the tools present establish a new `tools` section instead of all going deferred.
 
     Otherwise a revealed newcomer on Anthropic would be the request's only tool, with `defer_loading=True`,
-    which Anthropic rejects.
+    which Anthropic rejects. The tool that left is still recorded as withdrawn.
     """
     usage = BetaUsage(input_tokens=1, output_tokens=1)
     client = MockAnthropic.create_mock(
@@ -695,7 +703,7 @@ async def test_rotating_out_every_visible_tool_establishes_the_newcomers(
     result = await agent.run('go')
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == expected_deltas
+    assert _delta_parts(result.all_messages()) == expected_deltas
     assert [
         [(tool['name'], tool.get('defer_loading', False)) for tool in kwargs['tools']]
         for kwargs in get_mock_chat_completion_kwargs(client)

@@ -1399,7 +1399,7 @@ def test_dynamic_tool_use_messages():
             ('response', ['tool-call']),
             ('request', ['tool-return']),
             ('response', ['tool-call']),
-            ('request', ['tool-return']),
+            ('request', ['tool-return', 'tool-availability-delta']),
             ('response', ['text']),
         ]
     )

@@ -238,8 +238,8 @@ def parse_discovered_tools(messages: Sequence[ModelMessage]) -> set[str]:
 def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
     """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw and nothing has revealed again.
 
-    Kept apart from `parse_discovered_tools`, which is what the model was *shown*: a removed tool stays declared
-    to the model, so the cached prefix holds, and calls to it are refused instead.
+    Kept apart from `parse_discovered_tools`, which is what the model was *shown*. A call to a removed tool is
+    refused, whether its definition is still declared to the model (an unloaded capability's tool) or not.
     """
     removed: set[str] = set()
     for message in post_compaction_window(messages):
@@ -248,6 +248,21 @@ def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
                 removed.update(part.tools_removed)
                 removed.difference_update(part.tools_added)
     return removed
+
+
+def withdrawn_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw, including those revealed again since.
+
+    A tool that comes back after it was withdrawn arrives mid-conversation like any newcomer, so it keeps the
+    tool-addition channel for as long as its withdrawal is in the window, rather than moving back into `tools`.
+    """
+    return {
+        name
+        for message in post_compaction_window(messages)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part.tools_removed
+    }
 
 
 def discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[str, ...]:

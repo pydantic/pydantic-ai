@@ -47,6 +47,7 @@ from .messages import (
     _shape_name,  # pyright: ignore[reportPrivateUsage]
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
+from .toolsets._tool_search import removed_tool_names
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
@@ -394,8 +395,12 @@ class _UnknownTool(ModelRetry):
     """
 
 
+TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run. Don't call it again."
+"""What a call to a tool that history records as withdrawn gets back, in place of the tool's result."""
+
+
 class _ToolUnavailable(ModelRetry):
-    """A `ModelRetry` refusing a call because the tool is not available yet.
+    """A `ModelRetry` refusing a call because the tool is not available yet, or no longer.
 
     A distinct type only so `_make_validation_failure` can recognise it and the retried result can
     record `cause='unavailable_tool'`. It reaches the model as an ordinary retry, exactly like the
@@ -403,10 +408,11 @@ class _ToolUnavailable(ModelRetry):
 
     Carries the tool it refused: the refusal is raised while resolving, before the caller has
     bound the resolved tool, and the budget this failure is charged against is the tool's own
-    `max_retries` — not the manager's default, which is all an unresolved name could offer.
+    `max_retries` — not the manager's default, which is all an unresolved name could offer. A
+    withdrawn tool that has left the run's tools carries `None`, and is charged against the default.
     """
 
-    def __init__(self, message: str, tool: ToolsetTool[Any]):
+    def __init__(self, message: str, tool: ToolsetTool[Any] | None):
         super().__init__(message)
         self.tool = tool
 
@@ -955,6 +961,12 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = call.tool_name
         tool = self.tools.get(name)
+        if tool is not None and (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
+            raise _ToolUnavailable(unavailable, tool)
+        # Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it
+        # is refused even where a `before_model_request` hook only left it out of the request.
+        if name in removed_tool_names(self.ctx.messages):
+            raise _ToolUnavailable(TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
@@ -967,8 +979,6 @@ class ToolManager(Generic[AgentDepsT]):
             else:
                 msg = 'No tools available.'
             raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}')
-        if (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
-            raise _ToolUnavailable(unavailable, tool)
         return name, tool
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:
