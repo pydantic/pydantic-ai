@@ -140,7 +140,23 @@ def partition_workspace_tools(
     is_client: Callable[[_ToolT], bool],
     tool_name: Callable[[_ToolT], str | None],
 ) -> tuple[list[str], dict[str, str], dict[str, list[_ToolT]]]:
-    """Split attached ids into preserved server-side ids + attached client ids, and list adoptable orphans."""
+    """Split attached tool ids and list unattached workspace client tools for hosted-agent tool sync.
+
+    Returns `(preserved_ids, attached_client_ids, adoptable)`:
+
+    - `preserved_ids`: server-side (webhook/MCP/system) tools owned by the provider, plus any
+      attached id absent from `workspace_tools` (which cannot be classified, so keeping it avoids
+      accidentally detaching a server-side tool). Callers seed the re-pointed `tool_ids` with
+      `preserved_ids`; any attached client tool the run no longer defines lands in neither bucket
+      and is detached by the re-point.
+    - `attached_client_ids`: name-to-id mapping of attached client tools so a differing tool can be
+      updated in place.
+    - `adoptable`: unattached workspace client tools grouped by name. A sync that fails between
+      creating a tool and re-pointing the agent leaves the tool unattached; adopting an exact match
+      on retry avoids piling up duplicates. Callers must still perform a dependents check before
+      adopting, because "not attached to this agent" does not mean "orphaned": adopting another
+      agent's tool would let a later sync's `PATCH` rewrite it under that agent.
+    """
     preserved_ids: list[str] = []
     attached_client_ids: dict[str, str] = {}
     for tool_id in attached_ids:

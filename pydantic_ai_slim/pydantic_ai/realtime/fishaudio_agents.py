@@ -156,8 +156,10 @@ _SESSION_END_REST_TIMEOUT = 5.0
 """Bound in seconds on best-effort `POST /v1/agent/sessions/{id}/end` teardown so slow networks cannot stall cancel."""
 
 _CLEAN_END_REASONS = frozenset({'user_hangup', 'agent_hangup', 'escalated'})
-_LIVEKIT_RUNTIME_ERRORS = (rtc.StreamError, RuntimeError, OSError)
 """`session.ended` reasons representing a clean end of conversation rather than an error or timeout."""
+
+_LIVEKIT_RUNTIME_ERRORS = (rtc.StreamError, RuntimeError, OSError)
+"""LiveKit SDK and transport runtime errors surfaced during room I/O and teardown."""
 
 
 class FishAudioAgentsContextSettings(TypedDict, total=False):
