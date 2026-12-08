@@ -84,7 +84,6 @@ from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
@@ -201,6 +200,9 @@ _T = TypeVar('_T')
 
 _executing_tool_call: ContextVar[str | None] = ContextVar('_executing_tool_call', default=None)
 """The run ID of the run whose tool call is executing here, so a call that run makes now is nested in it."""
+
+_holding_nested_lock: ContextVar[bool] = ContextVar('_holding_nested_lock', default=False)
+"""Whether a nested tool call running here holds its run's nested-call lock, so a call it makes doesn't wait for it."""
 
 
 def _unit_key(kind: str, run_id: str | None, *parts: object) -> str:
@@ -692,6 +694,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._tool_call_executions: dict[str | None, Counter[tuple[int, str | None]]] = {}
         self._dispatched_tool_calls: dict[str | None, dict[tuple[int, str], deque[UnitRunner]]] = {}
         self._unit_counts: dict[str | None, Counter[str]] = {}
+        self._nested_call_locks: dict[str | None, anyio.Lock] = {}
         self._undispatched_runs: set[str | None] = set()
         """The runners of each durable run's dispatched tool call executions, by tool call ID."""
         self._wrapper_toolset_leaf_ids: frozenset[str] = frozenset()
@@ -1613,6 +1616,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             self._tool_call_executions.pop(ctx.run_id, None)
             self._dispatched_tool_calls.pop(ctx.run_id, None)
             self._unit_counts.pop(ctx.run_id, None)
+            self._nested_call_locks.pop(ctx.run_id, None)
             self._undispatched_runs.discard(ctx.run_id)
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
@@ -1733,25 +1737,34 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         handler: WrapToolExecuteHandler,
     ) -> Any:
         """Run a dispatched tool call with the runner it got."""
-        # Calls a tool makes itself, such as `CodeMode`'s, aren't dispatched as units, so they run one at a time and
-        # don't take a runner dispatched for a call of the response that has the same ID.
-        nested = _executing_tool_call.get() == ctx.run_id
-        dispatched = (
-            None if nested else self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
-        )
+        if _executing_tool_call.get() == ctx.run_id:
+            return await self._run_nested_tool_call(ctx, args, handler)
+        dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
         token = _executing_tool_call.set(ctx.run_id)
         try:
-            with (
-                ToolManager.parallel_execution_mode('sequential') if self._isolates_nested_calls(ctx) else nullcontext()
-            ):
-                if not dispatched:
-                    return await handler(args)
-                return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))
+            if not dispatched:
+                return await handler(args)
+            return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))
         finally:
             _executing_tool_call.reset(token)
 
-    def _isolates_nested_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
-        return self.in_durable_context and self._isolates_tool_calls(ctx)
+    async def _run_nested_tool_call(
+        self, ctx: RunContext[AgentDepsT], args: ValidatedToolArgs, handler: WrapToolExecuteHandler
+    ) -> Any:
+        """Run a call a tool of the same run makes itself, such as `CodeMode`'s.
+
+        It isn't dispatched as a unit, and doesn't take a runner dispatched for a call of the response with the same
+        ID. Where the run isolates tool calls, such calls run one at a time, in the order they reach here; another
+        agent run started inside a tool isn't affected.
+        """
+        if not self.in_durable_context or not self._isolates_tool_calls(ctx) or _holding_nested_lock.get():
+            return await handler(args)
+        async with self._nested_call_locks.setdefault(ctx.run_id, anyio.Lock()):
+            token = _holding_nested_lock.set(True)
+            try:
+                return await handler(args)
+            finally:
+                _holding_nested_lock.reset(token)
 
     async def _run_dispatched_tool_call(
         self, ctx: RunContext[AgentDepsT], run: UnitRunner, body: Callable[[], Awaitable[Any]]

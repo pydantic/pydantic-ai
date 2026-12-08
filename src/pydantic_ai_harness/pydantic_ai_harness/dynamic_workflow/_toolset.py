@@ -950,12 +950,13 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 raise RuntimeError(recorded['error'])
             return recorded['output']
         durability = BaseDurabilityCapability.from_agent(agent)
-        # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
-        runner = (
-            await durability.dispatch_concurrent_unit(ctx, durability.concurrent_unit_key(ctx, 'sub-agent'))
-            if durability is not None
-            else None
-        )
+        runner = None
+        if durability is not None and durability.in_durable_context:
+            # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
+            # their results; the delegate's name keeps different delegates' units apart.
+            namer = BaseDurabilityCapability.from_run_context(ctx) or durability
+            key = namer.concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
+            runner = await durability.dispatch_concurrent_unit(ctx, key)
         if runner is None:
             return await self._run_sub_agent(agent_name, task, ctx)
         return await self._run_sub_agent_unit(runner, agent_name, task, ctx)

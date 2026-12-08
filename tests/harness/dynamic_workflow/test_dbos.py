@@ -204,6 +204,35 @@ async def test_a_dbos_sub_agent_runs_alongside_the_others(
     assert model_calls[-1] == 'alpha 3'
 
 
+@pytest.fixture
+def two_delegates_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], Awaitable[str]]:
+    model = summarize_model(model_calls)
+    summarize = Agent(model, name='summarize', tools=[noop], capabilities=[DBOSDurability()])
+    digest = Agent(model, name='digest', tools=[noop], capabilities=[DBOSDurability()])
+    orchestrator = Agent(
+        orchestrator_model("import asyncio\nawait asyncio.gather(summarize(task='alpha'), digest(task='beta'))"),
+        name='orchestrator',
+        capabilities=[DynamicWorkflow(agents=[summarize, digest]), DBOSDurability()],
+    )
+
+    @DBOS.workflow(name='dynamic_workflow_dbos_two_delegates')
+    async def run() -> str:
+        return (await orchestrator.run('Summarize alpha and beta')).output
+
+    return run
+
+
+async def test_two_dbos_delegates_get_units_of_their_own(
+    dbos: DBOS, two_delegates_workflow: Callable[[], Awaitable[str]]
+) -> None:
+    """The first calls of two different delegates, gathered, each run in a unit of its own."""
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await two_delegates_workflow() == EXPECTED
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    assert len(units) == 2
+
+
 async def test_sub_agents_outside_a_workflow_run_concurrently(dbos: DBOS) -> None:
     calls: list[str] = []
     orchestrator = build_orchestrator(DBOSDurability, summarize_model(calls))
