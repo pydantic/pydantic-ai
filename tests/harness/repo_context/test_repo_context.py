@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -2066,13 +2067,12 @@ NESTED BODY
             link.unlink()
             link.symlink_to(tmp_path / 'sub' / 'trusted' / '.github', target_is_directory=True)
 
-        retargeted: list[bool] = []
+        # Only the configured instruction file is read in this folder, so the first look-up is the one after its read.
+        retarget_once = functools.cache(retarget)
 
         async def retarget_before_the_check(workspace: Workspace, path: str) -> Any:
             # After the file was read, before its authority is looked up.
-            if 'copilot-instructions.md' in path and not retargeted:
-                retargeted.append(True)
-                await anyio.to_thread.run_sync(retarget)
+            await anyio.to_thread.run_sync(retarget_once)
             return await original(workspace, path)
 
         monkeypatch.setattr(capability.WorkspaceSource, 'from_workspace', staticmethod(retarget_before_the_check))

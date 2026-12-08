@@ -6,6 +6,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1033,9 +1034,10 @@ async def _in_nested_clone(workspace: Workspace, file: Path, directory: Path) ->
     """
     real_file = Path(await workspace.realpath(str(file)))
     real_directory = Path(await workspace.realpath(str(directory)))
-    for parent in real_file.parents:
-        if parent == real_directory or not parent.is_relative_to(real_directory):
-            break
+    below = takewhile(
+        lambda parent: parent != real_directory and parent.is_relative_to(real_directory), real_file.parents
+    )
+    for parent in below:
         if await stat_or_none(workspace, str(parent / '.git')) is not None:
             return True
     return False
