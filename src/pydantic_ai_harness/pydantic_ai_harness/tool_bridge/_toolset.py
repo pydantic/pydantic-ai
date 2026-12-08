@@ -156,11 +156,14 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
           `read_file`), and tools that step aside for one (`unless_tool_kind`), so the run's filter sees both;
         - local fallbacks for native tools, and tools that need approval or run outside the agent;
         - code-execution tools, whose program would otherwise travel JSON-escaped in `args_json`;
+        - tools whose definition was written below `'operator'` authority, whose text the listing would carry: the
+          agent's gate tool offers them, and states their catalog as data;
         - deferred tools a capability owns, so core's tool search and capability loading reveal them without
           changing the tool definitions already sent.
         """
         return (
             tool_def.kind == 'function'
+            and tool_def.description_authority == 'operator'
             and tool_def.tool_kind is None
             and tool_def.unless_tool_kind is None
             and not tool_def.unless_native

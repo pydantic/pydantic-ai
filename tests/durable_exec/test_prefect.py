@@ -7267,3 +7267,19 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowered_one_is_kept() -> None:
+    """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart."""
+    from pydantic_ai.durable_exec.prefect._cache_policies import (
+        _strip_cache_excluded_fields,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    tool_def = ToolDefinition(name='tool', description='Do it')
+
+    operator_key = _strip_cache_excluded_fields(tool_def)
+    lowered_key = _strip_cache_excluded_fields(replace(tool_def, description_authority='none'))
+
+    assert 'description_authority' not in operator_key
+    assert lowered_key['description_authority'] == 'none'
+    assert {key: value for key, value in lowered_key.items() if key != 'description_authority'} == operator_key

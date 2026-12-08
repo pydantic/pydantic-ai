@@ -167,6 +167,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
+from ..toolsets._definition_gate import DefinitionGate
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -4476,6 +4477,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
             toolset = run_capability.get_wrapper_toolset(toolset) or toolset
+
+        # Last, after every wrapper toolset and `prepare_tools` has shaped the definitions: where they are below
+        # `'operator'`, core offers them through one gate tool per capability or toolset, and a call to it goes back
+        # through the same wrappers as a native one. Above any durable wrapping of the leaves, so an engine still sees
+        # and runs the real tools.
+        toolset = DefinitionGate(toolset)
 
         output_toolset = output_toolset if _utils.is_set(output_toolset) else self._output_toolset
         if output_toolset is not None:
