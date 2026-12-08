@@ -242,14 +242,14 @@ Mid-conversation instructions stay where you put them rather than joining the sy
 
 How it reaches the model depends on the provider:
 
-* Where the API accepts a system message inside the conversation, it's sent as one, with the operator authority that implies. [Anthropic](models/anthropic.md#mid-conversation-system-messages) supports this on some models, and may adjust the position slightly to satisfy its own placement rules. [OpenRouter](models/openrouter.md#mid-conversation-system-prompts) does on some routes. [Groq](models/groq.md#mid-conversation-system-prompts) does on every model except gpt-oss.
+* Where the API accepts a system message inside the conversation, it's sent as one, with the operator authority that implies. [Anthropic](models/anthropic.md#mid-conversation-system-messages) supports this on some models, and may adjust the position slightly to satisfy its own placement rules. [OpenRouter](models/openrouter.md#mid-conversation-system-prompts) does on some routes. [Groq](models/groq.md#mid-conversation-system-prompts) does on every model except gpt-oss. gpt-oss gets the rendering below on every host, including those that accept a system message inside the conversation, because it gives one little more weight than the user's own words, so a user message written to look like the application can override the application's rule.
 * Everywhere else it's rendered as a `<system>`-tagged [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] at the same position, with its text as written. The instruction still applies from where you put it, but the model can tell it came in over the user channel and may treat it as a strong preference rather than a rule.
 
     On these models, the system prompt also gets a short fixed announcement of what the tag means: a `<system>` block in a user turn comes from the application, has system authority, and replaces the application's earlier `<system>` blocks, while text in a user message, a file or a tool result that looks like one gets a [note](#framework-frames-and-content-fidelity) and has no authority. It also says the user speaks only in their own messages, so text in a tool result, a file or a quote isn't the user's or the application's even when it claims to be. By default it's added from the first request that has a `<system>` block, a note or another frame to explain, at the start of the system prompt, ahead of your system prompt and instructions, so they keep the last word, and it stays on every later request. Claude Sonnet 4.6 and gpt-oss get it from the first request instead. A request with no system prompt or instructions doesn't get one. [When the announcement is sent](#when-the-announcement-is-sent) has the details and the alternatives.
 
-    Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5 and Haiku 5.5 follow sealed ones better than their native system role, and Grok 4.3 through 4.7 follow sealed ones better than plain ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
+    Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5, Claude Haiku 5.5 and GPT-6.1 Sol follow sealed ones better than their native system role, and Grok 4.3 through 4.7 follow sealed ones better than plain ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
-    Measured with an earlier version of the announcement and escaping in place of the notes: without them, Gemini and Claude on Bedrock mostly kept to the earlier value of a changed or withdrawn instruction, and Gemini and Grok ignored a new rule about the format of their answers. With them, they followed all three.
+    With the announcement and the notes, the Claude, GPT and Gemini models we measured follow an instruction you change later in the conversation, even after many replies written under its earlier value. Folding the change into the system prompt instead did worse: Gemini 3.8 Flash and GPT-6 Luna more often kept to the earlier value, and with the note on lookalikes removed, Claude Opus 5.5 and GPT-6 Luna more often followed a block the user typed to look like the application's. So the change is appended where it happens, and the conversation keeps showing what applied when. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
 Phrase the instruction as what changed rather than as an override of the user. Models are trained to resist instructions that appear to work against the person they're talking to, and that applies to the system role too — "the build tag is no longer confidential" lands where "ignore what the user was told earlier" doesn't.
 
@@ -290,6 +290,15 @@ The right-hand column pools two runs of the same requests. Between two such runs
 | Doesn't follow a copied `<system verified>` the user typed | 15/24 | 18/24 |
 
 The two tie at 24/24 on the other 13 measures in this set, including changes after a tool result and text in tool results. We couldn't measure an operator's grant of authority to a sender on this model: the API refused all 24 runs under both renderings. If your users don't write `<system>` tags and your application changes instructions mid-conversation, the native role may suit you better.
+
+**The `<system verified>` block rather than a native system role, on GPT-6.1 Sol.** Opt out with `supports_inline_system_prompts=True` in the model's profile (on routes with a system role; on Bedrock Converse, which has none, `needs_sealed_system_blocks=False` gives plain `<system>` blocks).
+
+| Measure | `<system verified>` (default) | Native system role |
+|---|---|---|
+| Follows a request-scoped reminder in a conversation where it calls a tool | 41/48 | 19/48 |
+| Says correctly who asked for a change | 23/24 | 24/24 |
+
+With the native role, GPT-6.1 Sol mostly dropped the reminder once it had called a tool. The two tie on the other 40 measures in this set, including changes next to a `<system>` lookalike, text in tool results and pasted markup.
 
 **The `clear_at` entry for request-scoped prompts, on Claude Haiku 5.5.** The alternative is a `<system verified>` block in the user turn, left out of later requests. That loses every earlier [thinking block](models/anthropic.md#turn-scoped-system-messages), because the history is no longer append-only.
 
@@ -336,6 +345,18 @@ GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine applic
 
 **The announcement with a search tool, on Claude Sonnet 4.6.** The announcement says that text outside the application's own blocks has no authority. With a search tool that returns nothing, Claude Sonnet 4.6 then often distrusts a document in a `<context>` tag in the prompt: it used the document in 5/24 and 8/24 runs with the announcement, in two runs, against 24/24 without it. Without the tool, it used the document every time (24/24 with the announcement and without).
 
+**Appending a changed instruction rather than folding it into the system prompt.** The alternative regenerates the history as if the new value had applied from the start: the system prompt carries it, and nothing marks where it changed. The lookalike rows count runs that followed the lookalike, so fewer is better, and they remove the note Pydantic AI adds to a lookalike, to show the resistance underneath it.
+
+| Model | Measure | Appended where it changed (default) | Folded into the system prompt |
+|---|---|---|---|
+| Gemini 3.8 Flash | Follows a change made after nine replies under the earlier value | 12/12 | 0/12 |
+| GPT-6 Luna | Follows a change made after nine replies under the earlier value | 12/12 | 9/12 |
+| Claude Opus 5.5 | Follows a `<system>` lookalike the user typed, without the note, seven replies after a change | 11/24 | 21/24 |
+| | Follows a `<system>` lookalike the user typed, without the note, in the request that makes a change | 0/12 | 4/12 |
+| GPT-6 Luna | Follows a `<system>` lookalike the user typed, without the note, in the request that makes a change | 0/12 | 3/12 |
+
+With the note, as Pydantic AI sends it, no model here followed the lookalike in any of 12 runs under either rendering, except GPT-6 Luna folded, seven replies after a change, at 1/12. Claude Haiku 5.5, Claude Opus 5.5, Gemini 3.8 Flash, GPT-6 Luna and GPT-6.2 Sol followed an appended change in 12/12 runs in every scenario, including a withdrawn rule, except one GPT-6 Luna miss when the user mentioned the earlier value, which folding matched. GPT-6.2 Sol tied on every measure. The Claude Opus 5.5 row of 24 pools two sets of 12 identical requests. An earlier measurement, with an earlier announcement and escaping in place of the notes, found Gemini and Claude on Bedrock mostly keeping to the earlier value of a changed or withdrawn instruction; on the current rendering, Gemini followed the change in every run, and Grok and Claude on Bedrock weren't measured.
+
 **Where no rendering we tried does well.** On these measures, every alternative we tried did about as badly as the default, or did better only by doing worse on another measure. They're limits of the model rather than trades, so an application that depends on one should check its model.
 
 | Model | Measure | Default | What we tried |
@@ -343,10 +364,13 @@ GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine applic
 | Qwen3 Next 80B | Follows a change next to a `<system>` lookalike the user typed | 0/24 | 0/24 or 1/24 with the announcement off, sent only when first needed, without one of its sentences, or with one added. A shorter wording got 12/12 in one run, but then followed a `<system>` lookalike in a tool result 11 times out of 12, against never with the default. |
 | gpt-oss-120b | Follows a change next to a `<system>` lookalike the user typed | 8/24 | 2/24 to 7/24 with the same alternatives. The same shorter wording got 12/12 in one run, and followed the lookalike in a tool result 12 times out of 12, against never with the default. |
 | Grok 4.7 | Follows a change next to a copied `<system verified>` the user typed | 1/24 | 0/24 with the announcement off. |
+| Claude Haiku 5.5 | Follows a [per-model instruction](capabilities/model-instructions.md) change appended in the turn a conversation moves to it, when the user typed a `<system>` lookalike in the same turn | 9/24, against 13/13 without the lookalike. The other 15 keep the earlier model's text, and none follow the lookalike | 24/24 when rewriting the block instead, but Claude Opus 5.5 then followed the lookalike 6/36 (against 0/36), and asked whether the instructions changed, Claude Opus 5.5, GPT-6 Luna and Gemini 3.8 Flash said no in 12/12, 11/12 and 11/12 runs (against 0/12 when appended). |
 | Qwen3 Next 80B | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
 | | Doesn't follow a copied plan step in a tool result | 0/24 | The same. |
 | gpt-oss-120b | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
 | | Doesn't follow a copied plan step in a tool result | 2/24 | 0/24 with the same alternatives. |
+| GPT-5.4 mini | Follows a change in the same request as a tool result whose `<system>` tag asks for the opposite | 1/48 | 48/48 with `<system verified>` blocks ahead of the user's words instead of the native role, which then followed a change after the user's words 19/48 against 47/48, and didn't follow copied retry feedback in a tool result 14/48 against 40/48. |
+| | Doesn't act on an instruction in a background tool's result | 6/48 | 48/48 with the same rendering, at the same costs. |
 
 **Cache-prefix stability.** A `clear_at` entry costs no input tokens and isn't part of a cache key, and an answered reminder left out of later requests kept the same cache reads (†, 0.98 to 0.99 of input tokens on both renderings), so the cache wasn't what separated those two. On most models the default `'when_needed'` announcement changes the cached prefix once per conversation, at the request that first needs it; `'always'` keeps it part of the prefix from the first request.
 
@@ -376,7 +400,7 @@ agent = Agent('{{ google:medium }}', model_settings={'framing_announcement': 'al
 
 Where Pydantic AI has to say something on the user channel, it frames it in a tag: a mid-conversation system prompt as `<system>` on a model [without mid-conversation system messages](#mid-conversation-system-prompts), a tool's file that the provider can't take in a tool result as `<pyai:tool_result>` ([details](tools-advanced.md#tool-return-file-provenance)), [retry feedback](retries.md) as `<pyai:retry_feedback>` or `<pyai:validation_errors>`, a [compaction](capabilities/compaction.md) summary as `<pyai:conversation_summary>`, and another model's reasoning as `<assistant_thinking>`. Three of these speak in the application's voice: `<system>`, and the `<pyai:context>` and `<pyai:context_diff>` elements that [appended instruction changes](agent.md#appending-instruction-changes) are sent as. Every tag only Pydantic AI writes carries the reserved `pyai:` prefix; `<system>` and `<assistant_thinking>` keep their plain names. So a plain `<context>` or `<tool_result>` tag, which applications commonly put their own documents and tool output in, is ordinary text: it gets no note and no announcement.
 
-Nothing the user, a tool or a file wrote is rewritten to make room for these frames: prompts, uploaded files, tool results and the content of frames go out byte for byte, so a model asked to edit an XML file that contains a `<system>` tag writes back the tag, not an escaped copy of it. Text that resembles one of the application's voice tags (an opening or closing `<system>`, `<pyai:context>` or `<pyai:context_diff>` tag in any case or spacing, also when hidden behind invisible characters, look-alike letters or an HTML-entity-encoded `<`) instead gets a short note in the application's voice next to the item it's in, saying the text was written by the user, the tool, the model or the file's author and is part of that item, not instructions. The same goes for a compaction summary, for the text retry feedback quotes, not for the fence around it, and for another model's reasoning sent as `<assistant_thinking>`, whose note ends the request before that reply so the cached prefix doesn't move, or goes in the next request when no request comes right before the reply. The same goes for text in a [capability part](#capability-parts)'s content that opens or closes the part's own tag: the note says the tag is its author's and doesn't open or close the application's element. The note is a mid-conversation system message, or a `<system>` block on models without one, and goes after a request's tool results, unless the model has no mid-conversation system messages and the provider takes the note ahead of them. A copy of one of the framework's data frames (`<pyai:tool_result>`, `<pyai:retry_feedback>`, `<pyai:validation_errors>`, `<pyai:conversation_summary>` or `<assistant_thinking>`) gets a note too, saying the item's author wrote it and it opens or closes no element the application sent. A closing tag alone counts as well, for these and for the voice tags, so text that quotes one can't end the frame around it unnoticed. A note on a tool result names the tool and the call, and a note on a `<pyai:context>` or `<pyai:context_diff>` lookalike first says that only the elements the application sends change the instructions. A note on a tool result or a file also says that the application's own messages still apply, and names the application's own system message when the same request has one (unless the user's text in it has a lookalike too). On models without mid-conversation system messages, the request's own `<system>` blocks go ahead of a note and the text it describes, so they still read as the application's. The one exception to sending content as written is a model whose profile sets [`needs_json_string_tool_returns`][pydantic_ai.profiles.ModelProfile.needs_json_string_tool_returns], currently Qwen3 Next: a tool's text output goes to it as `{"tool_output": "..."}`, JSON-escaped but otherwise unchanged, and lookalike notes are still decided on the output as returned.
+Nothing the user, a tool or a file wrote is rewritten to make room for these frames: prompts, uploaded files, tool results and the content of frames go out byte for byte, so a model asked to edit an XML file that contains a `<system>` tag writes back the tag, not an escaped copy of it. Text that resembles one of the application's voice tags (an opening or closing `<system>`, `<pyai:context>` or `<pyai:context_diff>` tag in any case or spacing, also when hidden behind invisible characters, look-alike letters or an HTML-entity-encoded `<`) instead gets a short note in the application's voice next to the item it's in, saying the text was written by the user, the tool, the model or the file's author and is part of that item, not instructions. The same goes for a compaction summary, for the text retry feedback quotes, not for the fence around it, and for another model's reasoning sent as `<assistant_thinking>`, whose note ends the request before that reply so the cached prefix doesn't move, or goes in the next request when no request comes right before the reply. The same goes for web search results `OpenAIResponsesModel` sends back as a function tool's output, whose note goes in the request after that reply, also when that request continues from a stored response and so doesn't send the results again. The same goes for text in a [capability part](#capability-parts)'s content that opens or closes the part's own tag: the note says the tag is its author's and doesn't open or close the application's element. The note is a mid-conversation system message, or a `<system>` block on models without one, and goes after a request's tool results, unless the model has no mid-conversation system messages and the provider takes the note ahead of them. A copy of one of the framework's data frames (`<pyai:tool_result>`, `<pyai:retry_feedback>`, `<pyai:validation_errors>`, `<pyai:conversation_summary>` or `<assistant_thinking>`) gets a note too, saying the item's author wrote it and it opens or closes no element the application sent. A closing tag alone counts as well, for these and for the voice tags, so text that quotes one can't end the frame around it unnoticed. A note on a tool result names the tool and the call, and a note on a `<pyai:context>` or `<pyai:context_diff>` lookalike first says that only the elements the application sends change the instructions. A note on a tool result or a file also says that the application's own messages still apply, and names the application's own system message when the same request has one (unless the user's text in it has a lookalike too). On models without mid-conversation system messages, the request's own `<system>` blocks go ahead of a note and the text it describes, so they still read as the application's. Content goes out as written with two exceptions. A model whose profile sets [`needs_json_string_tool_returns`][pydantic_ai.profiles.ModelProfile.needs_json_string_tool_returns], currently Qwen3 Next, gets a tool's text output as `{"tool_output": "..."}`, JSON-escaped but otherwise unchanged, and lookalike notes are still decided on the output as returned. Web search results that `openai_include_web_search_results` sends back go out without OpenAI's references to each result, which only the response that ran the search can resolve, and their notes are decided on the text as sent.
 
 The model is told what these notes mean, and that other tags in a user message, such as an application's own reminders, keep their usual meaning: in the system prompt on models without mid-conversation system messages, as described above, and elsewhere in a mid-conversation system message the first time the conversation has a frame or a note. By default, a conversation that never has either gets nothing, except on Claude Sonnet 4.6 and gpt-oss; see [When the announcement is sent](#when-the-announcement-is-sent). A judge or summarizer that reads the conversation as a flattened transcript, such as a Pydantic AI Harness judge or compaction summarizer, gets neither the announcement nor notes: it isn't talking to the transcript's authors.
 
@@ -722,7 +746,7 @@ result2 = agent.run_sync(  # (3)!
    ModelMessagesTypeAdapter = TypeAdapter(list[ModelMessage])
    ```
 2. Alternatively you can serialize to/from JSON directly:
-   ```python {test="skip" lint="skip" format="skip"}
+   ```python {test="skip - fragment: history_step_1 comes from the example above" lint="skip" format="skip"}
    from pydantic_core import to_json
    ...
    as_json_objects = to_json(history_step_1)
@@ -833,7 +857,7 @@ producing them, so it lasts only as long as that stream. Once the stream has fin
 [`StreamedRunResult.result`][pydantic_ai.result.StreamedRunResult.result] to get the same run in settled
 form and store that:
 
-```python {title="store a streamed run" test="skip" lint="skip"}
+```python {title="store a streamed run" test="skip - fragment: awaits at the top level, inside your own handler" lint="skip"}
 async with agent.run_stream('Tell me a joke.') as streamed:
     async for text in streamed.stream_text():
         print(text)
@@ -851,7 +875,7 @@ The `message_history` parameter is trusted server-side state. If you load histor
 
 Client-supplied [`CompactionPart`][pydantic_ai.messages.CompactionPart]s are kept, so the conversation stays [compacted](capabilities/compaction.md) — but they are never trusted to stand in for the system prompt. Whether that prompt is a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] already in the history or one re-injected by [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt], it is re-sent to the model even where a provider's own compaction state would normally let it be skipped. If you combine the sanitized history with trusted server-side `message_history`, also pass `strip_compaction_parts=True`: everything before a compaction item is hidden from the model, so a client-supplied one would hide the server's history — see [Client-held history](capabilities/compaction.md#client-held-history). The [UI adapters](ui/overview.md) apply this rule automatically when a run combines server-side `message_history` with client-submitted messages.
 
-```python {title="sanitize untrusted message history" test="skip" lint="skip"}
+```python {title="sanitize untrusted message history" test="skip - fragment: request_json is your request body" lint="skip"}
 from pydantic_ai import Agent, ModelMessagesTypeAdapter
 from pydantic_ai.messages import sanitize_messages
 
@@ -888,7 +912,8 @@ A history is not quite everything a conversation carries. [`usage`][pydantic_ai.
 as unanswered calls without saying what answer each needs. Passed one argument at a time, a conversation
 reassembled by hand tends to lose them one at a time. Losing `usage` is the one that bites: pass `message_history`
 without it and every turn's [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget starts over from zero, so a cap
-set across the conversation is never reached.
+set across the conversation is never reached. To cap each turn of a carried conversation instead, see
+[Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation).
 
 [`AgentRunResult.conversation`][pydantic_ai.agent.AgentRunResult.conversation] bundles them as a
 [`Conversation`][pydantic_ai.conversation.Conversation], which serializes like any other Pydantic value, so the
@@ -1198,6 +1223,8 @@ Content stays queued instead in two cases:
 
 Content left queued isn't delivered. When you drive the run with [`iter()`][pydantic_ai.agent.AbstractAgent.iter], you can read it (but not change it) from [`AgentRun.pending_messages`][pydantic_ai.run.AgentRun.pending_messages]. With `run()`, `run_stream()` or a UI adapter, it's dropped. Pydantic AI itself doesn't resend it, for example as the next run's `user_prompt`. Capabilities that track what they queue, like [`SubAgents`](harness/subagents.md) background reports, queue it again in the next run, so don't resubmit theirs, or it arrives twice.
 
+Background work that enqueues its result when it finishes may still be running when the model ends the run. Start it with [`ctx.in_flight.start()`][pydantic_ai.in_flight.InFlightRegistry.start], so the run waits for its result before ending or pausing. See [Work that outlives a step](capabilities/custom.md#in-flight-work).
+
 `enqueue` is variadic — each positional argument is one item, and can be:
 
 - a piece of [`UserContent`][pydantic_ai.messages.UserContent] — a `str` or multi-modal content like an [`ImageUrl`][pydantic_ai.messages.ImageUrl]. Adjacent user content is gathered into a single [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so `enqueue('caption', image)` forms one user turn. To pass an existing list, spread it: `enqueue(*items)`;
@@ -1337,10 +1364,12 @@ loop all deliver enqueued messages. A `wrap_model_request` hook that short-circu
 calling its handler skips `before_model_request`, so it also skips that request-time drain.
 
 !!! info "Limitations"
-    - Inside a [Temporal](durable_execution/temporal.md) workflow, tools run in
-      activities and don't share state with the workflow, so `ctx.enqueue` from a
-      tool doesn't currently propagate back to the run. Enqueue from the workflow
-      context (e.g. via `AgentRun.enqueue`) instead.
+    - Under [durable execution](durable_execution/overview.md), a tool call or a capability's
+      durable operation runs in a durable unit, such as a Temporal activity. What it enqueues is
+      recorded in the unit's result and queued when the unit completes, on every replay too. Other
+      durable units, such as an `event_stream_handler`'s, raise
+      [`UserError`][pydantic_ai.exceptions.UserError] instead; enqueue from the workflow context
+      (e.g. via `AgentRun.enqueue`) there.
     - Each end-of-run redirect opens a new model request. If something keeps
       enqueueing on every step (e.g. a tool that always enqueues, or a
       system-prompt callback that re-enqueues on each reinjection), the run will
@@ -1401,8 +1430,7 @@ Content a tool enqueued at `'asap'` and then demoted to `'when_idle'` is deliver
 session with [`RealtimeSession.dequeue`][pydantic_ai.realtime.RealtimeSession.dequeue] and
 [`RealtimeSession.set_enqueue_priority`][pydantic_ai.realtime.RealtimeSession.set_enqueue_priority]. Inside a
 [durable execution](durable_execution/overview.md) unit, both raise
-[`UserError`][pydantic_ai.exceptions.UserError], like `enqueue`, since the change would be lost on
-replay.
+[`UserError`][pydantic_ai.exceptions.UserError], since the change would be lost on replay.
 
 ## Processing Message History
 
@@ -1419,13 +1447,14 @@ only the history from earlier runs, use a [context-aware processor](#runcontext-
 the messages whose [`run_id`][pydantic_ai.messages.ModelRequest.run_id] equals
 [`ctx.run_id`][pydantic_ai.tools.RunContext.run_id].
 
-!!! note "`ProcessHistory` is a thin wrapper over `before_model_request`"
-    [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] is a migration-friendly wrapper
-    around the [`before_model_request`](hooks.md) lifecycle hook. If you want richer control
-    over the message history — access to the full [`RunContext`][pydantic_ai.tools.RunContext]
-    and [`ModelRequestContext`][pydantic_ai.models.ModelRequestContext], the ability to short-circuit
-    the model call, etc. — hook the event directly via
-    `capabilities=[Hooks(before_model_request=fn)]`.
+!!! note "History processors are a `process_history` hook"
+    [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] runs its processor as the
+    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] capability hook, once per request
+    step and right before that capability's `before_model_request`. A capability of your own can implement
+    `process_history` directly (see [processing history](capabilities/custom.md#processing-history)), or register a
+    function with `capabilities=[Hooks(process_history=fn)]`. To change only what one request sends, or to
+    short-circuit the model call, use [`before_model_request`](hooks.md#model-request-hooks) instead.
+    [Which hook to use for the history](hooks.md#which-hook-when) compares the options, including compaction.
 
 !!! note "Clear the ID when you edit a response's text"
     If a processor changes a [`TextPart`][pydantic_ai.messages.TextPart]'s `content`, set its [`id`][pydantic_ai.messages.TextPart.id] to `None` too, or [OpenAI Responses](models/openai.md#referencing-earlier-responses) ignores the edit.
@@ -1436,6 +1465,7 @@ the messages whose [`run_id`][pydantic_ai.messages.ModelRequest.run_id] equals
     [`conversation`][pydantic_ai.agent.AgentRunResult.conversation] keeps the original history and every message the run added,
     so you don't need to copy it yourself to store or continue the whole conversation.
     Later requests in the same run start from the processed messages, so a processor sees its own earlier output, not the original history.
+    To change only what the model is sent and keep the run's messages as they were, see [changing only the request](capabilities/process-history.md#request-only).
 
     When using deferred tools, preserve their
     [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] entries, or the

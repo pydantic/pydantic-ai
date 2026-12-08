@@ -27,6 +27,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderPlugin, CoderSettings, CoderSource
@@ -90,7 +91,7 @@ async def load_coder(
     plugin = CoderPlugin[None].from_host(host)
     await plugin.prepare()
     loaded = collect(plugin)
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings(model='test')))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     return loaded, output
 
 
@@ -118,7 +119,7 @@ async def run_once(loaded: LoadedPlugin[None], workspace: Path) -> FirstRequest:
 
 
 def bound_types(loaded: LoadedPlugin[None]) -> list[type[object]]:
-    """The capability classes `loaded` binds, with the `Skills` `coder` wraps in a group shown as `Skills`."""
+    """The capability classes `loaded` binds, unwrapping grouped `Skills`."""
     types: list[type[object]] = []
     for capability in loaded.capabilities:
         match capability:
@@ -194,7 +195,7 @@ class TestSkillFolders:
             store=store,
             console=Console(file=io.StringIO()),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
@@ -484,7 +485,7 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        assert bound_types(loaded) == ([Coder] if settings else [Coder, Skills])
+        assert bound_types(loaded) == ([Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills])
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
         assert 'deferred' not in seen.instructions
@@ -577,7 +578,7 @@ class TestSkillCatalog:
         monkeypatch.setattr(Skills, 'load', fail)
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder]
+        assert bound_types(loaded) == [Coder, WarnOnCacheBusts]
         assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
 
     async def test_skills_are_off_where_clai_has_no_local_workspace(
@@ -588,7 +589,7 @@ class TestSkillCatalog:
 
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder]
+        assert bound_types(loaded) == [Coder, WarnOnCacheBusts]
         assert (list(loaded.commands), output.getvalue()) == ([], '')
 
     @pytest.mark.parametrize('supplies_workspace', [False, True], ids=['no-workspace', 'sandbox'])
@@ -953,7 +954,7 @@ class TestSkillCommands:
             store=store,
             console=Console(file=io.StringIO()),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
@@ -979,7 +980,7 @@ class TestSkillCommands:
             store=store,
             console=Console(file=output, width=200),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()

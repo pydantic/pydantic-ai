@@ -23,9 +23,15 @@ from pydantic_ai_harness.ask_user import (
     AskUserResponse,
 )
 from pydantic_ai_harness.permissions import Approver, PermissionDecision, PermissionRequest
+from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanApprover
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
 from pydantic_ai_pax.runtime.permissions import approval_handler, approval_question, decision, shown_in_full
+from pydantic_ai_pax.runtime.plan_mode import (
+    plan_approval_decision,
+    plan_approval_question,
+    plan_summary_shown_in_full,
+)
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.question_input import QuestionKey, question_input
@@ -82,6 +88,18 @@ class TerminalAnswerer:
             if response is not None:
                 return response
         return await self._ask(approval_question(request), held=held)
+
+    async def ask_plan_approval(self, request: PlanApprovalRequest) -> AskUserResponse:
+        """Ask `plan_approval_question`, first printing a long plan summary in full."""
+        held = None if plan_summary_shown_in_full(request) else Text('Proposed plan:\n')
+        if held is not None:
+            held.append(terminal_text(request.summary, keep='\t\n'))
+        question = plan_approval_question(request)
+        if self._runner is None and self._composer is not None:
+            response = await self._composer(question, approval=True, preamble=held)
+            if response is not None:
+                return response
+        return await self._ask(question, held=held)
 
     async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse:
         async with self._terminal, self._full_screen():
@@ -175,8 +193,17 @@ def terminal_approver(answerer: TerminalAnswerer) -> Approver:
     return approve
 
 
+def terminal_plan_approver(answerer: TerminalAnswerer) -> PlanApprover:
+    """Ask about each `exit_plan_mode` call `PlanMode` holds in the terminal's picker or composer."""
+
+    async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        return plan_approval_decision(await answerer.ask_plan_approval(request))
+
+    return approve
+
+
 class AskUserPlugin(Plugin):
-    """`AskUser` and `/permissions` approvals with the terminal answerer, a readable call header, and answer lines."""
+    """`AskUser` and `/permissions` / `/plan` approvals with the terminal answerer, a readable call header, and answer lines."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         # The picker needs a terminal; a session without one, such as one the browser runs, gets no question tool.
@@ -185,7 +212,10 @@ class AskUserPlugin(Plugin):
         answerer = TerminalAnswerer(
             full_screen=self.host.full_screen, console=self.host.console, composer=self.host.ask_in_composer
         )
-        return (AskUser(answerer=answerer), approval_handler(terminal_approver(answerer)))
+        return (
+            AskUser(answerer=answerer),
+            approval_handler(terminal_approver(answerer), approve_plan=terminal_plan_approver(answerer)),
+        )
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         return render_question(event)

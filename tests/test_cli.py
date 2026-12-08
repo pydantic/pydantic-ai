@@ -27,6 +27,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsInstance, IsStr, TestEnv, try_import
@@ -187,6 +188,20 @@ def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker:
     assert 'Could not load agent from bad_path' in capfd.readouterr().out
 
 
+@pytest.fixture
+def patient_mcp_config_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `load_mcp_toolsets` has no timeout setting, and a slow runner can take over the default 5s to start the server.
+    from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
+
+    # A subclass, because the library passes the `MCPToolset` module global to `isinstance`.
+    class PatientMCPToolset(MCPToolset[None]):
+        def __init__(self, client: MCPToolsetClient, *, id: str | None = None):
+            super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
+
+
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 @pytest.mark.parametrize('stream', [False, True])
 def test_mcp_config(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path, stream: bool):
@@ -214,6 +229,7 @@ def test_mcp_config(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path, st
     assert ('Called tool temp_get_weather_forecast' in output) is stream
 
 
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 def test_mcp_config_interactive(capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv, tmp_path: Path):
     """Interactive `clai --mcp-config` can invoke a configured server tool before exiting."""
@@ -237,6 +253,7 @@ def test_mcp_config_interactive(capfd: CaptureFixture[str], mocker: MockerFixtur
     assert 'The weather in a is sunny and 26 degrees Celsius.' in ' '.join(output.split())
 
 
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 def test_mcp_config_banner_omits_the_tool_count(
     capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv, tmp_path: Path
@@ -935,11 +952,15 @@ async def test_ask_agent_counts_usage_on_failed_turn(env: TestEnv):
     assert session_usage == snapshot(RunUsage(input_tokens=51, output_tokens=2, requests=1))
 
 
-async def test_ask_agent_streaming_leaves_the_name_to_the_caller():
-    """A streaming turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name."""
+@pytest.mark.parametrize('stream', [True, False])
+async def test_ask_agent_leaves_the_name_to_the_caller(stream: bool):
+    """A turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
     cli_agent_var = Agent(TestModel())
 
-    await ask_agent(cli_agent_var, 'hello', True, Console(file=StringIO()), 'monokai')
+    await ask_agent(cli_agent_var, 'hello', stream, Console(file=StringIO()), 'monokai')
     assert cli_agent_var.name is None
 
     await cli_agent_var.run('later')
@@ -1510,6 +1531,7 @@ async def test_ask_agent_non_stream_forwards_run_kwargs(mocker: MockerFixture):
         usage_limits=usage_limits,
         toolsets=None,
         usage=IsInstance(RunUsage),
+        infer_name=False,
     )
     assert messages == []
 
