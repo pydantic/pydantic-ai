@@ -12,6 +12,7 @@ run, recovered alongside it, to hand the work over again.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Generator
 from contextlib import contextmanager
@@ -28,6 +29,9 @@ _unit_bodies: dict[str, asyncio.Future[Callable[[], Awaitable[Any]]]] = {}
 
 _running_units: set[str] = set()
 """The concurrent units' workflows executing in this process."""
+
+_HAND_OVER_POLL_SECONDS = 1.0
+"""How often a unit DBOS recovered before its run checks whether the run's workflow has ended."""
 
 CONCURRENT_UNITS_PATCH = 'pydantic_ai:concurrent_units'
 """Gates concurrent units, so a workflow recorded without them replays as it ran."""
@@ -118,26 +122,28 @@ async def run_handed_over_unit(run_workflow_id: str) -> Any:
         _running_units.discard(unit_id)
 
 
-_HAND_OVER_POLL_SECONDS = 1.0
-
-
 async def _run_unit_workflow(
     workflow: Callable[[str], Coroutine[Any, Any, Any]],
     unit_id: str,
     run_workflow_id: str,
     auth: tuple[str | None, list[str] | None],
 ) -> Any:
-    """Start a unit's workflow, or attach to it, and wait for its result, outside any workflow."""
-    status = await DBOS.get_workflow_status_async(unit_id)
-    if status is None:
-        with DBOSContextSetAuth(*auth), SetWorkflowID(unit_id):
-            handle = await DBOS.start_workflow_async(workflow, run_workflow_id)
-        return await handle.get_result()
-    if status.status == 'PENDING' and unit_id not in _running_units:
-        # Left pending by a crash or a cancellation, and not being recovered here: run it again.
-        await DBOS.resume_workflow_async(unit_id)
-    handle: WorkflowHandleAsync[Any] = await DBOS.retrieve_workflow_async(unit_id)
-    return await handle.get_result(polling_interval_sec=0.1)
+    """Run a unit's workflow in this process, or attach to it, and return its result, outside any workflow.
+
+    The unit's work is handed over in this process, so its workflow runs here: called directly, DBOS runs a new or
+    pending workflow in the calling process (or returns a finished one's recorded result) rather than queueing it
+    for any worker, as `DBOS.resume_workflow` would. One DBOS already recovered here is attached to.
+    """
+    if unit_id in _running_units:
+        handle: WorkflowHandleAsync[Any] = await DBOS.retrieve_workflow_async(unit_id)
+        return await handle.get_result(polling_interval_sec=0.1)
+    with DBOSContextSetAuth(*auth), SetWorkflowID(unit_id):
+        return await workflow(run_workflow_id)
+
+
+def unit_workflow_id(key: str) -> str:
+    """The ID of the unit `key` names in the workflow running here: a fixed-length digest, so no key can alias another."""
+    return f'{DBOS.workflow_id}-unit-{hashlib.sha256(key.encode()).hexdigest()[:32]}'
 
 
 async def run_unit(

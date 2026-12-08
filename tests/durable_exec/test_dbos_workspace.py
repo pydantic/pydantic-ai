@@ -39,7 +39,6 @@ from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenar
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-    from pydantic_ai.durable_exec import unit_key
     from pydantic_ai.durable_exec.dbos import DBOSDurability
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
@@ -205,7 +204,7 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1'])
     # Each child workflow is named by its run and tool call.
     steps = {
-        w.workflow_id.removeprefix(f'{workflow_id}-{unit_key("tool", f"{workflow_id}:1", 1, 0, "")}')
+        ('unit' if w.workflow_id.startswith(f'{workflow_id}-unit-') else w.workflow_id)
         .removeprefix(f'{workflow_id}-{workflow_id}:1-1-0-')
         .removeprefix(workflow_id): [
             step['function_name'] for step in await dbos.list_workflow_steps_async(w.workflow_id)
@@ -230,10 +229,7 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
             ],
-            'pyd_ai_tool_call_id__plain': [
-                'dbos_parallel__capability__workspace.call',
-                'dbos_parallel__capability__workspace.call',
-            ],
+            'unit': ['dbos_parallel__capability__workspace.call', 'dbos_parallel__capability__workspace.call'],
             'pyd_ai_tool_call_id__right': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
@@ -368,7 +364,7 @@ async def test_dbos_concurrent_tool_units_keep_their_enqueues(dbos: DBOS) -> Non
     with SetWorkflowID(workflow_id):
         assert await unit_workflow() == 'done'
     assert sorted(body_runs) == ['a', 'b', 'c']
-    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-tool-')]
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
     assert len(units) == 3
 
     # Fork from the second model request: the units' steps replay without running their bodies.

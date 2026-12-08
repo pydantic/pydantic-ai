@@ -204,7 +204,7 @@ async def test_dbos_parallel_input_guards_each_run_in_a_unit_of_their_own(dbos: 
     with SetWorkflowID(workflow_id):
         assert await _parallel_guards_workflow() == 'not this one'
     assert sorted(_parallel_guards) == ['allow', 'refuse']
-    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-input-guard-')]
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
     assert len(units) == 2
 
     # Recovery replays each guard's recorded verdict without calling it again.

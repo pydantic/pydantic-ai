@@ -203,7 +203,7 @@ _executing_tool_call: ContextVar[str | None] = ContextVar('_executing_tool_call'
 """The run ID of the run whose tool call is executing here, so a call that run makes now is nested in it."""
 
 
-def unit_key(kind: str, run_id: str | None, *parts: object) -> str:
+def _unit_key(kind: str, run_id: str | None, *parts: object) -> str:
     """A `dispatch_concurrent_unit` key naming a unit of `kind` in a run, with `parts` naming it within the run.
 
     The run ID is length-prefixed, so no two runs' keys collide; only the last part may contain `-`.
@@ -1640,7 +1640,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         counts = self._unit_counts.setdefault(ctx.run_id, Counter())
         index = counts[kind]
         counts[kind] += 1
-        return unit_key(kind, ctx.run_id, index)
+        return _unit_key(kind, ctx.run_id, index)
 
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
@@ -1775,7 +1775,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         executions = self._tool_call_executions.setdefault(ctx.run_id, Counter())
         execution = executions[(ctx.run_step, call.tool_call_id)]
         executions[(ctx.run_step, call.tool_call_id)] += 1
-        return unit_key('tool', ctx.run_id, ctx.run_step, execution, call.tool_call_id)
+        return _unit_key('tool', ctx.run_id, ctx.run_step, execution, call.tool_call_id)
 
     async def durable_sleep(self, seconds: float) -> None:
         """Wait `seconds` in the durable container, for a delay the agent graph makes during a run.

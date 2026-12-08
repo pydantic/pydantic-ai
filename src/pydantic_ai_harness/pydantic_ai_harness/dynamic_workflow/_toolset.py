@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Protocol, Self, cast
 
+import anyio
 from pydantic import Field, TypeAdapter
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
@@ -25,7 +26,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner, unit_key
+from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
@@ -940,7 +941,6 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         if self._call_count >= self.max_agent_calls:
             raise _BudgetExhaustedError(self.max_agent_calls)
         self._call_count += 1
-        dispatch_key = unit_key('sub-agent', ctx.run_id, ctx.run_step, self._call_count, ctx.tool_call_id)
         agent = self._by_name[agent_name].agent
         # Also suspension-free: concurrent dispatches join the batch in dispatch order.
         branch = branches.submit(agent, partial(self._run_recorded, agent_name, task, ctx)) if branches else None
@@ -951,7 +951,11 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             return recorded['output']
         durability = BaseDurabilityCapability.from_agent(agent)
         # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
-        runner = await durability.dispatch_concurrent_unit(ctx, dispatch_key) if durability is not None else None
+        runner = (
+            await durability.dispatch_concurrent_unit(ctx, durability.concurrent_unit_key(ctx, 'sub-agent'))
+            if durability is not None
+            else None
+        )
         if runner is None:
             return await self._run_sub_agent(agent_name, task, ctx)
         return await self._run_sub_agent_unit(runner, agent_name, task, ctx)
@@ -959,23 +963,33 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     async def _run_sub_agent_unit(
         self, runner: UnitRunner, agent_name: str, task: str, ctx: RunContext[AgentDepsT]
     ) -> Any:
-        """Run one sub-agent in a durable unit, charging the usage it adds to the parent, live or replayed."""
+        """Run one sub-agent in a durable unit, charging the usage it adds to the parent, live or replayed.
+
+        The sub-agent checks limits against the parent's usage so far, and the usage it adds is recorded with the
+        unit's result, failed or not, so a replay of the unit charges it too. Cancelled, it charges what it added live.
+        """
+        usage = copy.copy(ctx.usage) if self.forward_usage else None
+        start = copy.copy(usage)
+
+        def added() -> RunUsage | None:
+            return usage - start if usage is not None and start is not None else None
 
         async def run() -> tuple[Any, RunUsage | None, Exception | None]:
-            # The sub-agent checks limits against the parent's usage so far, and the usage it adds is recorded with the
-            # unit's result, failed or not, so a replay of the unit charges it too.
-            usage = copy.copy(ctx.usage) if self.forward_usage else None
-            start = copy.copy(usage)
             output, error = None, None
             try:
                 output = await self._run_sub_agent(agent_name, task, ctx, usage=usage)
             except Exception as e:
                 error = e
-            return output, usage - start if usage is not None and start is not None else None, error
+            return output, added(), error
 
-        output, added, error = await runner(run)
-        if added is not None:
-            ctx.usage.incr(added)
+        try:
+            output, recorded, error = await runner(run)
+        except anyio.get_cancelled_exc_class():
+            if (live := added()) is not None:
+                ctx.usage.incr(live)
+            raise
+        if recorded is not None:
+            ctx.usage.incr(recorded)
         if error is not None:
             raise error
         return output

@@ -57,7 +57,14 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._agent import DBOSParallelExecutionMode
-from ._concurrent_units import run_handed_over_unit, run_unit, units_enabled, units_patched, workflow_run_scope
+from ._concurrent_units import (
+    run_handed_over_unit,
+    run_unit,
+    unit_workflow_id,
+    units_enabled,
+    units_patched,
+    workflow_run_scope,
+)
 from ._external_events import DBOSExternalEventWaiter
 from ._function_toolset import ToolInstanceDefaultsGateToolset
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
@@ -552,7 +559,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         workflow = self._concurrent_unit_workflow
         assert workflow is not None
         return partial(
-            run_unit, workflow, f'{DBOS.workflow_id}-{key}', DBOS.reserve_step(), f'{self.name}__concurrent_unit'
+            run_unit, workflow, unit_workflow_id(key), DBOS.reserve_step(), f'{self.name}__concurrent_unit'
         )
 
     async def _run_dispatched_tool_call(
