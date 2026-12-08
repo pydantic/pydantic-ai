@@ -915,3 +915,17 @@ async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
     assert 'How should we do it?' in output.getvalue()
+
+
+async def test_terminal_answerer_resolves_a_callable_console() -> None:
+    """A callable `console=` resolves dynamically for each question.
+
+    This is not a VCR test: it exercises `TerminalAnswerer`'s callable `console` parameter directly.
+    """
+    output = io.StringIO()
+    answerer = TerminalAnswerer(full_screen=ScreenLog(), console=lambda: Console(file=output))
+    response = await answerer.answer_questions(
+        request=AskUserRequest(questions=(APPROACH,)), key_source=iter(['1']).__next__
+    )
+    assert response.answers == (AskUserAnswer(header='Approach', selected=('Refactor',)),)
+    assert 'How should we do it?' in output.getvalue()

@@ -48,10 +48,13 @@ class Screen:
         self._overlay: object | None = None
         self.editor: FullScreen | None = None
         self._picker: anyio.CancelScope | None = None
+        self._releasing = 0
 
     def set_picker(self, scope: anyio.CancelScope | None) -> None:
-        """Record or clear the active picker's cancel scope while it owns `full()`."""
+        """Record or clear the active picker's cancel scope; cancel at once if a focus switch is pending."""
         self._picker = scope
+        if scope is not None and self._releasing:
+            scope.cancel()
 
     @contextmanager
     def bound(self, take: FullScreen) -> Generator[None]:
@@ -72,10 +75,14 @@ class Screen:
         if self._overlay is not None and _OVERLAY.get() is self._overlay:
             yield
             return
-        if self._picker is not None:
-            self._picker.cancel()
-        async with self._owner:
-            yield
+        self._releasing += 1
+        try:
+            if self._picker is not None:
+                self._picker.cancel()
+            async with self._owner:
+                yield
+        finally:
+            self._releasing -= 1
 
     @asynccontextmanager
     async def full(self) -> AsyncGenerator[None]:

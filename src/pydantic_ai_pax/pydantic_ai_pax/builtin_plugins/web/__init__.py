@@ -16,7 +16,7 @@ from pathlib import Path
 
 from anyio import CancelScope, to_thread
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from rich.console import Console, RenderableType
+from rich.console import RenderableType
 
 from pydantic_ai import AgentStreamEvent
 from pydantic_ai.agent.abstract import AgentInstructions
@@ -41,7 +41,6 @@ from pydantic_ai_pax.plugins import (
     TaskProgress,
     TurnEnd,
 )
-from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.permissions import approval_handler, ask_call_approvals
 from pydantic_ai_pax.ui.browser import open_browser
 
@@ -57,11 +56,6 @@ def _unspecified(host: str) -> bool:
         return ipaddress.ip_address(host).is_unspecified
     except ValueError:  # A host name, not an address.
         return False
-
-
-def _session_console(fallback: Console) -> Console:
-    session = handled_session()
-    return fallback if session is None else session.host.console
 
 
 class WebSettings(BaseModel):
@@ -103,13 +97,9 @@ class WebPlugin(Plugin[WebSettings]):
         """This launch's port, replacing the saved one, as `pax --web --port` sets it."""
         self.listen: str | None = None
         """This launch's address, replacing the saved one: loopback for a launcher's `pax --web --token-file`."""
-        # Both composer and picker follow the session asking, as `host.full_screen` and `host.ask_in_composer` do.
+        # Composer, screen, and picker console all follow the session asking.
         terminal = (
-            TerminalAnswerer(
-                full_screen=host.full_screen,
-                console=partial(_session_console, host.console),
-                composer=host.ask_in_composer,
-            )
+            TerminalAnswerer(full_screen=host.full_screen, console=host.console, composer=host.ask_in_composer)
             if host.console.is_terminal
             else None
         )

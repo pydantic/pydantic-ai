@@ -26,6 +26,7 @@ from pydantic_ai_harness.permissions import Approver, PermissionDecision, Permis
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanApprover
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.permissions import approval_handler, approval_question, decision, shown_in_full
 from pydantic_ai_pax.runtime.plan_mode import (
     plan_approval_decision,
@@ -66,7 +67,11 @@ class TerminalAnswerer:
         self._terminal = anyio.Lock(fast_acquire=True)
 
     def _resolve_console(self) -> Console:
-        return self._console() if callable(self._console) else self._console
+        if callable(self._console):
+            return self._console()
+        if self._composer is not None and (session := handled_session()) is not None:
+            return session.host.console
+        return self._console
 
     async def __call__(self, request: AskUserRequest, /) -> AskUserResponse:
         """Answer every question or decline the entire request."""
@@ -111,7 +116,9 @@ class TerminalAnswerer:
             console = self._resolve_console()
             if self._runner is None and self._composer is not None and is_hidden(console):
                 return None
-            with picker_scope():
+            with picker_scope() as scope:
+                if scope.cancel_called:
+                    return None
                 child_id = DelegationTasks.child_id()
                 asker = None if child_id is None else f'Task [{child_id[:8]}]'
                 if asker is not None:

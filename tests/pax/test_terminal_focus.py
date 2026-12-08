@@ -2,7 +2,8 @@
 
 import io
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -24,12 +25,13 @@ from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionRequest
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
+from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.input_bindings import QuestionPlacement
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LiveSessions, Plugin, SessionStart
+from pydantic_ai_pax.plugins import LiveSessions, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -807,6 +809,114 @@ async def test_a_picker_asked_during_resume_redraw_waits_for_the_redraw_to_finis
         b.send_input('/exit')
 
     assert await desk.run(body) == 'exit'
+
+
+class ProcessAsker(Plugin):
+    """A process-scoped plugin following the `PLUGINS.md` recipe: `self.host.console`, no internal helpers."""
+
+    scope = 'process'
+    answerer: ClassVar[TerminalAnswerer | None] = None
+
+    def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+        super().__init__(host, settings)
+        ProcessAsker.answerer = TerminalAnswerer(
+            full_screen=host.full_screen, console=host.console, composer=host.ask_in_composer
+        )
+
+
+async def test_a_process_scoped_plugin_using_host_console_opens_the_picker_for_a_resumed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process-scoped plugin passing `self.host.console` opens the picker on the asking session after `/resume`."""
+    ProcessAsker.answerer = None
+    asker_plugin = PluginSettings(id='process_asker', factory=f'{__name__}:ProcessAsker')
+    desk = Desk(tmp_path, builtin=(RECORDER, asker_plugin), settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    opened = anyio.Event()
+
+    with create_pipe_input() as qpipe:
+
+        def open_input() -> object:
+            opened.set()
+            return qpipe
+
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', open_input)
+
+        async def body() -> None:
+            answerer = ProcessAsker.answerer
+            assert answerer is not None
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            responses: list[AskUserResponse] = []
+
+            async def ask() -> None:
+                with handling(other.live_session):
+                    responses.append(await answerer(question_request()))
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(ask)
+                await anyio.wait_all_tasks_blocked()
+                assert not opened.is_set() and responses == []
+                home.send_input(f'/resume {b.conversation.conversation_id}')
+                await until(desk.live, lambda: terminal.shown is other and home.idle)
+                await anyio.wait_all_tasks_blocked()
+                assert opened.is_set(), 'the resumed session opened its picker instead of parking on home NOWHERE'
+                assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+                qpipe.send_text('\r')
+            assert len(responses) == 1 and not responses[0].cancelled
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_a_picker_entering_during_a_pending_release_backs_off_instead_of_blocking_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If `/resume` arrives while `full()` is still draining before `picker_scope`, the picker backs off cleanly."""
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    draining, finish_drain = anyio.Event(), anyio.Event()
+
+    @asynccontextmanager
+    async def slow_take() -> AsyncGenerator[None]:
+        draining.set()
+        await finish_drain.wait()
+        yield
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            decisions: list[bool] = []
+
+            async def approve() -> None:
+                with handling(home.live_session):
+                    decisions.append((await answerer.approve(held(COMMAND, 'call-drain'))).approved)
+
+            async with anyio.create_task_group() as group:
+                with home.screen.bound(slow_take):
+                    group.start_soon(approve)
+                    await draining.wait()
+                    group.start_soon(terminal.show, other)
+                    await anyio.wait_all_tasks_blocked()
+                    finish_drain.set()
+                    await anyio.wait_all_tasks_blocked()
+                assert terminal.shown is other, 'picker backed off instead of opening and blocking /resume'
+                assert COMMAND not in desk.shown()
+                assert answerer.questions and decisions == []
+                (card,) = answerer.questions
+                answerer.reply(card.id, None)
+            assert decisions == [False]
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
 
 
 @pytest.mark.parametrize('answered_in', ['browser', 'terminal'])
