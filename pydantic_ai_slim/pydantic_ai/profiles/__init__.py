@@ -247,7 +247,8 @@ class ModelProfile(TypedDict, total=False):
     when it copies the attribute.
 
     Set for Claude Sonnet 4.6, Claude Sonnet 5.5, Claude Haiku 5.5, Grok 4.3 through 4.7 (not Grok 4.20, which
-    measured worse sealed), and Kimi K3 (not K3.1 Pro, which hasn't been measured). Sonnet 4.6, with plain `<system>` blocks, ignored two mid-conversation instruction
+    measured worse sealed), and Kimi K3 (not K3.1 Pro, which hasn't been measured).
+    Sonnet 4.6, with plain `<system>` blocks, ignored two mid-conversation instruction
     changes, and followed both with a marker and the sentence together (not with either alone). With the blocks
     after the user's words it also followed steering after a tool result and a change next to a user lookalike,
     where ahead of them it didn't. Haiku 5.5 honors a native mid-conversation system message but did as well or
