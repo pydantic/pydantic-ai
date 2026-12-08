@@ -25,7 +25,7 @@ class DocumentState(BaseModel):
 
 
 agent = Agent(
-    'openai:gpt-5-mini', deps_type=StateDeps[DocumentState], capabilities=[Caching()]
+    'openai:gpt-6.1-terra', deps_type=StateDeps[DocumentState], capabilities=[Caching()]
 )
 
 

@@ -25,6 +25,7 @@ from pydantic_ai import Agent, RunContext, UserError, capture_run_messages
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    DynamicCapability,
     LocalWorkspace,
     WindowsWorkspace,
     WrapperCapability,
@@ -68,6 +69,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
     WrapperWorkspace,
     _host as host_module,
+    lowest_authority_under,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
 
@@ -1026,6 +1028,66 @@ async def test_path_authority_keys_resolve_through_links(authority_root: Path) -
     assert await reversed_ws.authority_of('vendor/AGENTS.md') == 'none'
 
 
+@pytest.mark.parametrize(
+    'authority,path_authority,directory,expected',
+    [
+        # Without entries, the directory's own level.
+        ('operator', {}, 'vendor', 'operator'),
+        ('user', {}, 'vendor', 'user'),
+        # A lower entry under the directory lowers it; one elsewhere doesn't.
+        ('operator', {'vendor/ours': 'none'}, 'vendor', 'none'),
+        ('operator', {'trusted': 'none'}, 'vendor', 'operator'),
+        # An entry containing the directory sets its own level, as `authority_of` does.
+        ('operator', {'vendor': 'user'}, 'vendor/ours', 'user'),
+        # A raising entry under the directory doesn't raise the rest of it.
+        ('none', {'vendor/ours': 'operator'}, 'vendor', 'none'),
+        # Entries match ignoring case.
+        ('operator', {'Vendor/Ours': 'none'}, 'vendor', 'none'),
+        # Outside the working directory, `'none'` unless an entry contains it.
+        ('operator', {}, '..', 'none'),
+    ],
+)
+async def test_lowest_authority_under_a_directory(
+    authority_root: Path,
+    authority: Authority,
+    path_authority: dict[str, Authority],
+    directory: str,
+    expected: Authority,
+) -> None:
+    ws = _authority_workspace(authority_root, authority, path_authority)
+    assert await lowest_authority_under(ws, directory) == expected
+
+
+@posix_only
+async def test_lowest_authority_under_counts_where_an_entry_leads(authority_root: Path) -> None:
+    # `third_party` is a lower entry outside `trusted`, but it's a link into it, so files under `trusted` are lower too.
+    root = authority_root
+    (root / 'trusted' / 'lib').mkdir()
+    (root / 'third_party').symlink_to(root / 'trusted' / 'lib')
+    ws = _authority_workspace(root, path_authority={'third_party': 'none'})
+
+    assert await lowest_authority_under(ws, 'trusted') == 'none'
+    assert await lowest_authority_under(ws, 'vendor') == 'operator'
+
+
+@posix_only
+@pytest.mark.parametrize('path_authority', [{}, {'trusted': 'operator'}])
+async def test_lowest_authority_under_a_directory_that_links_out(
+    tmp_path: Path, authority_root: Path, path_authority: dict[str, Authority]
+) -> None:
+    # The directory itself leads outside the working directory, so it's outside the workspace, as `authority_of` says.
+    (tmp_path / 'elsewhere').mkdir()
+    (authority_root / 'linked').symlink_to(tmp_path / 'elsewhere')
+    ws = _authority_workspace(authority_root, path_authority=path_authority)
+
+    assert await ws.authority_of('linked/AGENTS.md') == 'none'
+    assert await lowest_authority_under(ws, 'linked') == 'none'
+
+
+async def test_lowest_authority_under_a_plain_workspace(authority_root: Path) -> None:
+    assert await lowest_authority_under(Workspace(LocalWorkspaceBackend(authority_root)), 'vendor') == 'operator'
+
+
 @posix_only
 async def test_a_key_that_is_a_link_keeps_its_level_at_the_link(authority_root: Path) -> None:
     root = authority_root
@@ -1179,10 +1241,63 @@ async def test_a_run_workspace_capability_overrides_the_agents(tmp_path: Path) -
 
 
 @posix_only
-async def test_a_capability_function_supplies_the_workspace_after_for_run(tmp_path: Path) -> None:
-    agent = Agent(TestModel(), deps_type=Path, capabilities=[lambda ctx: LocalWorkspace(ctx.deps)])
+async def test_a_capability_function_behind_a_wrapper_supplies_the_workspace_in_for_run(tmp_path: Path) -> None:
+    # A wrapper that doesn't expose the function through `apply` keeps it out of the selection before `for_run`.
+    # With no other workspace selected there, the one the function supplies in `for_run` is the run's, as before.
+    hidden = WrapperCapability[None](DynamicCapability[None](lambda ctx: LocalWorkspace(tmp_path)))
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[hidden])
+
+    result = await agent.run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider='local', id=str(tmp_path))
+
+
+@posix_only
+async def test_for_run_sees_the_workspace_a_capability_function_supplies(tmp_path: Path) -> None:
+    (tmp_path / 'catalog.txt').write_text('from the workspace')
+    seen: list[str] = []
+    calls: list[Path] = []
+
+    class ReadsInForRun(AbstractCapability[Path]):
+        async def for_run(self, ctx: RunContext[Path]) -> AbstractCapability[Path]:
+            seen.append(await ctx.workspace.read_text('catalog.txt'))
+            return self
+
+    def workspace_for(ctx: RunContext[Path]) -> AbstractCapability[Path]:
+        calls.append(ctx.deps)
+        return CombinedCapability([LocalWorkspace(ctx.deps), ReadsInForRun()])
+
+    agent = Agent(TestModel(), deps_type=Path, capabilities=[ReadsInForRun(), workspace_for])
 
     result = await agent.run('go', deps=tmp_path)
+
+    # The function's own capabilities see it too, and the function is still called once per run.
+    assert seen == ['from the workspace', 'from the workspace']
+    assert calls == [tmp_path]
+    assert result.workspace.ref == WorkspaceRef(provider='local', id=str(tmp_path))
+
+
+async def test_a_capability_function_sees_a_workspace_passed_to_the_run(tmp_path: Path) -> None:
+    (tmp_path / 'catalog.txt').write_text('from the workspace')
+    seen: list[tuple[str, dict[str, Any] | None]] = []
+
+    async def reads_the_run(ctx: RunContext[object]) -> AbstractCapability[object] | None:
+        seen.append((await ctx.workspace.read_text('catalog.txt'), ctx.metadata))
+        return None
+
+    agent = Agent(TestModel(), capabilities=[reads_the_run], metadata={'tenant': 'acme'})
+
+    await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+    assert seen == [('from the workspace', {'tenant': 'acme'})]
+
+
+async def test_a_workspace_capability_only_for_run_returns_is_asked_after_for_run(tmp_path: Path) -> None:
+    class PerRunWorkspace(AbstractCapability[Path]):
+        async def for_run(self, ctx: RunContext[Path]) -> AbstractCapability[Path]:
+            return LocalWorkspace(ctx.deps)
+
+    result = await Agent(TestModel(), deps_type=Path, capabilities=[PerRunWorkspace()]).run('go', deps=tmp_path)
 
     assert result.workspace.ref == WorkspaceRef(provider='local', id=str(tmp_path))
 
@@ -1437,13 +1552,16 @@ async def test_a_run_workspace_capability_is_asked_before_the_agents(tmp_path: P
 
 
 @posix_only
-async def test_a_run_workspace_capability_function_is_asked_before_the_agents_after_for_run(tmp_path: Path) -> None:
+async def test_a_run_workspace_capability_function_is_asked_before_the_agents(tmp_path: Path) -> None:
     agent = Agent(TestModel(), capabilities=[lambda ctx: LocalWorkspace(tmp_path)])
     run_level = ProviderWorkspaceCapability('run')
 
     result = await agent.run('go', capabilities=[lambda ctx: run_level])
 
-    assert [result.workspace.backend] == run_level.supplied
+    # Asked once before `for_run`, and once after it to check that it did not change the workspace.
+    selected, _ = run_level.supplied
+    assert result.workspace.backend is selected
+    assert run_level.refs == [None, None]
 
 
 async def test_an_unrecognized_history_ref_is_an_error_when_the_agent_has_workspace_capabilities() -> None:

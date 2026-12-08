@@ -1,61 +1,46 @@
 # Dynamic Workflow
 
-Let one agent coordinate a whole team of sub-agents by writing a small Python script.
+Coordinate sub-agents in parallel, chain their results, or retry them in one tool call. Use
+`DynamicWorkflow` when this coordination can run as Python rather than needing the orchestrator's
+judgment after each step. On success, intermediate results stay out of the orchestrator's context
+unless the script returns or prints them.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/dynamic_workflow/)
 
 ```mermaid
-sequenceDiagram
+flowchart LR
     accTitle: Dynamic Workflow: coordinate sub-agents with one script
-    accDescr: The orchestrator model calls run_workflow with one Python script, and the DynamicWorkflow capability runs it in the Monty sandbox. The capability starts two reviewer sub-agent runs in parallel, one for auth.py and one for parser.py, and their two reports stay in the sandbox. It passes both reports to a summarizer run and returns only the summary to the orchestrator model.
-    participant model as orchestrator model
-    participant cap as DynamicWorkflow()<br/>Monty sandbox
-    participant agents as sub-agent runs
-    model->>cap: run_workflow,<br/>one Python script
-    cap->>agents: reviewer, auth.py
-    cap->>agents: reviewer, parser.py,<br/>in parallel
-    agents-->>cap: two reports
-    Note over cap: both reports stay here
-    cap->>agents: summarizer,<br/>both reports
-    agents-->>cap: summary
-    cap-->>model: summary only
+    accDescr: The orchestrator model calls run_workflow with one Python script, and DynamicWorkflow runs it in the Monty sandbox. The script starts two reviewer sub-agent runs in parallel, one for auth.py and one for parser.py, and their two reports stay in the sandbox. It passes both reports to a summarizer run and returns only the summary to the orchestrator model.
+    model(["orchestrator model"])
+    cap["DynamicWorkflow()<br/>Monty sandbox<br/>reports stay here"]:::capability
+    reviewers["reviewer x 2<br/>auth.py, parser.py<br/>in parallel"]:::external
+    summarizer["summarizer"]:::external
+
+    model -->|"run_workflow,<br/>one script"| cap
+    cap -->|"two tasks"| reviewers
+    reviewers -->|"two reports"| cap
+    cap -->|"both reports"| summarizer
+    summarizer -->|"summary"| cap
+    cap -->|"summary only"| model
+
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## The idea
 
-Say you have a few specialist agents: one reviews code, one summarizes findings, one writes the
-final note. Each is easy to call on its own; the hard part is the choreography between them. You
-want to review three files at once, keep only the reports that found something, summarize those, and
-hand the summary to the writer.
+`DynamicWorkflow` gives the orchestrator one tool, `run_workflow`. The model writes a Python script
+that runs in the [Monty](https://github.com/pydantic/monty) sandbox, with each named sub-agent
+available as an async function. Like [Code Mode](../code_mode/README.md), it replaces repeated tool
+calls with code; unlike Code Mode, it calls whole agents rather than individual tools.
 
-The usual way to do this is one tool call per step. The agent calls the reviewer and waits, reads
-the result, calls the reviewer again, and so on. Every intermediate result travels back into the
-agent's context, and every step that depends on the previous one is a separate model turn.
+## How this relates to Subagents
 
-`DynamicWorkflow` instead hands the model a catalog of named sub-agents and a single tool,
-`run_workflow`. Inside that tool the model writes ordinary Python: each sub-agent is an `async`
-function it can call, loop over, and combine. The script runs to completion in one tool call, and
-only its final value comes back to the model.
-
-[Code Mode](../code_mode/README.md) uses the same sandbox and the same idea: write a script instead
-of many tool calls. In Code Mode the script calls the agent's own tools; here it calls whole
-sub-agents.
-
-## How this relates to SubAgents
-
-The harness has two delegation capabilities. They trade in the same currency, named and isolated
-sub-agent runs, but they work at different altitudes:
-
-- [`SubAgents`](../sub_agents/README.md) exposes one `delegate_task(agent_name, task)` tool. Each
-  delegation is its own tool call and its own model turn. It is the right fit when delegations are
-  occasional, or when each result needs the parent's judgment before the next one.
-- `DynamicWorkflow` moves the choreography into a script. Fan-out, chaining, voting, and retry loops
-  all run inside one tool call, and only what the script returns or prints (plus bounded previews of
-  completed results on failure or budget exhaustion) reaches the parent. It is the right fit when the
-  coordination between sub-agents is the actual work.
-
-Start with `SubAgents` if you are not sure. A `delegate_task` orchestrator converts to a workflow
-catalog without changing the sub-agents themselves.
+Use [`SubAgents`](../sub_agents/README.md) for occasional delegations or when the parent needs to
+judge each result before continuing. Use `DynamicWorkflow` for scripted fan-out, chaining, voting,
+or retries. You can switch between them without changing the underlying agents. Start with
+`SubAgents` if you are unsure.
 
 The controls they share cover the same ground at different levels. `DynamicWorkflow` budgets the
 whole catalog because one script fans out over it; `SubAgents` budgets each delegate because the
@@ -102,51 +87,31 @@ orchestrator = Agent(
 )
 ```
 
-`reviewer` and `summarizer` are plain agents. Their `name` becomes the function name the model
-calls in the script, so pick names that are valid Python identifiers. Their `description` tells the
-model what each one is for; write it the way you would document a function.
-`DynamicWorkflow(agents=[...])` bundles them into one capability and hands the orchestrator a single
-`run_workflow` tool.
+Each agent's `name` becomes its sandbox function name and must be a valid Python identifier. Its
+`description` tells the model when to call it.
 
 ## What the model does with it
 
-When the orchestrator decides to use the tool, it does not call your sub-agents one at a time. It
-writes a script. For a "review these two files and summarize" task:
+The model can review two files concurrently, then summarize both reports:
 
 ```python
 import asyncio
 
 reports = await asyncio.gather(
-    reviewer(task="Review auth.py for bugs:\n<file contents>"),
-    reviewer(task="Review parser.py for bugs:\n<file contents>"),
+    reviewer(task='Review auth.py for bugs:\n<file contents>'),
+    reviewer(task='Review parser.py for bugs:\n<file contents>'),
 )
-await summarizer(task="Summarize these review findings:\n" + "\n\n".join(reports))
+await summarizer(task='Summarize these review findings:\n' + '\n\n'.join(reports))
 ```
 
-The parts that matter:
+Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently
+(except in a DBOS workflow where a sub-agent
+[carries `DBOSDurability`](#running-under-other-durable-engines)); the last expression supplies the
+tool result.
 
-- Each sub-agent is an `async` function. You call it with `await`.
-- You pass the work as a single keyword argument, `task`, always by keyword:
-  `reviewer(task="...")`, not `reviewer("...")`.
-- `asyncio.gather(...)` runs the two reviews concurrently instead of one after the other (except
-  in a DBOS workflow where a sub-agent [carries `DBOSDurability`](#running-under-other-durable-engines)).
-- The last line's value becomes the result the model sees. The intermediate `reports` list never
-  leaves the sandbox.
-
-> **Info: what "call a sub-agent" actually means**
->
-> Each call is a full `Agent.run`, with its own model loop, message history, tools, and typed
-> output. Two things follow:
->
-> - **Calls are isolated.** A sub-agent remembers nothing from an earlier call. Put everything it
->   needs into `task`.
-> - **Calls cost tokens and take time.** That is why this capability gives you budgets, below.
-
-Because the coordination is ordinary Python, it scales past one-shot fan-out. Take a rule like
-"re-dispatch only the files that failed review, with the reviewer's issues attached, for up to two
-more rounds." That is a `for` loop over `asyncio.gather`, with the retry task text rebuilt from each
-failed review. Without this, the model would run that control flow turn by turn, one round-trip per
-step, with every intermediate draft flowing through its context.
+Each call is an isolated `Agent.run` with its own model loop, history, tools, and output.
+Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens;
+use the [budgets below](#keeping-it-safe-budgets) to limit usage.
 
 ## Sub-agents can return structured data
 
@@ -156,9 +121,11 @@ sub-agent a Pydantic model and the script receives a `dict`:
 ```python
 from pydantic import BaseModel
 
+
 class Score(BaseModel):
     value: int
     reason: str
+
 
 critic = Agent('openai:gpt-5', name='critic', description='Scores an answer 0-10.', output_type=Score)
 ```
@@ -166,23 +133,19 @@ critic = Agent('openai:gpt-5', name='critic', description='Scores an answer 0-10
 Inside the script, the model reads the fields by subscript, the way you read a JSON object:
 
 ```python
-result = await critic(task="Score this answer: ...")
-result["value"]   # not result.value
+result = await critic(task='Score this answer: ...')
+result['value']  # not result.value
 ```
 
 The catalog the model sees renders each output type as a `TypedDict`, so it knows the fields and
 reads them by subscript on its own.
 
-An `output_type` can include
-[`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) so a top-level
-caller can approve tools and resume the run, or
-[`PendingModelResponse`](https://pydantic.dev/docs/ai/core-concepts/batch/#ending-a-run-while-it-waits) so
-it can check on a model request the provider is still processing later. A workflow script cannot do
-either, so the catalog leaves both out of the sub-agent's return type, and a sub-agent run that ends
-with one raises a `RuntimeError` in the script, like any other sub-agent failure. A model request
-it left pending is cancelled, best effort: a
-[batch](https://pydantic.dev/docs/ai/core-concepts/batch/) is only cancelled once no other request in
-it is still waiting.
+Sub-agent runs cannot pause for [tool
+approval](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) or a [pending model
+response](https://pydantic.dev/docs/ai/core-concepts/batch/#ending-a-run-while-it-waits). The
+catalog omits `DeferredToolRequests` and `PendingModelResponse`; a sub-agent run that ends with
+either raises `RuntimeError` in the script. Pending requests are cancelled best effort; a batch is
+cancelled only when no other request in it is waiting.
 
 ## A complete, runnable example
 
@@ -214,9 +177,11 @@ logfire.instrument_pydantic_ai()
 
 MODEL = 'anthropic:claude-sonnet-4-6'  # or 'anthropic:claude-opus-4-8'
 
+
 class Score(BaseModel):
     value: int  # 0-10
     reason: str
+
 
 drafter = Agent(
     MODEL,
@@ -248,12 +213,14 @@ orchestrator = Agent(
     capabilities=[DynamicWorkflow(agents=[drafter, critic, editor])],
 )
 
+
 async def main() -> None:
     result = await orchestrator.run(
         'Explain, for a new hire, why our service uses idempotency keys on payment requests.',
         usage_limits=UsageLimits(request_limit=20),
     )
     logfire.info('done', answer=result.output, requests=result.usage.requests)
+
 
 asyncio.run(main())
 ```
@@ -266,15 +233,15 @@ import asyncio
 
 # 1. Draft three candidates at the same time.
 drafts = await asyncio.gather(
-    drafter(task="explain idempotency keys on payments"),
-    drafter(task="explain idempotency keys on payments"),
-    drafter(task="explain idempotency keys on payments"),
+    drafter(task='explain idempotency keys on payments'),
+    drafter(task='explain idempotency keys on payments'),
+    drafter(task='explain idempotency keys on payments'),
 )
 # 2. Score each one. Structured output arrives as {"value": int, "reason": str}.
-scores = await asyncio.gather(*[critic(task="Score this answer:\n" + d) for d in drafts])
+scores = await asyncio.gather(*[critic(task='Score this answer:\n' + d) for d in drafts])
 # 3. Pick the winner and refine it, all in plain Python, no extra model turns.
-best = max(range(len(drafts)), key=lambda i: scores[i]["value"])
-await editor(task="Answer:\n" + drafts[best] + "\n\nCritique:\n" + scores[best]["reason"])
+best = max(range(len(drafts)), key=lambda i: scores[i]['value'])
+await editor(task='Answer:\n' + drafts[best] + '\n\nCritique:\n' + scores[best]['reason'])
 ```
 
 The three drafts, the three scores, and the selection logic never pass through the orchestrator's
@@ -365,22 +332,12 @@ default cap.
 DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 ```
 
-> **Info: what `max_duration_seconds` measures**
->
-> Monty checks this limit once per bytecode step, so it measures the time your script spends
-> running sandbox code, not wall-clock time. While the script waits on a sub-agent (one at a time
-> or fanned out with `asyncio.gather`) it is suspended on the host and that time does not count, so
-> the cap will not fire on a normal workflow no matter how long the sub-agents take.
->
-> What it catches is a pure-CPU runaway: a `while True:` loop that never awaits. That loop burns a
-> core in the sandbox worker (and blocks the workflow thread under Temporal), and none of the
-> sub-agent budgets (`max_agent_calls`, `sub_agent_usage_limits`) can stop it because it never calls
-> a sub-agent. There is no default duration cap; set `max_duration_seconds` yourself for that guard.
->
-> Pass `'unlimited'` to remove every sandbox resource limit; the separate 10 MiB print cap remains.
-> A partial dict like `{'max_memory': ...}` merges onto the backstop, so you override only the caps
-> you name. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works,
-> with a warning.
+`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no
+default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets and
+blocks the workflow thread under Temporal. Set `max_duration_seconds` to stop such loops. A partial
+limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the
+separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of
+`max_duration_seconds` and still works, with a warning.
 
 ### Workflows do not nest
 
@@ -423,27 +380,22 @@ reference to the `DynamicWorkflow` instance and call `reveal()`:
 
 ```python
 workflow = DynamicWorkflow(agents=[reviewer])
-orchestrator = Agent('openai:gpt-5', deps_type=MyDeps, capabilities=[workflow])
+orchestrator = Agent('openai:gpt-5', capabilities=[workflow])
 
 # later, from the host or from another tool:
 workflow.reveal(fixer)
 ```
 
-The revealed sub-agent becomes callable on the next step. The model learns about it through a short
-`AgentRevealPart` (a capability part in the application's voice, whose `agent_name` field names the
-sub-agent) that carries the new function's signature. The `run_workflow`
-description itself stays frozen at the agents present when the run started, so even a runtime reveal
-never moves the prompt-cache prefix. If compaction or a history processor removes the announcement,
-the capability announces the sub-agent again on the next step.
+The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a capability
+part whose `agent_name` field names the sub-agent) containing its signature. The tool description
+stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the
+announcement, it is sent again.
 
-> **Note**
->
-> `reveal()` is append-only: once a sub-agent appears it stays for the rest of the run.
->
-> It validates right away. A missing name, an invalid identifier, a reserved keyword, or a name
-> collision raises `UserError` at the call site. And if you share one `DynamicWorkflow` instance
-> across concurrent runs, `reveal()` reaches all in-flight runs and joins the baseline for runs that
-> start afterward.
+`reveal()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions
+raise `UserError` immediately.
+
+When one `DynamicWorkflow` instance is shared across concurrent runs, `reveal()` reaches every
+in-flight run and joins the baseline for later runs.
 
 ## Loading it only when needed: `defer_loading`
 
@@ -486,11 +438,62 @@ reach runtime validation; they are still rejected before a sub-agent runs.
 
 > **Warning: an uncaught error aborts the whole script**
 >
-> A sub-agent failure surfaces as `RuntimeError`. The script can catch it with
+> A failed sub-agent call raises `RuntimeError` in the script. The script can catch it with
 > `try`/`except RuntimeError`; an uncaught failure aborts the whole script and the model retries it.
 > If a script does fail after some sub-agents already finished, the retry prompt lists bounded
 > previews of up to the 20 most recent completed results. The model can reuse an untruncated preview
 > as a plain value instead of paying for the same call again.
+
+## Remote workers
+
+Set `monty_sandbox` to a Monty server's root URL to run the orchestration script on a remote worker
+instead of a local subprocess:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import DynamicWorkflow
+
+reviewer = Agent('openai:gpt-5', name='reviewer', description='Reviews code for bugs.')
+workflow = DynamicWorkflow(agents=[reviewer], monty_sandbox='https://sandbox.example.com')
+```
+
+It takes the same values as [Code Mode's `monty_sandbox`](../code_mode/README.md#remote-workers). A
+URL with a path, query, or fragment, or a pool passed instead of a function, raises a `UserError`
+when `DynamicWorkflow` is built. A URL connects without a key. To send credentials or set other pool
+options, pass a sync or async function returning a `pydantic_monty.AsyncMontyRemote`, such as
+`logfire.agent_sandboxes` for Logfire Agent Sandboxes:
+
+```python {test="skip"}
+import logfire
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import DynamicWorkflow
+
+logfire.configure()
+
+reviewer = Agent('openai:gpt-5', name='reviewer', description='Reviews code for bugs.')
+workflow = DynamicWorkflow(agents=[reviewer], monty_sandbox=logfire.agent_sandboxes)
+```
+
+The function is called for each `run_workflow` call, and each script gets a new session. A URL's
+pool has a per-turn transport deadline of `max_duration_seconds` plus 10 seconds, or none when no
+duration is set; a function's pool uses its own `request_timeout` (10 seconds by default). Time
+spent waiting for sub-agents counts toward neither.
+
+Only the script moves to the worker. Sub-agents and `print` output stay in your process. Use
+`https://` unless the network is trusted: the connection carries the script, its sub-agent
+arguments, and their results.
+
+Pool creation, connection, and session checkout errors propagate to the code calling the agent,
+since the model can't fix sandbox configuration. A worker crash or lost connection ends the script
+and becomes a model retry that lists the completed sub-agent results; the original exception stays
+the retry's cause. Any other host error, such as a `call_scheduler` whose `flush` raises, also
+propagates to your code, so its text never reaches the model. A time limit, including a
+pool's `request_timeout` and a remote `turn_timeout`, asks the model to make the script do less
+work.
+
+Under Temporal the script runs in workflow code, so the worker must be reachable whenever the
+workflow replays.
 
 ## Running inside a Temporal workflow
 
@@ -503,28 +506,19 @@ runs close to it can stop at a different point on replay and cause a `Nondetermi
 
 ## Running under other durable engines
 
-`DBOSDurability` numbers a workflow's steps in the order they start, so the steps of concurrent
-sub-agents would interleave by timing and recovery could replay one sub-agent's results into another
-call. When any sub-agent in the catalog carries it, every sub-agent call the script makes, and every
-`asyncio.sleep` it gathers, runs one at a time inside a DBOS workflow, including calls to sub-agents
-without `DBOSDurability`. An `asyncio.gather` over sub-agents then takes the sum of their run times
-rather than the longest. Each call runs as ordinary workflow code, as it would outside
-`DynamicWorkflow`. A sub-agent that carries `DBOSDurability` keeps checkpoints for its model
-requests, MCP tool calls, and tools decorated with `@DBOS.step`, and DBOS checks the roles those
-`@DBOS.step` tools require. Recovery replays a call's finished steps and runs on from there. Other
-function tools run as workflow code and run again on recovery, so put side effects in `@DBOS.step`
-tools. A sub-agent without `DBOSDurability` keeps no checkpoints for its model requests, so recovery
-runs those again. Recording each call as one DBOS step would let the calls overlap, but DBOS runs a
-step called from inside another step as a plain function call, without its own checkpoint or role
-check.
+When any sub-agent in the catalog carries `DBOSDurability`, the script's sub-agent calls, and any
+`asyncio.sleep` it gathers, run one at a time inside a DBOS workflow, so recovery replays each
+call's steps in order. An `asyncio.gather` over sub-agents then takes the sum of their run times
+rather than the longest. A sub-agent that carries `DBOSDurability` checkpoints its model requests,
+MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
+tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
+recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no
+checkpoints, so recovery runs its model requests again.
 
-`AWSLambdaDurability` numbers a context's steps in the order they start too. When sub-agents carry it,
-the calls a script makes before it next waits run as the branches of one Lambda `parallel` operation,
-named after the tool, in the order the script made them. Sub-agents still run concurrently. Each
-branch has a child context of its own, whose step IDs derive from the branch's position, so a
-sub-agent's model requests and tool calls keep their own checkpoints. A branch's output is checkpointed
-with the `serdes` in the sub-agent's `step_config`, like its steps. Recovery returns each finished
-branch's recorded output, and an unfinished branch replays its own checkpoints and runs on from there.
+When sub-agents carry `AWSLambdaDurability`, the calls a script makes before it next waits run as
+branches of one Lambda `parallel` operation, so they still run concurrently and each keeps its own
+checkpoints. Recovery returns each finished branch's recorded output and resumes an unfinished one
+from its checkpoints.
 
 Under other engines, sub-agents run concurrently.
 
@@ -579,28 +573,28 @@ calls already start one at a time in dispatch order, and the `call_scheduler` fa
 ## API
 
 ```python
-DynamicWorkflow(                  # all parameters are keyword-only
-    agents=[...],                 # Sequence[AbstractAgent | WorkflowAgent], required
+DynamicWorkflow(  # all parameters are keyword-only
+    agents=[...],  # Sequence[AbstractAgent | WorkflowAgent], required
     tool_name='run_workflow',
     max_agent_calls=50,
     max_retries=3,
     forward_usage=True,
-    inherit_model=False,          # True -> sub-agents run with the parent run's resolved model
+    inherit_model=False,  # True -> sub-agents run with the parent run's resolved model
     sub_agent_usage_limits=None,  # UsageLimits per sub-agent run; None -> parent run's limits when forwarding usage
-    resource_limits=None,         # None -> backstop (256 MB, no time cap);
-                                  # 'unlimited' -> sandbox limits off; a dict merges onto the backstop
-    call_scheduler=None,          # (RunContext) -> WorkflowCallScheduler; None starts each call when made
-    id=None,                      # required when defer_loading=True
-    description=None,             # one-line catalog entry shown while deferred
+    resource_limits=None,  # None -> 256 MB, no time cap; a dict overrides only named caps; 'unlimited' -> limits off
+    call_scheduler=None,  # (RunContext) -> WorkflowCallScheduler; None starts each call when made
+    monty_sandbox=None,  # server URL or () -> AsyncMontyRemote; None runs scripts locally
+    id=None,  # required when defer_loading=True
+    description=None,  # one-line catalog entry shown while deferred
     defer_loading=False,
 )
 
-workflow.reveal(agent)            # AbstractAgent | WorkflowAgent; validates before appending
+workflow.reveal(agent)  # AbstractAgent | WorkflowAgent; validates before appending
 
 WorkflowAgent(
-    agent,                        # AbstractAgent, required, positional
-    name=None,                    # sandbox function name; falls back to agent.name
-    description=None,             # function docstring; None falls back to agent.description, '' hides it
+    agent,  # AbstractAgent, required, positional
+    name=None,  # sandbox function name; falls back to agent.name
+    description=None,  # function docstring; None falls back to agent.description, '' hides it
 )
 ```
 

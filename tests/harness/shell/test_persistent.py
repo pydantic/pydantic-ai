@@ -273,6 +273,40 @@ class TestShellTool:
         await shell(tmp_path, {'command': "printf '\\342\\202'"}, capabilities=[recorder])
         assert recorder.output == '\ufffd'
 
+    async def test_events_mask_secret_env_even_across_chunks(self, tmp_path: Path) -> None:
+        """The live output events mask `secret_env` as the result does, a secret split between two reads included."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The secret starts 6 bytes before the end of the first 4096-byte read.
+        command = 'printf "%4090s%s\\n" "" "$TMP_TOKEN"; printf "%s" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 4090 + '[REDACTED:TMP_TOKEN]\n[REDACTED:TMP_TOKEN]'
+
+    async def test_events_mask_overlapping_secrets_across_chunks(self, tmp_path: Path) -> None:
+        """A complete secret at the end of a read does not let out the start of an overlapping one still arriving."""
+        recorder = Recorder()
+        # The first read ends in `abcd`: `A` is complete, `B` is not.
+        command = 'printf "%4092s%s" "" "abcdef"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'A': 'abc', 'B': 'cdef'})
+        assert recorder.output == ' ' * 4092 + '[REDACTED:A]'
+
+    async def test_events_flush_held_text_at_command_end(self, tmp_path: Path) -> None:
+        """Text held back as a possible secret start is emitted once the command has exited and its log is read."""
+        recorder = Recorder()
+        command = 'printf "x %s sk-l" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': 'sk-live-0123'})
+        assert recorder.output == 'x [REDACTED:TMP_TOKEN] sk-l'
+
+    async def test_events_drop_held_text_when_the_log_is_not_fully_read(self, tmp_path: Path) -> None:
+        """When the event budget ends inside a secret, its start is dropped from the events, not emitted."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The 16,000-byte event budget ends one byte before the end of the secret.
+        command = 'printf "%15977s%s" "" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 15977
+        assert recorder.finished.truncated
+
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
         script = 'import os; os.ftruncate(1, 1 << 32)'

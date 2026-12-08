@@ -119,6 +119,7 @@ SKIPPED_ENDPOINTS = {
 
 _AWS_ACCOUNT_ID_IN_ARN = re.compile(r'(arn(?:%3A|:)aws(?:%3A|:)bedrock(?:%3A|:)[^:%]*(?:%3A|:))\d{12}((?:%3A|:))')
 _SCRUBBED_AWS_ACCOUNT_ID = r'\g<1>123456789012\2'
+_CLOUDFLARE_ACCOUNT_ID_IN_PATH = re.compile(r'/accounts/[^/]+/')
 _BEDROCK_HOST = re.compile(r'bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com')
 _VERTEX_HOST = re.compile(r'[a-z0-9-]+-aiplatform\.googleapis\.com')
 _VERTEX_LOCATION = re.compile(r'/locations/[a-z0-9-]+/')
@@ -136,6 +137,13 @@ def scrub_aws_account_id(uri: str) -> str:
     return _AWS_ACCOUNT_ID_IN_ARN.sub(_SCRUBBED_AWS_ACCOUNT_ID, uri)
 
 
+def scrub_cloudflare_account_id(uri: str) -> str:
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.hostname == 'api.cloudflare.com':
+        return _CLOUDFLARE_ACCOUNT_ID_IN_PATH.sub('/accounts/ACCOUNT/', uri)
+    return uri
+
+
 def normalize_uri(uri: str) -> str:
     """Erase the region, project, account and SDK version a cassette was recorded with before matching.
 
@@ -144,6 +152,7 @@ def normalize_uri(uri: str) -> str:
     cassettes recorded on an SDK that sends the `beta=true` query replay for one that doesn't.
     """
     uri = scrub_aws_account_id(uri)
+    uri = scrub_cloudflare_account_id(uri)
     uri = _BEDROCK_HOST.sub('bedrock-runtime.REGION.amazonaws.com', uri)
     uri = _VERTEX_HOST.sub('aiplatform.googleapis.com', uri)
     uri = _VERTEX_LOCATION.sub('/locations/REGION/', uri)
@@ -223,6 +232,40 @@ def scrub_json_body(body: bytes, fields: tuple[str, ...] = SCRUBBED_JSON_FIELDS)
     return json.dumps(parsed).encode('utf-8')
 
 
+def clear_access_programs(body: bytes | None, headers: dict[str, list[str]]) -> bytes | None:
+    """Clear the recording account's `access_programs` from an OpenAI Responses body.
+
+    The field sits at the top of a JSON response, and inside `response` in a streamed event. It becomes null, not a
+    string, because the SDK expects an object there. A body that doesn't parse is kept as it came.
+    """
+    if not body or b'"access_programs"' not in body:
+        return body
+    if _content_type(headers).startswith('text/event-stream') or body.startswith((b'event:', b'data:')):
+        return b'\n'.join(_clear_event_line(line) for line in body.split(b'\n'))
+    if _content_type(headers).startswith('application/json'):
+        return _clear_access_programs(body, None)
+    return body
+
+
+def _clear_event_line(line: bytes) -> bytes:
+    if not line.startswith(b'data:'):
+        return line
+    cleared = _clear_access_programs(line[5:], 'response')
+    return line if cleared == line[5:] else b'data: ' + cleared
+
+
+def _clear_access_programs(text: bytes, inside: str | None) -> bytes:
+    try:
+        parsed: Any = json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return text
+    target = parsed.get(inside) if inside and is_str_dict(parsed) else parsed
+    if not is_str_dict(target) or target.get('access_programs') is None:
+        return text
+    target['access_programs'] = None
+    return json.dumps(parsed).encode('utf-8')
+
+
 def scrub_form_credentials(body: bytes) -> bytes:
     """Redact credentials from an `application/x-www-form-urlencoded` body."""
     query_params = urllib.parse.parse_qs(body.decode('utf-8'))
@@ -270,6 +313,7 @@ def before_record_request(request: RawRequest) -> RawRequest:
     if (parsed.hostname, parsed.path) in SKIPPED_ENDPOINTS:
         raise SkipRecording
     request.uri = scrub_aws_account_id(request.uri)
+    request.uri = scrub_cloudflare_account_id(request.uri)
     request.headers = filter_headers(request.headers)
     request.body = scrub_body(request.body, request.headers)
     return request
@@ -277,5 +321,8 @@ def before_record_request(request: RawRequest) -> RawRequest:
 
 def before_record_response(response: RawResponse) -> RawResponse:
     response.headers = filter_headers(response.headers)
-    response.body = scrub_body(response.body, response.headers, SCRUBBED_JSON_FIELDS + SCRUBBED_RESPONSE_JSON_FIELDS)
+    response.body = clear_access_programs(
+        scrub_body(response.body, response.headers, SCRUBBED_JSON_FIELDS + SCRUBBED_RESPONSE_JSON_FIELDS),
+        response.headers,
+    )
     return response

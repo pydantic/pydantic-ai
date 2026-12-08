@@ -28,13 +28,24 @@ import importlib.util
 import inspect
 import json
 import sys
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
+import anyio
 import httpx2
 import pytest
 from pydantic_core import to_json
@@ -51,8 +62,11 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     SystemPromptPart,
+    TextPart,
+    ToolCallPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -64,7 +78,10 @@ from .conftest import try_import
 Provider = Literal['anthropic', 'openai-responses', 'openai-chat']
 PROVIDERS: tuple[Provider, ...] = ('anthropic', 'openai-responses', 'openai-chat')
 
-ToolCall = tuple[str, dict[str, Any]]
+ToolArgs = dict[str, Any]
+"""A tool call's arguments, as a test passes them."""
+
+ToolCall = tuple[str, ToolArgs]
 
 START = datetime(2026, 10, 16, 9, 58, tzinfo=UTC)
 """Just before the hour, so the first clock step crosses it."""
@@ -242,7 +259,7 @@ def _chat_response(turn: Turn, index: int) -> dict[str, Any]:
         'id': f'chatcmpl_{index}',
         'object': 'chat.completion',
         'created': 0,
-        'model': 'gpt-5.6-sol',
+        'model': 'gpt-5.2',
         'choices': [{'index': 0, 'message': message, 'finish_reason': 'tool_calls' if turn.calls else 'stop'}],
         'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15},
     }
@@ -388,7 +405,10 @@ with try_import() as ui_imports_successful:
 _DEFAULT_MODEL_NAMES: dict[Provider, str] = {
     'anthropic': 'claude-opus-5-5',
     'openai-responses': 'gpt-5.6-sol',
-    'openai-chat': 'gpt-5.6-sol',
+    # The scenarios send function tools at default reasoning and at explicit efforts (`Thinking`, `agent:effort_change`).
+    # Chat Completions accepts both on gpt-5.2 live. gpt-5.5 rejects tools with an explicit effort, and on GPT-5.4,
+    # GPT-5.6 and GPT-6 `OpenAIChatModel` refuses tools with reasoning on before sending.
+    'openai-chat': 'gpt-5.2',
 }
 
 
@@ -601,7 +621,7 @@ def _client_messages(protocol: Literal['vercel', 'agui'], history: list[ModelMes
     )
 
 
-async def _run_through_ui(
+async def run_through_ui(
     protocol: Literal['vercel', 'agui'],
     agent: Agent[Any, Any],
     prompt: str,
@@ -658,7 +678,7 @@ async def run_conversation(
     async def run(prompt: str, **kwargs: Any) -> AgentRunResult[Any]:
         if scenario.ui_adapter is None:
             return await agent.run(prompt, **kwargs)
-        return await _run_through_ui(scenario.ui_adapter, agent, prompt, **kwargs)
+        return await run_through_ui(scenario.ui_adapter, agent, prompt, **kwargs)
 
     async with scenario.around() if scenario.around is not None else nullcontext():
         first = await run('What is the weather and the news?', **scenario.run_kwargs)
@@ -966,6 +986,35 @@ def _module_paths(package: str) -> Iterator[tuple[str, Path]]:
         yield '.'.join((package, *(parts[:-1] if parts[-1] == '__init__' else parts))), path
 
 
+_Definitions = tuple[dict[str, ast.ClassDef], dict[str, tuple[str, str | None]]]
+"""A module's top-level classes by name, and what each name it imports refers to."""
+
+
+@cache
+def _definitions(path: Path, package: str) -> _Definitions:
+    """The definitions of the module at `path`, whose relative imports start from `package`.
+
+    Cached for the process: several suites discover capabilities while they are collected, and each discovery
+    would otherwise parse the same files again.
+    """
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    names: dict[str, tuple[str, str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            base = package
+            for _ in range(node.level - 1):
+                base = base.rpartition('.')[0]
+            target = '.'.join(part for part in (base if node.level else '', node.module or '') if part)
+            for alias in node.names:
+                names[alias.asname or alias.name] = (target, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split('.')[0]
+                names[local] = (alias.name if alias.asname else local, None)
+    return classes, names
+
+
 @dataclass
 class _Source:
     """The modules of the scanned packages, parsed only when resolving a name needs them.
@@ -975,46 +1024,24 @@ class _Source:
     """
 
     paths: dict[str, Path]
-    packages: set[str] = field(init=False)
-    """The modules that are packages, having modules of their own."""
-    _definitions: dict[str, tuple[dict[str, ast.ClassDef], dict[str, tuple[str, str | None]]]] = field(
-        init=False, default_factory=dict[str, tuple[dict[str, ast.ClassDef], dict[str, tuple[str, str | None]]]]
-    )
+    import_bases: dict[str, str] = field(init=False)
+    """The package each module's relative imports start from."""
     _capabilities: dict[str, bool] = field(init=False, default_factory=dict[str, bool])
 
     def __post_init__(self) -> None:
-        self.packages = {module.rpartition('.')[0] for module in self.paths}
+        packages = {module.rpartition('.')[0] for module in self.paths}
+        # A package's `__init__` is the package itself, so relative imports there start from it.
+        self.import_bases = {
+            module: module if module in packages else module.rpartition('.')[0] for module in self.paths
+        }
 
     def classes(self, module: str) -> dict[str, ast.ClassDef]:
         """The module's top-level classes, by name."""
-        return self._definitions_of(module)[0]
+        return _definitions(self.paths[module], self.import_bases[module])[0]
 
     def imports(self, module: str) -> dict[str, tuple[str, str | None]]:
         """Each name the module imports and what it refers to: `(module, attribute)`, or `(module, None)`."""
-        return self._definitions_of(module)[1]
-
-    def _definitions_of(self, module: str) -> tuple[dict[str, ast.ClassDef], dict[str, tuple[str, str | None]]]:
-        if (cached := self._definitions.get(module)) is not None:
-            return cached
-        tree = ast.parse(self.paths[module].read_text(encoding='utf-8'))
-        classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
-        # A package's `__init__` is the package itself, so relative imports there start from it.
-        package = module if module in self.packages else module.rpartition('.')[0]
-        names: dict[str, tuple[str, str | None]] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                base = package
-                for _ in range(node.level - 1):
-                    base = base.rpartition('.')[0]
-                target = '.'.join(part for part in (base if node.level else '', node.module or '') if part)
-                for alias in node.names:
-                    names[alias.asname or alias.name] = (target, alias.name)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    local = alias.asname or alias.name.split('.')[0]
-                    names[local] = (alias.name if alias.asname else local, None)
-        self._definitions[module] = classes, names
-        return classes, names
+        return _definitions(self.paths[module], self.import_bases[module])[1]
 
     def is_capability(self, qualified: str) -> bool:
         """Whether the class's bases lead to `AbstractCapability`, resolving each through the source."""
@@ -1063,19 +1090,78 @@ def _is_capability_class(obj: object) -> TypeGuard[type[AbstractCapability[Any]]
     return inspect.isclass(obj) and issubclass(obj, AbstractCapability)
 
 
-def skip_unless_installed(name: str, optional_dependencies: Mapping[str, str]) -> None:
-    """Skip the case for `name` when the module its optional dependency group provides isn't installed.
+def skip_unless_installed(name: str, module: str | None) -> None:
+    """Skip the case for `name` when `module`, which its optional dependency group provides, isn't installed.
 
     Checked with `find_spec` rather than imported, since several of these SDKs are kept out of collection
-    (`TID253`). Only capabilities listed here may be skipped: any other `ImportError` fails the test.
+    (`TID253`). Only a case that names its module in `requires` may be skipped: any other `ImportError` fails
+    the test.
     """
-    module = optional_dependencies.get(name)
     if module is not None and importlib.util.find_spec(module) is None:  # pragma: lax no cover
         pytest.skip(f'`{name}` needs `{module}`, from an optional dependency group that is not installed')
 
 
 Fixture = Callable[[Path], 'AbstractCapability[Any] | Sequence[AbstractCapability[Any]]']
 """Builds a configured capability, plus any it depends on (a workspace, say), in the test's `tmp_path`."""
+
+
+def as_capabilities(
+    built: AbstractCapability[Any] | Sequence[AbstractCapability[Any]],
+) -> list[AbstractCapability[Any]]:
+    """What a `Fixture` built, as a list."""
+    return [built] if isinstance(built, AbstractCapability) else list(built)
+
+
+async def build_calls(build: Fixture, directory: Path) -> list[AbstractCapability[Any]]:
+    """What a case's `calls` run against, built in a new `directory`.
+
+    Built off the event loop, as an app builds its agent: building can import a client library.
+    """
+    directory.mkdir()
+    return as_capabilities(await anyio.to_thread.run_sync(build, directory))
+
+
+@dataclass
+class OneCallPerResponse:
+    """A model that makes `made` in order, one call per response, then answers; call `i` gets the ID `call_{i}`.
+
+    `prefix` goes before each tool name, as `prefix_tools()` renames them. With `wrap`, a call to a tool the model
+    isn't offered goes through what `wrap` returns, such as a route's dispatcher, and `wrapped` counts those. A run
+    that streams its requests makes the calls from those, so by default a request that isn't streamed is a
+    capability's own run on the run's model, such as `BrowserUse`'s browser agent, and gets the answer: `unstreamed`
+    makes the calls from those too, for an agent whose runs don't stream, such as a sub-agent.
+    """
+
+    made: Sequence[ToolCall]
+    prefix: str = ''
+    wrap: Callable[[str, ToolArgs, AgentInfo], ToolCall] | None = None
+    unstreamed: bool = False
+    wrapped: int = 0
+
+    def _next(self, messages: list[ModelMessage], info: AgentInfo) -> ToolCallPart | None:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step >= len(self.made):
+            return None
+        name, args = self.made[step]
+        name = f'{self.prefix}{name}'
+        if self.wrap is not None and name not in {tool.name for tool in info.function_tools}:
+            self.wrapped += 1
+            name, args = self.wrap(name, args, info)
+        return ToolCallPart(name, args, tool_call_id=f'call_{step}')
+
+    def _respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        call = self._next(messages, info) if self.unstreamed else None
+        return ModelResponse(parts=[TextPart('done') if call is None else call])
+
+    async def _stream(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (call := self._next(messages, info)) is None:
+            yield 'done'
+        else:
+            yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+
+    @property
+    def model(self) -> FunctionModel:
+        return FunctionModel(self._respond, stream_function=self._stream)
 
 
 def build_capabilities(
@@ -1090,17 +1176,10 @@ def build_capabilities(
         return [cls()]
     except (TypeError, ValueError, UserError) as exc:
         pytest.fail(
-            f'`{name}()` cannot be built with its defaults ({exc}). Add a `FIXTURES` entry that configures it, '
-            "or an `EXEMPT` entry saying why it can't run offline.",
+            f'`{name}()` cannot be built with its defaults ({exc}). Give its `CASES` entry a `build` that '
+            "configures it, or an `Unbuildable` saying why it can't run offline.",
             pytrace=False,
         )
-
-
-@dataclass(frozen=True)
-class Exempt:
-    """A capability the test can't construct generically, with the reason."""
-
-    reason: str
 
 
 Check = Literal['prefix', 'ids', 'determinism', 'request-scope']

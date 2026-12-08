@@ -1,0 +1,5 @@
+# The packages the CI jobs that run these scripts need, apart from the gh-aw engine, which pins its own.
+# `requirements.txt` pins and hashes their whole dependency closure; regenerate it with the command in
+# its header.
+certifi
+pydantic==2.13.4
