@@ -326,6 +326,7 @@ async def test_model_spans_leave_out_earlier_history(recorder: Recorder) -> None
         ({'OTEL_BSP_MAX_QUEUE_SIZE': '4096'}, 4096),
         ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '64'}, SPAN_QUEUE_SIZE),
         ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '1024'}, 1024),
+        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '+1024'}, 1024),
     ],
 )
 async def test_span_queue_is_bounded_unless_configured(
