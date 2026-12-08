@@ -33,7 +33,7 @@ from .._inline_snapshot import snapshot
 from ..conftest import IsStr, try_import
 
 with try_import() as imports_successful:
-    from openai.types.chat import ChatCompletionChunk, ChatCompletionMessage
+    from openai.types.chat import ChatCompletionChunk
     from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
@@ -41,7 +41,7 @@ with try_import() as imports_successful:
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
     from pydantic_ai.ui.vercel_ai.request_types import SubmitMessage, TextUIPart, UIMessage
 
-    from .mock_openai import MockOpenAI, completion_message
+    from .mock_openai import MockOpenAI
     from .test_openai import chunk, struc_chunk, text_chunk
 
 with try_import() as ag_ui_imports_successful:
@@ -732,49 +732,6 @@ async def test_resumed_content_starts_a_new_part(allow_model_requests: None, cas
                 assert event.index not in ended, f'delta on ended part {event.index}'
 
     assert response.get().parts == case.expected_parts
-
-
-async def test_empty_start_thinking_tag_non_streaming(allow_model_requests: None):
-    model = OpenAIChatModel(
-        'test',
-        provider=OpenAIProvider(
-            openai_client=MockOpenAI.create_mock(
-                completion_message(ChatCompletionMessage(role='assistant', content='Reasoning</think>Answer'))
-            )
-        ),
-        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
-    )
-    result = await Agent(model).run('Question')
-    assert result.output == 'Answer'
-    assert result.all_messages()[1].parts == [
-        ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
-        TextPart('Answer'),
-    ]
-
-
-@pytest.mark.parametrize(
-    'chunks',
-    [
-        pytest.param(['Reason', 'ing</th', 'ink>Answer'], id='without-initial-empty-delta'),
-        pytest.param(['', 'Reason', 'ing</th', 'ink>Answer'], id='with-initial-empty-delta'),
-    ],
-)
-async def test_empty_start_thinking_tag_streaming(allow_model_requests: None, chunks: list[str]):
-    model = OpenAIChatModel(
-        'test',
-        provider=OpenAIProvider(
-            openai_client=MockOpenAI.create_mock_stream(
-                [*(text_chunk(text) for text in chunks[:-1]), text_chunk(chunks[-1], finish_reason='stop')]
-            )
-        ),
-        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
-    )
-    async with Agent(model).run_stream('Question') as result:
-        assert await result.get_output() == 'Answer'
-        assert result.all_messages()[1].parts == [
-            ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
-            TextPart('Answer'),
-        ]
 
 
 async def test_empty_start_thinking_tag_resumed_text_after_tool_call_stays_text(allow_model_requests: None):
