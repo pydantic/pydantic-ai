@@ -708,7 +708,7 @@ async def safe_download(
         max_bytes: Maximum response-body size in bytes (default: 50 MiB). The response body
             is read as a stream and rejected once either the decoded body or the
             encoded stream it arrives in exceeds this limit. With a limit, only unencoded
-            and `gzip`-encoded bodies are accepted. Pass `None` to read the body without a limit.
+            and `gzip`- or `x-gzip`-encoded bodies are accepted. Pass `None` to read the body without a limit.
         headers: Additional HTTP headers to include in the request.
                 The `Host` header is always set to the original host, including a
                 non-default port, and cannot be overridden. Sensitive headers (`Authorization`,
@@ -730,7 +730,7 @@ async def safe_download(
     Raises:
         ValueError: If the URL fails SSRF validation or domain validation, too many
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
-                has a content encoding other than `gzip`.
+                has a content encoding other than `gzip` or `x-gzip`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
