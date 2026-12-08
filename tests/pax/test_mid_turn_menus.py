@@ -92,6 +92,10 @@ def test_only_bare_opted_in_commands_run_during_a_turn() -> None:
     assert not commands.runs_during_turn('menu')
 
 
+def _host(name: str, settings: dict[str, JsonValue] | None = None) -> PluginHost[None]:
+    return PluginHost(name=name, console=Console(file=io.StringIO()), settings=settings or {})
+
+
 async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path: Path) -> None:
     shell = create_shell(
         Agent(TestModel()),
@@ -108,13 +112,10 @@ async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path
     assert all(shell.commands.runs_during_turn(text) for text in ('/keys', '/login', '/resume'))
     assert not any(shell.commands.runs_during_turn(text) for text in ('/login openai-codex', '/resume ID'))
 
-    def host(name: str, settings: dict[str, JsonValue] | None = None) -> PluginHost[None]:
-        return PluginHost(name=name, console=Console(file=io.StringIO()), settings=settings or {})
-
     for name, loaded in (
-        ('google_workspace', load_plugin(GoogleWorkspacePlugin, host('google_workspace'))),
-        ('grain', load_plugin(GrainPlugin, host('grain'))),
-        ('pylon', load_plugin(PylonPlugin, host('pylon'))),
+        ('google_workspace', load_plugin(GoogleWorkspacePlugin, _host('google_workspace'))),
+        ('grain', load_plugin(GrainPlugin, _host('grain'))),
+        ('pylon', load_plugin(PylonPlugin, _host('pylon'))),
     ):
         assert loaded.commands.runs_during_turn(f'/{name}')
         assert not loaded.commands.runs_during_turn(f'/{name} status')
@@ -812,20 +813,17 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
     assert all(shell.commands.runs_during_turn(text) for text in allowed_shell)
     assert not any(shell.commands.runs_during_turn(text) for text in queued_shell)
 
-    def host(name: str, settings: dict[str, JsonValue] | None = None) -> PluginHost[None]:
-        return PluginHost(name=name, console=Console(file=io.StringIO()), settings=settings or {})
-
-    web = load_plugin(WebPlugin, host('web'))
+    web = load_plugin(WebPlugin, _host('web'))
     assert all(web.commands.runs_during_turn(text) for text in ('/web', '/web start', '/web stop', '/web status'))
 
-    sandbox = load_plugin(SandboxPlugin, host('sandbox'))
+    sandbox = load_plugin(SandboxPlugin, _host('sandbox'))
     assert sandbox.commands.runs_during_turn('/sandbox')
     assert not any(
         sandbox.commands.runs_during_turn(text)
         for text in ('/sandbox local', '/sandbox bubblewrap', '/sandbox delete', '/computer-use', '/computer-use on')
     )
 
-    workspaces = load_plugin(WorkspacesPlugin, host('workspaces'))
+    workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
     assert workspaces.commands.runs_during_turn('/workspaces')
     assert workspaces.commands.runs_during_turn('/workspaces list')
     assert not any(
@@ -833,25 +831,25 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         for text in ('/workspaces create default', '/workspaces destroy ws1', '/workspaces list extra')
     )
 
-    compaction = collect(CompactionPlugin.from_host(host('compaction')))
+    compaction = collect(CompactionPlugin.from_host(_host('compaction')))
     assert compaction.commands.runs_during_turn('/auto-compact')
     assert not any(
         compaction.commands.runs_during_turn(text)
         for text in ('/auto-compact 70%', '/auto-compact 150k', '/auto-compact reset', '/compact', '/compact focus')
     )
 
-    timers = load_plugin(TimersPlugin, host('timers'))
+    timers = load_plugin(TimersPlugin, _host('timers'))
     assert all(
         timers.commands.runs_during_turn(text) for text in ('/timers', '/timers cancel all', '/timers cancel t1')
     )
 
     for names, loaded in (
-        (('linear',), load_plugin(LinearPlugin, host('linear', {'auth': 'oauth'}))),
-        (('day_ai',), load_plugin(DayAIPlugin, host('day_ai'))),
-        (('notion',), load_plugin(NotionPlugin, host('notion'))),
-        (('posthog',), load_plugin(PostHogPlugin, host('posthog'))),
-        (('logfire', 'logfire_mcp'), load_plugin(LogfireMCPPlugin, host('logfire_mcp'))),
-        (('ordinal',), load_plugin(OrdinalPlugin, host('ordinal'))),
+        (('linear',), load_plugin(LinearPlugin, _host('linear', {'auth': 'oauth'}))),
+        (('day_ai',), load_plugin(DayAIPlugin, _host('day_ai'))),
+        (('notion',), load_plugin(NotionPlugin, _host('notion'))),
+        (('posthog',), load_plugin(PostHogPlugin, _host('posthog'))),
+        (('logfire', 'logfire_mcp'), load_plugin(LogfireMCPPlugin, _host('logfire_mcp'))),
+        (('ordinal',), load_plugin(OrdinalPlugin, _host('ordinal'))),
     ):
         for name in names:
             assert loaded.commands.runs_during_turn(f'/{name}')
@@ -934,7 +932,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Bare `/auto-compact` reloads compaction mid-turn with deferred teardown while `/auto-compact VALUE` queues."""
-    working, finish, menu_saved, done = (anyio.Event() for _ in range(4))
+    working, finish, menu_saved, queued, done = (anyio.Event() for _ in range(5))
     written: list[str] = []
     closed_chains: list[str] = []
 
@@ -944,6 +942,11 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             if 'Saved Compact at.' in ''.join(written):
                 menu_saved.set()
             return super().write(text)
+
+        def paint(self, rows: tuple[str, ...], *, select_pinned: bool = False) -> None:
+            if any('Command: /auto-compact 60%' in Text.from_ansi(row).plain for row in rows):
+                queued.set()
+            super().paint(rows, select_pinned=select_pinned)
 
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
     script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
@@ -1000,8 +1003,11 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             # Reload happened immediately, but the old chain stays alive until the running turn finishes.
             assert store.plugins()[0].settings == {'threshold': 0.7}
             assert closed_chains == []
-            # `/auto-compact VALUE` stays queued behind the running turn.
+            # `/auto-compact VALUE` stays queued behind the running turn until it finishes.
             pipe.send_text('/auto-compact 60%\r')
+            await queued.wait()
+            assert store.plugins()[0].settings == {'threshold': 0.7}
+            assert closed_chains == []
             finish.set()
             pipe.send_text('/exit\r')
             await done.wait()
