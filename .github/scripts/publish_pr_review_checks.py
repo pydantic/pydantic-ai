@@ -268,12 +268,16 @@ def review_payload(
             if key in posted:
                 repeated += 1
                 continue
-            text = f'**{finding.severity}** · `{result.check}` check\n\n{finding.body}\n\n<!-- pr-review-checks finding={key} -->'
+            # The body is model text the PR can steer; a comment opener in it could forge another finding's marker.
+            body = finding.body.replace('<!--', '&lt;!--')
+            text = (
+                f'**{finding.severity}** · `{result.check}` check\n\n{body}\n\n<!-- pr-review-checks finding={key} -->'
+            )
             # A finding on a file whose patch GitHub omitted has no line an inline comment can land on.
             if inline and (finding.side, finding.line) in lines[finding.path]:
                 comments.append({'path': finding.path, 'line': finding.line, 'side': finding.side, 'body': text})
             else:
-                sections += f'\n\n### `{finding.path}:{finding.line}` (`{finding.side}`)\n\n{text}'
+                sections += f'\n\n### {_path_span(f"{finding.path}:{finding.line}")} (`{finding.side}`)\n\n{text}'
     body = '## PR Review Checks\n\n' + '\n'.join(
         f'- `{result.check}` ({result.outcome.lower()}): {_one_line(result.coverage, limit=COVERAGE_LIMIT)}'
         for result in results
@@ -300,8 +304,16 @@ def _one_line(text: str, *, limit: int | None = EVIDENCE_LIMIT) -> str:
 def _evidence_text(kind: str, text: str) -> str:
     """A floor path goes in a code span with no backtick left to close it; a claim is flattened model text."""
     if kind == 'floor':
-        return f'path floor, `{" ".join(text.replace("`", "").split())}` changed'
+        return f'path floor, {_path_span(text)} changed'
     return _one_line(text)
+
+
+def _path_span(path: str) -> str:
+    """An author-controlled file name as a code span: no backtick to close it, no comment opener to forge a marker.
+
+    `posted_finding_keys` reads markers from raw review bodies, so a file named like one would hide a real finding.
+    """
+    return f'`{" ".join(path.replace("`", "").replace("<!--", "&lt;!--").split())}`'
 
 
 def area_labels(
