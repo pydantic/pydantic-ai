@@ -838,6 +838,24 @@ class LoweredInstructions:
         return restated
 
 
+def restated_lowered_instructions(
+    original: Sequence[ModelMessage], compacted: Sequence[ModelMessage]
+) -> list[InstructionDeltaPart]:
+    """Statements of the blocks below `'operator'` authority a compaction of `original` dropped, for `compacted`.
+
+    Each with the text and authority the model last received in `original`, so the compacted request carries
+    them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
+    `restate_loaded_instructions`.
+    """
+    loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
+    kept = LoweredInstructions.of(compacted).values
+    return [
+        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        for instruction_id, (content, authority) in LoweredInstructions.of(original).values.items()
+        if instruction_id not in kept and _loaded_block_capability_id(instruction_id) not in loaded
+    ]
+
+
 def lowered_block_id(capability: AbstractCapability[Any]) -> str:
     """The key a capability below `'operator'` authority states its instructions under; see `lowered_instruction_id`.
 

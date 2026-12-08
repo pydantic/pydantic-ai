@@ -29,6 +29,7 @@ from pydantic_ai import (
     PendingModelResponse,
     RunContext,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -1855,6 +1856,56 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
     ] == [(1, 'Weather runbook.')]
+
+
+async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compacted_request():
+    """A capability below operator authority keeps its instructions on the compacted request, in the user channel.
+
+    Like a loaded capability's (#16742), its block was stated before the compaction and recorded for the step before
+    the attempt compacted, so it used to come back one request later. It's stated once, after the summary.
+    """
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    weather = Capability[Any](
+        id='weather', description='Weather forecasts.', instructions='Weather runbook.', tools=[get_forecast]
+    ).with_authority('user')
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(sent)
+        sent.append(messages)
+        if step <= 1:
+            return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[weather, Summarize()])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 1 is the compacted one. The block is rendered as user-channel data, never as instructions.
+    statements = [
+        [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+            and not isinstance(part.content, str)
+            and any(isinstance(item, TextContent) and item.content == 'Weather runbook.' for item in part.content)
+        ]
+        for messages in sent
+    ]
+    assert [len(found) for found in statements] == [1, 1, 1]
+    assert [
+        (index, part.content, part.authority)
+        for index, message in enumerate(result.all_messages())
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ] == [(1, 'Weather runbook.', 'user')]
 
 
 # --- Request-only edits ---

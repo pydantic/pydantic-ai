@@ -108,7 +108,7 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state
+from ._capability_loads import deferred_capability_ids, keep_loaded_state, keep_lowered_instructions
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -1308,12 +1308,14 @@ def _keep_capability_loads(
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
     them, which ends the kept tail after them.
 
-    The instructions of a load recorded again are stated with it: the step's own were recorded before the attempt
-    compacted, so the request would otherwise offer the capability's tools without them (#16742).
+    The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
+    compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
+    would otherwise go without them (#16742).
     """
     messages = keep_loaded_state(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
+    messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
