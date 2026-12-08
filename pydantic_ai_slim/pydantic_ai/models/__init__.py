@@ -2551,16 +2551,16 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             'supports_system_prompts_before_user_turn', False
         )
 
-    def _without_native_system_prompts(
-        self, request: ModelRequest, parts: list[ModelRequestPart], *, leading: int
-    ) -> list[ModelRequestPart]:
-        """`parts`, which are `request`'s, without the system prompts the adapter sends natively.
+    def _without_native_system_prompts(self, parts: list[ModelRequestPart], *, leading: int) -> list[ModelRequestPart]:
+        """`parts`, a request's parts as sent, without the system prompts the adapter sends natively.
 
-        Those are no `<system>` block for a note to name.
+        Those are no `<system>` block for a note to name. They're picked from `parts`, not from the request they come
+        from, because a capability part is a system prompt only once rendered.
         """
-        native = _native_system_prompt_indices(request, leading, enabled=self._sends_system_prompts_before_user_turn)
-        native_ids = {id(request.parts[i]) for i in native}
-        return [part for part in parts if id(part) not in native_ids]
+        native = _native_system_prompt_indices(
+            ModelRequest(parts=parts), leading, enabled=self._sends_system_prompts_before_user_turn
+        )
+        return [part for i, part in enumerate(parts) if i not in native]
 
     @property
     def _system_entries_follow_user_turn(self) -> bool:
@@ -2688,7 +2688,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # renders as.
         leading = _leading_system_prompt_count(request) if first_request else 0
         has_genuine = _has_lasting_system_prompt(
-            self._without_native_system_prompts(request, [part for _, _, part in expanded[leading:]], leading=leading)
+            self._without_native_system_prompts([part for _, _, part in expanded], leading=leading)[leading:]
         )
         genuine_change = has_genuine and not _has_user_lookalike([sources for _, sources, _ in expanded])
         parts: list[ModelRequestPart] = []
@@ -2828,10 +2828,29 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if self._system_entries_follow_user_turn:
                 return _system_prompts_after_notes(parts, leading=leading)
             return parts
-        parts = _system_prompts_before_notes(parts)
+        parts = self._keeping_native_prompts(parts, _system_prompts_before_notes(parts), leading=leading)
         if self._seals_system_blocks:
             parts = _system_prompts_after_user_words(parts, leading=leading)
         return parts
+
+    def _keeping_native_prompts(
+        self, parts: list[ModelRequestPart], moved: list[ModelRequestPart], *, leading: int
+    ) -> list[ModelRequestPart]:
+        """`moved`, the request's `parts` with its system prompts placed for its notes, unless that would send one natively.
+
+        Where the adapter sends system prompts natively (`_native_system_prompt_indices`), a prompt the request has after
+        its user's words is a `<system>` block. Moving it ahead of a note, which precedes the user's words, would make it
+        native, so a lookalike in those words would change how the application's prompt is sent; then `parts` stay as they
+        were.
+        """
+        if not self._sends_system_prompts_before_user_turn:
+            return moved
+
+        def native(request_parts: list[ModelRequestPart]) -> set[int]:
+            indices = _native_system_prompt_indices(ModelRequest(parts=request_parts), leading, enabled=True)
+            return {id(request_parts[i]) for i in indices}
+
+        return moved if native(moved) <= native(parts) else parts
 
     def _moves_tool_files(self, part: ModelRequestPart) -> bool:
         """Whether this adapter moves the files of tool result `part` onto the user channel, as a frame."""
