@@ -2578,7 +2578,7 @@ async def test_reinject_system_prompt_replace_keeps_an_unchanged_prompt_in_place
             content='Server prompt', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
         )
         # The client's own system prompt isn't the agent's, so it is kept as framed data at the user's authority.
-        assert isinstance(client_prompt, CapabilityPart) and client_prompt.content == 'Client prompt'
+        assert isinstance(client_prompt, CapabilityPart) and client_prompt.model_content() == 'Client prompt'
         assert client_prompt.source == UserSource()
         assert prompt == UserPromptPart(content='Hi', timestamp=IsDatetime())
 

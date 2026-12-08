@@ -14,7 +14,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Literal, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 import pytest
 from pydantic_core import ErrorDetails
@@ -553,7 +553,7 @@ def test_sanitize_messages_fact_strips_do_not_depend_on_the_ceiling(max_authorit
         for sentinel in sentinels:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                options: SanitizeOptions = {**sentinel.options}
+                options: dict[str, Any] = {**sentinel.options}
                 options.pop('max_authority', None)
                 sanitized = (
                     sanitize_messages(sentinel.before, **options, max_authority='user')
