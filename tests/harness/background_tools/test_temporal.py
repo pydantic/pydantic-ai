@@ -232,7 +232,8 @@ def _shared_toolset_model(messages: list[ModelRequest | ModelResponse], info: Ag
     if _result_seen(messages, 'gather', 'gather-call'):
         return ModelResponse(parts=[TextPart(content='done')])
     if any(isinstance(message, ModelResponse) for message in messages):
-        return ModelResponse(parts=[TextPart(content='waiting')])
+        # Only when the background result arrives after the foreground call, which Temporal doesn't order.
+        return ModelResponse(parts=[TextPart(content='waiting')])  # pragma: lax no cover
     return ModelResponse(
         parts=[
             ToolCallPart(tool_name='gather', args={}, tool_call_id='gather-call'),
@@ -274,7 +275,10 @@ class BackgroundToolsSharedToolsetWorkflow:
         }
         # A replay that schedules the two activities in the other order gives each call the other's recorded result.
         if received != {'gather-call': 'gathered', 'check-call': 'checked'}:
-            raise ApplicationError(f'The calls received the wrong results: {received}', non_retryable=True)
+            # Only a replay that swaps the results gets here.
+            raise ApplicationError(  # pragma: no cover
+                f'The calls received the wrong results: {received}', non_retryable=True
+            )
         return received
 
 

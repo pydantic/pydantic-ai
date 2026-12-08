@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -303,7 +303,7 @@ def _runs_on_unthreaded_loop(ctx: RunContext[Any]) -> bool:
     )
 
 
-async def _run_call(ctx: RunContext[Any], call: Callable[[], Awaitable[None]]) -> None:
+async def _run_call(ctx: RunContext[Any], call: Callable[[], Coroutine[Any, Any, None]]) -> None:
     """Run a background call in the registry's task."""
     if _runs_on_unthreaded_loop(ctx):
         # A group has no worker thread to wait for here. Its extra event-loop step would schedule the call's durable
