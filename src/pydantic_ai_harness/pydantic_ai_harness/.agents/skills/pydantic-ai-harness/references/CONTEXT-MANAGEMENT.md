@@ -22,6 +22,7 @@ message) and is compacted again on the next run, an extra summarizer call for LL
 | Tool outputs dominate context and can be re-fetched | `ClearToolResults` |
 | Agent re-reads the same files | `DeduplicateFileReads` |
 | Many turns: slow or costly but not overflowing, or only recent turns matter | `SlidingWindowCompaction(max_messages=...)` (no LLM call), or `SummarizingCompaction` to keep the gist |
+| Compact cheaply while the prompt cache is warm, with the conversation's own model | `InContextCompaction` (opt-in; list a summarizer after it) |
 | Some old tool results are still needed verbatim, others are dead weight | `RelevanceCompaction` (a judge model ranks each older step) |
 | Summarization can fail (API error) and the run must survive | `FallbackCompaction` |
 | The model knows when a phase of work ends and should compact then | `CompactOnRequest` |
