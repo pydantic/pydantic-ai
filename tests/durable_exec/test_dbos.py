@@ -1218,7 +1218,10 @@ async def test_dbos_agent_event_stream_handler_property_outside_workflow(dbos: D
     assert dbos_agent.event_stream_handler is runtime_event_stream_handler
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, dbos: DBOS) -> None:
     """Verify that wrapper-level caching is skipped when cache_tools=False.
 
