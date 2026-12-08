@@ -15,11 +15,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from types import NoneType
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import AfterValidator, BaseModel, ValidationError
 
 from pydantic_ai import ModelResponseOrigin, RetryFeedbackPart, UsageLimitUnavailableWarning
 from pydantic_ai._run_context import RunContext
@@ -5955,3 +5955,42 @@ async def test_tool_stages_work_on_own_copy_of_args(where: str, defer: bool):
         # An edit made during validation is part of the validated arguments.
         items = [['a', 1], 'edited'] if where.endswith('validate') else [['a', 1]]
         assert result.output.validated_args['call-1']['o'] == {'items': items}
+
+
+_RESOURCE = object()
+
+
+async def test_tool_receives_the_object_a_validator_returns():
+    """A value other than a dict, list or tuple reaches the tool as the validator returned it."""
+    seen: list[Any] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'r': 'name'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def my_tool(r: Annotated[Any, AfterValidator(lambda _: _RESOURCE)]) -> str:
+        seen.append(r)
+        return 'ok'
+
+    await agent.run('hi')
+
+    assert seen == [_RESOURCE]
+
+
+async def test_tool_call_with_deeply_nested_args():
+    """Called on `ToolManager`, as `FunctionModel` can't serialize arguments this deep."""
+    nested: Any = 1
+    for _ in range(2000):
+        nested = {'a': [nested]}
+
+    def my_tool(o: Any) -> str:
+        return 'ok'
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_step=1)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+
+    assert await tool_manager.handle_call(ToolCallPart('my_tool', {'o': nested})) == 'ok'

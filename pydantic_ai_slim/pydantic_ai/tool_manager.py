@@ -308,24 +308,30 @@ def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
     Other values are kept as they are: validated arguments can hold objects that can't be copied, or whose
     identity matters to the tool, such as a client resolved by a validator.
     """
-    # Exact classes only; comparing `cls` rather than narrowing `value` keeps it typed as `Any`.
-    cls = value.__class__
-    if cls not in (dict, list, tuple):
-        return value
     memo = {} if memo is None else memo
-    if id(value) in memo:
-        return memo[id(value)]
-    if cls is dict:
-        mapping: dict[Any, Any] = {}
-        memo[id(value)] = mapping
-        mapping.update((k, _copy_args(v, memo=memo)) for k, v in value.items())
-        return mapping
-    if cls is list:
-        items: list[Any] = []
-        memo[id(value)] = items
-        items.extend(_copy_args(v, memo=memo) for v in value)
-        return items
-    return tuple(_copy_args(v, memo=memo) for v in value)
+    pending: list[Any] = []
+
+    def copied(item: Any) -> Any:
+        # Exact classes only; comparing `cls` rather than narrowing `item` keeps it typed as `Any`.
+        cls = item.__class__
+        if cls not in (dict, list, tuple):
+            return item
+        if id(item) in memo:
+            return memo[id(item)]
+        if cls is tuple:
+            # A tuple that contains itself through a list or dict is memoized while its items are copied.
+            return memo.setdefault(id(item), tuple(_copy_args(v, memo=memo) for v in item))
+        memo[id(item)] = shallow = item.copy()
+        pending.append(shallow)
+        return shallow
+
+    result = copied(value)
+    # A loop rather than recursion, as the model decides how deeply dicts and lists are nested.
+    while pending:
+        container = pending.pop()
+        for key in container.keys() if container.__class__ is dict else range(len(container)):
+            container[key] = copied(container[key])
+    return result
 
 
 @dataclass
