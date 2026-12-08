@@ -20,7 +20,7 @@ from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
 from ..conftest import IsDatetime, try_import
 
 with try_import() as imports_successful:
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings, AnthropicWebToolCaller
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
@@ -225,6 +225,30 @@ async def test_the_transport_refuses_web_search_limits_claude_code_cant_apply():
 
     assert exc_info.value.status_code == 400
     assert fake.sessions == []
+
+
+@pytest.mark.parametrize(('callers', 'refused'), [(['direct'], False), (['code_execution_20250825'], True)])
+async def test_the_transport_refuses_web_search_only_code_execution_may_call(
+    callers: list[AnthropicWebToolCaller], refused: bool
+):
+    """Claude Code's `WebSearch` is only ever called by the model itself."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = AnthropicModel(
+        'claude-sonnet-5-5',
+        provider=provider,
+        settings=AnthropicModelSettings(max_retries=0, anthropic_web_tools_allowed_callers=callers),
+    )
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    if refused:
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('Search.')
+        assert exc_info.value.status_code == 400
+        assert fake.sessions == []
+    else:
+        assert (await agent.run('Search.')).output == 'Ok.'
 
 
 async def test_a_redacted_search_result_starts_a_new_session():

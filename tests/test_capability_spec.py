@@ -1248,7 +1248,8 @@ def test_spec_provider_names() -> None:
     # Claude Code login, which is for the user's own code rather than a shareable spec.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out == {'ClaudeAgentProvider', 'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+    claude_agent = {'ClaudeAgentProvider'} if _package_installed('claude_agent_sdk') else set[str]()
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider', *claude_agent}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')

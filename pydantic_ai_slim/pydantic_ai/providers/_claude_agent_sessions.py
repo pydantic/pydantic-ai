@@ -176,10 +176,11 @@ _ENV = {
     'MAX_MCP_OUTPUT_TOKENS': str(10_000_000),
 }
 
-# Claude Code prefers a login token from the environment over the login saved in its configuration directory.
-_ACCOUNT_ENV_BLANKED = dict.fromkeys(
-    ('CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'), ''
-)
+_RUN_ENDED: dict[str, JsonValue] = {
+    'content': [{'type': 'text', 'text': 'The run ended before this tool call got a result.'}],
+    'is_error': True,
+}
+"""What a tool call still waiting for its result gets when its session closes, such as the output tool's last call."""
 
 _ERROR_STATUS: Mapping[str, tuple[int, str]] = {
     'authentication_failed': (401, 'authentication_error'),
@@ -208,6 +209,9 @@ class _Tool(BaseModel):
     name: str
     description: str = ''
     input_schema: dict[str, JsonValue]
+    # Claude Code offers function tools over MCP, which has no strict mode, so a request for one is refused rather than
+    # run without it.
+    strict: Literal[False] | None = None
 
 
 class _WebSearchTool(BaseModel):
@@ -220,6 +224,8 @@ class _WebSearchTool(BaseModel):
     allowed_domains: None = None
     blocked_domains: None = None
     max_uses: None = None
+    # Claude Code's `WebSearch` is called by the model directly, so a request that lets only code execution call it is refused.
+    allowed_callers: list[Literal['direct']] | None = None
 
 
 class _TextBlock(BaseModel):
@@ -402,15 +408,6 @@ class ClaudeCodeOptions:
 
     cli_path: str | Path | None = None
     cwd: str | Path | None = None
-    config_dir: str | Path | None = None
-
-    @property
-    def account_env(self) -> dict[str, str]:
-        """The environment that points Claude Code at `config_dir`, and its login, when one is set."""
-        if self.config_dir is None:
-            return {}
-        # A login token in the environment would win over the directory's own login.
-        return {'CLAUDE_CONFIG_DIR': str(Path(self.config_dir).expanduser()), **_ACCOUNT_ENV_BLANKED}
 
 
 _PROJECTED_FIELDS = frozenset(
@@ -706,8 +703,11 @@ class _Session:
 
     async def close(self) -> None:
         self.broken = True
+        # Answered rather than cancelled: a tool handler that raises `CancelledError` inside mcp's dispatcher can make
+        # the Agent SDK's MCP bridge fail and log a `BrokenResourceError` as the session shuts down.
         for future in self.results.values():
-            future.cancel()
+            if not future.done():
+                future.set_result(_RUN_ENDED)
         try:
             await self.client.disconnect()
         finally:
@@ -719,8 +719,8 @@ class _Session:
             await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
 
 
-def _session_env(config: _SessionConfig, options: ClaudeCodeOptions) -> dict[str, str]:
-    env = {**_ENV, **options.account_env, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
+def _session_env(config: _SessionConfig) -> dict[str, str]:
+    env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
     if config.keep_transcripts:
         del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
     if config.betas:
@@ -810,6 +810,9 @@ class ClaudeCodeSessions:
 
     def _fork_point(self, conversation_id: str | None, request: _MessagesRequest) -> tuple[_ForkPoint, int] | None:
         """The latest answer of the history one of this provider's sessions ended, and the history's length to it."""
+        # Without a conversation, nothing says the history is the one whose transcript holds more than was sent.
+        if not conversation_id:
+            return None
         config = _SessionConfig.of(request)
         for length, digest in reversed(_answer_digests(request.messages)):
             if (point := self.fork_points.get((conversation_id, config, digest))) is not None:
@@ -827,8 +830,15 @@ class ClaudeCodeSessions:
             return
         idle = [session for session in self.sessions.values() if not session.busy]
         self.sessions = {key: session for key, session in self.sessions.items() if session.busy}
+        # Each idle session is closed even when closing another fails, so none is left running.
+        failure: BaseException | None = None
         for session in idle:
-            await session.close()
+            try:
+                await session.close()
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
     @asynccontextmanager
     async def lease(self) -> AsyncGenerator[None]:
@@ -873,7 +883,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_session_env(config, self.options),
+            env=_session_env(config),
             stderr=_log_stderr,
             resume=fork.session_id if fork is not None else None,
             fork_session=fork is not None,
@@ -896,7 +906,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env={**_ENV, **self.options.account_env},
+            env=_ENV,
             stderr=_log_stderr,
         )
         transport = self.transport_factory(options) if self.transport_factory is not None else None
@@ -1116,8 +1126,10 @@ class _TurnStream(httpx2.AsyncByteStream):
             yield _stream_error(message.result or f'Claude Code ended with `{message.subtype}`.')
 
     def _event(self, event: dict[str, JsonValue]) -> Iterator[bytes]:
-        # Claude Code's own `StructuredOutput` is told apart from a function tool of that name before the prefix goes.
-        for out in self._events.stream_event(_with_pydantic_ai_tool_name(self._structured.as_text(event))):
+        # Calls are sorted by their full names before the prefix goes, so Claude Code's own `StructuredOutput` and a
+        # function tool named like another server's tool (`mcp__foo__bar`) are each told apart from the agent's tools.
+        for out in self._events.stream_event(self._structured.as_text(event)):
+            out = _with_pydantic_ai_tool_name(out)
             self._turn.record(out)
             if out.get('type') == 'message_stop':
                 self._finish()

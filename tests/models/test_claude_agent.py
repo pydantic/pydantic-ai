@@ -159,6 +159,10 @@ async def test_safe_options_and_our_prompt():
                 'ANTHROPIC_API_KEY': '',
                 'ANTHROPIC_AUTH_TOKEN': '',
                 'ANTHROPIC_BASE_URL': '',
+                'ANTHROPIC_PROFILE': '',
+                'ANTHROPIC_IDENTITY_TOKEN': '',
+                'ANTHROPIC_IDENTITY_TOKEN_FILE': '',
+                'ANTHROPIC_FEDERATION_RULE_ID': '',
                 'CLAUDE_CODE_USE_BEDROCK': '',
                 'CLAUDE_CODE_USE_VERTEX': '',
                 'CLAUDE_CODE_USE_FOUNDRY': '',
@@ -426,6 +430,25 @@ async def test_a_function_tool_named_structured_output_is_called():
     assert len(fake.sessions) == 1
 
 
+async def test_a_function_tool_named_like_another_servers_tool_is_called():
+    model, _ = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'mcp__foo__bar', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    calls: list[str] = []
+    agent = Agent(model)
+
+    @agent.tool_plain(name='mcp__foo__bar')
+    def bar() -> str:
+        calls.append('called')
+        return 'ok'
+
+    result = await agent.run('Go.')
+
+    assert result.output == 'Done.'
+    assert calls == ['called']
+
+
 async def test_native_output_alongside_another_tool_call_continues_the_turn():
     answer = {'name': 'Paris', 'country': 'France'}
     model, _ = claude_agent(
@@ -566,6 +589,27 @@ async def test_a_cancelled_close_still_removes_the_system_prompt_file():
         assert not await anyio.Path(session.system_prompt_file).exists()
 
 
+async def test_closing_answers_tool_calls_still_waiting_for_a_result():
+    """Not cancelled: a cancelled MCP handler can make the Agent SDK's MCP bridge fail as the session shuts down."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider)
+
+    async with model:
+        await Agent(model).run('Hi')
+        [session] = provider._sessions.sessions.values()  # pyright: ignore[reportPrivateUsage]
+        waiting = session.result('toolu_waiting')
+        answered = session.result('toolu_answered')
+        answered.set_result({'content': [{'type': 'text', 'text': 'Done.'}], 'is_error': False})
+
+    assert not waiting.cancelled()
+    assert waiting.result() == snapshot(
+        {'content': [{'type': 'text', 'text': 'The run ended before this tool call got a result.'}], 'is_error': True}
+    )
+    assert answered.result() == {'content': [{'type': 'text', 'text': 'Done.'}], 'is_error': False}
+
+
 async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Path):
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
     provider = ClaudeAgentProvider(cwd=tmp_path)
@@ -596,6 +640,30 @@ async def test_a_failing_session_close_still_exits_the_provider():
             session.client.disconnect = failing_disconnect
 
     assert provider._entered_count == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_failing_session_close_still_closes_the_other_idle_sessions():
+    fake = FakeClaudeCode([FakeResponse([text('A.')]), FakeResponse([text('B.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider)
+
+    with pytest.raises(RuntimeError, match='disconnect failed'):
+        async with model:
+            agent = Agent(model)
+            await agent.run('One.')
+            await agent.run('Two.')
+            first = next(iter(provider._sessions.sessions.values()))  # pyright: ignore[reportPrivateUsage]
+            disconnect = first.client.disconnect
+
+            async def failing_disconnect() -> None:
+                await disconnect()
+                raise RuntimeError('disconnect failed')
+
+            first.client.disconnect = failing_disconnect
+
+    assert len(fake.sessions) == 2
+    assert all(session.closed for session in fake.sessions)
 
 
 async def test_a_client_that_fails_to_start_removes_the_system_prompt_file():
@@ -831,6 +899,35 @@ async def test_a_new_conversation_is_not_kept_while_every_session_is_busy(monkey
     assert all(session.closed for session in fake.sessions)
 
 
+async def test_a_request_cancelled_while_making_room_leaves_no_process_running(monkeypatch: pytest.MonkeyPatch):
+    """The Agent SDK closes the evicted session shielded, so the cancellation reaches the request once its session
+    is kept, and the request's own cleanup closes it."""
+    monkeypatch.setattr(_claude_agent_sessions, '_MAX_SESSIONS', 1)
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+    agent = Agent(model)
+    closing, closed = asyncio.Event(), asyncio.Event()
+
+    async with agent:
+        await agent.run('First conversation.')
+        evicted = fake.sessions[0]
+        close = evicted.close
+
+        async def slow_close() -> None:
+            closing.set()
+            await closed.wait()
+            await close()
+
+        evicted.close = slow_close
+        second = asyncio.create_task(agent.run('Second conversation.'))
+        await closing.wait()
+        second.cancel()
+        closed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+    assert all(session.closed for session in fake.sessions)
+
+
 async def test_a_session_whose_process_exited_is_replaced():
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse(exit=True), FakeResponse([text('Two.')]))
     agent = Agent(model)
@@ -1058,6 +1155,23 @@ async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelS
     with pytest.raises(UserError, match=f"request field\\(s\\) '{field}', which it doesn't apply"):
         await Agent(model, model_settings=settings).run('Hello')
 
+    assert fake.sessions == []
+
+
+async def test_a_strict_tool_is_refused():
+    """Function tools reach Claude Code over MCP, which has no strict mode, so a strict one isn't run without it."""
+    model, fake = claude_agent()
+    agent = Agent(model)
+
+    @agent.tool_plain(strict=True)
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    with pytest.raises(ModelHTTPError, match="Claude Code can't serve this request") as exc_info:
+        await agent.run('Double 2.')
+
+    assert exc_info.value.status_code == 400
+    assert 'strict' in str(exc_info.value.body)
     assert fake.sessions == []
 
 

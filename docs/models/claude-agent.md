@@ -47,29 +47,6 @@ agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider)
 !!! warning "Use Claude Code 2.1.248 or later"
     Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, an `@path` mention in a prompt or tool result puts that local file's contents in the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
 
-### Several accounts
-
-Claude Code keeps its login in its configuration directory, `~/.claude` unless `CLAUDE_CONFIG_DIR` says otherwise. To sign in to another of your accounts, give it a directory of its own and sign in there with Claude Code's own login:
-
-```bash
-CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
-```
-
-Then pass that directory as `config_dir`. Each provider runs its own Claude Code processes, so agents on different accounts can run side by side in one program:
-
-```python {title="claude_agent_accounts.py" test="skip - requires a Claude Code sign-in"}
-from pydantic_ai import Agent
-from pydantic_ai.models.claude_agent import ClaudeAgentModel
-from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
-
-personal = Agent('claude-agent:{{ anthropic:medium.name }}')
-work = Agent(
-    ClaudeAgentModel('{{ anthropic:medium.name }}', provider=ClaudeAgentProvider(config_dir='~/.claude-work'))
-)
-```
-
-With `config_dir` set, Claude Code uses that directory's login even when a login token such as `CLAUDE_CODE_OAUTH_TOKEN` is in the environment. Pydantic AI still never opens the directory or reads the login: only Claude Code does. Each account has to be your own, under Anthropic's [terms](https://www.anthropic.com/legal/consumer-terms) for sharing account access.
-
 ## How it works
 
 Each request goes to a Claude Code process. Your agent's [instructions](../agent.md#instructions) replace Claude Code's own coding-agent system prompt, after the identity line and billing block Claude Code always puts first (see [what Claude Code adds](#what-claude-code-adds-to-the-request)), and its [function tools](../tools.md) reach Claude Code as tools of an in-process MCP server: when the model calls one, Pydantic AI runs it, as with any other model. Claude Code's own tools, settings files, `CLAUDE.md` files, skills, hooks, side requests, telemetry, memory and automatic compaction are turned off, and so are your MCP servers and claude.ai connectors unless you [bring them](#your-own-mcp-servers-and-connectors).
@@ -114,6 +91,8 @@ print(result.output)
 ```
 
 Claude Code runs those tools itself, as it would in a Claude Code session, and each call and its result come back in the response as a [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and a [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart], like those of Anthropic's own [MCP connector](../native-tools.md#mcp-server-tool), so they're in the message history and your UI and traces show them. A tool result is data from that server, given to the model as a tool result. A request with a server name Claude Code doesn't have fails with a 400 that lists the ones it has.
+
+Claude Code doesn't load your settings here, so the permission rules you set in them, such as `deny` and `ask`, don't apply: the model can call every tool of a server you bring, and each call runs without asking. Bring only servers whose every tool you'd let your agent call.
 
 Every one of a server's tools goes into each request, so bringing all of a large account's connectors can add tens of thousands of tokens; name the servers you need. The servers in a project's `.mcp.json` aren't brought, since Claude Code loads them only with the project's own settings, which could also run its hooks. When the model calls one of your agent's tools and one of Claude Code's in the same response, the result of Claude Code's comes at the start of the next response.
 
@@ -166,7 +145,7 @@ Compared with the same agent on the [`anthropic` provider](anthropic.md), a requ
 
 Both [tool output](../output.md#tool-output) and [native output](../output.md#native-output) work. Tool output is the default. With [`NativeOutput`][pydantic_ai.output.NativeOutput], Claude Code is started with your schema and gives the model a `StructuredOutput` tool to answer with. Its call comes back as the model's text response, which Pydantic AI validates as it does any native output, and Claude Code ends the turn there.
 
-The schema is fixed when Claude Code starts, so a run with a different output type than the conversation's last one gets a new Claude Code process, like one with different instructions or tools.
+The schema is fixed when Claude Code starts, so a run with a different output type than the conversation's last one gets a new Claude Code process, like one with different instructions or tools. Claude Code takes the schema on its command line, where other users of the machine can see it, unlike your instructions: keep secrets out of a native output schema's descriptions and values, or use tool output.
 
 ## Limitations
 
@@ -177,4 +156,5 @@ The schema is fixed when Claude Code starts, so a run with a different output ty
 - Anthropic's server-side tools other than [web search](#web-search), such as code execution, aren't available, and neither are uploaded files, batches, on-demand compaction, fast mode or [token counting](../agent.md#usage-limits) ahead of a request.
 - Documents and images in a user prompt reach the model, and so does [`citations`][pydantic_ai.settings.ModelSettings.citations] for documents. A tool's result reaches Claude Code over MCP, which carries text and images only, as data: an image a tool gives by URL is downloaded and sent only when it's marked [`force_download`][pydantic_ai.messages.FileUrl.force_download] (a tool result's URL can come from a third party or a client, so it isn't fetched otherwise), and any other image URL, or a document a tool returns, is replaced by a note. To get a document to the model, return it in the `content` of a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), which is sent beside the result as a user message. Claude Code can't take that in the running session, so it starts a new one that's sent the history.
 - Claude Code runs a conversation's tool calls one at a time, after the model's response ends.
+- Function tools reach Claude Code over MCP, which has no [strict mode](../tools-advanced.md#strict-mode), so a request with a `strict=True` tool fails with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] rather than run the tool without it.
 - Errors Claude Code reports before it responds come as the [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] the Anthropic API would have raised: a [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] when Claude Code isn't signed in, and a status of 429 with a `Retry-After` header when you've reached your plan's limit. When Claude Code fails to start, or exits before it responds, the error has a status of 500. A failure after the response has started raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], as a broken API stream would. Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai` logger, each line prefixed with `Claude Code:`, which helps when it fails to start.

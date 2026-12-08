@@ -141,6 +141,7 @@ class Push(BaseModel):
 
     before: str
     after: str
+    timestamp: datetime
     # `None` for an account GitHub has since deleted.
     actor: ReviewUser | None
 
@@ -299,10 +300,6 @@ class ReviewGitHub(Protocol):
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
     def issue_events(self) -> list[IssueEvent]: ...
-    def pushed_at(self, head: str) -> datetime | None:
-        """When GitHub last received `head` for this PR: its newest CI run on it, which every push of it starts."""
-        ...
-
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
     def review_comments(self) -> list[ReviewComment]: ...
@@ -448,13 +445,12 @@ def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list
     """A change to a file in `LOCKED_PATHS` needs an approving review of the head from a maintainer other than its author.
 
     The review counts when GitHub records it on the current head, from a `User` with write access who didn't open the
-    PR, and after GitHub last received that head: after this PR's newest CI run on it, and after any force push.
-    GitHub records the commit a review approved, so deleting workflow runs can't make an approval of another commit
-    count. The time check stays because GitHub can move an earlier review's `commit_id` to the head on a later push
-    (seen on #12375), and an approval from before the head arrived can't have reviewed it. It's the newest run, since a
-    branch can leave a commit and return to it later, by a force push and then a fast-forward. Both times are GitHub's
-    own; commit dates are the author's, so they aren't read. A fork PR's runs aren't linked to it, so it can't be
-    approved here: a maintainer recreates it as a same-repository PR.
+    PR, and after GitHub last received that head: after the newest push of it to the PR's branch in the repository
+    activity log, and after any force push. The time check exists because GitHub can move an earlier review's
+    `commit_id` to the head on a later push (seen on #12375), and an approval from before the head arrived can't have
+    reviewed it. It's the newest push, since a branch can leave a commit and return to it later, by a force push and
+    then a fast-forward. The activity log is GitHub's own record, which deleting workflow runs doesn't change; commit
+    dates are the author's, so they aren't read.
     """
     locked = sorted(
         {path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path}
@@ -464,7 +460,10 @@ def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list
         return Verdict(summary=['No compliance-locked file changed.'])
     changes = f'Changes compliance-locked {", ".join(locked)}'
     # GitHub lists every review, so a maintainer's later request for changes withdraws their earlier approval.
-    decisions = sorted((r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED')), key=review_order)
+    # A dismissal withdraws the approval it dismissed, so it ends that reviewer's decision too.
+    decisions = sorted(
+        (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
+    )
     latest = {review.user.login: review for review in decisions}
     approvals = [
         review
@@ -477,10 +476,15 @@ def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list
     ]
     if not approvals:
         return Verdict(failures=[f'{changes}: a maintainer other than its author approves this head in a review.'])
-    if (last_push := github.pushed_at(pull.head.sha)) is None:
-        return Verdict(failures=[f'{changes}: no workflow run of this PR shows when its head was pushed.'])
+    pushes = [
+        push.timestamp
+        for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref)
+        if push.after == pull.head.sha
+    ]
+    if not pushes:
+        return Verdict(failures=[f"{changes}: the repository activity log shows no push of this PR's head."])
     events = github.issue_events()
-    pushed = max([last_push, *(event.created_at for event in events if event.event == 'head_ref_force_pushed')])
+    pushed = max([*pushes, *(event.created_at for event in events if event.event == 'head_ref_force_pushed')])
     current = [review for review in approvals if review.submitted_at is not None and review.submitted_at > pushed]
     if not current:
         return Verdict(
@@ -925,20 +929,6 @@ _PERMISSION = TypeAdapter(_Permission)
 _ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
 
 
-class _RunPullRequest(BaseModel):
-    number: int
-
-
-class _WorkflowRun(BaseModel):
-    created_at: datetime
-    pull_requests: list[_RunPullRequest]
-
-
-class _WorkflowRuns(BaseModel):
-    workflow_runs: list[_WorkflowRun]
-
-
-_WORKFLOW_RUN_PAGES = TypeAdapter(list[_WorkflowRuns])
 _ISSUE = TypeAdapter(_Issue)
 _COMMIT_PAGES = TypeAdapter(list[list[Commit]])
 _SIZED_FILE_PAGES = TypeAdapter(list[list[_SizedFile]])
@@ -1135,23 +1125,6 @@ class ReviewGhCli(GhCli):
             self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100')
         )
         return [event for page in pages for event in page]
-
-    def pushed_at(self, head: str) -> datetime | None:
-        """Read this PR's CI runs on `head`; a run started for another branch with the same head isn't one."""
-        pages = _WORKFLOW_RUN_PAGES.validate_json(
-            self._api(
-                '--paginate',
-                '--slurp',
-                f'{self._repo}/actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&per_page=100',
-            )
-        )
-        runs = [
-            run.created_at
-            for page in pages
-            for run in page.workflow_runs
-            if any(pull.number == self._number for pull in run.pull_requests)
-        ]
-        return max(runs, default=None)
 
     def size(self, pull: ReviewPullRequest) -> Size:
         """Use the same Git-attribute-aware calculation as PR Bots."""
