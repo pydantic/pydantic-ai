@@ -585,7 +585,9 @@ async def test_the_user_alone_answers_a_held_call(tmp_path: Path, repository: Pa
             assert (waited, answered, decided) == (waiting_for_approval(workspace), refused_approval('held'), [])
             assert 'A tool call or a plan waits for the user to approve it.' in read and 'Question request' not in read
             # No turn runs, as when a delegated task asks after its parent's turn: still not reported as idle.
-            assert await tools.session_wait(workspace, timeout=0) == still_waiting(workspace)
+            assert await tools.session_wait(workspace, timeout=0) == (
+                f'Workspace {workspace} is idle and waits for the user to approve a tool call or a plan in its session.'
+            )
             service.channel(session).answer(
                 'held', [AskUserAnswer(header=permissions.HEADER, selected=(permissions.APPROVE,))]
             )

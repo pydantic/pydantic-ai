@@ -86,6 +86,17 @@ def _asked(view: SessionView) -> str:
     return '\n'.join(lines)
 
 
+def _timed_out(workspace: str, *, running: bool, approval: bool) -> str:
+    """What `session_wait` says when the time is up: a delegated task can ask once its parent's turn has ended."""
+    if approval and not running:
+        return f'Workspace {workspace} is idle and waits for the user to approve a tool call or a plan in its session.'
+    still_waits = f'\n{APPROVAL_WAITS}' if approval else ''
+    return (
+        f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
+        f'{still_waits}'
+    )
+
+
 _PICKED: TypeAdapter[dict[str, list[str]]] = TypeAdapter(dict[str, list[str]])
 
 
@@ -303,11 +314,7 @@ class WorkspaceTools:
                 )
             return f'Workspace {workspace} asks:\n{_asked(view)}\nAnswer with `session_answer`.'
         if outcome == 'timeout':
-            still_waits = f'\n{APPROVAL_WAITS}' if approvals else ''
-            return (
-                f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
-                f'{still_waits}'
-            )
+            return _timed_out(workspace, running=view.running, approval=bool(approvals))
         if outcome == 'closed':
             await self.disconnect(workspace)
             # Following also ends when it falls too far behind, while the session goes on.
