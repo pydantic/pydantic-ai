@@ -108,6 +108,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionEnd,
     Transcript,
+    TurnStart,
     collect,
     load_plugin,
 )
@@ -341,12 +342,14 @@ def load(
     *,
     terminal: bool = False,
     settings: Mapping[str, JsonValue] | None = None,
+    database: Path | None = None,
 ) -> LoadedPlugin[None]:
     """The plugin on a host whose Pax `settings` (a test may change them) default to `/permissions full`."""
     host = PluginHost[None](
         name='sandbox',
         console=Console(file=io.StringIO(), force_terminal=terminal),
         settings={},
+        settings_database=database,
         conversation=conversation or Transcript(),
         workspace=lambda: directory,
         setting=(settings or {PERMISSIONS_SETTING: 'full'}).__getitem__,
@@ -3275,6 +3278,52 @@ async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
     await session.prompt('again')
 
     assert seen == ['none', 'none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """The lowest trust is saved beside the history, so a rewind and then a restart of Pax can't raise it."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    database = tmp_path / 'settings.db'
+    first = load(checkout, database=database)
+    first_session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=first.capabilities,
+        workspace=checkout,
+    )
+    first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    first.host.conversation = first_session
+    await plugin_of(first).on_turn_start(TurnStart(text='hi'))
+    await plugin_of(first).command(['fake'])
+    started = len(first_session.messages)
+    await plugin_of(first).on_turn_start(TurnStart(text='go'))
+    await first_session.prompt('go')
+
+    restarted = load(checkout, database=database)
+    session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=[*restarted.capabilities, Probe()],
+        workspace=checkout,
+    )
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    session.replace_messages(first_session.messages[:started])
+    restarted.host.conversation = session
+    await plugin_of(restarted).on_turn_start(TurnStart(text='again'))
+    await session.prompt('again')
+
+    assert seen == ['none']
 
 
 @pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')

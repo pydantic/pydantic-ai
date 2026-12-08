@@ -21,8 +21,11 @@ agent's commands and file tools in a bubblewrap wrapper around this folder (`bub
 
 import asyncio
 import logging
+import os
 import re
+import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -158,6 +161,31 @@ def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
     ]
 
 
+def _saved_trust(settings_database: Path, ref: WorkspaceRef, held: Authority | None = None) -> Authority | None:
+    """The lowest trust saved for the sandbox `ref` names, after lowering it to `held`; `None` when none is.
+
+    It is saved in `sessions.db`, beside the history but not in it, so rewinding past the run that recorded it can't
+    remove it.
+    """
+    database = settings_database.with_name('sessions.db')
+    # Owner-only, as Pax creates it: it holds the conversations.
+    os.close(os.open(database, os.O_CREAT | os.O_WRONLY, 0o600))
+    with closing(sqlite3.connect(database, timeout=5)) as connection, connection:
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS pax_sandbox_trust '
+            '(provider TEXT NOT NULL, id TEXT NOT NULL, level INTEGER NOT NULL, PRIMARY KEY (provider, id))'
+        )
+        if held is not None:
+            connection.execute(
+                'INSERT INTO pax_sandbox_trust VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET level = min(level, excluded.level)',
+                (ref.provider, ref.id, _TRUST_ORDER.index(held)),
+            )
+        row: tuple[int] | None = connection.execute(
+            'SELECT level FROM pax_sandbox_trust WHERE provider = ? AND id = ?', (ref.provider, ref.id)
+        ).fetchone()
+    return None if row is None else _TRUST_ORDER[row[0]]
+
+
 MINT_AHEAD = 10 * 60
 """How long before an expiring `watch live` link stops opening a new one is minted, so a click never meets a 401."""
 
@@ -182,6 +210,8 @@ class _Sandbox:
     """Backends `add_desktop` replaced, which `close` closes."""
     _authority: Authority = 'operator'
     """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
+    saved: Authority = 'operator'
+    """The trust `_saved_trust` last saved or read for it."""
 
     def hold(self, *levels: Authority) -> Authority:
         """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
@@ -323,10 +353,10 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         if (ref := _owned(ctx.workspace.ref)) is None:
             return response
         sandbox = self.plugin.sandbox(ref, ctx.messages)
-        metadata = {
-            **(response.metadata or {}),
-            SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages)),
-        }
+        level = sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages))
+        if level != sandbox.saved and (database := self.plugin.host.settings_database) is not None:
+            sandbox.saved = await to_thread.run_sync(_saved_trust, database, ref, level) or level
+        metadata = {**(response.metadata or {}), SANDBOX_AUTHORITY: sandbox.hold(sandbox.saved)}
         if (state := computer_use_state(ctx.messages)) is not None:
             metadata[COMPUTER_USE] = state
         return replace(response, metadata=metadata)
@@ -498,7 +528,15 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
         await self._refresh_bubblewrap()
+        await self._read_saved_trust()
         self._mint_in_background(reached_only=False)
+
+    async def _read_saved_trust(self) -> None:
+        """Hold the conversation's sandbox to the trust saved for it, which neither a rewind nor a restart removes."""
+        if (database := self.host.settings_database) is None or (sandbox := self.current()) is None:
+            return
+        if (saved := await to_thread.run_sync(_saved_trust, database, sandbox.ref)) is not None:
+            sandbox.saved = sandbox.hold(saved)
 
     async def _refresh_bubblewrap(self) -> None:
         """Read the saved `bubblewrap` again, which another session may have changed."""
