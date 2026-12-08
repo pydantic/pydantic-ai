@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
 from typing import Any, assert_type
 
 import pytest
@@ -813,6 +814,45 @@ class TestEventStreamHandler:
         assert 'a__model.request_stream' in ctx.step_names
         assert 'a__event_stream_handler' in ctx.step_names
         assert seen
+
+    def test_retried_model_step_supersedes_the_partial_response(self) -> None:
+        class RetryingContext(FakeDurableContext):
+            def step(
+                self, func: Callable[[Any], Any], name: str | None = None, config: StepConfig | None = None
+            ) -> Any:
+                def run(step_context: object) -> Any:
+                    try:
+                        return func(step_context)
+                    except ConnectionError:
+                        return func(SimpleNamespace(attempt=2))
+
+                return super().step(run, name, config)
+
+        origins: list[ModelResponseOrigin] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if not origins:
+                yield 'Hel'
+                raise ConnectionError('stream interrupted')
+            yield 'Hello'
+
+        async def collect(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in events:
+                if isinstance(event, PartStartEvent):
+                    assert event.origin is not None
+                    origins.append(event.origin)
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            name='retried_stream',
+            deps_type=type(None),
+            capabilities=[AWSLambdaDurability(event_stream_handler=collect)],
+        )
+        assert run_durable(lambda: agent.run('hi'), context=RetryingContext()).output == 'Hello'
+        first, second = origins
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
 
     @staticmethod
     def _fallback_agent(*, fail_after_output: bool, answered: list[str]) -> Agent[object, str]:
