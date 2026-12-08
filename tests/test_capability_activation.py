@@ -7,13 +7,13 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import anyio.lowlevel
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
@@ -24,7 +24,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 
 from ._inline_snapshot import snapshot
 
@@ -129,7 +129,16 @@ def _loads(log: list[str], *names: str):
 
 async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at_the_end() -> None:
     log: list[str] = []
-    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log)])
+
+    class Audited(_Recorder):
+        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            log.append(f'{self.id}: after_run')
+            return result
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[Audited(log=log, id='audit')],
+    )
 
     await agent.run('hi')
 
@@ -140,6 +149,7 @@ async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at
             'audit: activate (active=True)',
             'model request',
             'audit: deactivate',
+            'audit: after_run',
             'audit: toolset exit',
         ]
     )
@@ -554,8 +564,19 @@ async def test_several_failing_on_deactivate_callbacks_of_one_hooks_are_raised_t
     assert sorted(str(error) for error in exc_info.value.exceptions) == ['first failed', 'second failed']
 
 
-async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports_both_failures() -> None:
+async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports_both_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     log: list[str] = []
+    raised: list[Exception] = []
+    original = _deferred_capability_loader._raise_load_failure  # pyright: ignore[reportPrivateUsage]
+
+    def record(ctx: RunContext[Any], capability_id: str, error: Exception) -> NoReturn:
+        raised.append(error)
+        original(ctx, capability_id, error)
+
+    # The model is only told the first failure's type, so capture the full error the load fails with.
+    monkeypatch.setattr(_deferred_capability_loader, '_raise_load_failure', record)
     capability = _recorder('billing', log, deferred=True, fail_relisting=True, fail_deactivate=True)
     agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
 
@@ -564,6 +585,9 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     assert "Couldn't load capability 'billing'" in str(result.output)
     assert 'billing: deactivate' in log
     assert log.count('billing: toolset exit') == 1
+    [error] = raised
+    assert isinstance(error, ExceptionGroup)
+    assert [str(e) for e in error.exceptions] == ['listing failed', 'billing cannot deactivate']
 
 
 async def test_wrappers_and_hooks_receive_the_pair() -> None:
