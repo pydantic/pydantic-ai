@@ -399,7 +399,7 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
     assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')
 
 
-_FILES_SENTENCE = "Instruction files (AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+_FILES_SENTENCE = "Instruction files (AGENTS.md, CLAUDE.md) for the project, if any, that it loads as instructions are already in your context; don't search for them."
 _NESTED_SENTENCE = (
     "A subdirectory's instruction files are added to your context "
     'the first time you read, list, write or edit something in it.'
