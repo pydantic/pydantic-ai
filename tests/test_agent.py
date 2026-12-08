@@ -7616,18 +7616,21 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='another_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='deferred_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8030,6 +8033,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8098,6 +8102,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8197,24 +8202,28 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsDatetime(),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='another_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             content='Tool not executed - a final result was already processed.',
                             tool_name='unknown_tool',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='deferred_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8318,12 +8327,14 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='external_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8677,6 +8688,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8745,6 +8757,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8869,6 +8882,7 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8998,6 +9012,7 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -13176,8 +13191,8 @@ async def test_explicit_context_manager():
         pytest.skip('mcp is not installed')
 
     transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport)
-    server2 = MCPToolset(transport)
+    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13200,8 +13215,8 @@ async def test_implicit_context_manager():
         pytest.skip('mcp is not installed')
 
     transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport)
-    server2 = MCPToolset(transport)
+    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13230,7 +13245,9 @@ def test_parallel_mcp_calls():
         else:
             return ModelResponse(parts=[TextPart('finished')])
 
-    server = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
+    server = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=READINESS_WAIT_TIMEOUT
+    )
     agent = Agent(FunctionModel(call_tools_parallel), toolsets=[server])
     result = agent.run_sync('call tools in parallel')
     assert result.output == snapshot('finished')

@@ -43,6 +43,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [DeepSeek](deepseek.md) | Model developer | `deepseek:`; explicit Responses model |
 | [Fireworks AI](compatible-apis.md#fireworks-ai) | Inference platform | `fireworks:` |
 | [GitHub Copilot](github-copilot.md) | Subscription access | `github-copilot:` |
+| [GMI Cloud](compatible-apis.md#gmi-cloud) | Inference platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Google / Gemini API decisions](google.md#decisions-api) | [Decision model](decision.md) | `google-decisions:` |
 | [Groq](groq.md) | Inference platform | `groq:` |
 | [Heroku AI](compatible-apis.md#heroku-ai) | Cloud platform | `heroku:` |
@@ -153,7 +154,7 @@ The deprecation comes from the model's profile, whose [`deprecation`][pydantic_a
 
 To turn the warning into an error, use a [warnings filter](https://docs.python.org/3/library/warnings.html#the-warnings-filter). To stop it for one model, set the profile's `deprecation` to `None`; to warn about a model you serve elsewhere, set it to a `ModelDeprecation` of your own:
 
-```python {test="skip"}
+```python
 import warnings
 
 from pydantic_ai import DeprecatedModelWarning
@@ -232,6 +233,8 @@ For streaming, you'll also need to implement the [`StreamedResponse`][pydantic_a
 A subclass with dataclass equality, including one that inherits it, compares its `settings` and `profile` along with its dataclass fields. A subclass that hashes by identity, such as a direct non-dataclass subclass of `Model` or a direct `@dataclass(eq=False)` subclass, compares by identity. Its `repr` shows its `model_name`, any dataclass fields, and its `settings` and `profile` when set. Define `__eq__` or `__repr__` on the subclass to replace either.
 
 The best place to start is to review the source code for existing implementations, e.g. [`OpenAIChatModel`](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/models/openai/_chat_model.py).
+
+`Agent` runs [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] before every request, so a request your model receives holds only [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus a [`CompactionPart`][pydantic_ai.messages.CompactionPart] where a local compaction, such as Pydantic AI Harness's `SummarizingCompaction`, stored its summary, and [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s if your model declares [`supported_tool_addition_modes`][pydantic_ai.models.Model.supported_tool_addition_modes] and its profile sets `tool_addition_mode`. Map a request's parts through [`sendable_request_parts`][pydantic_ai.models.sendable_request_parts] to have that summary rendered as user text, the way the built-in models send it. A [direct `Model.request`](../direct.md) call skips `prepare_messages`, so other parts can arrive; the built-in models raise a [`UserError`][pydantic_ai.exceptions.UserError] telling the caller to run it first.
 
 For details on when we'll accept contributions adding new models to Pydantic AI, see the [contributing guidelines](../contributing.md#new-model-rules).
 
@@ -386,7 +389,7 @@ stream. For example, both an HTTP 503 from Bedrock and a `serviceUnavailableExce
 
 This lets you decide what to do about a failure without knowing which provider it came from:
 
-```python {title="handle_model_errors.py" test="skip" lint="skip"}
+```python {title="handle_model_errors.py" test="skip - fragment: history and MyRateLimitException are your own" lint="skip"}
 from pydantic_ai import Agent, ModelContextWindowExceededError, ModelRateLimitError
 
 agent = Agent('{{ openai:medium }}')
@@ -696,7 +699,7 @@ have a larger context window. If the whole chain fails, the overflow is in the
 reaches it. If none of your models has a larger window, you can avoid sending the oversized request to each of
 them by excluding the overflow from `fallback_on`, so it propagates as is:
 
-```python {title="fallback_without_overflow.py" test="skip" lint="skip"}
+```python {title="fallback_without_overflow.py" test="skip - fragment: history is your own message history" lint="skip"}
 from pydantic_ai import Agent, ModelContextWindowExceededError, ModelAPIError
 from pydantic_ai.models.fallback import FallbackModel
 
@@ -1045,7 +1048,7 @@ def handle_api_errors(func: Callable[..., T]) -> Callable[..., T]:
 
 You can also catch `FallbackExceptionGroup` directly if you want to handle it specifically:
 
-```python {title="catch_fallback_exception_group.py" test="skip"}
+```python {title="catch_fallback_exception_group.py"}
 from pydantic_ai import Agent, FallbackExceptionGroup
 from pydantic_ai.models.fallback import FallbackModel
 

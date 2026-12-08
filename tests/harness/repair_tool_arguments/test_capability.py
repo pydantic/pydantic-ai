@@ -158,7 +158,9 @@ class TestRepairToolArguments:
         assert isinstance(call, ToolCallPart)
         assert call.provider_details == {'original_args': '{"path": "hello.txt", "content": "hello"'}
 
-    @pytest.mark.parametrize('arguments', ['{"path": "hello.txt",}', '{"path": "hello.txt"}', 'not JSON'])
+    @pytest.mark.parametrize(
+        'arguments', ['{"path": "hello.txt",}', '{"path": "hello.txt"}', 'not JSON', '{"path": ' + '1' * 5_000 + '}']
+    )
     async def test_invalid_schema_still_retries(
         self, capabilities: list[AbstractCapability[object]], tmp_path: Path, arguments: str
     ) -> None:

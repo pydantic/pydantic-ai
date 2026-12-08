@@ -302,6 +302,38 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     return types
 
 
+def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
+    """Copy the dicts, lists and tuples in tool call arguments, so a tool stage can work on its own copy of them.
+
+    Other values are kept as they are: validated arguments can hold objects that can't be copied, or whose
+    identity matters to the tool, such as a client resolved by a validator.
+    """
+    memo = {} if memo is None else memo
+    pending: list[Any] = []
+
+    def copied(item: Any) -> Any:
+        # Exact classes only; comparing `cls` rather than narrowing `item` keeps it typed as `Any`.
+        cls = item.__class__
+        if cls not in (dict, list, tuple):
+            return item
+        if id(item) in memo:
+            return memo[id(item)]
+        if cls is tuple:
+            # A tuple that contains itself through a list or dict is copied again while its items are: keep that copy.
+            return memo.setdefault(id(item), tuple(_copy_args(v, memo=memo) for v in item))
+        memo[id(item)] = shallow = item.copy()
+        pending.append(shallow)
+        return shallow
+
+    result = copied(value)
+    # A loop rather than recursion, as the model decides how deeply dicts and lists are nested.
+    while pending:
+        container = pending.pop()
+        for key in container.keys() if container.__class__ is dict else range(len(container)):
+            container[key] = copied(container[key])
+    return result
+
+
 @dataclass
 class ValidatedToolCall(Generic[AgentDepsT]):
     """Result of validating a tool call's arguments (may represent success or failure).
@@ -691,7 +723,7 @@ class ToolManager(Generic[AgentDepsT]):
             )
         else:
             args_dict = validator.validate_python(
-                raw_args or {}, allow_partial=pyd_allow_partial, context=ctx.validation_context
+                _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
 
         if tool.args_validator_func is not None:
@@ -739,7 +771,7 @@ class ToolManager(Generic[AgentDepsT]):
                     ctx,
                     call=call,
                     tool_def=tool_def,
-                    args=call.args if call.args is not None else {},
+                    args=_copy_args(call.args if call.args is not None else {}),
                     handler=lifecycle,
                 )
             except (CallDeferred, ApprovalRequired) as e:
@@ -815,6 +847,9 @@ class ToolManager(Generic[AgentDepsT]):
         call = validated.call
         ctx = validated.ctx
 
+        # Execution works on its own copy of the validated arguments.
+        args = _copy_args(validated.validated_args)
+
         async def do_execute(args: dict[str, Any]) -> Any:
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
@@ -832,7 +867,7 @@ class ToolManager(Generic[AgentDepsT]):
 
             try:
                 tool_result = await cap.wrap_tool_execute(
-                    ctx, call=call, tool_def=tool_def, args=validated.validated_args, handler=lifecycle
+                    ctx, call=call, tool_def=tool_def, args=args, handler=lifecycle
                 )
             except (ValidationError, ModelRetry) as e:
                 # Hook raised ValidationError or ModelRetry (e.g. before/after_tool_execute
@@ -850,7 +885,7 @@ class ToolManager(Generic[AgentDepsT]):
                     raise
                 raise self._wrap_error_as_failed(call.tool_name, call, e) from e
         else:
-            tool_result = await do_execute(validated.validated_args)
+            tool_result = await do_execute(args)
 
         return tool_result
 
@@ -1274,7 +1309,7 @@ class ToolManager(Generic[AgentDepsT]):
         assert cap is not None, 'validate_output_tool_call requires root_capability'
 
         try:
-            raw_args: str | dict[str, Any] = call.args if call.args is not None else {}
+            raw_args: str | dict[str, Any] = _copy_args(call.args if call.args is not None else {})
             semantic_value = await run_output_validate_hooks(
                 cap,
                 run_context=ctx,

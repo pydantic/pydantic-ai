@@ -242,7 +242,7 @@ The adapter assumes the agent runs inside the request that serves the frontend. 
 
 The request side never calls `run_stream()`. It hands [`UIAdapter.transform_stream()`][pydantic_ai.ui.UIAdapter.transform_stream] the agent's events as they arrive over your transport (the media-type and validation handling from the example above still applies, and is elided here):
 
-```py {title="remote_run_handler.py" test="skip" lint="skip"}
+```py {title="remote_run_handler.py" test="skip - fragment: Request, agent and start_the_run_somewhere_else come from your web app" lint="skip"}
 async def chat(request: Request) -> Response:
     body = await request.body()
     events = start_the_run_somewhere_else(body)  # an async iterator of Pydantic AI events
