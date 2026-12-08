@@ -318,9 +318,9 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         trusted folder must not raise its trust; the lowest one any run of it had is kept in the history.
         """
         del request_context
-        if _owned(ctx.workspace.ref) is None:
+        if (ref := _owned(ctx.workspace.ref)) is None:
             return response
-        sandbox = self.plugin.sandbox(ctx.workspace.ref, ctx.messages)
+        sandbox = self.plugin.sandbox(ref, ctx.messages)
         metadata = {
             **(response.metadata or {}),
             SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages)),
