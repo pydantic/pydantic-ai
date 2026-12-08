@@ -565,17 +565,21 @@ With a durable-execution capability attached, the summary call runs as a contrib
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import CompactionThreshold
-from pydantic_ai_harness.compaction import InContextCompaction
+from pydantic_ai_harness.compaction import InContextCompaction, SummarizingCompaction
 
 agent = Agent(
-    'anthropic:claude-sonnet-5',
-    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction()],
+    '{{ anthropic:medium }}',
+    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), SummarizingCompaction()],
 )
 ```
 
-The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side `CompactionPart` and the turn being answered. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
+The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side `CompactionPart`, any [pinned](#pinning-content-that-survives-compaction) parts and the turn being answered. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
 
-When the reply has no `<summary>`, a `'manual'` compaction raises `UnexpectedModelBehavior`, and any other reason leaves the request to the next capability that compacts, so list a summarizer after it. It never handles a `'context_overflow'`, since its request carries the whole history. The record request's usage is counted in the run either way.
+The model has to be able to answer in text, so the request differs from the conversation's beyond the instruction in two cases. Under tool output it no longer forces a tool call: Anthropic counts that `tool_choice` change as a cache miss on the history, so the prefix is read from the cache only up to the tools and system prompt. Native and prompted output are dropped, so their schema doesn't shape the record.
+
+When the reply has no `<summary>`, a `'manual'` compaction raises `UnexpectedModelBehavior`, and any other reason leaves the request to the next capability that compacts, so list a summarizer after it. It never handles a `'context_overflow'`, since its request carries the whole history. The record request's usage is counted in the run either way, and checked against its usage limits.
+
+It emits no span of its own when it compacts: the record request gets the model request span, and the compaction gets core's `CompactionStartEvent` and `CompactionEndEvent`. A record it couldn't parse and left to the next handler is recorded on a `compact_messages` span with `compaction.skipped='no_record'` and `error.type`.
 
 ## `RelevanceCompaction`: keep what the task still needs
 

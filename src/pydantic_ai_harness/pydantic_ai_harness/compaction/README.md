@@ -50,6 +50,7 @@ flowchart TB
 | `ClearToolResults` | zero-LLM | Blanks old tool *results* in place, keeping the last `keep_pairs` or `keep_turns` | Tool outputs dominate and can be re-fetched |
 | `DeduplicateFileReads` | zero-LLM | Blanks file reads superseded by a newer read of the same file | The agent re-reads files and only the latest version matters |
 | `SummarizingCompaction` | one LLM call | Summarizes older messages, keeping the recent tail | Old context matters but must shrink; use behind the cheap tiers |
+| `InContextCompaction` | one request on the cached prefix | The conversation's own model writes a summary and verbatim quotes, reading the prompt cache | Opt-in: the prompt cache is warm, as when a `CompactionThreshold` fires right after a turn |
 | `RelevanceCompaction` | one judge request per new step, plus an optional summary | Keeps, reduces, or drops each older step by a judge model's answers | Some old tool results are needed verbatim, others are dead weight |
 | `ResetCompaction` | zero-LLM | Clears the history down to the first request, the user's later turns and a short tail, with a notice pointing the model at a [`WorkLog`](../work_log/) | A long autonomous run can look up its earlier tool results instead of keeping them in context |
 | `TieredCompaction` | escalates | Runs cheap passes first, summarizes only if still over `target_tokens` | The sensible default: pay for a summary only when needed |
@@ -497,6 +498,31 @@ TieredCompaction(
     target_tokens=120_000,
 )
 ```
+
+## `InContextCompaction`: the conversation's model compacts in place
+
+`InContextCompaction` sends the history before the turn being answered with the conversation's
+own model, settings and tools, plus one message asking for a record: a third-person summary and
+verbatim quotes. That prefix is what the last request cached, so only the instruction and the
+record are new tokens; with a cold cache it has no cost edge.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai_harness.compaction import InContextCompaction, SummarizingCompaction
+
+agent = Agent(
+    'anthropic:claude-sonnet-5',
+    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), SummarizingCompaction()],
+)
+```
+
+The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
+follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
+forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
+output are dropped. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
+leaves the request to the next handler, recorded on a `compact_messages` span with
+`compaction.skipped='no_record'`; a `'context_overflow'` is always left to it.
 
 ## `RelevanceCompaction`: keep what the task still needs
 
