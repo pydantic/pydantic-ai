@@ -6113,13 +6113,16 @@ class TestBrowserWideRequestCheck:
             cdp.sent.clear()
             await cdp.emit('Target.attachedToTarget', {**attached, 'targetInfo': {'type': 'iframe'}})
             assert len(cdp.sent) == 4
+            # A target that is neither a worker nor a frame is only watched and resumed.
+            await cdp.emit('Target.attachedToTarget', {'sessionId': 'other', 'targetInfo': {'type': 'page'}})
+            assert len(cdp.sent) == 6
             reply: dict[str, object] = {'id': 1, 'result': {}}
             for message in (nested, deeper, reply):
                 await cdp.emit(
                     'Target.receivedMessageFromTarget', {'sessionId': 'child', 'message': json.dumps(message)}
                 )
 
-        assert [method for method, _ in cdp.sent] == ['Target.sendMessageToTarget'] * 10
+        assert [method for method, _ in cdp.sent] == ['Target.sendMessageToTarget'] * 12
 
     async def test_later_tabs_are_tracked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async with _cdp_browser(monkeypatch) as (session, browser):
