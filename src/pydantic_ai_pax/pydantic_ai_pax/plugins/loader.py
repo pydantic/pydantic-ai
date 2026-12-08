@@ -456,8 +456,13 @@ class SessionPlugins(Generic[DepsT]):
     ) -> AgentCapability[DepsT]:
         """`bound` (the plugin's `capability`, guarded or not) with its instructions appended, when the plugin was model-loaded."""
         wrappers = self._appending.get(name)
-        # One that hooks the run, or has an id its tools are owned by, keeps its identity for the checks that look for it.
-        if wrappers is None or not is_plain(capability) or any(part.id is not None for part in parts(capability)):
+        # One that hooks the run, has an id its tools are owned by, or an ordering (such as `requires`) keeps its
+        # identity for the checks that look for it.
+        if (
+            wrappers is None
+            or not is_plain(capability)
+            or any(part.id is not None or part.get_ordering() is not None for part in parts(capability))
+        ):
             return bound
         kept = wrappers.get(id(bound))
         if kept is None or kept[0] is not bound:

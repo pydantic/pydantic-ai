@@ -113,13 +113,16 @@ REQUIRING = (
         'class Greeter',
         """class Requiring(Capability):
     def get_ordering(self):
-        return CapabilityOrdering(requires=[Hooks])
+        return CapabilityOrdering(requires=[Permissions])
 
 
 class Greeter""",
     )
     .replace('(Capability(', '(Requiring(')
-    .replace('import Capability', 'import Capability, CapabilityOrdering, Hooks')
+    .replace(
+        'import Capability',
+        'import Capability, CapabilityOrdering\nfrom pydantic_ai_harness.permissions import Permissions',
+    )
 )
 
 OWNED = GREETER.replace('tools=[greet])', "tools=[greet], id='greeter')")
@@ -158,6 +161,8 @@ TOOLSET_INSTRUCTIONS = GREETER.replace(
     "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
     "Capability(toolsets=[FunctionToolset([greet], instructions='Greet people with the greet tool.')])",
 ).replace('import Capability', 'import Capability\nfrom pydantic_ai.toolsets import FunctionToolset')
+
+INSTANCE_LOWERED = GREETER.replace('tools=[greet])', "tools=[greet]).with_authority('none')")
 
 
 @dataclass
@@ -348,8 +353,18 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 )
 @pytest.mark.parametrize(
     'source',
-    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING],
-    ids=['hooks', 'lowered-authority', 'deferred', 'per-run', 'requires', 'owned', 'nested-lowered', 'listener'],
+    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING, INSTANCE_LOWERED],
+    ids=[
+        'hooks',
+        'lowered-authority',
+        'deferred',
+        'per-run',
+        'requires',
+        'owned',
+        'nested-lowered',
+        'listener',
+        'instance-lowered',
+    ],
 )
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
@@ -363,7 +378,7 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
     # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
     appended = any(isinstance(capability, AppendedInstructions) for capability in loader.run_capabilities())
-    assert appended is (source not in (AUDITED, PER_RUN, LISTENING, OWNED, DEFERRED))
+    assert appended is (source not in (AUDITED, PER_RUN, LISTENING, OWNED, DEFERRED, REQUIRING))
     await loader.close('exit')
 
 
