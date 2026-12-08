@@ -993,3 +993,82 @@ async def test_distinct_files_with_same_basename_empty_thinking_order_and_memory
     assert tiny_rows[0].startswith('● Edited 100 files (+96 · ')
     tiny_surface.transcript.toggle_details()
     assert 'Diff truncated.' in '\n'.join(_rows(tiny_surface, width=80))
+
+    # Root-level paths disambiguate cleanly without double leading slashes.
+    root_surface, root_renderer = _live(width=100)
+    await root_renderer.on_stream_event(_call('edit_file', 'e-root', path='/foo.py'))
+    await root_renderer.on_stream_event(_result('edit_file', 'e-root'))
+    await root_renderer.on_stream_event(_call('edit_file', 'e-sub', path='src/foo.py'))
+    await root_renderer.on_stream_event(_result('edit_file', 'e-sub'))
+    await root_renderer.finish()
+    assert _rows(root_surface, width=100) == ['● Edited 2 files (/foo.py, src/foo.py) · ctrl+o to expand']
+
+
+async def test_active_thinking_surface_switches_in_flight_steering_and_off_surface_transitions() -> None:
+    # 1. `print_renderable()` during active compact thinking ends it cleanly; subsequent deltas do not crash.
+    surface, renderer = _live(width=100)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Thinking A')))
+    await renderer.print_renderable(Text('Task row'))
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='ignored tail')))
+    await renderer.finish()
+    assert _rows(surface, width=100) == ['○ Thought (Thinking A) · ctrl+o to expand', '', 'Task row']
+
+    # 2. Surface switch during active compact thinking finishes block_A on surface_A (not duplicated on surface_B)
+    #    and continues subsequent thinking deltas onto surface_B.
+    surf_a, switch_renderer = _live(width=100)
+    surf_b = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    await switch_renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('On A')))
+    switch_renderer.console.file = surf_b
+    await switch_renderer.on_stream_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='On B')))
+    await switch_renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('On AOn B')))
+    await switch_renderer.finish()
+    assert _rows(surf_a, width=100) == ['○ Thought (On A) · ctrl+o to expand']
+    assert _rows(surf_b, width=100) == ['○ Thought (On B) · ctrl+o to expand']
+
+    # 3. Mid-turn steering (`echo_prompt`) while a wrapped tool is in flight keeps correlation intact.
+    steer_surface, steer_renderer = _live(width=100)
+    await steer_renderer.on_stream_event(_call('run_code', 'rc-steer', code='await shell(command="echo run")'))
+    await steer_renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'echo run'}, tool_call_id='rc-steer__0'))
+    )
+    await steer_renderer.echo_prompt('follow up')
+    await steer_renderer.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'done', tool_call_id='rc-steer__0'))
+    )
+    await steer_renderer.on_stream_event(_result('run_code', 'rc-steer'))
+    await steer_renderer.finish()
+    assert _rows(steer_surface, width=100) == [
+        '● Ran 1 command (echo run) · ctrl+o to expand',
+        '',
+        '> follow up',
+    ]
+    console = Console(force_terminal=True, color_system='truecolor')
+    steer_dot = (
+        Text.from_ansi(steer_surface.transcript.frame(width=100, height=20).rows[0])
+        .get_style_at_offset(console, 0)
+        .color
+    )
+    assert steer_dot == console.get_style(theme.SUCCESS).color
+
+    # 4. Off-surface call (`NOWHERE`) -> `print_renderable()` -> attach `PromptSurface` -> late result
+    #    never creates an empty block or crashes, and off-surface provisional text flushes onto the attached surface.
+    hidden_out = io.StringIO()
+    hidden_console = Console(file=hidden_out, force_terminal=True, color_system=None, width=100)
+    hidden_renderer = StreamRenderer(hidden_console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await hidden_renderer.on_stream_event(_call('shell', 'off-1', command='echo bg'))
+    await hidden_renderer.print_renderable(Text('Notice while hidden'))
+    await hidden_renderer.on_stream_event(PartStartEvent(index=2, part=TextPart('Hidden reply.')))
+    await hidden_renderer.on_stream_event(PartEndEvent(index=2, part=TextPart('Hidden reply.')))
+    attached = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    hidden_console.file = attached
+    await hidden_renderer.on_stream_event(_result('shell', 'off-1', 'ok'))
+    await hidden_renderer.finish()
+    assert _rows(attached, width=100) == ['Hidden reply.']
+
+    # 5. Direct `print_renderable()` while live provisional text is open flushes it with blank separation.
+    sep_surface, sep_renderer = _live(width=100)
+    await sep_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Working reply.')))
+    await sep_renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Working reply.')))
+    await sep_renderer.print_renderable(Text('Background task finished'))
+    await sep_renderer.finish()
+    assert _rows(sep_surface, width=100) == ['Working reply.', '', 'Background task finished']

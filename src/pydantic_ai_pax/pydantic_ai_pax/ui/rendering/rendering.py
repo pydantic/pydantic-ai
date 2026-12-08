@@ -749,8 +749,9 @@ class StreamRenderer:
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
         if self._compact is not None:
+            self._end_compact_thinking()
             await self._drain()
-            self._compact.break_block(trailing_blank=True)
+            self._flush_compact_segment(break_only=True)
         else:
             await self.finish()
         self.stop_loading()
@@ -768,7 +769,9 @@ class StreamRenderer:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
-                if self._compact is not None and not isinstance(event, PartStartEvent):
+                if self._compact is not None and not (
+                    isinstance(event, PartStartEvent) and isinstance(event.part, TextPart)
+                ):
                     await self._fold_provisional_text()
                 await self.print_renderable(renderable)
                 return True
@@ -861,9 +864,11 @@ class StreamRenderer:
             self._line(self._buffer)
             self._buffer = ''
         continuation = self._markdown.continuation() if self._markdown is not None else None
-        await self.finish()
-        print_prompt(self.console, text)
         if self._compact is not None:
+            self._end_compact_thinking()
+            await self._drain()
+            self._flush_compact_segment(break_only=True)
+            print_prompt(self.console, text)
             if compact_thinking is not None:
                 self._compact_thinking_index = compact_thinking
                 self._compact.start_thinking('')
@@ -875,6 +880,8 @@ class StreamRenderer:
                 else:
                     self._provisional_texts.append(_ProvisionalText(text=''))
             return
+        await self.finish()
+        print_prompt(self.console, text)
         if index is not None:
             self._index = index
             self._thinking = thinking
@@ -885,37 +892,40 @@ class StreamRenderer:
         self._end_compact_thinking()
         await self._drain()
         if self._compact is not None:
-            self._finish_compact()
+            self._flush_compact_segment(break_only=False)
         else:
             self._close_group()
 
-    def _finish_compact(self) -> None:
+    def _flush_compact_segment(self, *, break_only: bool) -> None:
         assert self._compact is not None
-        texts = [item for item in self._provisional_texts if item.text]
-        self._compact.close(trailing_blank=True)
-        if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
-            for item in self._provisional_texts:
-                if not item.text and item.block is not None:
-                    item.block.clear()
-            if texts:
-                self.console.print()
+        if break_only:
+            self._compact.break_block(trailing_blank=True)
         else:
-            self._write_compact_texts(texts)
+            self._compact.close(trailing_blank=True)
+        live_shown = False
+        for item in self._provisional_texts:
+            if item.block is not None:
+                if item.text:
+                    live_shown = True
+                else:
+                    item.block.clear()
+            elif item.text:
+                self._write_compact_text(item.text)
+        if live_shown:
+            self.console.print()
         self._provisional_texts.clear()
         self.console.file.flush()
 
-    def _write_compact_texts(self, texts: Sequence[_ProvisionalText]) -> None:
-        colors = color_system(self.console)
-        for item in texts:
-            rendered = render_markdown(
-                source=item.text,
-                width=self.console.width,
-                thinking=False,
-                colors=colors,
-                hyperlinks=self.console.is_terminal,
-            )
-            self.console.file.write(rendered)
-            self.console.print()
+    def _write_compact_text(self, text: str) -> None:
+        rendered = render_markdown(
+            source=text,
+            width=self.console.width,
+            thinking=False,
+            colors=color_system(self.console),
+            hyperlinks=self.console.is_terminal,
+        )
+        self.console.file.write(rendered)
+        self.console.print()
 
     def _close_group(self) -> None:
         """End what tool output left open: a group's line, or the blank line a header owes."""

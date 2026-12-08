@@ -171,7 +171,7 @@ def _basename(path: str) -> str:
 
 def _parent_and_name(path: str) -> str:
     parts = PurePosixPath(path.replace('\\', '/').rstrip('/')).parts
-    return '/'.join(parts[-2:]) if len(parts) >= 2 else _basename(path)
+    return str(PurePosixPath(*parts[-2:])) if len(parts) >= 2 else _basename(path)
 
 
 def _strip_provider_suffix(name: str) -> str:
@@ -506,7 +506,10 @@ class CompactTranscript:
     def follow_console(self) -> None:
         """Detach from an earlier surface if the terminal switched to another live session."""
         if self._surface is not None and self.console.file is not self._surface:
+            active_thinking = self._thinking is not None
             self.break_block(trailing_blank=False)
+            if active_thinking:
+                self.start_thinking('')
 
     def start_thinking(self, content: str) -> None:
         """Begin a thinking step; defer appending until non-whitespace text arrives."""
@@ -542,8 +545,8 @@ class CompactTranscript:
         entry.done = True
         if entry.started_at is not None:
             entry.duration = max(0.0, self.clock() - entry.started_at)
-        if attached:
-            self._touch()
+        if attached and self._block is not None:
+            self._block.invalidate()
 
     def add_note(self, text: str) -> None:
         """Fold non-empty intermediate assistant text into the turn's process timeline."""
@@ -680,7 +683,7 @@ class CompactTranscript:
             return
         self._state.trailing_blank = trailing_blank
         if self._block is not None:
-            self._touch()
+            self._block.invalidate()
         else:
             rendered = _render_collapsed(
                 source='',
@@ -810,11 +813,10 @@ class CompactTranscript:
             self._block.invalidate()
 
     def _touch_block(self, block: MarkdownBlock | None, state: _ProcessState) -> None:
-        del state
-        if block is None:
+        if block is not None:
+            block.invalidate()
+        elif state is self._state and self.has_entries:
             self._touch()
-            return
-        block.invalidate()
 
     def _reset(self) -> None:
         self._state = _ProcessState()
