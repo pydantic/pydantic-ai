@@ -559,7 +559,7 @@ A `FallbackModel` instead runs its whole chain inside one activity, along with t
 
 To move an agent to the capability, keep the first model as the agent's model and pass the rest, with the same `fallback_on`, to `ModelFallback`:
 
-```python {title="model_fallback_migration.py" test="skip - before/after fragment: `primary`, `backup` and `is_blank` are placeholders" lint="skip"}
+```python {title="model_fallback_migration.py" test="skip - before/after fragment: primary, backup and is_blank are placeholders" lint="skip"}
 # Before
 agent = Agent(FallbackModel(primary, backup, fallback_on=[ModelAPIError, is_blank]))
 

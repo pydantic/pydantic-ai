@@ -735,7 +735,7 @@ result2 = agent.run_sync(  # (3)!
    ModelMessagesTypeAdapter = TypeAdapter(list[ModelMessage])
    ```
 2. Alternatively you can serialize to/from JSON directly:
-   ```python {test="skip - fragment: `history_step_1` comes from the example above" lint="skip" format="skip"}
+   ```python {test="skip - fragment: history_step_1 comes from the example above" lint="skip" format="skip"}
    from pydantic_core import to_json
    ...
    as_json_objects = to_json(history_step_1)
@@ -864,7 +864,7 @@ The `message_history` parameter is trusted server-side state. If you load histor
 
 Client-supplied [`CompactionPart`][pydantic_ai.messages.CompactionPart]s are kept, so the conversation stays [compacted](capabilities/compaction.md) — but they are never trusted to stand in for the system prompt. Whether that prompt is a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] already in the history or one re-injected by [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt], it is re-sent to the model even where a provider's own compaction state would normally let it be skipped. If you combine the sanitized history with trusted server-side `message_history`, also pass `strip_compaction_parts=True`: everything before a compaction item is hidden from the model, so a client-supplied one would hide the server's history — see [Client-held history](capabilities/compaction.md#client-held-history). The [UI adapters](ui/overview.md) apply this rule automatically when a run combines server-side `message_history` with client-submitted messages.
 
-```python {title="sanitize untrusted message history" test="skip - fragment: `request_json` is your request body" lint="skip"}
+```python {title="sanitize untrusted message history" test="skip - fragment: request_json is your request body" lint="skip"}
 from pydantic_ai import Agent, ModelMessagesTypeAdapter
 from pydantic_ai.messages import sanitize_messages
 

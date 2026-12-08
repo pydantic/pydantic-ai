@@ -97,7 +97,7 @@ Which document formats are supported varies by model. Pydantic AI sends a docume
 
 You can also use [`BinaryContent`][pydantic_ai.BinaryContent] to pass document data directly:
 
-```py {title="binary_content_input.py" test="skip - reads a local `document.pdf`" lint="skip"}
+```py {title="binary_content_input.py" test="skip - reads a local document.pdf" lint="skip"}
 from pathlib import Path
 from pydantic_ai import Agent, BinaryContent
 
@@ -311,7 +311,7 @@ Follow the [Anthropic Files API docs](https://docs.anthropic.com/en/docs/build-w
 !!! note "Beta Feature"
     The Anthropic Files API is currently in beta. `AnthropicModel` automatically adds the required `anthropic-beta: files-api-2025-04-14` header when a request contains an Anthropic [`UploadedFile`][pydantic_ai.messages.UploadedFile], so you don't need to set it yourself.
 
-```py {title="uploaded_file_anthropic.py" test="skip - reads a local `document.pdf` and uploads it to the Anthropic Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_anthropic.py" test="skip - reads a local document.pdf and uploads it to the Anthropic Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -346,7 +346,7 @@ asyncio.run(main())
 
 Follow the [OpenAI Files API docs](https://platform.openai.com/docs/api-reference/files/create) to upload files. You can access the underlying OpenAI client via `provider.client`.
 
-```py {title="uploaded_file_openai.py" test="skip - reads a local `document.pdf` and uploads it to the OpenAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_openai.py" test="skip - reads a local document.pdf and uploads it to the OpenAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -387,7 +387,7 @@ asyncio.run(main())
 
 Follow the [Google Files API docs](https://ai.google.dev/gemini-api/docs/files) to upload files. You can access the underlying Google GenAI client via `provider.client`.
 
-```py {title="uploaded_file_google.py" test="skip - reads a local `document.pdf` and uploads it to the Gemini Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_google.py" test="skip - reads a local document.pdf and uploads it to the Gemini Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -455,7 +455,7 @@ async def main():
 
 Follow the [xAI Files API docs](https://docs.x.ai/docs/guides/files) to upload files. You can access the underlying xAI client via `provider.client`.
 
-```py {title="uploaded_file_xai.py" test="skip - reads a local `document.pdf` and uploads it to the xAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_xai.py" test="skip - reads a local document.pdf and uploads it to the xAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile

@@ -226,7 +226,7 @@ provider's cases. One applies everywhere:
 [`run()`][pydantic_ai.agent.AbstractAgent.run] and
 [`iter()`][pydantic_ai.agent.AbstractAgent.iter], and its parameters mirror theirs:
 
-```python {test="skip - lists the parameters with `...` placeholders" lint="skip"}
+```python {test="skip - lists the parameters with ... placeholders" lint="skip"}
 agent.realtime(
     model,                # '{{ openai:realtime }}', or a RealtimeModel instance
     deps=...,             # dependencies, as in run()/iter()

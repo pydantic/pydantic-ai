@@ -66,7 +66,7 @@ Nodes are generic in:
 
 Here's an example of a start or intermediate node in a graph — it can't end the run as it doesn't return [`End`][pydantic_graph.basenode.End]:
 
-```py {title="intermediate_node.py" noqa="F821" test="skip - fragment: `MyState` is your own state" typecheck="skip - fragment where MyState and AnotherNode are not defined"}
+```py {title="intermediate_node.py" noqa="F821" test="skip - fragment: MyState is your own state" typecheck="skip - fragment where MyState and AnotherNode are not defined"}
 from dataclasses import dataclass
 
 from pydantic_graph import BaseNode, GraphRunContext
@@ -91,7 +91,7 @@ class MyNode(BaseNode[MyState]):  # (1)!
 
 We could extend `MyNode` to optionally end the run if `foo` is divisible by 5:
 
-```py {title="intermediate_or_end_node.py" hl_lines="7 13 15" noqa="F821" test="skip - fragment: `MyState` is your own state" typecheck="skip - fragment where MyState and AnotherNode are not defined"}
+```py {title="intermediate_or_end_node.py" hl_lines="7 13 15" noqa="F821" test="skip - fragment: MyState is your own state" typecheck="skip - fragment where MyState and AnotherNode are not defined"}
 from dataclasses import dataclass
 
 from pydantic_graph import BaseNode, End, GraphRunContext
@@ -212,7 +212,7 @@ Use [`g.add_reachable()`][pydantic_graph.graph_builder.GraphBuilder.add_reachabl
 individual classes instead, use [`g.node()`][pydantic_graph.graph_builder.GraphBuilder.node]
 and [`g.add()`][pydantic_graph.graph_builder.GraphBuilder.add]:
 
-```py {test="skip - fragment: `g` is the graph above" lint="skip"}
+```py {test="skip - fragment: g is the graph above" lint="skip"}
 g.add(g.node(DivisibleBy5), g.node(Increment))
 ```
 

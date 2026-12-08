@@ -251,7 +251,7 @@ When loading this configuration with [`load_mcp_toolsets()`][pydantic_ai.mcp.loa
 
 ### Usage
 
-```python {title="mcp_config_loader.py" test="skip - loads `mcp_config.json` and starts the MCP servers it lists"}
+```python {title="mcp_config_loader.py" test="skip - loads mcp_config.json and starts the MCP servers it lists"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import load_mcp_toolsets
 
@@ -801,7 +801,7 @@ Let's say we have an MCP server that wants to use sampling (in this case to gene
 
 Using this server with an `Agent` will automatically allow sampling:
 
-```python {title="sampling_mcp_client.py" requires="generate_svg.py" test="skip - starts the `generate_svg.py` MCP server over stdio"}
+```python {title="sampling_mcp_client.py" requires="generate_svg.py" test="skip - starts the generate_svg.py MCP server over stdio"}
 from fastmcp.client.transports import StdioTransport
 
 from pydantic_ai import Agent
@@ -827,7 +827,7 @@ Sampling and elicitation are requests a server makes while one of its tools is r
 - **By ending the tool call** with an `InputRequiredResult` that lists what it needs. This is how the 2026-07-28 MCP protocol does it: the FastMCP 4 client answers through `sampling_model` and `elicitation_handler`, then calls the tool again with the answers.
 - **In the middle of the tool call**, like `ctx.session.create_message()` and `ctx.elicit()` in this page's examples, or [`MCPSamplingModel`][pydantic_ai.models.mcp_sampling.MCPSamplingModel]. The 2026-07-28 protocol forbids this, so on FastMCP 4's default connection the server's call fails with `NoBackChannelError`. It works with FastMCP 3, or with a FastMCP 4 `Client` you build in legacy mode and pass to `MCPToolset`:
 
-```python {title="legacy_session.py" test="skip - starts the `generate_svg.py` MCP server over stdio"}
+```python {title="legacy_session.py" test="skip - starts the generate_svg.py MCP server over stdio"}
 from fastmcp.client import Client
 from fastmcp.client.transports import StdioTransport
 
@@ -907,7 +907,7 @@ if __name__ == '__main__':
 
 This server demonstrates elicitation by requesting structured booking details from the client when the `book_table` tool is called. Here's how to wire up the matching client:
 
-```python {title="client_example.py" requires="restaurant_server.py" test="skip - answers elicitation requests with `input()`"}
+```python {title="client_example.py" requires="restaurant_server.py" test="skip - answers elicitation requests with input()"}
 import asyncio
 from typing import Any
 

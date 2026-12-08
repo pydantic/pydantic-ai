@@ -389,7 +389,7 @@ stream. For example, both an HTTP 503 from Bedrock and a `serviceUnavailableExce
 
 This lets you decide what to do about a failure without knowing which provider it came from:
 
-```python {title="handle_model_errors.py" test="skip - fragment: `history` and `MyRateLimitException` are your own" lint="skip"}
+```python {title="handle_model_errors.py" test="skip - fragment: history and MyRateLimitException are your own" lint="skip"}
 from pydantic_ai import Agent, ModelContextWindowExceededError, ModelRateLimitError
 
 agent = Agent('{{ openai:medium }}')
@@ -699,7 +699,7 @@ have a larger context window. If the whole chain fails, the overflow is in the
 reaches it. If none of your models has a larger window, you can avoid sending the oversized request to each of
 them by excluding the overflow from `fallback_on`, so it propagates as is:
 
-```python {title="fallback_without_overflow.py" test="skip - fragment: `history` is your own message history" lint="skip"}
+```python {title="fallback_without_overflow.py" test="skip - fragment: history is your own message history" lint="skip"}
 from pydantic_ai import Agent, ModelContextWindowExceededError, ModelAPIError
 from pydantic_ai.models.fallback import FallbackModel
 

@@ -199,7 +199,7 @@ and `working_dir`, plus [`SupportsCommands`][pydantic_ai.workspaces.SupportsComm
 
 A backend for a cloud sandbox has this shape (`sandbox_sdk` stands in for the provider's SDK):
 
-```python {title="my_sandbox.py" test="skip - fragment: `sandbox_sdk` stands for your sandbox provider SDK" lint="skip"}
+```python {title="my_sandbox.py" test="skip - fragment: sandbox_sdk stands for your sandbox provider SDK" lint="skip"}
 from collections.abc import Mapping
 
 import anyio

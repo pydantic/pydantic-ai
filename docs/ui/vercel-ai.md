@@ -338,7 +338,7 @@ client-submitted history alone cannot resume a sandbox. See
 
 To enable tool approval streaming, pass `sdk_version=6` to `dispatch_request`:
 
-```py {test="skip - fragment: `app` is your web app" lint="skip"}
+```py {test="skip - fragment: app is your web app" lint="skip"}
 @app.post('/chat')
 async def chat(request: Request) -> Response:
     return await VercelAIAdapter.dispatch_request(request, agent=agent, sdk_version=6)

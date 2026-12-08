@@ -180,7 +180,7 @@ For more information on how to use Temporal in Python applications, see their [P
 
 Any agent can be wrapped in a [`TemporalAgent`][pydantic_ai.durable_exec.temporal.TemporalAgent] to get a durable agent variant that can be used inside a Temporal workflow. At the time of wrapping, the agent's model and toolsets are frozen, activities are dynamically created for each, and the original model and toolsets are wrapped to call on the worker to execute the corresponding activities instead of directly performing the actions inside the workflow. The original agent can still be used as normal outside the Temporal workflow, but any changes to its model or toolsets after wrapping will not be reflected in the durable agent.
 
-```python {title="temporal_agent.py" test="skip - shows the deprecated `TemporalAgent`, whose warning fails the docs tests"}
+```python {title="temporal_agent.py" test="skip - shows the deprecated TemporalAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.temporal import TemporalAgent
 
@@ -451,7 +451,7 @@ For a tool you control, the simplest fix is to keep the bytes out of history ent
 
 Temporal solves this generally with [external storage](https://docs.temporal.io/external-storage), which transparently offloads any payload above a size threshold to your own store and puts a reference in history instead. It applies to every payload in both directions, so it covers the cases the `UserError` cannot. Configure it with an [`ExternalStorage`](https://docs.temporal.io/develop/python/data-handling/external-storage) on your `DataConverter`:
 
-```python {title="temporal_external_storage.py" test="skip - fragment: `my_app` is your own module" lint="skip"}
+```python {title="temporal_external_storage.py" test="skip - fragment: my_app is your own module" lint="skip"}
 import dataclasses
 
 from temporalio.client import Client
@@ -591,7 +591,7 @@ Because the stream ends in an `AgentRunResultEvent`, it is exactly what a [`UIAd
 
 The adapter's two jobs split across the boundary: the HTTP handler turns the request into a protocol stream, and the workflow rebuilds the run arguments from the same request body.
 
-```python {title="temporal_workflow_streams_ui_workflow.py" test="skip - fragment: `agent` and the imports come from the examples above" lint="skip"}
+```python {title="temporal_workflow_streams_ui_workflow.py" test="skip - fragment: agent and the imports come from the examples above" lint="skip"}
 @workflow.defn
 class ChatWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__ = [agent]
@@ -641,7 +641,7 @@ The workflow is the queue. Starting it hands the run to a Temporal worker, and t
 
 That also means the frontend can come back. Store the workflow ID alongside the conversation — under the same ownership you already enforce on the conversation itself — and a second endpoint reattaches a reconnecting client to a run it did not start:
 
-```python {title="temporal_workflow_streams_ui_reattach.py" test="skip - fragment: `Request`, `load_chat` and `client` come from your web app" lint="skip"}
+```python {title="temporal_workflow_streams_ui_reattach.py" test="skip - fragment: Request, load_chat and client come from your web app" lint="skip"}
 async def get_chat(request: Request) -> Response:
     # Resolve the run through the conversation the caller owns. A workflow ID taken
     # straight off the path would let anyone replay anyone else's conversation, since

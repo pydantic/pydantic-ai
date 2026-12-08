@@ -196,7 +196,7 @@ dataset = Dataset[str, str, Any].from_dict(data)
 
 When loading datasets that use custom evaluators, you must pass them to `from_file()`:
 
-```python {test="skip - loads `my_dataset.yaml`, which is not on disk"}
+```python {test="skip - loads my_dataset.yaml, which is not on disk"}
 from dataclasses import dataclass
 from typing import Any
 

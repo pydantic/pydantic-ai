@@ -206,7 +206,7 @@ report = dataset.evaluate_sync(to_title_case)
 
 As you find bugs or edge cases, add them to the dataset:
 
-```python {test="skip - loads `title_case_tests.yaml`, which the example above saves"}
+```python {test="skip - loads title_case_tests.yaml, which the example above saves"}
 from pydantic_evals import Dataset
 
 # Load existing dataset

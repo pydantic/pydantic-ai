@@ -125,7 +125,7 @@ For more information on how to use DBOS in Python applications, see their [Pytho
 
 Any agent can be wrapped in a [`DBOSAgent`][pydantic_ai.durable_exec.dbos.DBOSAgent] to get a durable agent variant that routes model requests and MCP communication through DBOS steps:
 
-```python {title="dbos_agent.py" test="skip - shows the deprecated `DBOSAgent`, whose warning fails the docs tests"}
+```python {title="dbos_agent.py" test="skip - shows the deprecated DBOSAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.dbos import DBOSAgent
 
@@ -451,7 +451,7 @@ A child workflow inherits its parent's deadline. `ChildWorkflowConfig(workflow_t
 
 The child workflows Pydantic AI starts don't go through a queue. If a tool enqueues workflows itself and waits for them, don't enqueue them on a queue with a concurrency limit whose slots their waiting parents also hold: once parents fill every slot, no child can start, and the parents wait forever. Give the children a queue of their own, or start them directly. To give such a workflow a deterministic ID of your own, use [`SetWorkflowID`](https://docs.dbos.dev/python/reference/contexts#setworkflowid) with an ID built from the run, which stays the same when the parent is recovered:
 
-```python {title="dbos_enqueue_children.py" test="skip - launches DBOS without the `DBOS(config=...)` set up earlier on the page"}
+```python {title="dbos_enqueue_children.py" test="skip - launches DBOS without the DBOS(config=...) set up earlier on the page"}
 import asyncio
 
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout

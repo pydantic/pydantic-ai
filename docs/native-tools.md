@@ -411,7 +411,7 @@ Files whose [`UploadedFile.provider_name`][pydantic_ai.messages.UploadedFile.pro
 
 #### Anthropic
 
-```py {title="code_execution_with_files_anthropic.py" test="skip - uploads a local `data.csv` to the Anthropic Files API" line_length="120"}
+```py {title="code_execution_with_files_anthropic.py" test="skip - uploads a local data.csv to the Anthropic Files API" line_length="120"}
 import asyncio
 
 import anthropic
@@ -444,7 +444,7 @@ For details on file management, persistence, and container behavior, see the [An
 
 #### OpenAI
 
-```py {title="code_execution_with_files_openai.py" test="skip - uploads a local `data.csv` to the OpenAI Files API" line_length="120"}
+```py {title="code_execution_with_files_openai.py" test="skip - uploads a local data.csv to the OpenAI Files API" line_length="120"}
 import asyncio
 
 from openai import AsyncOpenAI

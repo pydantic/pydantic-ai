@@ -123,7 +123,7 @@ For more information on how to use Prefect in Python applications, see their [Py
 
 Any agent can be wrapped in a [`PrefectAgent`][pydantic_ai.durable_exec.prefect.PrefectAgent] to get a durable agent variant that routes model requests, tool calls, and MCP communication through Prefect tasks:
 
-```python {title="prefect_agent.py" test="skip - shows the deprecated `PrefectAgent`, whose warning fails the docs tests"}
+```python {title="prefect_agent.py" test="skip - shows the deprecated PrefectAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.prefect import PrefectAgent
 

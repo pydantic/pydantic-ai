@@ -255,7 +255,7 @@ async def decide(client: Client, token: str, tool_call_ids: list[str], approved:
 
 The workflow lives in its own module and imports the agent under `workflow.unsafe.imports_passed_through()`:
 
-```python {title="support_workflow.py" test="skip - Temporal workflow that imports the Temporal `support_agent.py` above, which the DBOS one of the same name replaces here" lint="skip"}
+```python {title="support_workflow.py" test="skip - Temporal workflow that imports the Temporal support_agent.py above, which the DBOS one of the same name replaces here" lint="skip"}
 from temporalio import workflow
 
 with workflow.unsafe.imports_passed_through():
