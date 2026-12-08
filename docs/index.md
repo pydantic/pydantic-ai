@@ -42,9 +42,9 @@ description: "How Python does AI: agents, realtime voice, image generation, embe
 
 [Pydantic Evals](evals.md) grades an agent's final outputs and [tool-call trajectories](evals/evaluators/agentic.md), on datasets or [live production traffic](evals/online-evaluation.md), and [Pydantic Graph](graph.md) gives you typed control flow when one agent loop is not enough. Both are separate open-source packages, and so are [genai-prices](https://github.com/pydantic/genai-prices), which keeps model pricing current, and [Monty](https://github.com/pydantic/monty), the sandboxed Python interpreter that runs model-written code.
 
-[The Pydantic Stack](stack.md) lists every piece, what it is, and how you install it or sign up for it.
-
 [Pydantic Logfire](https://pydantic.dev/logfire) is the AI engineering platform that sees your whole app, not just the LLM calls, and the [Pydantic AI Gateway](gateway.md) is one key for every model with real-time cost monitoring and budget control; our [instrumentation](logfire.md) is plain OpenTelemetry, so any backend you already run works.
+
+[The Pydantic Stack](stack.md) lists every piece, what it is, and how you install it or sign up for it.
 
 !!! tip "Choosing a model"
     Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a model: every model Pydantic AI can use, with prices, benchmark scores and a [model selector](https://pydantic.dev/models/select/) that recommends models for your agent. Don't let your coding agent choose from memory. Its training data is months old, so it suggests old models, which usually cost more and are less capable than the newer models that replaced them. It also knows more about its own developer's models than anyone else's, so it leans towards them. See [Choosing a model](models/overview.md#choosing-a-model).
