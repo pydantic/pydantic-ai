@@ -108,8 +108,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     Each blocks what the docs say it blocks, and nothing more. With the block on, a
     launched browser connects through a local proxy that resolves each name and
     connects only to addresses that pass it, so DNS rebinding cannot reach a private
-    address. A browser reached over `cdp_url` resolves names itself, so there a
-    record that changes after the check still gets through. Set
+    address. A browser launched where a proxy is already set, or reached over
+    `cdp_url`, gets no local proxy, so there a record that changes after the check
+    still gets through. Set
     `allowed_domains` when the agent may act on untrusted input.
 
     The first browser-tool call launches Chromium or connects through CDP. At

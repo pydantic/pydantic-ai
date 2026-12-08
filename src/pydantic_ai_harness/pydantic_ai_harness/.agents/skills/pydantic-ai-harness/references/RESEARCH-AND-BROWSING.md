@@ -403,7 +403,8 @@ Gotchas:
   those on the `EgressPolicy` instead. A wildcard entry like `'*.example.com'` raises.
 - With `block_private_addresses=True`, a launched Chromium connects through a local proxy that applies the
   private-address block to the address it dials, so DNS rebinding cannot reach a private address and a `refuse`
-  override cannot admit one. A browser reached over `cdp_url` gets no proxy.
+  override cannot admit one. A browser reached over `cdp_url`, or launched where a proxy is already set (`http_proxy`,
+  `https_proxy`, `all_proxy`, or the macOS or Windows system proxy), gets no local proxy.
 - Chromium starts lazily on the first browser tool call. At run end a local browser closes and a CDP
   connection disconnects; runs using `cdp_context='default'` on one browser share its pages. A missing
   binary returns an install hint as the tool result and emits `BrowserUnavailableWarning`.

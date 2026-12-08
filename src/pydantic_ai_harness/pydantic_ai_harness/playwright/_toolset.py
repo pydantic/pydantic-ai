@@ -134,6 +134,7 @@ from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
+from urllib.request import getproxies
 
 import anyio
 from opentelemetry import trace
@@ -1320,8 +1321,8 @@ class PlaywrightBrowserSession:
         and the sandbox is what keeps a compromised renderer inside the browser.
         A browser reached over `cdp_url` is already running, so its own
         configuration decides this. Under an enforced policy, a launched browser also
-        gets `_ENFORCED_POLICY_LAUNCH_ARGS`, and with the private-address block on it
-        connects through `_launch_proxy`.
+        gets `_ENFORCED_POLICY_LAUNCH_ARGS`, and `_launch_proxy` decides what it
+        connects through.
         """
         if self._cdp_url is None and self._cdp_url_function is not None:
             endpoint = self._cdp_url_function()
@@ -1357,14 +1358,18 @@ class PlaywrightBrowserSession:
         return browser
 
     async def _launch_proxy(self) -> ProxySettings | None:
-        """The proxy a launched Chromium connects through, started on first use, or `None` without the address block.
+        """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
+
+        `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
+        reaches the web only through it. `getproxies` reads the proxy variables, and on macOS and Windows the system
+        settings when no variable is set.
 
         The proxy applies the private-address block to every address it dials, so a name that resolved to a public
         address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
         explicitly, so loopback and link-local hosts go through the proxy whatever
         `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
         """
-        if not self.policy.block_private_addresses:
+        if not self.policy.block_private_addresses or getproxies().keys() & {'http', 'https', 'all', 'socks'}:
             return None
         if self._proxy is None:
             port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))

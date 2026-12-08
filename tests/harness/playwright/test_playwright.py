@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import socket
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -4561,6 +4562,22 @@ class _AdmitsEverything(EgressPolicy):
 
 class TestConnectionProxy:
     """With the private-address block on, a launched Chromium connects through a proxy that checks what it dials."""
+
+    @pytest.fixture(autouse=True)
+    def no_proxy_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in list(os.environ):
+            if name.lower().endswith('_proxy'):
+                monkeypatch.delenv(name)
+
+    @pytest.mark.parametrize('variable', ['http_proxy', 'HTTPS_PROXY', 'all_proxy'])
+    async def test_a_launched_browser_keeps_a_proxy_that_is_already_set(
+        self, monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setenv(variable, 'http://proxy.example:3128')
+        async with PlaywrightBrowserSession() as session:
+            await session.ensure_page()
+        assert cm.driver.chromium.proxies == [None]
 
     @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
     async def test_a_launched_browser_gets_the_proxy_with_the_address_block(

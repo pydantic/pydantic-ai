@@ -3,7 +3,8 @@
 `PlaywrightBrowser` and `CDPBrowser` enforce the same `EgressPolicy` through different transports: a Playwright
 route guard, and the Chrome DevTools Protocol's `Fetch` interception. Keeping the policy, the address checks and
 the resolver here gives both one vocabulary and one verdict for the same request. A browser either one launches also
-connects through the proxy in `_browser_proxy`, which applies the address checks to what it dials.
+connects through the proxy in `_browser_proxy`, which applies the address checks to what it dials, except a
+`PlaywrightBrowser` launched where a proxy is already set.
 """
 
 from __future__ import annotations
@@ -82,8 +83,9 @@ def is_blocked_address(host: str) -> bool:
     `refuse`.
     A browser the capabilities launch connects through `_browser_proxy`, which
     applies this check to the address it dials, so a name that changes after the
-    guard's lookup cannot reach a private one. A browser reached over `cdp_url`
-    resolves the name again itself before it connects, so there it can.
+    guard's lookup cannot reach a private one. A `PlaywrightBrowser` launched
+    where a proxy is already set, or a browser reached over `cdp_url`, resolves
+    the name again before it connects, so there it can.
     A trailing dot is stripped so the fully-qualified spelling gets the same
     verdict, and an IPv4-mapped IPv6 literal is classified by its embedded IPv4
     address. The named category flags are checked alongside `is_global` because
