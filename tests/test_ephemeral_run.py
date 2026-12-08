@@ -34,6 +34,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     PartDeltaEvent,
+    PendingModelResponse,
     RunCancelled,
     RunContext,
     RunUsage,
@@ -540,6 +541,17 @@ async def test_ephemeral_side_turn_refuses_to_pause_on_deferred_tools():
 
     with pytest.raises(UserError, match='must finish in one go'):
         await agent.run_ephemeral('Write it', tools='all', record_summary=True)
+
+    requests: list[str] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append('sent')  # pragma: no cover
+        return ModelResponse(parts=[TextPart('ok')])  # pragma: no cover
+
+    background = Agent(FunctionModel(answer), output_type=[str, PendingModelResponse])
+    with pytest.raises(UserError, match='cannot include `PendingModelResponse`'):
+        await background.run_ephemeral('Side question')
+    assert requests == []
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

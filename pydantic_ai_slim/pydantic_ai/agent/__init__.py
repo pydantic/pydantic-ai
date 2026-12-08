@@ -2235,6 +2235,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         del model
         output_schema = self._prepare_output_schema(output_type)
+        if output_schema.allows_pending_model_response and ephemeral_turn is not None and not ephemeral_turn.nested:
+            raise exceptions.UserError(
+                'An ephemeral side turn must finish in one go, so its `output_type` cannot include `PendingModelResponse`.'
+            )
 
         output_type_ = output_type or self.output_type
 
