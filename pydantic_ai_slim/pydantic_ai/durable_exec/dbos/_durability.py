@@ -555,29 +555,27 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             run_unit, workflow, f'{DBOS.workflow_id}-{key}', DBOS.reserve_step(), f'{self.name}__concurrent_unit'
         )
 
-    async def _dispatch_tool_call_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
-        run = await super()._dispatch_tool_call_unit(ctx, key)
+    async def _run_dispatched_tool_call(
+        self, ctx: RunContext[AgentDepsT], run: UnitRunner, body: Callable[[], Awaitable[Any]]
+    ) -> Any:
         if not units_enabled():
-            return run
-
+            return await run(body)
         ran: list[bool] = []
 
-        async def record(body: Callable[[], Awaitable[Any]]) -> CallToolResult:
+        async def record() -> CallToolResult:
             ran.append(True)
+            # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
             with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
                 return await record_tool_call_result(body())
 
-        async def run_tool_call(body: Callable[[], Awaitable[Any]]) -> Any:
-            # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of
-            # the unit re-applies them as a step's would.
-            with unit_bodies_run_here() as run_here:
-                payload = await run(partial(record, body))
-            if not ran and is_tool_return(payload):
-                # The body counts a successful call as it returns; a replay skipped it.
-                record_tool_call(ctx.usage)
-            return await self._recorded_tool_result(payload, ctx, run_here=run_here)
-
-        return run_tool_call
+        # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
+        # unit re-applies them as a step's would.
+        with unit_bodies_run_here() as run_here:
+            payload = await run(record)
+        if not ran and is_tool_return(payload):
+            # The body counts a successful call as it returns; a replay skipped it.
+            record_tool_call(ctx.usage)
+        return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
     async def wrap_run(
         self,

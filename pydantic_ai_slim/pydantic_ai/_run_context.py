@@ -1153,7 +1153,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         effects = recorded_unit_side_effects()
         if (
             effects is None
-            or not isinstance(self.pending_messages, EnqueueGuard)
+            or not isinstance(self._in_unit().pending_messages, EnqueueGuard)
             or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate')
         ):
             return False
@@ -1302,10 +1302,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         )
         if pending is None:
             return None
-        if isinstance(self.pending_messages, EnqueueGuard):
+        if isinstance(guard := self._in_unit().pending_messages, EnqueueGuard):
             # Inside a durable unit, where the run's state isn't all available: the guard records the message in
             # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
-            self.pending_messages.append(pending)
+            guard.append(pending)
             return pending.enqueue_id
         # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
         # enqueued for a tool call, such as from an `after_tool_execute` hook, queues in call order with what the
@@ -1313,6 +1313,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         call_order = self._tool_call_order() if self.in_durable_context else None
         self._queue_pending(pending, stacklevel=3, call_order=call_order)
         return pending.enqueue_id
+
+    def _in_unit(self) -> RunContext[Any]:
+        """The guarded context of the durable unit this tool call runs in (see `guarding_tool_call`), or `self`."""
+        guarded = _GUARDED_TOOL_CALL.get()
+        if guarded is not None and guarded.run_id == self.run_id and guarded.tool_call_id == self.tool_call_id:
+            return guarded
+        return self
 
     def _tool_call_order(self) -> tuple[int, int] | None:
         """The run step and the position in its model response of the tool call this context is for, or `None`.
@@ -1401,7 +1408,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.
-        requests: CompactionRequests | None = self.__dict__.get('_compaction_requests')
+        requests: CompactionRequests | None = self._in_unit().__dict__.get('_compaction_requests')
         if requests is None:
             raise UserError(
                 '`request_compaction` is only available during an agent run (from tools or capability hooks) '
@@ -1540,7 +1547,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Read via `__dict__` because `TemporalRunContext.__getattribute__` raises a
         # serialize-it-yourself `UserError` for absent fields, which would be misleading here:
         # the controller holds a live task reference and can never cross an activity boundary.
-        cancellation: RunCancellation | None = self.__dict__.get('_cancellation')
+        cancellation: RunCancellation | None = self._in_unit().__dict__.get('_cancellation')
         if cancellation is None:
             raise UserError(
                 '`cancel` is only available during an agent run (from tools, event stream handlers, '
@@ -1714,6 +1721,24 @@ def get_current_run_context() -> RunContext[Any] | None:
         The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` if not in an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
+
+
+_GUARDED_TOOL_CALL: ContextVar[RunContext[Any] | None] = ContextVar('_GUARDED_TOOL_CALL', default=None)
+
+
+@contextmanager
+def guarding_tool_call(guarded: RunContext[Any]) -> Generator[None]:
+    """Give the contexts of `guarded`'s tool call the guards of `guarded` while it runs in a durable unit.
+
+    A tool and the capability hooks around its call each get their own copy of the run's context, so a unit that
+    runs the call can't guard the copy the tool gets; their `enqueue`, `emit`, `cancel` and `request_compaction`
+    use the guards of the context set here instead, when they're for the same run and tool call.
+    """
+    token = _GUARDED_TOOL_CALL.set(guarded)
+    try:
+        yield
+    finally:
+        _GUARDED_TOOL_CALL.reset(token)
 
 
 @contextmanager

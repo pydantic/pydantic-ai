@@ -19,6 +19,8 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from ..workspace_fakes import InMemoryProvider
@@ -304,3 +306,65 @@ async def test_dbos_non_durable_workspace_tool_runs_alone(dbos: DBOS) -> None:
     provider.reset()
     await non_durable_workflow()
     assert non_durable_order == ['durable started', 'durable ended', 'non-durable started', 'non-durable ended']
+
+
+seen_by_model: list[list[str]] = []
+body_runs: list[str] = []
+
+
+async def noter(ctx: RunContext[None], label: str) -> str:
+    body_runs.append(label)
+    await ctx.workspace.write_text(f'{label}.txt', label)
+    ctx.enqueue(f'note from {label}')
+    return await ctx.workspace.read_text(f'{label}.txt')
+
+
+def _unit_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        seen_by_model.append(
+            sorted(
+                str(part.content)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, UserPromptPart | ToolReturnPart)
+            )
+        )
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[ToolCallPart('noter', {'label': label}, tool_call_id=label) for label in ('a', 'b', 'c')]
+    )
+
+
+unit_agent = Agent(
+    FunctionModel(_unit_model),
+    name='dbos_units',
+    tools=[noter],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def unit_workflow() -> str:
+    return (await unit_agent.run('go')).output
+
+
+async def test_dbos_concurrent_tool_units_keep_their_enqueues(dbos: DBOS) -> None:
+    """Each concurrent call runs in a unit of its own, and a replay re-applies what each unit enqueued."""
+    seen_by_model.clear()
+    body_runs.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await unit_workflow() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-tool-')]
+    assert len(units) == 3
+
+    # Fork from the second model request: the units' steps replay without running their bodies.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_units__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    expected = sorted(['go', 'a', 'b', 'c', 'note from a', 'note from b', 'note from c'])
+    assert seen_by_model == [expected, expected]

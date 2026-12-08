@@ -29,7 +29,7 @@ from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
-from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
+from pydantic_ai._run_context import ToolNamePath, guarding_tool_call, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -813,21 +813,11 @@ def is_tool_return(result: CallToolResult) -> bool:
     return isinstance(result, _ToolReturn | _ToolContentResult | _ToolReturnWithRawContent)
 
 
-_GUARDED_FIELDS = ('pending_messages', '_compaction_requests', '_cancellation')
-
-
 @contextmanager
 def guarding_run_context(ctx: RunContext[Any], *, unit_noun: str, container_noun: str) -> Generator[None]:
-    """Guard `ctx` itself as `guard_run_context` guards a copy, for a tool call's own context that its unit can't swap."""
-    guarded = guard_run_context(ctx, unit_noun=unit_noun, container_noun=container_noun)
-    saved = {name: getattr(ctx, name) for name in _GUARDED_FIELDS}
-    for name in _GUARDED_FIELDS:
-        setattr(ctx, name, getattr(guarded, name))
-    try:
+    """Guard `ctx`'s tool call as `guard_run_context` guards a copy, for a call run in a unit of its own."""
+    with guarding_tool_call(guard_run_context(ctx, unit_noun=unit_noun, container_noun=container_noun)):
         yield
-    finally:
-        for name, value in saved.items():
-            setattr(ctx, name, value)
 
 
 def unwrap_recorded_tool_call_result(result: Any) -> Any:
