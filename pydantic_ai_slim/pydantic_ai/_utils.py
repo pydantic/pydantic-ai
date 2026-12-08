@@ -576,9 +576,9 @@ async def _cleanup_temporal_group(
         # interrupting the source's shielded cleanup. The drain discards the pull's outcome, so read it back to
         # keep propagating a source failure.
         await cancel_and_drain(task, msg='Cancelling group_by_temporal pending task')
-        # `contextlib.suppress` re-raises via `raise rest`, which re-splits a `BaseExceptionGroup` (e.g. the
-        # `FallbackExceptionGroup` carrying fallback attempt records) into a plain `ExceptionGroup`, losing the
-        # subtype and its attributes. A bare re-raise preserves it.
+        # Not `contextlib.suppress`: it splits an exception group, turning a subclass such as
+        # `FallbackExceptionGroup` into a plain `ExceptionGroup`. This `except` never matches a group,
+        # so one propagates whole.
         try:
             task.result()
         except (asyncio.CancelledError, StopAsyncIteration):
