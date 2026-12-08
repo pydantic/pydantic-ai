@@ -109,6 +109,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     _tool_search_addendum,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
+from tests.harness._recording_durability import RecordingDurability
 
 _entered_toolsets: list[CodeModeToolset[Never]] = []
 
@@ -1204,7 +1205,11 @@ class TestCodeMode:
         def in_durable_execution(ctx: object) -> bool:
             return True
 
+        orchestrator = dc_replace(
+            RecordingDurability.engine_spec, engine_name='orchestrator', replays_orchestrator_code=True
+        )
         monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset._replaying_engine', lambda ctx: orchestrator)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},

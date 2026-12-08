@@ -51,11 +51,11 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 )
 async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replayed(engine: str, replays: bool) -> None:
     """A unit test, since a recorded run can't show which limits the sandbox was given."""
-    agent = Agent(
+    agent = Agent[object, str](
         FunctionModel(_model),
         name='replayed_time_limit',
         capabilities=[
-            CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}),
+            CodeMode[object](resource_limits={'max_duration_seconds': 1e-6}),
             _durability(engine, replays=replays),
         ],
     )
@@ -72,10 +72,10 @@ async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replaye
 
 
 async def _run_with_limit(engine: str, *, replays: bool, limits: CodeModeResourceLimits) -> None:
-    agent = Agent(
+    agent = Agent[object, str](
         FunctionModel(_model),
         name='replayed_time_limit_warning',
-        capabilities=[CodeMode[None](resource_limits=limits), _durability(engine, replays=replays)],
+        capabilities=[CodeMode[object](resource_limits=limits), _durability(engine, replays=replays)],
     )
     await agent.run('go')
 
