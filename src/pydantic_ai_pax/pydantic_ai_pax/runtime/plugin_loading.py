@@ -152,10 +152,13 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
             for contributed in self.plugins.loaded_capabilities(name)
-            # One that hooks the run, limits its authority or loads on demand keeps its tools for the next prompt.
+            # One that hooks the run, limits its authority, loads on demand or requires another keeps its tools for later.
             if (capability := plain(contributed)) is not None
             and capability.authority == 'operator'
-            and not any(part.defer_loading for part in parts(capability))
+            and not any(
+                part.defer_loading or ((ordering := part.get_ordering()) is not None and ordering.requires)
+                for part in parts(capability)
+            )
             and (toolset := capability.get_toolset()) is not None
         ]
 

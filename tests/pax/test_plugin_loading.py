@@ -105,6 +105,20 @@ class Greeting(Capability):
         raise UserError('GREETING_TOKEN is not set')
 """
 
+REQUIRING = (
+    GREETER.replace(
+        'class Greeter',
+        """class Requiring(Capability):
+    def get_ordering(self):
+        return CapabilityOrdering(requires=[Hooks])
+
+
+class Greeter""",
+    )
+    .replace('(Capability(', '(Requiring(')
+    .replace('import Capability', 'import Capability, CapabilityOrdering, Hooks')
+)
+
 
 @dataclass
 class Script:
@@ -276,7 +290,9 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
     reason="a hooked plugin's tools first appear on the next prompt, as after /plugins enable"
 )
 @pytest.mark.parametrize(
-    'source', [AUDITED, LOWERED, DEFERRED, PER_RUN], ids=['hooks', 'lowered-authority', 'deferred', 'per-run']
+    'source',
+    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING],
+    ids=['hooks', 'lowered-authority', 'deferred', 'per-run', 'requires'],
 )
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
