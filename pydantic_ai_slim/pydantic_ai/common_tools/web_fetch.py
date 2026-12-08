@@ -6,13 +6,14 @@ HTTP requests and the `markdownify` library for HTML-to-markdown conversion.
 
 from __future__ import annotations
 
-import codecs
 import io
 import json
 import re
 import sys
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field
+from encodings import normalize_encoding
+from encodings.aliases import aliases as encoding_aliases
 from html.parser import HTMLParser
 from typing import Any, TypeAlias
 
@@ -230,13 +231,14 @@ _HTML_MEDIA_TYPES = frozenset({'', 'text/html', 'application/xhtml+xml'})
 _DECLARED_CHARSET_PREFIX_BYTES = 1024
 _WEB_ENCODINGS = frozenset(
     {
-        'utf-8',
+        'utf_8',
         'cp866',
-        *(f'iso8859-{n}' for n in (1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16)),
-        'koi8-r',
-        'koi8-u',
-        'mac-roman',
-        'mac-cyrillic',
+        'latin_1',
+        *(f'iso8859_{n}' for n in (2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16)),
+        'koi8_r',
+        'koi8_u',
+        'mac_roman',
+        'mac_cyrillic',
         'cp874',
         *(f'cp{n}' for n in range(1250, 1259)),
         'gbk',
@@ -249,9 +251,16 @@ _WEB_ENCODINGS = frozenset(
         'ascii',
     }
 )
-"""Python's names for the encodings of the WHATWG Encoding Standard (https://encoding.spec.whatwg.org/#names-and-labels)
+"""Python's codec names for the encodings of the WHATWG Encoding Standard (https://encoding.spec.whatwg.org/#names-and-labels)
 a page can declare, plus ASCII and Latin-1. A page can't pick any other codec: some, like `punycode`, take quadratic time
 on a large body."""
+_WEB_ENCODING_LABELS = {
+    'x_sjis': 'shift_jis',
+    'windows_874': 'cp874',
+    'x_mac_cyrillic': 'mac_cyrillic',
+    'gb2312': 'gbk',
+}
+"""WHATWG labels that Python's alias table doesn't map to the codec the standard names."""
 
 
 def _decode_text(response: httpx2.Response, media_type: str) -> str:
@@ -281,10 +290,10 @@ def _declared_charset(content: bytes) -> str | None:
     declared = EncodingDetector.find_declared_encoding(content[:_DECLARED_CHARSET_PREFIX_BYTES], is_html=True)
     if declared is None:
         return None
-    try:
-        name = codecs.lookup(declared).name
-    except LookupError:
-        return None
+    # Resolved through the static alias table, not `codecs.lookup`: CPython caches failed lookups without a bound, so
+    # a page-chosen label that reached the registry would stay in memory even when it's rejected.
+    label = normalize_encoding(declared).lower()
+    name = _WEB_ENCODING_LABELS.get(label) or encoding_aliases.get(label, label)
     return name if name in _WEB_ENCODINGS else None
 
 

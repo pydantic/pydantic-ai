@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import sys
 import time
@@ -943,6 +944,41 @@ class TestWebFetchLocalTool:
             return_value=_html_response(body, content_type='text/plain'),
         ):
             assert await _fetch_page() == '<meta charset="latin-1"> café'
+
+    @pytest.mark.parametrize(
+        ('label', 'codec', 'text'),
+        [
+            ('windows-1252', 'cp1252', 'café'),
+            ('x-sjis', 'shift_jis', '日本語'),
+            ('gb2312', 'gbk', '中文'),
+            ('x-mac-cyrillic', 'mac_cyrillic', 'Привет'),
+            ('windows-874', 'cp874', 'ไทย'),
+        ],
+    )
+    async def test_web_encoding_labels_are_honored(self, label: str, codec: str, text: str):
+        """WHATWG labels resolve to the encoding the standard names, including ones Python's alias table lacks."""
+        body = f'<html><head><meta charset="{label}"></head><body><p>{text}</p></body></html>'.encode(codec)
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == text
+
+    async def test_rejected_meta_charset_never_reaches_the_codec_registry(self):
+        """CPython caches failed codec lookups without a bound, so a page-chosen label is resolved without one."""
+        body = '<html><head><meta charset="no-such-charset-1234"></head><body><p>café</p></body></html>'.encode()
+        with (
+            patch(
+                'pydantic_ai.common_tools.web_fetch.safe_download',
+                new_callable=AsyncMock,
+                return_value=_html_response(body, content_type='text/html'),
+            ),
+            patch('codecs.lookup', wraps=codecs.lookup) as lookup,
+        ):
+            assert await _fetch_page() == 'café'
+
+        assert all('1234' not in str(call.args[0]) for call in lookup.call_args_list)
 
     @pytest.mark.parametrize('charset', ['rot_13', 'idna', 'punycode', 'utf-16', 'utf-16le', 'no-such-charset'])
     async def test_non_web_meta_charset_falls_back_to_utf8(self, charset: str):
