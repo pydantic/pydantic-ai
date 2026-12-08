@@ -278,6 +278,33 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
 
+    async def test_sends_no_earlier_agent_instructions(self):
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('hi')], instructions='Earlier agent only.'),
+            ModelResponse(parts=[TextPart('hello')]),
+        ]
+
+        await agent.run('next', message_history=messages, compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.instructions is None
+
+    async def test_a_tool_result_turn_keeps_its_call_request_instructions(self):
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('hi')], instructions='Be brief.'),
+            ModelResponse(parts=[ToolCallPart('search', {'query': 'x'}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')]),
+        ]
+
+        await agent.run(message_history=messages, compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.instructions == 'Be brief.'
+
     async def test_a_suspended_record_is_cancelled_and_left_to_the_next_handler(self):
         class Cancelling(FunctionModel):
             cancelled: list[ModelResponse] = []

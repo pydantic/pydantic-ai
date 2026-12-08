@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryFeedbackPart,
     SystemPromptPart,
     ToolReturnPart,
     UserPromptPart,
@@ -259,7 +260,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             instruction += f'\n\nFocus the record on: {focus}'
         prefix = messages[:kept_from]
         model = conversation.model
-        parameters = _text_parameters(conversation.parameters, model)
+        parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
         response = await model_request(
@@ -305,7 +306,6 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
             span.set_attributes(
                 {
-                    'gen_ai.conversation.compacted': True,
                     'compaction.strategy': 'in_context',
                     'compaction.reason': request.reason,
                     'compaction.messages_before': len(messages),
@@ -361,6 +361,20 @@ def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParam
     else:
         return settings
     return {**(settings or {}), 'tool_choice': relaxed}
+
+
+def _current_instructions(parameters: ModelRequestParameters, answered: ModelMessage) -> ModelRequestParameters:
+    """`parameters` with the instructions the conversation's own request sends, when they're taken from the history.
+
+    Without instruction parts, a model takes the latest request's instructions, and for the record request that's an
+    earlier one, maybe another agent's. The conversation's request takes them from the turn being answered, which has
+    none, or, for a turn of tool results, from the request whose tool calls it answers: the prefix's last.
+    """
+    if parameters.instruction_parts is not None or all(
+        isinstance(part, ToolReturnPart | RetryFeedbackPart) for part in answered.parts
+    ):
+        return parameters
+    return replace(parameters, instruction_parts=[])
 
 
 def _text_parameters(parameters: ModelRequestParameters, model: Model) -> ModelRequestParameters:
