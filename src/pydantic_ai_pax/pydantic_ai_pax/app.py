@@ -31,7 +31,7 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
 from pydantic_ai_pax.runtime.worktrees import Worktree
@@ -128,6 +128,7 @@ async def chat(
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
+    on_resumable_exit: Callable[[str, Path], None] | None = None,
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
@@ -152,6 +153,8 @@ async def chat(
     time: `/resume` of one the web UI has open shows that one, and the other stays live.
     `only_plugins` loads only those plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
     `/plugins add` load more. Nothing is saved for the plugins it leaves off.
+    `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
+    session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -201,6 +204,7 @@ async def chat(
         async with agent:
             while True:
                 reason: SessionEndReason = 'error'
+                completed = False
                 # The terminal shows this session, live again after a failed reload.
                 shell.join()
                 shell.process.live.focused = shell.live_session.id
@@ -246,6 +250,7 @@ async def chat(
                                 reason = await shell.run()
                             finally:
                                 workers.cancel_scope.cancel()
+                        completed = True
                     except BaseExceptionGroup as exc:
                         if len(exc.exceptions) == 1:
                             raise exc.exceptions[0] from None
@@ -253,7 +258,13 @@ async def chat(
                     finally:
                         served = terminal.served
                         last = await _close_home_shell(
-                            shell, terminal, reason=reason, transcript=transcript, console=console
+                            shell,
+                            terminal,
+                            reason=reason,
+                            completed=completed,
+                            transcript=transcript,
+                            console=console,
+                            on_resumable_exit=on_resumable_exit,
                         )
                 if not last.reload_requested:
                     break
@@ -286,6 +297,13 @@ async def chat(
                     fresh = True
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
+            _report_resumable(last, on_resumable_exit)
+
+
+def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
+    """Hand `report` the ID and directory of the conversation of `shell`, once saved: only then can it be resumed."""
+    if report is not None and (session_id := saved_id(shell.session)) is not None:
+        report(session_id, Path(shell.session.workspace))
 
 
 def _terminal_background(console: Console) -> TerminalBackground:
@@ -421,16 +439,25 @@ async def _close_home_shell(
     terminal: Terminal[DepsT, OutputT],
     *,
     reason: SessionEndReason,
+    completed: bool,
     transcript: TranscriptBuffer,
     console: Console,
+    on_resumable_exit: Callable[[str, Path], None] | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Close `shell`, the session Pax started with, unless it closed already; return the session shown last."""
     # The session shown last restarts Pax: `/reload` and `/update` work in it.
     last = terminal.ended_in or shell
-    if not terminal.home_closed:
-        with transcript.capture(console):
-            # It ends for good when another session's reload or exit restarts or ends Pax.
-            await shell.close(reason if last is shell else 'exit')
+    closed = terminal.home_closed
+    try:
+        if not closed:
+            with transcript.capture(console):
+                # It ends for good when another session's reload or exit restarts or ends Pax.
+                await shell.close(reason if last is shell else 'exit')
+            closed = True
+    finally:
+        # An exception is ending Pax, so `chat` gets no further. A session can end with reason `'error'` without one.
+        if not (completed and closed):
+            _report_resumable(last, on_resumable_exit)
     return last
 
 

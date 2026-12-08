@@ -187,7 +187,7 @@ Then delete it: `await BoxdSandbox().destroy(WorkspaceRef(provider='boxd', id='<
 
 Pass `secrets` to give a new machine boxd secrets by name. If a secret is tied to domains, the machine gets only a placeholder starting with `bxds_`, and boxd swaps in the real value as requests leave for those domains. Create the secret first, since boxd won't create a machine that names a missing one:
 
-```python {test="skip"}
+```python
 import boxd
 
 from pydantic_ai_harness.boxd_sandbox import BoxdSandbox
