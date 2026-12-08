@@ -401,3 +401,36 @@ class Coder(CombinedCapability[AgentDepsT]):
         if strict is not None:
             capabilities.append(_SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset(tool_names)))
         super().__init__(capabilities)
+
+    # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
+    # form for a configured part or a `TaskControl`, whose transport is a live object.
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        instructions: str | None = None,
+        autonomy: Autonomy = 'high',
+        unrestricted_filesystem: bool = False,
+        repo_context: bool = True,
+        sub_agents: bool = True,
+        agent_folders: str | Sequence[str] | None = None,
+        caching: bool = True,
+        strict: bool | None = False,
+        max_image_side: int | None = MAX_IMAGE_SIDE,
+        detect_loops: bool = True,
+        wrap_up_at_limits: bool = True,
+    ) -> Coder[Any]:
+        """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
+        return cls(
+            instructions=instructions,
+            autonomy=autonomy,
+            unrestricted_filesystem=unrestricted_filesystem,
+            repo_context=repo_context,
+            sub_agents=sub_agents,
+            agent_folders=agent_folders,
+            caching=caching,
+            strict=strict,
+            max_image_side=max_image_side,
+            detect_loops=detect_loops,
+            wrap_up_at_limits=wrap_up_at_limits,
+        )

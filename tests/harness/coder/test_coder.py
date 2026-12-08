@@ -12,6 +12,7 @@ from typing import NoReturn
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import LocalWorkspace, local_workspace
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -30,6 +31,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
 from pydantic_ai_harness import coder
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
@@ -332,7 +334,30 @@ async def test_coder_tools_reach_each_provider_non_strict(
 
 
 def test_coder_loads_from_agent_spec() -> None:
-    Agent.from_spec({'model': 'test', 'capabilities': ['Coder']}, custom_capability_types=[Coder])
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'Coder': {'sub_agents': False, 'detect_loops': False}}]},
+        custom_capability_types=[Coder],
+    )
+    capabilities = agent.root_capability.capabilities
+    assert capabilities_of_type(capabilities, FileSystem)
+    assert not capabilities_of_type(capabilities, SubAgents) and not capabilities_of_type(capabilities, DetectLoops)
+
+
+def test_coder_publishes_its_spec_schema() -> None:
+    schema = AgentSpec.model_json_schema_with_capabilities([Coder])
+    assert set(schema['$defs']['spec_params_Coder']['properties']) == {
+        'instructions',
+        'autonomy',
+        'unrestricted_filesystem',
+        'repo_context',
+        'sub_agents',
+        'agent_folders',
+        'caching',
+        'strict',
+        'max_image_side',
+        'detect_loops',
+        'wrap_up_at_limits',
+    }
 
 
 def _coder_members(coder: Coder[object]) -> list[str]:

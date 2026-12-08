@@ -45,6 +45,7 @@ _RUNTIME_ONLY = 'An SDK object, which a spec has no form for.'
 _NO_DEFERRED_WORKSPACE = 'A workspace capability rejects `defer_loading=True`: its workspace is selected first.'
 OPT_OUT: dict[str, dict[str, str]] = {
     'BoxdSandbox': {'client': _RUNTIME_ONLY},
+    'Coder': {'workspace': "Deprecated and ignored: the working directory is the workspace capability's."},
     'BrowserUse': dict.fromkeys(
         ('llm', 'browser_profile', 'output_schema'),
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
@@ -74,19 +75,6 @@ KNOWN: dict[str, dict[str, str]] = {
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
     'Planning': {'descriptions': _DISAGREEMENT},
     'PlaywrightBrowser': {'policy': _DISAGREEMENT},
-    'StepPersistence': dict.fromkeys(
-        (
-            'id',
-            'description',
-            'defer_loading',
-            'agent_name',
-            'run_id',
-            'parent_run_id',
-            'metadata',
-            'capture_frontier',
-        ),
-        _DISAGREEMENT,
-    ),
 }
 
 KNOWN_UNLOADABLE: dict[str, dict[str, str]] = {'ReportToolErrors': {'exceptions': _DISAGREEMENT}}
@@ -102,7 +90,6 @@ _SCHEMA_ERRORS: dict[str, tuple[type[Exception], str]] = {
     _HOSTED_MCP: (SchemaError, "'cls' must be valid as the first argument to 'isinstance'"),
 }
 KNOWN_SCHEMA_FAILURES: dict[str, str] = {
-    'Coder': _SCHEMA_FAILURE,
     'ToolOutputLimits': _SCHEMA_FAILURE,
     **dict.fromkeys(
         ('DayAI', 'GitHub', 'Grain', 'Linear', 'LogfireMCP', 'Notion', 'Ordinal', 'PostHog', 'Pylon', 'Slack'),
