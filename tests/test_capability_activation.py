@@ -603,3 +603,14 @@ async def test_a_run_resumed_with_deferred_tool_results_activates_before_it_exec
     )
 
     assert log == ['audit: before_run', 'audit: activate (active=True)', 'refund', 'audit: deactivate']
+
+
+async def test_a_run_resumed_from_a_suspended_response_activates_before_the_request_that_continues_it() -> None:
+    log: list[str] = []
+    suspended = ModelResponse(parts=[TextPart('working')], provider_response_id='job', state='suspended')
+
+    await Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log, with_toolset=False)]).run(
+        message_history=[ModelRequest.user_text_prompt('hi'), suspended]
+    )
+
+    assert log == ['audit: before_run', 'audit: activate (active=True)', 'model request', 'audit: deactivate']
