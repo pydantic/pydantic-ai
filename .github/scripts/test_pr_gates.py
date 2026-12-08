@@ -336,6 +336,7 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     filename = upload.settings['path'].rsplit('/', 1)[1]
     assert evaluate['MERGE_VERIFICATION'] == f'{download.settings["path"]}/{filename}'
     assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
+    assert evaluate['DOWNLOAD_OUTCOME'] == f'${{{{ steps.{download.id}.outcome }}}}'
 
 
 def test_the_review_gates_environment_has_one_user():
@@ -1755,9 +1756,10 @@ def run_verify_job(monkeypatch: pytest.MonkeyPatch) -> int:
     return review_gates.main()
 
 
-def run_publisher_job(monkeypatch: pytest.MonkeyPatch, result: str) -> int:
+def run_publisher_job(monkeypatch: pytest.MonkeyPatch, result: str, download: str = 'success') -> int:
     monkeypatch.setattr(sys, 'argv', ['review_gates.py'])
     monkeypatch.setenv('VERIFY_RESULT', result)
+    monkeypatch.setenv('DOWNLOAD_OUTCOME', download)
     return review_gates.main()
 
 
@@ -1797,6 +1799,13 @@ def test_the_publisher_fails_closed_on_a_verification_it_cannot_use(
         elif isinstance(content, bytes):
             path.write_bytes(content)
     assert run_publisher_job(monkeypatch, result) == 1
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+def test_the_publisher_fails_closed_on_a_file_a_failed_download_left(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+    assert run_verify_job(monkeypatch) == 0
+    assert run_publisher_job(monkeypatch, 'success', download='failure') == 1
     assert merge_group_statuses(github)['github-dir'] == 'failure'
 
 

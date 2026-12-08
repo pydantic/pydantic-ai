@@ -264,6 +264,7 @@ jobs:
       # Without the file the evaluation fails the gate, so a failed download must not stop the job before it.
       # `none` is not an id, so that download fails; an empty id would download every artifact of the run.
       - name: Download the merge verification
+        id: download
         if: steps.pending.outputs.active == 'true' && needs.review-target.outputs.group != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -283,4 +284,6 @@ jobs:
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
           MERGE_VERIFICATION: ${{ runner.temp }}/merge-verification/merge-verification.json
           VERIFY_RESULT: ${{ needs.merge-group-verify.result }}
+          # A file can stay behind a failed download: the action checks the digest after it extracts.
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
         run: python3 .github/scripts/review_gates.py

@@ -1244,7 +1244,11 @@ def main() -> int:
         Path(env['MERGE_VERIFICATION']).write_bytes(_VERIFIED_MERGES.dump_json(verified))
         return 0
     verified = None
-    if env.get('MERGE_GROUP_SHA') and env.get('VERIFY_RESULT') == 'success':
+    if (
+        env.get('MERGE_GROUP_SHA')
+        and env.get('VERIFY_RESULT') == 'success'
+        and env.get('DOWNLOAD_OUTCOME') == 'success'
+    ):
         try:
             verified = _VERIFIED_MERGES.validate_json(Path(env['MERGE_VERIFICATION']).read_bytes())
         except OSError as error:
