@@ -1442,6 +1442,9 @@ require one request per turn, such as Bedrock Converse and Gemini, never see tha
 With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of
 summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep
 still-true details, remove stale ones, merge in new facts, under a fixed structure.
+`incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt`
+and `instructions` as they are. It also applies between chunks when a long history is summarized in
+chunks, even with `incremental=False`.
 
 > **Behavior change: `incremental=True` is the default.** Every existing `SummarizingCompaction`
 > user gets a different summary-call prompt from this release on: once a prior summary exists, the
