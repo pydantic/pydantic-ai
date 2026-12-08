@@ -37,6 +37,7 @@ from ..tool_manager import ToolManager
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
 from ..usage import RunUsage
 from .abstract import AbstractToolset, ToolsetTool
+from .prefixed import PrefixedToolset
 from .prepared import PreparedToolset
 from .wrapper import WrapperToolset
 
@@ -99,6 +100,13 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     @property
     def tool_name(self) -> str:
         return bridge_tool_name(self.server)
+
+    def prefixed(self, prefix: str) -> PrefixedToolset[AgentDepsT]:
+        """Prefix the bridge and the server's tools behind it, as `prefixed` would prefix the server's tools natively.
+
+        The model names the server's tool in its bridge call, and policies match that name, so it's the prefixed one.
+        """
+        return PrefixedToolset(replace(self, wrapped=self.wrapped.prefixed(prefix)), prefix)
 
     async def _server_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """The server's tools as a native call would find them: owned by the bridge's capability, after `prepare_tools`."""

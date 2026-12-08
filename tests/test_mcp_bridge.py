@@ -813,3 +813,39 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
     assert [name for name, _ in observer.seen].count('add') == 1
+
+
+async def test_a_capabilitys_tool_prefix_names_the_servers_tools_behind_the_bridge():
+    """`prefix_tools` prefixes the server's tools as it would natively, so a policy keyed on the prefixed name sees it."""
+    observer = Observer()
+    received = Received()
+    responses = [
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'kb_call_docs_tool',
+                    {'tool_name': 'kb_add', 'args_json': '{"a": 1, "b": 2}'},
+                    tool_call_id='call',
+                )
+            ]
+        )
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[MCP(local=docs_server(), id='docs').with_authority('none').prefix_tools('kb'), observer],
+    )
+    result = await agent.run('hi')
+
+    assert [tool.name for tool in received.tools[0]] == ['kb_call_docs_tool']
+    # The catalog lists the name the model must call, which is the one a policy matches.
+    assert any('"name": "kb_add"' in str(part.content) for part in statements(result.all_messages()))
+    assert ('kb_add', {'a': 1, 'b': 2}) in observer.seen
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [
+        ('kb_call_docs_tool', 3)
+    ]
