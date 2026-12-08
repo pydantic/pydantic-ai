@@ -575,7 +575,7 @@ class TestRequestModelIsTheOneResolved:
             capability, _ctx(self.RUN, messages=request_context.messages), request_context
         )
 
-        assert len(request_context.messages) < 12, "the request model's window would have triggered"
+        assert len(request_context.messages) < 12, "the run model's 1,000-token window should have triggered"
 
     async def test_sliding_window_stays_quiet_on_the_run_model(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=10_000_000, request=1_000)
@@ -586,7 +586,7 @@ class TestRequestModelIsTheOneResolved:
             capability, _ctx(self.RUN, messages=request_context.messages), request_context
         )
 
-        assert len(request_context.messages) == 12, "the request model's window would have triggered"
+        assert len(request_context.messages) == 12, "the request model's 1,000-token window must not trigger"
 
     async def test_summarizing_compaction(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=1_000, request=10_000_000)
@@ -600,22 +600,60 @@ class TestRequestModelIsTheOneResolved:
 
     async def test_clear_tool_results(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=1_000, request=10_000_000)
-        capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.1)
-        request_context = _request_context(_history(6), self.REQUEST)
+        capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.1, keep_pairs=1)
+        request_context = _request_context(_tool_history(4), self.REQUEST)
 
-        assert (
-            await _process_history(capability, _ctx(self.RUN, messages=request_context.messages), request_context)
-            is request_context
+        request_context = await _process_history(
+            capability, _ctx(self.RUN, messages=request_context.messages), request_context
+        )
+
+        assert _tool_return_contents(request_context.messages).count(_CLEARED) == 3, (
+            "the run model's 1,000-token window should have cleared the old results"
+        )
+
+    async def test_clear_tool_results_stays_quiet_on_the_run_model(self, monkeypatch: pytest.MonkeyPatch):
+        self._windows(monkeypatch, run=10_000_000, request=1_000)
+        capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.1, keep_pairs=1)
+        request_context = _request_context(_tool_history(4), self.REQUEST)
+
+        request_context = await _process_history(
+            capability, _ctx(self.RUN, messages=request_context.messages), request_context
+        )
+
+        assert _tool_return_contents(request_context.messages).count(_CLEARED) == 0, (
+            "the request model's 1,000-token window must not trigger"
         )
 
     async def test_deduplicate_file_reads(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=1_000, request=10_000_000)
-        capability: DeduplicateFileReads[None] = DeduplicateFileReads(file_key=lambda call: None, max_fraction=0.1)
-        request_context = _request_context(_history(6), self.REQUEST)
+        capability: DeduplicateFileReads[None] = DeduplicateFileReads(
+            file_key=lambda call: str(call.args.get('path')) if isinstance(call.args, dict) else None,
+            max_fraction=0.1,
+        )
+        request_context = _request_context(_tool_history(3, tool_name='read_file', path='a.py'), self.REQUEST)
 
-        assert (
-            await _process_history(capability, _ctx(self.RUN, messages=request_context.messages), request_context)
-            is request_context
+        request_context = await _process_history(
+            capability, _ctx(self.RUN, messages=request_context.messages), request_context
+        )
+
+        assert _tool_return_contents(request_context.messages).count(_SUPERSEDED) == 2, (
+            "the run model's 1,000-token window should have superseded the older reads"
+        )
+
+    async def test_deduplicate_file_reads_stays_quiet_on_the_run_model(self, monkeypatch: pytest.MonkeyPatch):
+        self._windows(monkeypatch, run=10_000_000, request=1_000)
+        capability: DeduplicateFileReads[None] = DeduplicateFileReads(
+            file_key=lambda call: str(call.args.get('path')) if isinstance(call.args, dict) else None,
+            max_fraction=0.1,
+        )
+        request_context = _request_context(_tool_history(3, tool_name='read_file', path='a.py'), self.REQUEST)
+
+        request_context = await _process_history(
+            capability, _ctx(self.RUN, messages=request_context.messages), request_context
+        )
+
+        assert _tool_return_contents(request_context.messages).count(_SUPERSEDED) == 0, (
+            "the request model's 1,000-token window must not trigger"
         )
 
     async def test_tiered_compaction(self, monkeypatch: pytest.MonkeyPatch):
