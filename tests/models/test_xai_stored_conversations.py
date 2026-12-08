@@ -10,11 +10,13 @@ HTTP cassettes the other model tests use, and cassette matching wouldn't check t
 from __future__ import annotations as _annotations
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, ModelRequest, ModelResponse, ToolReturnPart, UserPromptPart
+from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models._history_digest import continuation_digest, history_hasher
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
@@ -98,6 +100,53 @@ async def test_xai_streamed_snapshots_are_signed_only_once_the_stream_has_finish
         digests = [response.history_digest async for response in result.stream_response(debounce_by=None)]
 
     assert digests[0] is None and digests[-1] is not None
+
+
+async def test_xai_response_started_from_an_unverified_seed_id_is_not_signed(allow_model_requests: None):
+    """An id of the application's own, with no stored response to verify, still continues; its response is unsigned.
+
+    xAI holds the seed's history, which a digest of the local suffix wouldn't cover, so a later child can't pass a check
+    and bring back turns nobody signed.
+    """
+    mock_client = MockXai.create_mock([create_response(content='from the seed')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, instructions='Be brief.')
+
+    result = await agent.run(
+        'continue',
+        model_settings=XaiModelSettings(xai_store_messages=True, xai_previous_response_id='seed-id'),
+    )
+
+    *_, response = result.all_messages()
+    assert isinstance(response, ModelResponse) and response.history_digest is None
+    assert get_mock_chat_create_kwargs(mock_client)[0]['previous_response_id'] == 'seed-id'
+
+
+async def test_xai_response_is_signed_over_the_history_it_was_sent(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
+    """Redacting the shared history while a request is pending can't change what its response is signed over."""
+    mock_client = MockXai.create_mock([create_response(content='ok')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    sent_first = ModelRequest(parts=[UserPromptPart('earlier secret')])
+    history: list[ModelMessage] = [sent_first, ModelResponse(parts=[TextPart('noted')])]
+    original = XaiModel._create_chat  # pyright: ignore[reportPrivateUsage]
+
+    async def create_chat(self: XaiModel, messages: list[ModelMessage], *args: Any) -> Any:
+        chat = await original(self, messages, *args)
+        messages[0] = ModelRequest(parts=[UserPromptPart('redacted')])
+        return chat
+
+    monkeypatch.setattr(XaiModel, '_create_chat', create_chat)
+    result = await Agent(m).run(
+        'again', message_history=history, model_settings=XaiModelSettings(xai_store_messages=True)
+    )
+
+    *rest, response = result.all_messages()
+    assert isinstance(response, ModelResponse)
+    sent = [sent_first, *rest[1:]]
+    expected = continuation_digest(history_hasher(sent, None), response.parts, response.provider_response_id)
+    assert response.history_digest == expected
 
 
 async def test_xai_previous_response_id_starts_over_without_a_stored_digest(allow_model_requests: None):

@@ -1094,14 +1094,13 @@ class XaiModel(Model[AsyncClient]):
         )
 
         settings = cast(XaiModelSettings, model_settings or {})
+        # What the digest covers is taken before the request goes out, so redacting the shared history while it is
+        # pending can't change what a response is signed over from what xAI was sent.
+        history = self._history_to_record(messages, settings, model_request_parameters)
         chat = await self._create_chat(messages, settings, model_request_parameters)
         with _map_api_errors(self.model_name):
             response = await chat.sample()
-        return with_history_digest(
-            self._process_response(response),
-            self._history_to_record(messages, settings, model_request_parameters),
-            bind_response_id=True,
-        )
+        return with_history_digest(self._process_response(response), history, bind_response_id=True)
 
     @asynccontextmanager
     async def request_stream(
@@ -1119,13 +1118,12 @@ class XaiModel(Model[AsyncClient]):
         )
 
         settings = cast(XaiModelSettings, model_settings or {})
+        history = self._history_to_record(messages, settings, model_request_parameters)
         chat = await self._create_chat(messages, settings, model_request_parameters)
         response_stream = chat.stream()
         try:
             streamed_response = await self._process_streamed_response(
-                response_stream,
-                model_request_parameters,
-                history=self._history_to_record(messages, settings, model_request_parameters),
+                response_stream, model_request_parameters, history=history
             )
             yield streamed_response
         finally:
@@ -1142,13 +1140,18 @@ class XaiModel(Model[AsyncClient]):
         """What a stored response is created from, to digest with it, so a later request can continue from it.
 
         `messages` is the whole history, also when the request continued from an earlier response, since the server
-        holds that one and what it was created from too. The instructions go first, as the server holds them.
+        holds that one and what it was created from too. The instructions go first, as the server holds them. `None`
+        when the request started from a response it can't verify, or the messages aren't stored.
         """
         if not settings.get('xai_store_messages'):
             return None
-        return _history_hasher(
-            messages, self._get_instruction_parts(messages, model_request_parameters), self._history_digest_key
-        )
+        instruction_parts = self._get_instruction_parts(messages, model_request_parameters)
+        continued, _, sent = _continuation(list(messages), settings, instruction_parts, self._history_digest_key)
+        if continued is None and sent.get('xai_previous_response_id'):
+            # Started from a response this request can't verify (an id of the application's own): xAI holds a history
+            # the digest wouldn't cover, so a response of it is not signed, and only continues by id.
+            return None
+        return _history_hasher(messages, instruction_parts, self._history_digest_key)
 
     def _process_response(self, response: chat_types.Response) -> ModelResponse:
         """Convert xAI SDK response to pydantic_ai ModelResponse.
