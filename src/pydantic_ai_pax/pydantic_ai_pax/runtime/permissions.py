@@ -189,22 +189,23 @@ def _denied_calls(messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str,
     """
     calls: dict[str, ToolCallPart] = {}
     denied: list[ToolCallPart] = []
-    for message in messages:
-        for part in message.parts:
-            if isinstance(part, ToolCallPart):
-                calls[part.tool_call_id] = part
-            elif isinstance(part, ToolReturnPart):
-                if part.outcome == 'denied' and part.tool_call_id in calls:
-                    denied.append(calls[part.tool_call_id])
-                try:
-                    cell = _CellRecord.model_validate(part.metadata)
-                except ValidationError:
-                    continue
-                nested = cell.tool_calls
-                denied += [
-                    nested[id] for id, ret in cell.tool_returns.items() if ret.outcome == 'denied' and id in nested
-                ]
+    for part in (part for message in messages for part in message.parts):
+        if isinstance(part, ToolCallPart):
+            calls[part.tool_call_id] = part
+        elif isinstance(part, ToolReturnPart):
+            denied += _denied_by(part, calls)
     return [(call.tool_name, call.args_as_dict()) for call in denied]
+
+
+def _denied_by(part: ToolReturnPart, calls: dict[str, ToolCallPart]) -> list[ToolCallPart]:
+    """The calls `part` shows were denied: its own, and those of the `run_code` cell it returns."""
+    own = [calls[part.tool_call_id]] if part.outcome == 'denied' and part.tool_call_id in calls else []
+    try:
+        cell = _CellRecord.model_validate(part.metadata)
+    except ValidationError:
+        return own
+    nested = cell.tool_calls
+    return own + [nested[id] for id, ret in cell.tool_returns.items() if ret.outcome == 'denied' and id in nested]
 
 
 class _CellRecord(BaseModel):
