@@ -22,7 +22,7 @@ from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, _groupable  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 
@@ -152,6 +152,25 @@ async def test_a_resumed_conversation_keeps_a_plugin_loaded_mid_conversation_app
     assert len(set(model.instructions)) == 1
     assert model.appended(2) == []
     await resumed.loader.close('exit')
+
+
+async def test_resuming_another_conversation_decides_the_plugin_modes_again(tmp_path: Path) -> None:
+    model, [first, second] = live(tmp_path, sessions=2)
+    await first.loader.load_all()
+    await first.prompt('Hi')
+    write(first, greeter())
+    await first.loader.enable('greeter')
+    await first.prompt('Again')
+    await second.loader.load_all()
+    await second.prompt('Fresh')
+    assert model.instructions[2] is not None and 'Use greet to greet.' in model.instructions[2]
+    second.session.replace_messages(first.session.messages)
+    await second.loader.fire(ConversationChanged(conversation_id='resumed', title=None))
+    await second.prompt('Resumed')
+    assert model.instructions[3] == model.instructions[0]
+    assert model.appended(3) == []
+    await first.loader.close('exit')
+    await second.loader.close('exit')
 
 
 async def test_a_plugin_enabled_before_the_first_turn_is_part_of_the_instructions(tmp_path: Path) -> None:
@@ -307,9 +326,17 @@ class Workspaced(AbstractCapability[None]):
         return None  # pragma: no cover
 
 
-def test_a_capability_supplying_the_workspace_or_deferring_one_is_not_grouped() -> None:
+@dataclass
+class Guard(AbstractCapability[None]):
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        pass  # pragma: no cover
+
+
+def test_a_capability_setting_up_the_run_or_deferring_one_is_not_grouped() -> None:
     assert _groupable(Capability[None](instructions='Grouped.'))
     assert not _groupable(Workspaced())
+    assert not _groupable(Guard())
+    assert _groupable(Capability[None](instructions='Wrapped.').prefix_tools('x'))
     assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
     assert not _groupable(lambda ctx: None)
 

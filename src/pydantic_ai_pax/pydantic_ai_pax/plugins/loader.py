@@ -40,6 +40,7 @@ from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.plugins import (
     ComposerAnswerer,
     Conversation,
+    ConversationChanged,
     DepsT,
     ForkInfo,
     FullScreen,
@@ -181,17 +182,25 @@ class PluginLoads(AbstractCapability[DepsT]):
             ctx.load_capability(group)
 
 
-_PASS_THROUGH = {AbstractCapability.get_workspace, WrapperCapability.get_workspace, CombinedCapability.get_workspace}
+# What a deferred group's members can't do: core sets these up before the group loads, or never for a member.
+_RUN_SETUP = ('get_workspace', 'get_model', 'get_wrapper_model', 'wrap_run', 'before_run')
+_PASS_THROUGH = {
+    getattr(base, method)
+    for base in (AbstractCapability, WrapperCapability, CombinedCapability)
+    for method in _RUN_SETUP
+}
 
 
 def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
-    """Whether `capability` can join a deferred group: not a function, nothing in it deferred or supplying the workspace."""
+    """Whether `capability` can join a deferred group: not a function, nothing in it deferred or setting up the run."""
     if not isinstance(capability, AbstractCapability):
         return False
     root = cast('AbstractCapability[Any]', capability)
     found = [root]
     root.apply(found.append)
-    return not any(c.defer_loading or type(c).get_workspace not in _PASS_THROUGH for c in found)
+    return not any(
+        c.defer_loading or any(getattr(type(c), method) not in _PASS_THROUGH for method in _RUN_SETUP) for c in found
+    )
 
 
 class SessionPlugins(Generic[DepsT]):
@@ -265,6 +274,8 @@ class SessionPlugins(Generic[DepsT]):
         self._session_start = session_start
         self._full_screen = full_screen
         self._conversation = conversation
+        # The conversation plugin modes were decided for, so switching to another decides them again.
+        self._moded_for = conversation.conversation_id if conversation is not None else None
         self._session_id = session_id
         self._status = status
         self._submit_prompt = submit_prompt
@@ -579,6 +590,7 @@ class SessionPlugins(Generic[DepsT]):
             yield
         finally:
             self._starting = False
+            self._moded_for = self._conversation.conversation_id if self._conversation is not None else None
 
     async def _load_all(self, *, fresh: bool) -> None:
         if self.enabled:
@@ -967,6 +979,10 @@ class SessionPlugins(Generic[DepsT]):
 
         Process-scoped plugins get it as this session's, with `host.live.current()` naming it.
         """
+        if isinstance(event, ConversationChanged) and event.conversation_id != self._moded_for:
+            self._moded_for = event.conversation_id
+            self._deferred.clear()
+            self._deferred.update(name for name in self._loaded if self._loaded_in_history(name))
         with handling(self.live_session):
             for name, loaded in list(self._loaded.items()):
                 try:
