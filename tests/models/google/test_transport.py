@@ -476,8 +476,26 @@ async def test_nano_banana_function_tool_raises(
         await agent.run('Call `favorite_color`.')
 
 
-@pytest.mark.parametrize('model_class', ['GoogleModel', 'GoogleInteractionsModel'])
-async def test_google_image_generation_8k_size_is_sent(allow_model_requests: None, model_class: str) -> None:
+@pytest.mark.parametrize(
+    ('model_class', 'config_key', 'expected'),
+    [
+        pytest.param(
+            'GoogleModel',
+            'generationConfig',
+            snapshot({'responseModalities': ['IMAGE'], 'imageConfig': {'imageSize': '8K'}}),
+            id='GoogleModel',
+        ),
+        pytest.param(
+            'GoogleInteractionsModel',
+            'response_format',
+            snapshot({'type': 'image', 'image_size': '8K'}),
+            id='GoogleInteractionsModel',
+        ),
+    ],
+)
+async def test_google_image_generation_8k_size_is_sent(
+    allow_model_requests: None, model_class: str, config_key: str, expected: object
+) -> None:
     """`'8K'` reaches the wire on both Google model classes, whose SDK literals don't list it yet.
 
     A mock transport rather than a recording: an 8K response is about 29 MB. Both requests were verified live on
@@ -500,12 +518,7 @@ async def test_google_image_generation_8k_size_is_sent(allow_model_requests: Non
         with pytest.raises(ModelHTTPError, match='stop here'):
             await agent.run('A banana on a plate')
 
-    if model_class == 'GoogleModel':
-        assert bodies[0]['generationConfig'] == snapshot(
-            {'responseModalities': ['IMAGE'], 'imageConfig': {'imageSize': '8K'}}
-        )
-    else:
-        assert bodies[0]['response_format'] == snapshot({'type': 'image', 'image_size': '8K'})
+    assert bodies[0][config_key] == expected
 
 
 @pytest.mark.parametrize(

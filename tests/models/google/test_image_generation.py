@@ -52,6 +52,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 
 pytestmark = [
@@ -436,6 +437,15 @@ async def test_google_nano_banana_returns_an_image(
     assert request_capture.body(':generateContent')['generationConfig'] == snapshot(
         {'responseModalities': ['IMAGE'], 'thinkingConfig': {'include_thoughts': True, 'thinking_level': 'MINIMAL'}}
     )
+
+
+async def test_google_interactions_nano_banana_returns_an_image(allow_model_requests: None, gemini_api_key: str):
+    model = GoogleInteractionsModel('gemini-nano-banana-3', provider=GoogleProvider(api_key=gemini_api_key))
+    agent = Agent(model, output_type=BinaryImage)
+
+    result = await agent.run('Draw a teal kite.')
+
+    assert result.output.media_type == 'image/jpeg'
 
 
 THOUGHT_IMAGE_PROMPT = 'Create a labeled infographic of the axolotl life cycle, with four stages and a title banner.'
