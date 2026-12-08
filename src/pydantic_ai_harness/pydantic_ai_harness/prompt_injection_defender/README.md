@@ -224,8 +224,8 @@ When the defense blocks (`block_high_risk=True` on the capability or on a suppli
 `defense`), the run fails with a `RuntimeError` if ONNX Runtime is installed and the
 semantic classifier cannot classify a result, unless the defense already blocks that
 result. A result with no text to classify is not a failure. A report-only defense
-continues the run after an inference failure. Tier 3 provider failures follow StackOne
-Defender's own handling.
+continues the run after an inference failure, and a report-only supplied defense after
+a load failure too. Tier 3 provider failures follow StackOne Defender's own handling.
 Under durable execution, a model load failure in `classify` raises `UserError`, which
 durable engines do not retry. For the `RuntimeError` above, the engine's retry policy applies to
 the `classify` operation, so the run fails once the attempts are exhausted. Temporal's
