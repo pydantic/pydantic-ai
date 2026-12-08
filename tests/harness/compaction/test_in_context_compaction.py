@@ -17,6 +17,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -152,8 +154,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         await agent.run(message_history=messages, compact=True)
 
-        [(sent, _)] = recorder.compactions
-        assert sent[:-1] == messages[:1]
+        # The instruction goes in the prefix's last request, as the merged request would carry it.
+        [([sent], _)] = recorder.compactions
+        assert sent.parts[:-1] == messages[0].parts
         system, part, call, returned = sent_parts(recorder.requests[0])
         assert (system, part, call, returned) == (
             messages[0].parts[0],
@@ -213,6 +216,40 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         # The failed compaction request is counted in the run.
         assert result.usage.requests == 2
         assert result.usage.output_tokens == 60 + 1
+
+    async def test_sends_the_prefix_prepared_for_the_model(self):
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        feedback = RetryFeedbackPart('Try again.', retry=RetryInfo(cause='model_retry'))
+        messages = [*history(), ModelRequest(parts=[feedback]), ModelResponse(parts=[TextPart('Retried.')])]
+
+        await agent.run('next', message_history=messages, compact=True)
+
+        [(sent, _)] = recorder.compactions
+        rendered = [part for message in sent for part in message.parts if isinstance(part, UserPromptPart)]
+        assert not any(isinstance(part, RetryFeedbackPart) for message in sent for part in message.parts)
+        assert any('<pyai:retry_feedback>' in str(part.content) for part in rendered)
+
+    async def test_a_filtered_record_is_left_to_the_next_handler(self):
+        filtered = ModelResponse(parts=[TextPart('<summary>partial</summary>')], finish_reason='content_filter')
+        recorder = Recorder(record=filtered)
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert summarize.calls == 1
+
+    async def test_a_skipped_record_is_priced(self):
+        unpriced = ModelResponse(
+            parts=[TextPart('no record')], usage=RECORD_USAGE, model_name='gpt-4o', provider_name='openai'
+        )
+        model = FunctionModel(Recorder(record=unpriced), model_name='gpt-4o')
+        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert result.usage.cost
 
     async def test_records_a_skipped_record_on_a_span(self, capfire: CaptureLogfire):
         recorder = Recorder(record='no record')

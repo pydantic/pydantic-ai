@@ -4,26 +4,26 @@ from __future__ import annotations
 
 import html
 from collections.abc import Iterator, Sequence
+from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
-from itertools import takewhile
+from itertools import islice
 from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UnexpectedModelBehavior
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    SystemPromptPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
-from pydantic_ai_harness.compaction._shared import record_failed_compaction
+from pydantic_ai_harness.compaction._shared import keep_standing_system_prompt, record_failed_compaction
 
 __all__ = ('InContextCompaction',)
 
@@ -93,14 +93,16 @@ def _parse_record(
     Quotes and logs can hold raw `<` and `&`, so this matches tags rather than parsing XML. Quotes are only taken
     from outside the summary, a `source` naming one of `tool_names` is read as that tool's, and the caps apply to
     the well-formed quotes: the first `max_quotes` are kept, each cut to `max_quote_chars` with a `[...]` marker.
+    Framing tags in the summary are neutralized, as in the quotes.
     """
     start = text.find('<summary>')
     end = text.find('</summary>', start)
     if start < 0 or end < 0 or not (summary := text[start + len('<summary>') : end].strip()):
         return None
     outside = text[:start] + text[end + len('</summary>') :]
-    quotes = [quote for attributes, body in _quote_elements(outside) if (quote := _quote(attributes, body, tool_names))]
-    return _Record(summary, tuple(_capped(quote, max_quote_chars) for quote in quotes[:max_quotes]))
+    quotes = (quote for attributes, body in _quote_elements(outside) if (quote := _quote(attributes, body, tool_names)))
+    capped = tuple(_capped(quote, max_quote_chars) for quote in islice(quotes, max_quotes))
+    return _Record(neutralize_tags(summary), capped)
 
 
 def _quote_elements(text: str) -> Iterator[tuple[str, str]]:
@@ -215,39 +217,41 @@ class InContextCompaction(AbstractCapability[Any]):
         if request.focus and (focus := request.focus.strip()):
             instruction += f'\n\nFocus the record on: {focus}'
         prefix = messages[:kept_from]
-        response = await conversation.model.request(
-            [*prefix, ModelRequest(parts=[UserPromptPart(instruction)])],
-            conversation.settings,
-            _text_parameters(conversation.parameters, conversation.model),
-        )
-        record = _parse_record(
-            response.text or '',
-            tool_names=_tool_names(prefix, conversation.parameters),
-            max_quotes=self.max_quotes,
-            max_quote_chars=self.max_quote_chars,
+        model = conversation.model
+        parameters = _text_parameters(conversation.parameters, model)
+        # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
+        sent = model.prepare_messages(_with_instruction(prefix, instruction), parameters)
+        response = await model.request(sent, conversation.settings, parameters)
+        filtered = response.finish_reason == 'content_filter'
+        record = (
+            None
+            if filtered
+            else _parse_record(
+                response.text or '',
+                tool_names=_tool_names(prefix, conversation.parameters),
+                max_quotes=self.max_quotes,
+                max_quote_chars=self.max_quote_chars,
+            )
         )
         if record is None:
-            # No result carries this request's usage, so the run counts it here.
+            # No result carries this request's usage, so the run counts it here, priced if the response wasn't.
+            if response.usage.cost is None:
+                with suppress(LookupError):
+                    response.usage.cost = response.cost().total_price
             ctx.usage.incr(response.usage)
             ctx.usage.requests += 1
             if ctx.usage_limits is not None:  # pragma: no branch (an agent run always has limits)
                 ctx.usage_limits.check_tokens(ctx.usage)
                 ctx.usage_limits.check_cost(ctx.usage)
-            error = UnexpectedModelBehavior(
-                f'{conversation.model.model_name!r} returned no compaction record with a `<summary>`.',
-                body=response.text,
-            )
+            error = UnexpectedModelBehavior(f'{model.model_name!r} returned no compaction record with a `<summary>`.')
             if request.reason == 'manual':
                 raise error
             record_failed_compaction(ctx, strategy='in_context', skipped='no_record', error=error, messages=messages)
             return None
         part = CompactionPart(content=record.render())
         tail = messages[kept_from:]
-        compacted = reinject_pinned(
-            prefix,
-            [ModelRequest(parts=[*_standing_prompt(prefix), part]), *tail],
-            protected_tail=len(tail),
-            insert_at=1,
+        compacted = keep_standing_system_prompt(
+            prefix, tail, reinject_pinned(prefix, [ModelRequest(parts=[part]), *tail], insert_at=1)
         )
         return CompactionResult(
             messages=compacted,
@@ -259,22 +263,22 @@ class InContextCompaction(AbstractCapability[Any]):
 
 
 def _turn_start(messages: Sequence[ModelMessage]) -> int:
-    """Where the turn being answered starts: its request, or the response whose tool calls it answers."""
+    """Where the turn being answered starts: its request, or the response whose tool calls it answers.
+
+    The same rule as core's `NativeCompaction`, so the two keep the same turn.
+    """
     start = len(messages) - 1
     if start > 0 and isinstance(previous := messages[start - 1], ModelResponse) and previous.tool_calls:
         start -= 1
     return start
 
 
-def _standing_prompt(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
-    """The standing system prompt the history opens with, as core counts it: leading parts of the leading requests."""
-    parts = [part for message in takewhile(_is_request, messages) for part in message.parts]
-    leading = takewhile(lambda part: isinstance(part, SystemPromptPart) and part.scope != 'request', parts)
-    return [part for part in leading if isinstance(part, SystemPromptPart)]
-
-
-def _is_request(message: ModelMessage) -> bool:
-    return isinstance(message, ModelRequest)
+def _with_instruction(prefix: list[ModelMessage], instruction: str) -> list[ModelMessage]:
+    """*prefix* with *instruction* as a user prompt after it, in its last request if it ends with one."""
+    part = UserPromptPart(instruction)
+    if isinstance(last := prefix[-1], ModelRequest):
+        return [*prefix[:-1], replace(last, parts=[*last.parts, part])]
+    return [*prefix, ModelRequest(parts=[part])]
 
 
 def _text_parameters(parameters: ModelRequestParameters, model: Model) -> ModelRequestParameters:
