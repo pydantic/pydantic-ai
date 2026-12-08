@@ -261,10 +261,13 @@ async def test_an_agents_draft_never_answers_a_question() -> None:
         async def ask() -> None:
             responses.append(await answerer(question_request()))
 
-        # The agent's message is recalled for editing, which leaves its text in the composer as that agent's draft.
+        # The agent's message is recalled for editing and, with the queue empty, kept as that agent's plain draft.
         live.submit(QueuedPrompt('please run the tests', source='orchestrating agent'))
         [entry] = live.queued_prompts()
         live.edit_queue_entry(entry)
+        live.discard(entry)
+        assert live.buffer.text == 'please run the tests'
+        assert live.queued_prompts() == []
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()

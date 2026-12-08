@@ -178,6 +178,7 @@ class LivePrompt:
         self._action_draft_source: str | None = None
         self._recall_queue: list[QueuedPrompt] = []
         self._recall_target: QueuedPrompt | None = None
+        self._recall_draft_source: str | None = None
         self._search_target: QueuedPrompt | None = None
         self._submitted = asyncio.Event()
         self._animate = asyncio.Event()
@@ -885,7 +886,12 @@ class LivePrompt:
         elif (editing := self._editing) is not None:
             # Only Enter saves an edit: the prompt runs unchanged, or is removed if cleared, as Esc leaves it, and Up
             # finds the edit in history.
-            if (edit := self.buffer.text.strip()) and expand_bare_command(edit) != editing.text:
+            # An agent's message stays out of history, where recalling it would make it the user's.
+            if (
+                editing.source is None
+                and (edit := self.buffer.text.strip())
+                and expand_bare_command(edit) != editing.text
+            ):
                 self.history.append_string(edit)
                 self.buffer.history.append(edit)
             self.stop_editing()
@@ -950,11 +956,16 @@ class LivePrompt:
             self.restore_action_draft()
             return
         self.output.view.follow()
-        self.history.append_string(text)
-        self.buffer.history.append(text)
+        self._remember(text, source=source)
         route = self._deliver(command, recorded=text, target=target, source=source)
         self.restore_action_draft()
         telemetry.record('prompt submitted', route=route, recalled=recalled, **_submission(command, self.commands))
+
+    def _remember(self, text: str, *, source: str | None) -> None:
+        """Add sent `text` to history, unless an agent wrote it: recalling it from there would make it the user's."""
+        if source is None:
+            self.history.append_string(text)
+            self.buffer.history.append(text)
 
     def _take_source(self, target: QueuedPrompt | None) -> str | None:
         """Who wrote what the draft sends, when an agent did, which sending it ends."""
@@ -1005,6 +1016,7 @@ class LivePrompt:
         if self.buffer.history_index is None:
             self._recall_queue = self.queued_prompts()
             self._recall_target = self._editing
+            self._recall_draft_source = self._draft_source
             if self._editing is None:
                 self._shelved_draft = self.buffer.text
         self.buffer.vertical(
@@ -1015,8 +1027,15 @@ class LivePrompt:
         offset = self.buffer.recall_offset
         if offset == 0:
             self._edit(self._recall_target)
+            self._draft_source = self._recall_draft_source
         elif offset is not None:
-            self._edit(self._recall_queue[offset] if -offset <= len(self._recall_queue) else None)
+            entry = self._recall_queue[offset] if -offset <= len(self._recall_queue) else None
+            self._edit(entry)
+            # An entry the run took meanwhile is only text in the draft, but still its author's.
+            if entry is not None and self._editing is not entry:
+                self._draft_source = entry.source
+            else:
+                self._draft_source = self._recall_draft_source
 
     def _steered(self, text: str, *, source: str | None = None) -> bool:
         """Hand prompt text to the active run; commands, shell lines and another agent's messages never steer.

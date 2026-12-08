@@ -1,5 +1,7 @@
 """A prompt another agent wrote stays that agent's in history, however early its run stops."""
 
+from collections.abc import AsyncIterator
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -8,8 +10,9 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelSource, TextContent, UserPromptPart
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
@@ -85,5 +88,84 @@ async def test_an_agents_prompt_stays_the_agents_when_the_run_stops_before_the_m
 
     parts = parts_of(session.messages)
     assert [part for part in parts if isinstance(part, UserPromptPart)] == []
-    assert [part.content for part in parts if isinstance(part, ParentMessagePart)] == ['please run the tests']
+    assert [(part.content, part.source) for part in parts if isinstance(part, ParentMessagePart)] == [
+        ('please run the tests', ModelSource('orchestrating agent'))
+    ]
     assert len([part for part in parts if isinstance(part, AgentMessagesPart)]) == 1
+
+
+async def test_the_users_steering_during_an_agents_turn_stays_the_users(tmp_path: Path) -> None:
+    """Only the prompt the agent sent is its message: what the user steers into that turn stays a user prompt."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            assert session.steer('only the unit tests, please')
+            yield {0: DeltaToolCall(name='look', json_args='{}')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+
+    @agent.tool_plain
+    def look() -> str:
+        return 'looked'
+
+    session = Session(
+        agent, deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'), workspace=tmp_path
+    )
+    await session.prompt('please run the tests', source='orchestrating agent')
+
+    parts = parts_of(session.messages)
+    assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['only the unit tests, please']
+    assert [part.content for part in parts if isinstance(part, ParentMessagePart)] == ['please run the tests']
+
+
+class Rewrite(AbstractCapability[None]):
+    """Rewrites the prompt in the request's own copy only, leaving the history's as it was."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = [
+            replace(
+                message,
+                parts=[
+                    replace(part, content='please run the [redacted]') if isinstance(part, UserPromptPart) else part
+                    for part in message.parts
+                ],
+            )
+            if isinstance(message, ModelRequest)
+            else message
+            for message in request_context.messages
+        ]
+        return request_context
+
+
+async def test_a_hooks_rewritten_copy_of_an_agents_prompt_reaches_the_model_as_the_agents(tmp_path: Path) -> None:
+    received: list[ModelMessage] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        received.extend(messages)
+        yield 'done'
+
+    session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None), capabilities=[Rewrite()]),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+    await session.prompt('please run the tests', source='orchestrating agent')
+
+    # The model reads the hook's text, framed as the agent's message, and never the prompt as the user's.
+    texts = [
+        part.content
+        if isinstance(part.content, str)
+        else ''.join(item.content for item in part.content if isinstance(item, TextContent))
+        for part in parts_of(received)
+        if isinstance(part, UserPromptPart)
+    ]
+    assert texts[-1] == '<agent_message>please run the [redacted]</agent_message>'
+    assert 'please run the [redacted]' not in texts
+    assert not any('please run the tests' in text for text in texts)
+    stored = parts_of(session.messages)
+    assert [part.content for part in stored if isinstance(part, ParentMessagePart)] == ['please run the tests']

@@ -70,29 +70,40 @@ class AgentPrompt(AbstractCapability[object]):
     ) -> 'ModelRequestContext':
         if ctx.run_step != 1:
             return request_context
-        request = next(
-            message for message in ctx.messages if isinstance(message, ModelRequest) and message.run_id == ctx.run_id
-        )
-        prompt = next(part for part in request.parts if isinstance(part, UserPromptPart))
-        # In history, and in the request about to be sent, which an earlier hook may have given a copy of it.
+        prompt = _run_prompt(ctx.messages, ctx.run_id)
+        assert prompt is not None and isinstance(prompt.content, str), 'the run started from a text prompt'
+        # The request about to be sent holds the prompt or a copy an earlier hook made, which it may have rewritten.
+        copy = _run_prompt(request_context.messages, ctx.run_id)
         # The prompt's current content, which an input guardrail may have redacted, not the text it started as.
-        assert isinstance(prompt.content, str), 'the run started from a text prompt'
         delivered = agent_request(prompt.content, self.source, ctx.messages).parts
+        if copy is not None and copy != prompt and isinstance(copy.content, str):
+            # A rewritten copy is framed with its own text, which keeps the hook's rewrite in what the model reads.
+            _replace_part(copy, agent_request(copy.content, self.source, ctx.messages).parts, request_context.messages)
         _replace_part(prompt, delivered, [*ctx.messages, *request_context.messages])
         return request_context
+
+
+def _run_prompt(messages: Sequence[ModelMessage], run_id: str) -> UserPromptPart | None:
+    """The prompt run `run_id` started from: the user prompt in its first request."""
+    request = next(
+        (message for message in messages if isinstance(message, ModelRequest) and message.run_id == run_id), None
+    )
+    return None if request is None else next((part for part in request.parts if isinstance(part, UserPromptPart)), None)
 
 
 def voiced_history(messages: list[ModelMessage], source: str, run_id: str) -> list[ModelMessage]:
     """`messages` with the prompt of run `run_id` read as `source`'s message, as it is once its run reaches the model.
 
     A run that stops before that, as one whose input guardrail blocks the prompt does, leaves it a plain
-    `UserPromptPart`, which a later turn would send as the user's own words.
+    `UserPromptPart`, which a later turn would send as the user's own words. Only the run's first request holds that
+    prompt: a later one's user prompt is the user's own steering.
     """
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest) and message.run_id == run_id:
             prompt = next((part for part in message.parts if isinstance(part, UserPromptPart)), None)
             if prompt is not None and isinstance(prompt.content, str):
                 _replace_part(prompt, agent_request(prompt.content, source, messages[:index]).parts, [message])
+            break
     return messages
 
 

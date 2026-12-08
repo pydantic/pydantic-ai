@@ -74,7 +74,12 @@ def _question_text(request: PlanApprovalRequest) -> str:
 
 
 def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:
-    """What the user decided: declining keeps planning, and a typed answer stays in plan mode with that feedback."""
+    """What the user decided: declining keeps planning, and a typed answer stays in plan mode with that feedback.
+
+    An answer another agent wrote is never the user's approval, so it keeps planning.
+    """
+    if response.answered_by is not None:
+        return PlanApprovalDecision(approved=False)
     answer = response.answers[0] if response.answers and not response.cancelled else None
     if answer is None:
         return PlanApprovalDecision(approved=False)

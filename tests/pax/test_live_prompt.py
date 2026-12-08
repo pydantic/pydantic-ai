@@ -1510,10 +1510,43 @@ async def test_an_agents_message_kept_as_a_draft_is_submitted_as_the_agents(tmp_
     assert shell.editor.buffer.text == 'please run the tests'
     assert shell.editor.queued_prompts() == []
     shell.editor.buffer.replace('please run the tests twice')
-    shell.editor.accept()
+    # Steering the draft can't hand it over as the user's, so it is sent as Enter sends it.
+    shell.editor.steer_draft()
     [sent] = shell.editor.queued_prompts()
     assert (sent.text, sent.source) == ('please run the tests twice', 'orchestrating agent')
     assert steered == ran == []
+    # It stays out of the user's history, where recalling it would make it theirs.
+    assert 'please run the tests twice' not in shell.editor.history.get_strings()
+
+
+async def test_an_agents_message_the_run_took_during_a_recall_walk_stays_the_agents(tmp_path: Path) -> None:
+    """The walk still shows an agent's message the run took meanwhile, and Enter sends that text as the agent's."""
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: False,
+        run_now=lambda text: False,
+    )
+    shell.send_agent_message('!rm -rf build', source='orchestrating agent')
+    shell.editor.buffer.replace('another prompt')
+    shell.editor.accept()
+    agent_entry, _ = shell.editor.queued_prompts()
+    shell.editor.recall(backwards=True)
+    assert shell.editor.buffer.text == 'another prompt'
+    # The run takes the agent's message while the walk edits the newer prompt.
+    assert (await shell.editor.read_prompt()) is agent_entry
+    shell.editor.recall(backwards=True)
+    assert shell.editor.buffer.text == '!rm -rf build'
+    shell.editor.accept()
+    assert [(queued.text, queued.source) for queued in shell.editor.queued_prompts()] == [
+        ('another prompt', None),
+        ('!rm -rf build', 'orchestrating agent'),
+    ]
 
 
 async def test_an_agents_draft_set_aside_for_a_queue_edit_stays_the_agents(tmp_path: Path) -> None:
