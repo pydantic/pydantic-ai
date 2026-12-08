@@ -86,11 +86,17 @@ class TagSpec:
         holdback_cap: int = DEFAULT_HOLDBACK_CAP,
         start_only: bool = False,
     ) -> TagSpec:
-        """A tag whose opening and closing tags are exact strings, like the `thinking_tags` of a model profile."""
+        """A tag whose opening and closing tags are exact strings, like the `thinking_tags` of a model profile.
+
+        An empty `open_tag` starts the tag immediately from the beginning of the text and runs until the first
+        `close_tag`, without re-opening afterward. `close_tag` must not be empty.
+        """
+        if not close_tag:
+            raise ValueError('`close_tag` must not be empty')
         return cls(
             name=open_tag,
             body=body,
-            open_trigger=open_tag[0],
+            open_trigger=open_tag[0] if open_tag else '',
             close_trigger=close_tag[0],
             match_open=_literal_matcher(open_tag),
             match_close=_literal_matcher(close_tag),
@@ -210,12 +216,20 @@ class TextTagScanner:
     def __init__(self, specs: Iterable[TagSpec], *, skip_code: bool = False) -> None:
         self._specs = tuple(specs)
         self._skip_code = skip_code
-        self._open_re = re.compile('[' + re.escape(''.join({spec.open_trigger for spec in self._specs})) + ']')
+        open_triggers = ''.join({spec.open_trigger for spec in self._specs if spec.open_trigger})
+        self._open_re = re.compile(f'[{re.escape(open_triggers)}]') if open_triggers else None
         self._buf = ''
         self._active: TagSpec | None = None
         self._open_raw = ''
         self._text_seen = False
+        self._empty_open_spec = next((spec for spec in self._specs if not spec.open_trigger), None)
+        self._empty_open_used = False
         self._reset_code_state()
+
+    @property
+    def awaiting_empty_open(self) -> bool:
+        """Whether an empty-open tag will start as soon as text arrives."""
+        return self._empty_open_spec is not None and not self._empty_open_used
 
     @property
     def streaming_spec(self) -> TagSpec | None:
@@ -249,6 +263,7 @@ class TextTagScanner:
                 out.append(TagEnd(spec, '', closed=False))
                 self._active = None
             self._text_seen = False
+            self._empty_open_used = False
             self._reset_code_state()
         return out
 
@@ -317,6 +332,9 @@ class TextTagScanner:
         out: list[Segment] = []
         buf, self._buf = self._buf, ''
         pos = 0
+        if self._empty_open_spec is not None and not self._empty_open_used and pos < len(buf):
+            self._empty_open_used = True
+            self._open_tag(self._empty_open_spec, '', out)
         while pos < len(buf):
             if self._active is None:
                 pos, held = self._scan_text(buf, pos, final, out)
@@ -331,6 +349,9 @@ class TextTagScanner:
 
     def _scan_text(self, buf: str, pos: int, final: bool, out: list[Segment]) -> tuple[int, bool]:
         """Scan text outside any tag, up to where a tag starts (or the text is held back)."""
+        if self._open_re is None:
+            self._emit_text(out, buf[pos:])
+            return len(buf), False
         while pos < len(buf):
             m = self._open_re.search(buf, pos)
             if m is None:

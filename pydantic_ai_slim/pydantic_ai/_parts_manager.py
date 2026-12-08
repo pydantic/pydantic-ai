@@ -315,7 +315,8 @@ class ModelResponsePartsManager:
                 TextTagScanner([TagSpec.literal(*thinking_tags, start_only=True)])
             )
         elif (
-            state.scanner.streaming_spec is None
+            thinking_tags[0]
+            and state.scanner.streaming_spec is None
             and not state.scanner.holding
             and self._existing_text_part(vendor_part_id) is None
         ):
@@ -331,7 +332,11 @@ class ModelResponsePartsManager:
             self._holding_thinking[vendor_part_id] = state
         else:
             self._holding_thinking.pop(vendor_part_id, None)
-        if not content and (state.scanner.streaming_spec is not None or not state.scanner.holding):
+        if (
+            not content
+            and not state.scanner.awaiting_empty_open
+            and (state.scanner.streaming_spec is not None or not state.scanner.holding)
+        ):
             # A delta without text still carries metadata, which goes to the part the text would have been part of.
             segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]
         # The citations are for the text of this delta, wherever it ends up: released now or held back.
