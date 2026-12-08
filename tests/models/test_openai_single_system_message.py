@@ -24,6 +24,7 @@ import pytest
 from pydantic_ai import (
     Agent,
     CachePoint,
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -278,7 +279,8 @@ async def test_a_continued_response_keeps_the_instructions_in_the_top_level_fiel
         )
 
     [body] = bodies
-    assert body['instructions'] == INSTRUCTIONS
+    # With no standing system prompt, the announcement opens the instructions wherever they go.
+    assert body['instructions'] == f'{ANNOUNCEMENT}\n\n{INSTRUCTIONS}'
     assert body['previous_response_id'] == 'resp_0'
     assert body['input'] == [{'role': 'user', 'content': 'What color is the sky?'}]
 
@@ -333,6 +335,50 @@ async def test_an_auto_chain_starts_with_the_one_system_message():
     assert continued['input'] == [{'role': 'user', 'content': 'And at night?'}]
     # The stored input holds them, and the host may ignore the top-level field anyway.
     assert 'instructions' not in continued
+
+
+async def test_an_automatic_conversation_without_a_conversation_yet_starts_with_the_one_system_message():
+    """With `openai_conversation_id='auto'` and no conversation to continue, the instructions join the leading message.
+
+    The request sends no conversation ID, so nothing stored holds the leading system message, and a host that ignores
+    the top-level field would never read them. Not a VCR test: the claim is the request body, which cassette matching
+    doesn't check.
+    """
+    body = await run_and_capture(
+        GPT_OSS_ROUTES['mantle-responses'],
+        system_prompt=SYSTEM_PROMPT,
+        instructions=INSTRUCTIONS,
+        model_settings=OpenAIResponsesModelSettings(openai_conversation_id='auto'),
+    )
+
+    assert 'instructions' not in body and 'conversation' not in body
+    assert body['input'][0] == {
+        'role': 'system',
+        'content': f'{ANNOUNCEMENT}\n\n{SYSTEM_PROMPT}\n\n{INSTRUCTIONS}',
+    }
+
+
+async def test_a_plaintext_summary_does_not_keep_the_instructions_out_of_an_auto_chain():
+    """A plaintext `CompactionPart` is sent as user text, so the chain's stored input still starts with the instructions.
+
+    Only a compaction item retains the window's leading system items. Not a VCR test: the claim is the request body,
+    which cassette matching doesn't check.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier question')]),
+        ModelResponse(parts=[CompactionPart(content='The user asked an earlier question.')]),
+    ]
+
+    body = await run_and_capture(
+        GPT_OSS_ROUTES['mantle-responses'],
+        system_prompt=None,
+        instructions=INSTRUCTIONS,
+        message_history=history,
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+    )
+
+    assert 'instructions' not in body
+    assert body['input'][0] == {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{INSTRUCTIONS}'}
 
 
 async def test_changed_instructions_restart_an_auto_chain():

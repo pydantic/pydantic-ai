@@ -1687,6 +1687,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             system_prompt_role,
             chained_instructions=chained_instructions,
             continues_chain=previous_response_id is not None,
+            in_conversation=conversation_id is not None,
             uses_server_side_state=uses_server_side_state,
         )
 
@@ -1746,6 +1747,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         *,
         chained_instructions: Sequence[str],
         continues_chain: bool,
+        in_conversation: bool,
         uses_server_side_state: bool,
     ) -> str | Omit:
         """Move the instructions that belong in leading input messages there, and return what's left of the field.
@@ -1767,6 +1769,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             openai_messages,
             uses_server_side_state=uses_server_side_state,
             continues_chain=continues_chain,
+            in_conversation=in_conversation,
         ):
             single_system_message = profile.get('honors_only_first_system_message', False)
             return self._relocate_instructions(
@@ -1858,8 +1861,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """
         profile = self.profile
         system_prompt_role = profile.get('openai_system_prompt_role', None) or 'system'
+        # Only a compaction the request sends as an item keeps the window's leading system items; a plaintext summary
+        # goes out as user text, so the instructions still need their place in the stored input.
         if model_settings.get('openai_previous_response_id') != 'auto' or any(
-            isinstance(part, CompactionPart) for message in messages for part in message.parts
+            isinstance(message, ModelResponse)
+            and isinstance(part, CompactionPart)
+            and self.accepts_stateless_artifacts(message, part)
+            and part.provider_details
+            and 'encrypted_content' in part.provider_details
+            for message in messages
+            for part in message.parts
         ):
             return []
         instruction_parts = self._get_instruction_parts(messages, model_request_parameters) or []
@@ -1896,6 +1907,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         *,
         uses_server_side_state: bool,
         continues_chain: bool,
+        in_conversation: bool,
     ) -> bool:
         """Whether the instructions move into the input, to be cached, carry a breakpoint or join the one system message.
 
@@ -1914,7 +1926,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # the request that starts an `openai_previous_response_id` chain: its stored input then starts with them.
             # A request continuing a given response, or adding to a conversation, which may already hold items,
             # doesn't resend them. One continuing an `'auto'` chain leaves them out: see `_chained_instructions`.
-            return not continues_chain and model_settings.get('openai_conversation_id') is None
+            return not continues_chain and not in_conversation
         # Instructions relocated into a stored response's input would be replayed to any request
         # that continues it, next to that request's own instructions.
         if uses_server_side_state:
