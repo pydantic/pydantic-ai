@@ -350,7 +350,9 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert made.built == [path], 'one session the whole time'
 
 
-async def test_a_runs_session_turns_are_its_in_flight_work(tmp_path: Path, repository: Path) -> None:
+async def test_a_runs_session_turns_are_its_in_flight_work(
+    tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The run tracks each session it drives as detached in-flight work until that session is idle."""
     async with parent(tmp_path) as made:
         tools, in_flight = made.tools, made.ctx.in_flight
@@ -372,14 +374,39 @@ async def test_a_runs_session_turns_are_its_in_flight_work(tmp_path: Path, repos
         assert 'Hello from the workspace: say hi.' in await tools.session_wait(made.ctx, first, timeout=10)
         assert in_flight.live() == () and turn.state == 'succeeded', 'settled once idle, after the queued input'
 
-        await tools.session_send(made.ctx, first, 'block')
+        await tools.session_send(made.ctx, first, 'ask')
+        assert 'asks:' in await tools.session_wait(made.ctx, first, timeout=10)
         [blocked] = in_flight.live()
         later = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _in_flight=InFlightRegistry([]))
         await tools.session_send(later, first, 'say hi')
         assert blocked.state == 'cancelled', "a later run takes over the earlier run's tracking"
         [taken] = later.in_flight.live()
-        tools._track(later, first, 'replaced')  # pyright: ignore[reportPrivateUsage]
-        assert taken.state == 'cancelled' and later.in_flight.live() == (), "a replacement session's work is its own"
+
+        # Move the followed session out of the checkout while keeping it busy so `session_start` opens a replacement.
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        moved = applied(
+            await tools.view(first),
+            lambda message: isinstance(message, Snapshot) and message.session.workspace == str(elsewhere.resolve()),
+            monkeypatch,
+        )
+        [old_session] = made.sessions_in((await tools.workspaces().get(first)).path)
+        channel = made.service.channel(old_session)
+        channel.send(f'/workspace {elsewhere}')
+        channel.send('block')
+        assert await tools.session_interrupt(first) == 'Interrupted.'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await moved.wait()
+        assert later.in_flight.live() == (taken,), 'still busy after moving'
+
+        await tools.session_start(later, first, 'ask')
+        assert taken.state == 'cancelled', "a replacement session's work is its own"
+        [replaced] = later.in_flight.live()
+        assert replaced is not taken and replaced.name == first and replaced.state == 'running'
+        assert 'asks:' in await tools.session_wait(later, first, timeout=10)
+        assert await tools.session_interrupt(first) == 'Interrupted.'
+        assert 'last turn: cancelled' in await tools.session_wait(later, first, timeout=10)
+        assert replaced.state == 'succeeded' and later.in_flight.live() == ()
 
         await tools.session_send(later, second, 'block')
         [blocking] = later.in_flight.live()
