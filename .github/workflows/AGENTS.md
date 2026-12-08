@@ -803,7 +803,9 @@ waiting for it first when in progress), so `classify` re-reads the labels. It do
 next push already reads the label, and does nothing for a fork's pull request, which is `full` already and has no
 write token. When the label is `douwebot`, it also adds `ci:full`, because the bot removes `douwebot` once it has
 reviewed and the pushes after the review should keep the full tier. A label added with `GITHUB_TOKEN` starts no
-workflow, so that does not start `ci-full-tier.yml` again.
+workflow, so that does not start `ci-full-tier.yml` again. The sender check runs in its own read-only job, and only
+the rerun job holds the per-PR concurrency group, so an unrelated or unauthorized label event never cancels a rerun
+already in flight.
 
 Known gap: until the full rerun's `check` finishes, the earlier fast `check` is the latest result on that commit. The
 merge group runs everything, so a fast pass that a full run would have failed costs a merge-group run, never

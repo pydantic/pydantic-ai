@@ -549,7 +549,7 @@ def test_fast_skipped_jobs_are_exactly_the_ones_gated_on_the_tier():
 def test_integration_jobs_skip_when_their_classifier_is_skipped(event_name: str, ref_type: str):
     """With `harness-integration-changes` skipped, no integration job runs, except for a tag."""
     jobs = _mapping(_workflow()['jobs'])
-    context = {
+    context: dict[str, object] = {
         'github': {
             'event_name': event_name,
             'ref_type': ref_type,

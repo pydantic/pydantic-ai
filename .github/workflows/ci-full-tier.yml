@@ -11,24 +11,18 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ci-full-tier-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
-  rerun:
-    name: Rerun CI on the full tier
+  authorize:
+    name: Require a sender with write access
     if: >-
       (github.event.label.name == 'ci:full' || github.event.label.name == 'douwebot')
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # Runs no pull request code and checks nothing out: it only calls the Actions and labels APIs.
+    timeout-minutes: 5
+    # Holds no write token, and sits outside the `rerun` job's concurrency group: an unauthorized or unrelated
+    # label event must not cancel a rerun already in flight.
     permissions:
-      actions: write
-      # Adds `ci:full` when `douwebot` is added: the bot removes `douwebot` once it has reviewed, and every
-      # later push should keep the full tier.
-      pull-requests: write
+      contents: read
     steps:
       # Cancelling and rerunning runs needs write access, so the label's sender must hold it too, as `bots.yml`
       # requires for `douwebot`: a Triage user can add labels.
@@ -53,6 +47,23 @@ jobs:
               exit 1
               ;;
           esac
+
+  rerun:
+    name: Rerun CI on the full tier
+    needs: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only an authorized request enters the group, so only another authorized request can cancel this one.
+    concurrency:
+      group: ci-full-tier-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # Runs no pull request code and checks nothing out: it only calls the Actions and labels APIs.
+    permissions:
+      actions: write
+      # Adds `ci:full` when `douwebot` is added: the bot removes `douwebot` once it has reviewed, and every
+      # later push should keep the full tier.
+      pull-requests: write
+    steps:
       - name: Keep the full tier after `douwebot` is removed
         if: github.event.label.name == 'douwebot'
         env:
