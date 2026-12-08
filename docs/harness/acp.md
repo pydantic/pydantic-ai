@@ -234,7 +234,7 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 
 ## API
 
-```python {test="skip"}
+```python {test="skip - signature listing, not a complete call"}
 run_acp_stdio(            # async; serve until the client disconnects
     agent,
     *,
