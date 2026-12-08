@@ -111,7 +111,7 @@ By default, a `Model` instance runs locally and keeps its own provider, client, 
 | `output_type` | `str` | Local advisor output specification. Non-default values require local execution. |
 | `max_uses` | `None` | Maximum consultations in one executor model request. An int must be at least `1`; a callable returns the limit for each request. |
 | `max_tokens` | `None` | Maximum output tokens for each consultation. Must be at least `1024`. |
-| `caching` | `None` | Native-only prompt caching, as for `ModelSettings.cache`: a retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'`. Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
+| `caching` | `None` | Native-only prompt caching, as for `ModelSettings.cache`: a retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'` and `False` turns it off (and wins a merge). Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
 | `forward_history` | `False` | Forward completed executor message history to local consultations. |
 | `id` | `'advisor'` | Capability and toolset ID. Advisors that share it merge into one. |
 | `defer_loading` | `False` | Make `Advisor` an [on-demand capability](../capabilities/on-demand.md): its tools stay hidden until the model loads it by `id`. |

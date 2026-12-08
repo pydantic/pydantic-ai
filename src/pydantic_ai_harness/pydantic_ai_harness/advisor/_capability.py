@@ -6,7 +6,7 @@ import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Self, TypeVar
+from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
 
 from typing_extensions import TypeIs, deprecated
 
@@ -18,7 +18,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
 from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
-from pydantic_ai.settings import CacheSetting, ModelSettings
+from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
@@ -73,12 +73,25 @@ def _executor_service(model: AbstractModel) -> str:
 _Mode = Literal['auto', 'native', 'local']
 
 
-def _cache_ttl(caching: CacheSetting | None) -> Literal['5m', '1h'] | None:
-    """`caching` as the TTL Anthropic's advisor takes: a retention snaps down to `'5m'` or `'1h'`."""
+def _cache_ttl(caching: CacheSetting | None) -> Literal['5m', '1h', False] | None:
+    """`caching` as the TTL Anthropic's advisor takes: a retention snaps down to `'5m'` or `'1h'`, as for `ModelSettings.cache`."""
     if caching is None or caching is False:
-        return None
-    retention = caching if isinstance(caching, str) else None if caching is True else caching.get('retention')
-    return '1h' if retention in ('1h', '12h') else '5m'
+        return caching
+    config: CacheConfig = {} if caching is True else {'retention': caching} if isinstance(caching, str) else caching
+    if unknown := sorted(set(config) - set(CacheConfig.__annotations__)):
+        raise UserError(f'Unknown `caching` option(s) {unknown}. Use `retention` and `messages`.')
+    if not config.get('messages', True):
+        raise UserError(
+            "`Advisor(caching=...)` caches the advisor's transcript, its conversation, so `messages=False` would "
+            'cache nothing. Pass `caching=False` to turn caching off.'
+        )
+    retention = config.get('retention', '5m')
+    if retention not in _RETENTIONS:
+        raise UserError(f'Unknown `caching` retention {retention!r}. Use `True`, `False`, or one of {_RETENTIONS}.')
+    return '1h' if _RETENTIONS.index(retention) >= _RETENTIONS.index('1h') else '5m'
+
+
+_RETENTIONS: tuple[CacheRetention, ...] = get_args(CacheRetention)
 
 
 """The deprecated `Advisor.mode` values."""
@@ -141,8 +154,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     and local execution path.
     """
 
-    caching: Literal['5m', '1h'] | None
-    """Prompt-cache TTL for the advisor's transcript. Native-only; ignored by local tools.
+    caching: Literal['5m', '1h', False] | None
+    """Prompt-cache TTL for the advisor's transcript, or `False` for none. Native-only; ignored by local tools.
 
     Supported by: Anthropic.
     """
@@ -220,7 +233,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             max_uses: Maximum consultations in one executor model request.
             max_tokens: Maximum output tokens for each consultation.
             caching: Prompt caching for the native advisor's transcript, as for `ModelSettings.cache`: a
-                retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'`, and `False` is `None`.
+                retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'`, and `False` turns it off.
             forward_history: Whether local consultations receive the executor's message history.
             id: The capability id. Defaults to the class-level `id`: `'advisor'`, or a subclass's own.
             defer_loading: Whether to make this an on-demand capability, whose tools the model loads by `id`.
@@ -565,7 +578,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             model=model_name,
             max_uses=max_uses,
             max_tokens=self.max_tokens,
-            provider_settings={'anthropic': {'caching': self.caching}} if self.caching is not None else None,
+            provider_settings={'anthropic': {'caching': self.caching}} if self.caching else None,
         )
 
     @staticmethod

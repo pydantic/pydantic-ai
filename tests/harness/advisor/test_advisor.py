@@ -5,7 +5,7 @@ import re
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -882,17 +882,33 @@ class TestAdvisor:
         ('caching', 'ttl'),
         [
             (None, None),
-            (False, None),
+            (False, False),
             (True, '5m'),
             ({}, '5m'),
             ('30m', '5m'),
             ('1h', '1h'),
-            ({'retention': '12h', 'messages': False}, '1h'),
+            ({'retention': '12h'}, '1h'),
         ],
     )
-    def test_caching_takes_a_cache_setting(self, caching: CacheSetting | None, ttl: str | None) -> None:
+    def test_caching_takes_a_cache_setting(self, caching: CacheSetting | None, ttl: str | bool | None) -> None:
         assert Advisor[None]('test', caching=caching).caching == ttl
         assert Advisor[None].from_spec('test', caching=caching).caching == ttl
+
+    @pytest.mark.parametrize(
+        ('caching', 'match'),
+        [
+            ('2h', 'Unknown `caching` retention'),
+            ({'ttl': '1h'}, 'Unknown `caching` option'),
+            ({'retention': '1h', 'messages': False}, 'would cache nothing'),
+        ],
+    )
+    def test_caching_rejects_what_it_cannot_honor(self, caching: Any, match: str) -> None:
+        with pytest.raises(UserError, match=match):
+            Advisor[None]('test', caching=caching)
+
+    def test_caching_false_survives_a_merge(self) -> None:
+        merged = Advisor[None].combine([Advisor[None]('test', caching='1h'), Advisor[None]('test', caching=False)])
+        assert isinstance(merged, Advisor) and merged.caching is False
 
     def test_from_spec_forwards_its_fields(self) -> None:
         advisor = Advisor[None].from_spec(
