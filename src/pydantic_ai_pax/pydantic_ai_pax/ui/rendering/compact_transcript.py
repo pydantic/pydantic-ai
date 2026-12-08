@@ -708,7 +708,8 @@ class CompactTranscript:
     def add_tool_result(self, event: FunctionToolResultEvent) -> None:
         """Update a tool call's status, failure reason, or captured masked output."""
         call_id = event.part.tool_call_id
-        if call_id in self._wrapped_run_codes:
+        if event.part.tool_name == 'run_code' and call_id in self._wrapped_run_codes:
+            self._wrapped_run_codes.discard(call_id)
             self._finish_wrapped_run_code(event)
             return
         tracked = self._resolve_result_entry(event)
@@ -730,8 +731,10 @@ class CompactTranscript:
 
     def _finish_wrapped_run_code(self, event: FunctionToolResultEvent) -> None:
         call_id = event.part.tool_call_id
+        had_failed_child = call_id in self._failed_children
+        self._failed_children.discard(call_id)
         reason = tool_failure_reason(event)
-        if reason and call_id not in self._failed_children:
+        if reason and not had_failed_child:
             bounded_reason = reason[:_MAX_PREVIEW_CHARS]
             entry = _ToolEntry(
                 tool_call_id=call_id,

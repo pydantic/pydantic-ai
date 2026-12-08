@@ -1559,3 +1559,33 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     await mono_rend.on_stream_event(_result('write_file', 'w1', 'permission denied', outcome='failed'))
     await mono_rend.finish()
     assert '● Wrote 1 file · 1 failed (out.txt)' in mono_out.getvalue()
+
+    # 6. Reusing an earlier wrapped `run_code` tool_call_id for a later refused `write_file` does not swallow refusal.
+    surf_reuse, rend_reuse = _live(width=100)
+    await rend_reuse.on_stream_event(_call('run_code', 'shared-id', code='await read_file(path="a.py")'))
+    await rend_reuse.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'a.py'}, tool_call_id='shared-id__0'))
+    )
+    await rend_reuse.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='shared-id__0'))
+    )
+    await rend_reuse.on_stream_event(_result('run_code', 'shared-id'))
+    await rend_reuse.on_stream_event(_call('write_file', 'shared-id', path='out.py'))
+    await rend_reuse.on_stream_event(
+        FileChangeRequestedEvent(
+            path='out.py',
+            root_dir='/tmp',
+            operation='write',
+            diff='+bad',
+            truncated=False,
+            cancelled=True,
+            cancel_reason='user declined',
+            tool_call_id='shared-id',
+        )
+    )
+    await rend_reuse.on_stream_event(_result('write_file', 'shared-id'))
+    await rend_reuse.finish()
+    assert _rows(surf_reuse, width=100) == [
+        '● Explored 1 file (a.py)',
+        '● Wrote 1 file · 1 failed (out.py) · ctrl+o to expand',
+    ]
