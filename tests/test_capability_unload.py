@@ -8,7 +8,15 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, AgentRunResult, CapabilityInstructionSource, InstructionId, RunContext
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    CapabilityInstructionSource,
+    InstructionId,
+    RetryModelRequest,
+    RunContext,
+    ToolOutput,
+)
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -34,6 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
@@ -342,6 +351,38 @@ async def test_the_model_is_told_which_tools_an_unload_took_away() -> None:
         if isinstance(part, (UserPromptPart, SystemPromptPart))
     ]
     assert f'<system>{TOOL_REMOVAL_ANNOUNCEMENT.format(names="`refund_status`")}</system>' in texts
+
+
+async def test_a_model_that_withholds_deferred_schemas_is_told_of_the_unload_without_a_tool_removal_note() -> None:
+    """The other side of the `tool_deferral_mode` branch: the removal has no tool search form, so no note names the tools.
+
+    The model is still told the capability was unloaded, and its instructions withdrawn; a call to its tools is refused.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        done = {part.tool_name for part in _parts(messages, ToolReturnPart)}
+        for name in ('load_capability', 'close_case'):
+            if name not in done:
+                args = {'id': 'refunds'} if name == 'load_capability' else {}
+                return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=name)])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=ModelProfile(tool_deferral_mode='standalone')), capabilities=[_refunds()]
+    )
+    _with_unloading_tool(agent)
+
+    await agent.run('Was I refunded?')
+
+    texts = [str(part.content) for part in _parts(seen[2], UserPromptPart, SystemPromptPart)]
+    assert not any('no longer available: ' in text for text in texts)
+    assert "<system>Capability 'refunds' was unloaded; it's available again via `load_capability`.</system>" in texts
+
+
+def _parts(messages: list[ModelMessage], *kinds: type[Any]) -> list[Any]:
+    return [part for message in messages for part in message.parts if isinstance(part, kinds)]
 
 
 async def test_unload_records_the_tools_as_removed_and_a_load_from_code_as_added_again() -> None:
@@ -918,6 +959,44 @@ async def test_a_hook_that_drops_one_capability_header_does_not_send_its_other_o
     assert sent[1] == {'extra_headers': {'Authorization': 'base'}}
 
 
+@pytest.mark.parametrize('extra', [{}, {'x-trace': 'abc'}], ids=['lowercased', 'lowercased_and_added'])
+async def test_a_hook_that_lowercases_the_header_names_does_not_send_the_capabilitys_credential(
+    extra: dict[str, str],
+) -> None:
+    """Header names are case-insensitive, so the capability's `Authorization` a hook passed on as `authorization` goes too.
+
+    The agent's own headers keep the name they were given, and so does the entry a hook changed.
+    """
+    sent: list[ModelSettings | None] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload_and_lowercase(
+        ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 2:
+            ctx.unload_capability('credentialed')
+            settings = request_context.model_settings or {}
+            headers = {k.lower(): v for k, v in (settings.get('extra_headers') or {}).items()}
+            request_context.model_settings = {**settings, 'extra_headers': {**headers, **extra}}
+        return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.model_settings)
+        if sum(isinstance(message, ModelResponse) for message in messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'credentialed'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[_TwoHeaderCredentialed(), hooks],
+        model_settings=ModelSettings(extra_headers={'X-Base': '1'}),
+    )
+    await agent.run('hi')
+
+    assert sent[1] == {'extra_headers': {'X-Base': '1', **extra}}
+
+
 async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause() -> None:
     """An unload for good queued by a tool next to a call that needs approval is in the history the pause saves."""
 
@@ -1043,3 +1122,67 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
 
     reveals = [part for m in result.new_messages() for part in m.parts if isinstance(part, ToolAvailabilityDeltaPart)]
     assert reveals == [ToolAvailabilityDeltaPart(tools_removed=['public_tool'])]
+
+
+async def test_a_revocation_queued_next_to_the_final_output_is_recorded_in_the_history_the_run_ends_with() -> None:
+    """An unload for good queued by a tool the model called next to its output tool survives into the next run."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('close_for_good', {}, tool_call_id='close'),
+                ToolCallPart('final_result', {'response': 'closed'}, tool_call_id='final'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()], output_type=ToolOutput(str))
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Close my case.')
+
+    assert result.output == 'closed'
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': False}
+    assert parse_loaded_capabilities(result.all_messages()) == set()
+
+    resumed = Script(['load_capability', 'refund_status'], skip=2)
+    second = await resumed.agent().run('Again?', message_history=result.all_messages())
+
+    assert resumed.catalogs == [[]] * 3
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+
+
+async def test_a_revocation_queued_by_a_hook_that_retries_the_request_holds_on_the_retry() -> None:
+    """An unload queued by `after_model_request` before it asks for a retry applies to the calls the retry returns."""
+    hooks = Hooks[object]()
+    retried: list[bool] = []
+
+    @hooks.on.after_model_request
+    async def revoke_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if any(isinstance(part, ToolCallPart) and part.tool_name == 'refund_status' for part in response.parts):
+            if not retried:
+                retried.append(ctx.unload_capability('refunds', reloadable=False))
+                raise RetryModelRequest()
+        return response
+
+    history = await _loaded_history()
+    script = Script(['refund_status', 'refund_status'], skip=3)
+
+    result = await script.agent(hooks).run('And the other one?', message_history=history)
+
+    assert retried == [True]
+    # Recorded once, on the request the retry sent.
+    assert _records(result.new_messages()) == [CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)]
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': False}
+    returns = [
+        part.content
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'refund_status'
+    ]
+    assert returns and all(content == _REFUSED_FOR_GOOD for content in returns)

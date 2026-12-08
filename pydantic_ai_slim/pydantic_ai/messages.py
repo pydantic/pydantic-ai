@@ -7173,6 +7173,9 @@ def sanitize_messages(
       the part, so it can't earn the system voice, whatever it says. A
       tool-less legacy [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is translated into
       the feedback part it always meant and takes the same rule.
+      [`ToolAvailabilityDeltaPart.tools_removed`][pydantic_ai.messages.ToolAvailabilityDeltaPart.tools_removed] is
+      reset too: only the server records a removal, when it [unloads a capability](../capabilities/on-demand.md#unloading-from-code),
+      and it can be rendered as a system-voice notice.
     - [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions], resetting it to
       `None` (disable with `strip_instructions=False`). An agent run sends the agent's own
       instructions instead, but a direct [`Model.request`][pydantic_ai.models.Model.request] call
@@ -7645,7 +7648,7 @@ def _sanitize_request_parts(
             stripped_system_prompt = True
             continue
         if strip_system_prompts:
-            part = _client_safe_retry_feedback(part)
+            part = _without_tool_removals(_client_safe_retry_feedback(part))
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
             filtered_content = _filter_user_content(
                 part.content,
@@ -7674,6 +7677,17 @@ def _sanitize_request_parts(
         else:
             new_parts.append(part)
     return new_parts, stripped_system_prompt, dropped_capability_part
+
+
+def _without_tool_removals(part: ModelRequestPart) -> ModelRequestPart:
+    """`part` without the tools a `ToolAvailabilityDeltaPart` records as removed.
+
+    Only the server records a removal, as part of an unload it made, and it renders to the model as a system-voice
+    notice naming the tools.
+    """
+    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
+        return replace(part, tools_removed=[])
+    return part
 
 
 def _filter_user_content(

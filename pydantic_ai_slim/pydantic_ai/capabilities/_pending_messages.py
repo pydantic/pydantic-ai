@@ -103,13 +103,15 @@ def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage]) -> No
         )
 
 
-def _record_capability_unloads_at_pause(ctx: RunContext[Any], records: list[CapabilityLoadRecord]) -> None:
-    """Append the capability unloads queued during the step to the history of a run pausing for deferred tools.
+def _record_capability_unloads_at_end(
+    ctx: RunContext[Any], records: list[CapabilityLoadRecord], *, pause: bool
+) -> None:
+    """Append the capability unloads queued during the step to the history of a run that ends, or pauses for deferred tools.
 
-    A queued unload is otherwise lost with the closed queue, and a resumed run would call the capability's tools
-    again, or load it again after a revocation. Recorded as the request that follows a model's would be, marked as
-    part of the pause, with the withdrawal of the instructions it takes out of scope. Queued loads aren't: they only
-    reach history on the next model request, which a pause never makes.
+    A queued unload is otherwise lost with the closed queue, and a later or resumed run would call the capability's
+    tools again, or load it again after a revocation. Recorded as the request that follows a model's would be, marked
+    as part of the pause if `pause`, with the withdrawal of the instructions it takes out of scope. Queued loads
+    aren't: they only reach history on the next model request, which an ended run never makes.
     """
     unloads = [
         record
@@ -125,7 +127,8 @@ def _record_capability_unloads_at_pause(ctx: RunContext[Any], records: list[Capa
         conversation_id=ctx.conversation_id,
         timestamp=now_utc(),
     )
-    mark_deferred_pause(request)
+    if pause:
+        mark_deferred_pause(request)
     append_to_history(ctx, request)
 
 
@@ -169,7 +172,7 @@ def drain_pending_messages_at_end(
     if isinstance(result.data.output, DeferredToolRequests):
         queue = run_queue(ctx)
         recorded = queue.drain_at_pause() or []
-        _record_capability_unloads_at_pause(ctx, queue.pop_capability_loads())
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
         _record_at_pause(ctx, recorded)
         return result
 
@@ -177,8 +180,11 @@ def drain_pending_messages_at_end(
     # final step (e.g. a background task completing while the model produced
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
-    leftover_asap, when_idle = run_queue(ctx).drain_at_end()
+    queue = run_queue(ctx)
+    leftover_asap, when_idle = queue.drain_at_end()
     if not leftover_asap and not when_idle:
+        # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
         return result
 
     return _redirect_with(ctx, [*leftover_asap, *when_idle])

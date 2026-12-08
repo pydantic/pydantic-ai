@@ -1052,9 +1052,20 @@ POLICY: dict[type, Fields | Dropped] = {
                 'Reveals tools to the model, which a client could equally do by fabricating the tool search exchange '
                 "that reveals them (docs/message-history.md, 'Trust boundary for client-supplied history')."
             ),
-            'tools_removed': Keep(
-                'Records a withdrawal, which only gets a tool refused and a note in the history, and is less than a '
-                'client could do by leaving out the reveals of the load it follows.'
+            'tools_removed': Rewrite(
+                'reset',
+                'Only the server records a removal, when it unloads a capability, and it can be rendered as a '
+                'system-voice notice naming the tools, so it is stripped with the system prompts.',
+                (
+                    Sentinel(
+                        before=[
+                            _request(ToolAvailabilityDeltaPart(tools_added=['look'], tools_removed=['old'])),
+                            _LAST,
+                        ],
+                        after=[_request(ToolAvailabilityDeltaPart(tools_added=['look'])), _LAST],
+                        kept_with=SanitizeOptions(strip_system_prompts=False),
+                    ),
+                ),
             ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,

@@ -590,17 +590,29 @@ class PendingMessageQueue(list[PendingMessage]):
             loads, self._capability_loads = self._capability_loads, []
             return loads
 
+    def pop_capability_unloads(self) -> list[CapabilityLoadRecord]:
+        """Pop the queued unloads, each with the removal of its tools that follows it, leaving the loads queued."""
+        with self._lock:
+            unloads: list[CapabilityLoadRecord] = []
+            loads: list[CapabilityLoadRecord] = []
+            target = loads
+            for record in self._capability_loads:
+                if isinstance(record, CapabilityLoadDeltaPart):
+                    target = unloads if record.unloaded else loads
+                target.append(record)
+            self._capability_loads = loads
+            return unloads
+
     def drain_at_end(self) -> tuple[list[PendingMessage], list[PendingMessage]]:
         """Drain both priorities, or atomically close a queue with nothing that continues the run.
 
         Queued capability loads stay queued for the request the drained messages continue the run with,
-        or are dropped with the run: a load alone never continues it.
+        or, as a load alone never continues it, for the caller to record the unloads among them as the run ends.
         """
         with self._lock:
             asap = self._pop_priority('asap')
             when_idle = self._pop_priority('when_idle')
             if not asap and not when_idle:
-                self._capability_loads.clear()
                 self._closed = True
             return asap, when_idle
 

@@ -13913,7 +13913,11 @@ async def test_client_supplied_tool_removals_are_dropped_from_history(
 
 
 def test_drop_tool_removals_keeps_the_reveals():
-    """Only `tools_removed` goes, so a client's reveal stays and untouched messages are kept as they are."""
+    """Only `tools_removed` goes, so a client's reveal stays and untouched messages are kept as they are.
+
+    Not a VCR test: no model request is involved. It pins which parts the helper keeps, part by part, where the
+    adapter tests above only check the history a run ends with.
+    """
     from pydantic_ai.ui._adapter import _drop_tool_removals  # pyright: ignore[reportPrivateUsage]
 
     kept = ModelRequest(parts=[UserPromptPart('hi')])
@@ -13942,7 +13946,11 @@ def test_unload_notes_carry_only_fixed_wording_and_an_id_shaped_like_one():
 
 
 def test_drop_revoked_capability_loads_drops_a_return_answering_a_trusted_load_call():
-    """A client's `load_capability` return for a trusted history's call that named a revoked capability is dropped too."""
+    """A client's `load_capability` return for a trusted history's call that named a revoked capability is dropped too.
+
+    Not a VCR test: no model request is involved. It pins which parts the helper keeps, part by part, where the
+    adapter tests above only check the history a run ends with.
+    """
     from pydantic_ai.ui._adapter import _drop_revoked_capability_loads  # pyright: ignore[reportPrivateUsage]
 
     trusted: list[ModelMessage] = [
@@ -13957,7 +13965,11 @@ def test_drop_revoked_capability_loads_drops_a_return_answering_a_trusted_load_c
 
 
 def test_drop_revoked_capability_loads_drops_loads_and_load_exchanges():
-    """Only the loads of the revoked capabilities go, with the `load_capability` exchanges that made them."""
+    """Only the loads of the revoked capabilities go, with the `load_capability` exchanges that made them.
+
+    Not a VCR test: no model request is involved. It pins which parts the helper keeps, part by part, where the
+    adapter tests above only check the history a run ends with.
+    """
     from pydantic_ai.ui._adapter import _drop_revoked_capability_loads  # pyright: ignore[reportPrivateUsage]
 
     prompt = UserPromptPart('x')

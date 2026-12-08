@@ -4081,6 +4081,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 request_context.model = attempt_model
                 request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
                 baseline.rewind_suspended()
+                baseline = self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
                 await self._start_next_attempt(ctx, request_context, retry)
                 continue
             except BaseException as error:
@@ -4088,6 +4089,43 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 raise
             compaction.commit(ctx)
             return response
+
+    def _apply_unloads_before_retry(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        baseline: _AttemptBaseline,
+    ) -> _AttemptBaseline:
+        """Record the unloads an `after_model_request` hook queued before asking for another attempt, and return its baseline.
+
+        The next attempt is the request that follows the unload, so it takes effect there, as one from
+        `before_model_request` does on the request it prepares: recorded on this step's request, which the attempt
+        sends, with the capability's native tools and model settings dropped, so the calls the attempt's response
+        makes to its tools are refused. Its loads still go on the next step's request, after the calls' results.
+        """
+        unloads = _enqueue.run_queue(run_context).pop_capability_unloads()
+        if not unloads:
+            return baseline
+        # Applied to the request as the before-chain left it, which every attempt starts from.
+        attempt_model = request_context.model
+        request_context.model = baseline.model
+        baseline.restore(request_context)
+        parts = _with_unload_withdrawals(request_context.messages, unloads)
+        for target in _history_recording_targets(ctx, request_context.messages):
+            target.parts = [*target.parts, *parts]
+        self._capability_load_records.extend(unloads)
+        self._emit_capability_load_records(ctx)
+        self._drop_unloaded_native_tools(request_context, unloads)
+        self._resolve_settings_without_unloaded(ctx, run_context, request_context, unloads)
+        retry_baseline = _AttemptBaseline.capture(
+            request_context,
+            self._step_model_settings,
+            copy_tool_definitions=baseline.copy_tool_definitions,
+            native_tool_factories=self._native_tool_factories,
+        )
+        request_context.model = attempt_model
+        return retry_baseline
 
     def _overflow_retry(
         self,
@@ -7074,32 +7112,57 @@ def _with_hook_changes(resolved: dict[str, Any], final: dict[str, Any], new_reso
     for key, value in hook_settings.items():
         if isinstance(value, dict) and isinstance(resolved.get(key), dict):
             settings[key] = _with_entry_changes(
-                cast('dict[str, Any]', resolved[key]), cast('dict[str, Any]', value), new_resolved.get(key) or {}
+                cast('dict[str, Any]', resolved[key]),
+                cast('dict[str, Any]', value),
+                new_resolved.get(key) or {},
+                # Header names are case-insensitive, so one a hook renamed by case is still the entry it was given.
+                fold=str.casefold if key == 'extra_headers' else _same_key,
             )
     return settings
 
 
-def _with_entry_changes(was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
+def _same_key(key: str) -> str:
+    return key
+
+
+def _with_entry_changes(
+    was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any], *, fold: Callable[[str], str]
+) -> dict[str, Any]:
     """`now` with the entries a hook set in `was`, which it left as `entries`, applied on top.
 
     A hook that dropped an entry of `was` replaced the map rather than edited it, as one that switches providers and
     sends only an allowlist of headers does. Its map stands, so an entry of `now` that `was` masked, a credential of
     the agent's own settings included, isn't added back to what the hook chose to send. An entry it kept from `was`
     unchanged still takes its value from `now`, and is left out when `now` has none, so the unloaded capability's own
-    value, such as its credential, isn't sent.
+    value, such as its credential, isn't sent. Keys are matched by `fold`, and an entry from `now` keeps its key.
     """
-    if any(key not in entries for key in was):
-        return _replaced_entries(was, entries, now)
-    return {
-        **{k: v for k, v in now.items() if k in entries or k not in was},
-        **{k: v for k, v in entries.items() if k not in was or was[k] != v},
-    }
+    was_values = {fold(key): value for key, value in was.items()}
+    entry_keys = {fold(key) for key in entries}
+    if any(key not in entry_keys for key in was_values):
+        return _replaced_entries(was_values, entries, now, fold)
+    settings = {k: v for k, v in now.items() if fold(k) in entry_keys or fold(k) not in was_values}
+    for key, value in entries.items():
+        if fold(key) not in was_values or was_values[fold(key)] != value:
+            settings = {k: v for k, v in settings.items() if fold(k) != fold(key)}
+            settings[key] = value
+    return settings
 
 
-def _replaced_entries(was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
-    """The map a hook replaced, with each entry it kept from `was` unchanged taking its value from `now`, if any."""
-    kept = {key for key, value in entries.items() if key in was and was[key] == value}
-    return {key: now[key] if key in kept else value for key, value in entries.items() if key not in kept or key in now}
+def _replaced_entries(
+    was_values: dict[str, Any], entries: dict[str, Any], now: dict[str, Any], fold: Callable[[str], str]
+) -> dict[str, Any]:
+    """The map a hook replaced, with each entry it kept from `was` unchanged taking its value from `now`, if any.
+
+    `was_values` is keyed by `fold`.
+    """
+    now_entries = {fold(key): (key, value) for key, value in now.items()}
+    settings: dict[str, Any] = {}
+    for key, value in entries.items():
+        if fold(key) not in was_values or was_values[fold(key)] != value:
+            settings[key] = value
+        elif (kept := now_entries.get(fold(key))) is not None:
+            settings[kept[0]] = kept[1]
+    return settings
 
 
 def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:

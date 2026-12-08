@@ -318,6 +318,14 @@ def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, 
         post_compaction_window,
     )
 
+    # Read on every refused tool call and `load_capability` call, so the history without an unload from code, the
+    # common case, is a single scan.
+    if not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
+        for message in messages
+        for part in message.parts
+    ):
+        return {}
     start_message, start_part = _post_compaction_window_start(messages)
     history = list(messages)
     # Compaction resets what was loaded, so a reloadable unload before it ended with it: the capability is simply
