@@ -78,17 +78,7 @@ class BaseGoogleProvider(Provider[Client], ABC):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        profile = google_model_profile(model_name)
-        if (
-            profile is None
-            or 'gemini-3' not in model_name
-            or (images := profile.get('supported_image_media_types')) is None
-        ):
-            return profile
-        # The Gemini API reads TIFF for Gemini 3 (`tests/models/test_file_format_support.py`), where Gemini 2.5 rejected
-        # it and older models weren't probed. Added here rather than in `google_model_profile`, which gateways reuse
-        # without that recording.
-        return merge_profile(profile, ModelProfile(supported_image_media_types=images | {'image/tiff'}))
+        return google_model_profile(model_name)
 
     @staticmethod
     def realtime_model_profile(model_name: str) -> RealtimeModelProfile:
@@ -150,6 +140,20 @@ class GoogleProvider(BaseGoogleProvider):
     def name(self) -> str:
         # Must not change: persisted in ModelMessage.provider_name and checked during history replay.
         return 'google'
+
+    @staticmethod
+    def model_profile(model_name: str) -> ModelProfile | None:
+        profile = BaseGoogleProvider.model_profile(model_name)
+        if (
+            profile is None
+            or not model_name.startswith('gemini-3')
+            or (images := profile.get('supported_image_media_types')) is None
+        ):
+            return profile
+        # The Gemini API reads TIFF for Gemini 3 (`tests/models/test_file_format_support.py`), where Gemini 2.5 rejected
+        # it and older models weren't probed. Added here rather than in `google_model_profile`, which gateways reuse
+        # without that recording; Vertex AI gets TIFF for every Gemini model from `GoogleModel`.
+        return merge_profile(profile, ModelProfile(supported_image_media_types=images | {'image/tiff'}))
 
     @overload
     def __init__(
