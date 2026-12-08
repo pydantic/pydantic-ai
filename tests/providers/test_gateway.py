@@ -182,6 +182,7 @@ _GATEWAY_ENV = (
     'LOGFIRE_API_KEY',
     'PYDANTIC_AI_GATEWAY_BASE_URL',
     'PAIG_BASE_URL',
+    'LOGFIRE_BASE_URL',
 )
 
 
@@ -865,6 +866,19 @@ def test_gateway_logfire_api_key_without_region_is_not_a_gateway_key(monkeypatch
     for name in _GATEWAY_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'logfire_without_region')
+    with pytest.raises(UserError, match=re.escape('Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable')):
+        gateway_provider('openai')
+
+
+def test_gateway_self_hosted_logfire_api_key_is_not_a_gateway_key(monkeypatch: pytest.MonkeyPatch):
+    """A key for a self-hosted Logfire isn't sent to the public Gateway, even when it names a region.
+
+    Unit (not VCR): the provider refuses while it's being built, so no request is sent and there's nothing to record.
+    """
+    for name in _GATEWAY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_selfhosted')
+    monkeypatch.setenv('LOGFIRE_BASE_URL', 'https://logfire.internal.example.com')
     with pytest.raises(UserError, match=re.escape('Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable')):
         gateway_provider('openai')
 

@@ -456,10 +456,11 @@ _PYDANTIC_TOKEN_PATTERN = re.compile(r'^pylf_v(?P<version>[0-9]+)_(?P<region>[a-
 def _logfire_api_key(base_url: str | None) -> str | None:
     """`LOGFIRE_API_KEY`, used as the Gateway key only when the request goes to the Gateway of the key's own region.
 
-    A Logfire key may be set for observability alone, so it isn't sent to a custom Gateway base URL.
+    A Logfire key may be set for observability alone, so it isn't sent to a custom Gateway base URL. A key for a
+    self-hosted Logfire (`LOGFIRE_BASE_URL` set) isn't a Gateway key, even when it names a region.
     """
     api_key = os.getenv('LOGFIRE_API_KEY')
-    if not api_key:
+    if not api_key or os.getenv('LOGFIRE_BASE_URL'):
         return None
     has_region = _PYDANTIC_TOKEN_PATTERN.match(api_key) is not None
     if base_url is None:
