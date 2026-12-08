@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
@@ -191,6 +192,32 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
         """
+        return cls._from_store_spec(
+            backend=backend,
+            directory=directory,
+            database=database,
+            max_snapshots_per_run=max_snapshots_per_run,
+            agent_name=agent_name,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=dict(metadata or {}),
+            capture_frontier=capture_frontier,
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+        )
+
+    @classmethod
+    def _from_store_spec(
+        cls,
+        *,
+        backend: str = 'memory',
+        directory: str | Path = '.step-persistence',
+        database: str = '.step-persistence.db',
+        max_snapshots_per_run: int | None = None,
+        **kwargs: Any,
+    ) -> StepPersistence[Any]:
+        """Build the store a spec names, and pass the other arguments on, so a subclass keeps its fields and defaults."""
         store: StepStore
         if backend == 'memory':
             store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
@@ -204,17 +231,13 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             store = SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run)
         else:
             raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
-        return cls(
-            store,
-            agent_name=agent_name,
-            run_id=run_id,
-            parent_run_id=parent_run_id,
-            metadata=dict(metadata or {}),
-            capture_frontier=capture_frontier,
-            id=id,
-            description=description,
-            defer_loading=defer_loading,
-        )
+        return cls(store, **kwargs)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # The typed `from_spec` restates this class's fields and defaults; a subclass loads through the store builder.
+        if inspect.getattr_static(cls, 'from_spec') is vars(StepPersistence)['from_spec']:
+            cls.from_spec = vars(StepPersistence)['_from_store_spec']
 
     def compaction_transcript_handle(self) -> str | None:
         """Retrieval handle to this run's transcript, for compaction receipts.

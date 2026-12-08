@@ -1361,6 +1361,17 @@ class TestStepPersistenceCapability:
         cap = StepPersistence.from_spec(backend='file', directory=tmp_path)
         assert isinstance(cap.store, FileStepStore)
 
+    def test_a_subclass_loads_from_a_spec_with_its_own_fields_and_defaults(self, tmp_path: Path) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+            capture_frontier: bool = True
+
+        spec: dict[str, Any] = {'backend': 'file', 'directory': tmp_path, 'extra': 3}
+        loaded = Mine.from_spec(**spec)
+        assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
+        assert (loaded.extra, loaded.capture_frontier) == (3, True)
+
     async def test_from_spec_file_backend_default_directory(self) -> None:
         cap = StepPersistence.from_spec(backend='file')
         assert isinstance(cap.store, FileStepStore)

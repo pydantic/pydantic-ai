@@ -14,6 +14,7 @@ from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace
 from pydantic_ai_harness.coder._instructions import (
@@ -403,7 +404,9 @@ class Coder(CombinedCapability[AgentDepsT]):
         super().__init__(capabilities)
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
-    # form for a configured part or a `TaskControl`, whose transport is a live object.
+    # form for a configured part or a `TaskControl`, whose transport is a live object. That leaves out `workspace`
+    # and `task_control`, so `Coder` isn't in the spec tests' `NARROWED_FROM_SPEC`; a subclass still loads through
+    # the default `from_spec`.
     @classmethod
     def from_spec(
         cls,
@@ -434,3 +437,7 @@ class Coder(CombinedCapability[AgentDepsT]):
             detect_loops=detect_loops,
             wrap_up_at_limits=wrap_up_at_limits,
         )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, Coder)

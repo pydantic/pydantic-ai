@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 
@@ -341,6 +341,18 @@ def test_coder_loads_from_agent_spec() -> None:
     capabilities = agent.root_capability.capabilities
     assert capabilities_of_type(capabilities, FileSystem)
     assert not capabilities_of_type(capabilities, SubAgents) and not capabilities_of_type(capabilities, DetectLoops)
+
+
+def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
+    class Quiet(Coder[object]):
+        def __init__(self, *, sub_agents: bool = False, label: str = 'quiet') -> None:
+            super().__init__(sub_agents=sub_agents)
+            self.label = label
+
+    spec: dict[str, Any] = {'label': 'set'}
+    loaded = Quiet.from_spec(**spec)
+    assert isinstance(loaded, Quiet) and loaded.label == 'set'
+    assert not capabilities_of_type(loaded.capabilities, SubAgents)
 
 
 def test_coder_publishes_its_spec_schema() -> None:
