@@ -499,7 +499,11 @@ As a last resort, if the bytes genuinely need to sit in the workflow history, ra
 
 [`Agent.run_stream()`][pydantic_ai.agent.Agent.run_stream], [`Agent.run_stream_events()`][pydantic_ai.agent.Agent.run_stream_events], and [`Agent.iter()`][pydantic_ai.agent.Agent.iter] work inside a Temporal workflow, but their events are buffered rather than delivered in real time. The model stream runs inside the durable activity, and once the activity completes the workflow replays its final response: each part arrives as one [`PartStartEvent`][pydantic_ai.messages.PartStartEvent] carrying its full content, rather than as the deltas the model streamed, so the deltas aren't recorded in the activity's result.
 
-For handlers with I/O side effects, pass `event_stream_handler=` to [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. Model events are delivered live inside each model-request activity, while each tool event is delivered in its own event-handler activity. As with any Temporal activity, a handler may run more than once if an activity retries, so keep its side effects idempotent. A [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] gets its own activity too, except in a history recorded by an earlier version, which didn't hand it to the handler and replays the same way: a `workflow.patched()` marker tells the two apart. A retried activity streams its response again under the same [`response_id`][pydantic_ai.messages.ModelResponseOrigin.response_id], and each model event's [`origin`](../agent.md#replaced-responses) records which execution of the activity streamed it, so a handler can tell the executions apart.
+For handlers with I/O side effects, pass `event_stream_handler=` to [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. Model events are delivered live inside each model-request activity. Tool call events that are ready together cross the durable boundary in one event-handler activity, and every other event, including each tool result, crosses in an activity of its own. The handler is still invoked once for each event, in order, and tools keep running while call events are being handled. A burst's activity gets the `start_to_close_timeout` and `schedule_to_close_timeout` of `event_stream_handler_activity_config` once per event it carries, and shares its retry policy: a retry handles every event of the burst again. Other durable execution engines deliver each tool event in its own durable unit. As with any Temporal activity, a handler may run more than once if an activity retries, so keep its side effects idempotent. A [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] gets its own activity too, except in a history recorded by an earlier version, which didn't hand it to the handler and replays the same way: a `workflow.patched()` marker tells the two apart. A retried activity streams its response again under the same [`response_id`][pydantic_ai.messages.ModelResponseOrigin.response_id], and each model event's [`origin`](../agent.md#replaced-responses) records which execution of the activity streamed it, so a handler can tell the executions apart.
+
+!!! warning "Compatibility impact: rolling upgrades with an event stream handler"
+
+    Batched event-handler activities are recorded with the `pydantic_ai:batched_event_dispatch` patch marker. An upgraded worker replaying a history from before the upgrade finds no marker and keeps the original per-event activity sequence, so in-flight workflows replay as before. A worker on an older version can't decode a batched event-handler activity or replay a history that carries the marker, so upgrade every worker before new workflows start.
 
 !!! warning "Compatibility impact: upgrading across v2.60.0 or v2.62.0 with an event stream handler"
 
@@ -1083,6 +1087,32 @@ Pass every executing toolset that needs durable wrapping to the agent constructo
 Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but only toolsets that don't need durable wrapping are supported: non-executing toolsets like [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], whose tools are executed outside the agent run, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset]s whose tools all opt out of activity wrapping with [`metadata={'temporal': False}`](#per-tool-activity-config), or are async and set [`durable=False`](overview.md#running-a-tool-outside-the-durable-unit). Other executing toolsets ([`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] and [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) and dynamic toolsets must be set when constructing the agent so their activities can be registered with the worker before the workflow runs; passing them at runtime raises a `UserError`.
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a workflow are held to the same rule, as they also arrive after the agent's activities were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's activity a tool call is dispatched to.
+
+### Limiting Tool Concurrency
+
+Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound the number of tool activities
+scheduled concurrently by each workflow:
+
+```python {title="temporal_tool_concurrency.py"}
+from pydantic_ai import Agent
+from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+agent = Agent(
+    'openai:gpt-5',
+    name='bounded_agent',
+    max_tool_concurrency=8,
+    capabilities=[TemporalDurability()],
+)
+```
+
+Use an integer or [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit], which creates a fresh limiter
+for every run and is safe for workflow replay. Do not pass a process-shared concurrency limiter
+unless its acquisition behavior is deterministic under Temporal workflow replay.
+
+Tool execution ordering remains controlled by
+[`Agent.parallel_tool_call_execution_mode()`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode].
+Temporal needs no durability-specific ordering setting: its default parallel completion order is
+recorded in workflow history and replays deterministically.
 
 ## Activity Configuration
 

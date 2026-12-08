@@ -105,7 +105,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | Setting | Default | What it does |
 |---|---|---|
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
-| `run.request_limit` | `10000` | Most model requests one prompt may make; with the `coder` plugin on, the main run uses its last allowed request for a final answer instead of raising (a `delegate_task` child spending the last request still raises). |
+| `run.request_limit` | `10000` | Most model requests one prompt may make. The last one answers with what the model has instead of failing the turn (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
@@ -273,6 +273,34 @@ To turn notices off, set **Cache notices** to `false` in `/plugins configure cod
 (`cache_notices`, tagged `coder-cache-notices` so older builds ignore a saved value). To
 hide only the footer indicator while keeping transcript notes, hide `plugins` in `/set`
 under `display.footer_fields`.
+
+### Files you edit alongside the agent
+
+If you edit files while the agent works, set **Stale file notices** to `true` in
+`/plugins configure coder` (`report_stale_files`, off by default). The `coder` plugin
+then adds harness [`ReportStaleFiles`](../../../docs/harness/report-stale-files.md): Pax
+records each file the agent reads or writes with `read_file`, `write_file`, or
+`edit_file`, also when it calls them from code mode's `run_code`. Before each model
+request it checks those files again, and when one changed or was deleted since,
+it tells the model before that request:
+
+```text
+These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+- `src/config.py`
+```
+
+A changed file is named on every request until the agent reads it again; a deleted
+one is named once. Nothing is added while no recorded file changed. The notice is
+sent with its own request only, at its end, so the history before it stays in the
+prompt cache. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
+are not recorded. In a [sandbox](#sandboxes-sandbox), the files checked are the
+sandbox's, and each check reads every recorded file there, a few round trips per
+file. In an untrusted local folder, the notice reaches the model as the folder's data,
+not as your instructions; a `/sandbox` conversation does not take the folder trust
+decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
+authority. Records are kept in memory while Pax runs, so restarting
+Pax or reloading `coder` starts without them. The setting is tagged
+`coder-report-stale-files`, so an older Pax build ignores a saved value.
 
 ### Folder trust
 
@@ -1456,6 +1484,14 @@ excludes those responses. Their requests and tokens remain in the usage totals. 
 reads `<$0.0001`. There is no spending cap here; use the agent's `UsageLimits`
 for that.
 
+`run.request_limit` caps the model requests of one prompt, its delegated tasks'
+included. The last request the limit allows asks the model to answer with what it
+has, with the provider asked not to call function tools ([Wrap Up At Limits](../../../docs/harness/wrap-up-at-limits.md)),
+so the turn ends on that answer instead of a request-limit error. An `--agent` of your
+own gets the same, since Pax runs it under the same limit. Pax does not add
+[Report Remaining Budget](../../../docs/harness/report-remaining-budget.md), which would
+add a line to every request; add it with a plugin if you want the model to see its budget.
+
 When a provider response omits usage information, `/usage` and `/cost` mark the
 known token and cost totals as lower bounds. The response count is still
 included in the request total, and it is not listed as missing price data. The
@@ -2587,6 +2623,9 @@ and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow key
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
 not submit an answer or select choices. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
+A question from a session the terminal does not show, such as one the browser opened, waits until
+you show that session there with `/resume` before the picker opens, so keys you type for the session
+on screen never answer it; the web UI can answer it meanwhile.
 
 Set `input.questions` to `composer`, in `/input` or with `/set`, to keep typing instead. A pending
 question then appears above the composer without taking focus, leaving your cursor, undo history,
@@ -2622,9 +2661,9 @@ shows how to put a different one, a web form for instance, in its place.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. With `input.questions=composer`, the approval waits above the composer
-instead: F2 focuses it before an option can authorize the call, and a call held in a session the terminal
-does not show waits until the terminal shows it, or the web UI answers it. Generic send, steering, queued
+picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
+instead: F2 focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
@@ -2797,6 +2836,7 @@ You can also redeclare the plugin with your own settings;
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
 | `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
+| `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -2814,6 +2854,36 @@ than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value
 `/compact` does not override that protection. Run `/compact` to retry the chain,
 or `/new` to clear the history. The figure and colour
 refresh with the next request; `/compact` alone does not change them.
+
+#### Searching what compaction dropped
+
+Compaction replaces older messages with a summary, or drops them, so an exact detail such as a file
+path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
+each turn's steps are recorded before the next compaction.
+
+In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+searches both the current conversation's saved steps and earlier sessions in the same repository.
+When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
+search without cross-session recall — setting `search_history` to `true` (in
+`/plugins configure compaction`) gives the model harness
+[`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
+tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
+`search_history` has no effect.
+
+When `compaction`'s search is active, it covers the current conversation only: turns saved under its
+session ID, including ones from before a `/resume` and ones a `/rewind` undid, and never reaches
+another session. A fork is a session of its own, so it searches what it inherited and what it adds,
+not what its parent compacted before the fork. Without saved sessions there is nothing to search, and
+the tool is not added. The records come from the built-in
+[`persistence`](#storage-and-recovery-limits) plugin, so with it disabled the search finds only turns recorded
+before.
+
+When active, the tool and its instruction line are part of every request, whether or not the
+conversation has compacted yet, so turning `search_history` on or off changes the requests that
+follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
+so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
 #### Background compaction (experimental)
 
@@ -2870,7 +2940,7 @@ Pax compares the `run_code` calls themselves: running the same code again counts
 tool the same way from code that differs each time does not.
 
 A note does not stop a model that ignores it; `run.request_limit` does (ending the main run with a
-final answer when the `coder` plugin is on). A tool polled on purpose
+final answer). A tool polled on purpose
 until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
 `/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
 your own declaration of the harness capability under the same id, with the settings from its
@@ -4025,6 +4095,17 @@ many sessions run at once.
   draft, which returns past the newest. Elsewhere in a multiline draft, Up/down
   move the caret, and with command suggestions open they pick one. Queued
   messages are edited in the list above the composer instead.
+- **Unsent text drafts.** Each session's unsent text draft is saved in the
+  browser's `localStorage` for that origin (up to the 50 most recently edited
+  sessions and 200,000 characters total), so reloading or reopening a tab
+  restores it without sending it while the same `pax --web` server is running
+  (including after `/update`, which keeps the port), and across restarts when
+  `web.port` is fixed. Clearing the composer or having a sent message accepted
+  removes the saved copy. Under the default `web.port = 0`, restarting Pax
+  binds a new port, so drafts saved under an earlier port are not restored and
+  stay in the browser profile until you clear that address's site data.
+  Deleting a session removes its draft, and drafts left untouched for 30 days
+  are dropped. Pasted images stay in memory for the open page only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or

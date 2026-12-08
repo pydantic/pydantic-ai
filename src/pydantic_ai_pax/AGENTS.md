@@ -145,7 +145,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `append_to_draft`, `interrupt`, and `ask_in_composer` follow the session being handled (moments,
+  `submit_prompt`, `append_to_draft`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
   commands, and runs set it); its other attributes are the loading session's.
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
@@ -288,7 +288,15 @@ including plugin off loads them again. Add a row there; do not special-case ids.
 a supplied agent's own capabilities (`the agent` as owner): when the agent binds
 a capability class listed in `AGENT_INCLUDED` (walked via shared `binds`),
 startup skips the matching plugin once per process with `agent_skip_notice` and
-`/plugins` greys it out and refuses to enable it.
+`/plugins` greys it out and refuses to enable it. `YIELDS`, `filter_yielded`, `yielded_to`, and `agent_yielded`
+handle per-capability overlap when two plugins still run together or when a supplied
+agent binds the capability: a factory listed in `YIELDS` drops those standalone
+capability classes whenever another loaded plugin factory or the supplied agent
+(`the agent`, passed via `SessionPlugins(agent_yields=...)`) already binds them
+(`compaction`'s `search_history` yields `ConversationSearch` to `coder`'s
+`session_recall` or an agent's own `ConversationSearch`), and `yielded_to` surfaces
+that owner on `PluginInfo.yielded_to` so settings menus can report when the option
+is inactive.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
 (or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and

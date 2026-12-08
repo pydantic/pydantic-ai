@@ -3123,6 +3123,44 @@ async def test_dbos_durability_simple_agent(dbos: DBOS) -> None:
     assert output == ('Echo: Hello DBOS', _durability_fn_model.model_id)
 
 
+async def test_dbos_durability_max_tool_concurrency(dbos: DBOS) -> None:
+    """`max_tool_concurrency` still bounds a run's tool calls when the run executes inside a DBOS workflow.
+
+    The tool is registered on the agent, so DBOS doesn't make it a step: this pins the bound in workflow code. Not a
+    VCR test: the claim is about how many tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('bounded_work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='durability_bounded_tools',
+        max_tool_concurrency=2,
+        capabilities=[DBOSDurability()],
+    )
+
+    @agent.tool_plain
+    async def bounded_work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    @DBOS.workflow()
+    async def run_bounded_agent() -> str:
+        return (await agent.run('run bounded tools')).output
+
+    assert await run_bounded_agent() == 'done'
+    assert peak == 2
+
+
 def _load_capability_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Opens a case, calls `invoice_status` once it's visible, then answers with its result."""
     returns = {
