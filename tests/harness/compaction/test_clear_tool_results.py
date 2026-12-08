@@ -589,6 +589,34 @@ class TestClearToolResultsTargeting:
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
 
 
+@pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
+async def test_clearing_again_clears_nested_returns_an_older_clear_left(
+    placeholder: str | Callable[[ToolReturnPart], str],
+):
+    """A `run_code` result cleared before #16758 keeps its outer content, but its nested returns get cleared."""
+    marks = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    if not isinstance(placeholder, str):
+        marks['pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'] = True
+    nested = ToolReturnPart('read_blob', 'A' * 2_000, tool_call_id='n')
+    content = '[legacy]' if callable(placeholder) else placeholder
+    metadata = {'code_mode': True, 'tool_returns': {'n': nested}, **marks}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it')]),
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': 'x'}, tool_call_id='rc')]),
+        ModelRequest(parts=[ToolReturnPart('run_code', content, tool_call_id='rc', metadata=metadata)]),
+        ModelResponse(parts=[TextPart('Done')]),
+        ModelRequest(parts=[UserPromptPart('Again')]),
+    ]
+    clear = ClearToolResults[None](max_messages=1, keep_pairs=0, placeholder=placeholder)
+    result = await Agent(
+        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), deps_type=type(None), capabilities=[clear]
+    ).run(message_history=history)
+
+    cleared = _returns(result.all_messages())['rc']
+    assert cleared.content == content
+    assert cleared.metadata['tool_returns']['n'].content == '[cleared with the enclosing result]'
+
+
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize(
     ('code', 'placeholder', 'expected'),

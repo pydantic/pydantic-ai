@@ -1294,16 +1294,27 @@ def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPar
     A string placeholder recognizes its own clears by their content, as it always has. A function's
     output differs per part, so its clears are recognized by their metadata marks instead, and a part
     whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output.
+    own output. An already cleared `run_code` result whose nested returns an older version left in place
+    only gets those cleared.
     """
     if isinstance(placeholder, str):
         done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
-        return None if done else cleared_return(part, placeholder)
+        return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
-    if not is_str_dict(metadata) or has_cleared_mark(part) or not _has_clearable_type(part):
+    if not is_str_dict(metadata) or not _has_clearable_type(part):
         return None
+    if has_cleared_mark(part):
+        return _with_nested_cleared(part)
     marks = {CLEARED_TOOL_RESULT_METADATA: True, PLACEHOLDER_FUNCTION_METADATA: True}
     return replace(part, content=placeholder(part), metadata={**_with_cleared_nested_returns(metadata), **marks})
+
+
+def _with_nested_cleared(part: ToolReturnPart) -> ToolReturnPart | None:
+    """*part* with only its nested returns cleared, or `None` if there are none left to clear."""
+    if not is_str_dict(part.metadata):
+        return None
+    metadata = _with_cleared_nested_returns(part.metadata)
+    return None if metadata == part.metadata else replace(part, metadata=metadata)
 
 
 def rebuild_with_cleared(
