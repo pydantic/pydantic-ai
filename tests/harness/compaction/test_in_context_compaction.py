@@ -213,8 +213,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
         assert [record.handler for record in result.compactions] == ['summarize']
-        # The failed compaction request is counted in the run.
-        assert result.usage.requests == 2
+        # The failed compaction request's tokens are counted in the run, like a compaction's.
+        assert result.usage.requests == 1
         assert result.usage.output_tokens == 60 + 1
 
     async def test_sends_the_prefix_prepared_for_the_model(self):

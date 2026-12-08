@@ -7,7 +7,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UnexpectedModelBehavior
@@ -30,7 +30,7 @@ __all__ = ('InContextCompaction',)
 _QUOTE_TAG = register_tag('compaction_quote')
 """The data tag a quote from the record is rendered in, so text in it can't open or close one."""
 
-_QUOTE_SOURCES = ('user', 'tool', 'file')
+_QuoteSource = Literal['user', 'tool', 'file']
 
 DEFAULT_INSTRUCTION = """\
 The conversation above is about to be replaced by a record of it that you write now, so the record has to carry \
@@ -56,7 +56,7 @@ class _Quote:
     """An excerpt the model quoted in its compaction record. Its source is what the model said, unverified."""
 
     text: str
-    source: str | None = None
+    source: _QuoteSource | None = None
     """`'user'`, `'tool'` or `'file'`, or `None` when the model named none of them."""
     name: str | None = None
     """The tool's name, for a tool quote."""
@@ -135,16 +135,15 @@ def _quote(attributes: str, body: str, tool_names: Sequence[str]) -> _Quote | No
         return None
     attrs = _attributes(attributes)
     source = attrs.get('source')
-    if source in tool_names and source not in _QUOTE_SOURCES:
+    if source == 'user':
+        return _Quote(text, 'user')
+    if source == 'tool':
+        return _Quote(text, 'tool', name=attrs.get('name'))
+    if source == 'file':
+        return _Quote(text, 'file', path=attrs.get('path'))
+    if source in tool_names:
         return _Quote(text, 'tool', name=source)
-    if source not in _QUOTE_SOURCES:
-        return _Quote(text)
-    return _Quote(
-        text,
-        source,
-        name=attrs.get('name') if source == 'tool' else None,
-        path=attrs.get('path') if source == 'file' else None,
-    )
+    return _Quote(text)
 
 
 def _capped(quote: _Quote, max_chars: int) -> _Quote:
@@ -239,10 +238,9 @@ class InContextCompaction(AbstractCapability[Any]):
                 with suppress(LookupError):
                     response.usage.cost = response.cost().total_price
             ctx.usage.incr(response.usage)
-            ctx.usage.requests += 1
             if ctx.usage_limits is not None:  # pragma: no branch (an agent run always has limits)
                 ctx.usage_limits.check_tokens(ctx.usage)
-                ctx.usage_limits.check_cost(ctx.usage)
+                ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
             error = UnexpectedModelBehavior(f'{model.model_name!r} returned no compaction record with a `<summary>`.')
             if request.reason == 'manual':
                 raise error
