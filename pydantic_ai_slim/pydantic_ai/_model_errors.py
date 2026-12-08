@@ -142,7 +142,10 @@ def rejects_forced_tool_choice(status_code: int | None, message: object, param: 
 
 
 _TOOL_CHOICE_REJECTION = re.compile(r'(?=.*tool_choice)(?=.*(?:\bsupport|\bonly\b))', re.IGNORECASE | re.DOTALL)
-"""A message naming `tool_choice` along with what it supports, like Meta's `only "auto" is supported for tool_choice`."""
+"""A message naming `tool_choice` along with what it supports, like Meta's `only "auto" is supported for tool_choice`.
+
+Meta's is the only real provider message this has been checked against. A provider that rejects a forced `tool_choice`
+in other words, without a `param`, isn't recognized; add its wording here, with a test, once it's seen."""
 
 
 def openai_compatible_category(
