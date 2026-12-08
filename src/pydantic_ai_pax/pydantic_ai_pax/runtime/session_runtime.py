@@ -99,6 +99,7 @@ from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
+from pydantic_ai_pax.runtime.claude_code_servers import KeepClaudeCodeServersOut
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
@@ -951,6 +952,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
+    _claude_code_servers: KeepClaudeCodeServersOut[DepsT] = field(init=False, repr=False)
+    """Holds a `claude-agent` model's Claude Code MCP servers off in plan mode and under `/permissions read-only`."""
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
@@ -1172,6 +1175,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
         )
+        self._claude_code_servers = KeepClaudeCodeServersOut[DepsT](
+            lambda: self.plan_mode.active or self.context.settings.permissions == 'read-only'
+        )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
         """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""
@@ -1195,7 +1201,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         _refresh_status_cost(self.status, self.session.messages, self.session)
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
-        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, strict mode off, then speculation.
+        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions and the Claude Code MCP servers they hold off, UI hooks, strict mode off, then speculation.
 
         Speculation sees the others unguarded, and the agent's own capabilities too, so its sandbox
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
@@ -1222,6 +1228,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *plan_caps,
             *plan_approvals,
             *permissions,
+            self._claude_code_servers,
             self._question_status,
             self._footer_activity,
             NON_STRICT_SCHEMAS,

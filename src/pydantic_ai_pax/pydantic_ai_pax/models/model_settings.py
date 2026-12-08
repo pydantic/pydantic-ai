@@ -107,14 +107,6 @@ class ModelSettingsForm(BaseModel):
     anthropic_cache: bool | Literal['5m', '1h'] | None = Field(
         default=None, description='Claude conversation caching: off, on (5 minutes), or a TTL.'
     )
-    claude_agent_inherit_mcp_servers: bool | None = Field(
-        default=None,
-        description=(
-            'Also offer the MCP servers and claude.ai connectors set up for Claude Code. Claude Code runs them '
-            "itself, so they don't appear in /mcp or Pax's tool lists, and neither Pax's tool approvals nor your "
-            'Claude Code permission rules apply to them. Default: off.'
-        ),
-    )
     anthropic_cache_instructions: bool | Literal['5m', '1h'] | None = Field(
         default=None, description='Cache static Claude instructions.'
     )
@@ -147,6 +139,16 @@ class ModelSettingsForm(BaseModel):
     )
     anthropic_interleaved_thinking: bool | None = Field(
         default=None, description='Let Claude 4 think between tool calls (adds the interleaved-thinking beta).'
+    )
+
+    claude_agent_inherit_mcp_servers: bool | None = Field(
+        default=None,
+        description=(
+            'Also offer the MCP servers and claude.ai connectors set up for Claude Code. Claude Code runs them '
+            "itself, so they don't appear in /mcp or Pax's tool lists, and neither Pax's tool approvals nor your "
+            'Claude Code permission rules apply to them. Held off in plan mode and under /permissions read-only. '
+            'Default: off.'
+        ),
     )
 
     glm_thinking: Literal['enabled', 'disabled'] | None = Field(
