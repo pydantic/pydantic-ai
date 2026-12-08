@@ -17,6 +17,7 @@ from pydantic_ai.capabilities import AbstractCapability, EgressProxy, EgressProx
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness._egress_tunnel import proxied_egress_policy
 from pydantic_ai_harness.playwright._toolset import (
     DEFAULT_ACTION_TIMEOUT_MS,
     DEFAULT_MAX_CONTENT_TOKENS,
@@ -378,9 +379,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
 
         def _instructions(ctx: RunContext[AgentDepsT]) -> str | None:
             policy = (
-                replace(self._policy, block_private_addresses=False)
-                if resolve_egress_proxy(self.proxy) is not None
-                else self._policy
+                proxied_egress_policy(self._policy) if resolve_egress_proxy(self.proxy) is not None else self._policy
             )
             return _INSTRUCTIONS.format(max_content_tokens=self.max_content_tokens, allowed_domains=policy.describe())
 

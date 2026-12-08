@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import ipaddress
 import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import replace
 
 import anyio
 import httpx2
@@ -29,7 +29,13 @@ from pydantic_ai._ssrf import (
 )
 from pydantic_ai._utils import run_in_executor
 from pydantic_ai.capabilities.egress import EgressProxy
-from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, url_host
+from pydantic_ai_harness._browser_egress import (
+    BLANK_PAGE,
+    PRIVATE_ADDRESS_REASON,
+    EgressPolicy,
+    EgressRequest,
+    url_host,
+)
 
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long a connection gets to name its destination and reach it."""
@@ -104,13 +110,54 @@ async def egress_proxy_tunnel(
         yield port
 
 
+class _ProxiedEgressPolicy(EgressPolicy):
+    """Proxy-mode view of an `EgressPolicy`: preserves subclass overrides and state, skips local lookups, blocks metadata literals."""
+
+    _inner: EgressPolicy
+
+    def __init__(self, policy: EgressPolicy, *, drop_allowed_domains: bool = False) -> None:
+        cloned = copy.copy(policy)
+        object.__setattr__(cloned, 'block_private_addresses', False)
+        if drop_allowed_domains:
+            object.__setattr__(cloned, 'allowed_domains', None)
+        super().__init__(
+            allowed_domains=None if drop_allowed_domains else policy.allowed_domains,
+            blocked_domains=policy.blocked_domains,
+            include_subdomains=policy.include_subdomains,
+            block_private_addresses=False,
+            allowlist_reach=policy.allowlist_reach,
+            resolved_kinds=policy.resolved_kinds,
+        )
+        object.__setattr__(self, '_inner', cloned)
+
+    def refuse(self, request: EgressRequest) -> str | None:
+        if request.url != BLANK_PAGE:
+            host = url_host(request.url)
+            if host is not None and is_cloud_metadata_ip(_decode_zone_id(host.rstrip('.'))):
+                return PRIVATE_ADDRESS_REASON
+        return self._inner.refuse(request)
+
+    def needs_resolution(self, request: EgressRequest) -> bool:
+        return False
+
+    def enforced(self) -> bool:
+        return True
+
+    def describe(self) -> str:
+        return self._inner.describe()
+
+
+def proxied_egress_policy(policy: EgressPolicy, *, drop_allowed_domains: bool = False) -> EgressPolicy:
+    """Return a proxy-mode wrapper around `policy` that preserves subclass state and overrides."""
+    return _ProxiedEgressPolicy(policy, drop_allowed_domains=drop_allowed_domains)
+
+
 def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) -> EgressPolicy | None:
     """Return the policy enforced at the tunnel's socket layer, or `None` when none is."""
     if policy is None:
         return None
-    if enforce_policy_on_all or {'subframe', 'subresource'} <= set(policy.allowlist_reach):
-        return replace(policy, block_private_addresses=False)
-    return replace(policy, allowed_domains=None, block_private_addresses=False)
+    drop_allowlist = not (enforce_policy_on_all or {'subframe', 'subresource'} <= set(policy.allowlist_reach))
+    return proxied_egress_policy(policy, drop_allowed_domains=drop_allowlist)
 
 
 def _allows_tunnel_destination(checked_policy: EgressPolicy | None, host: str, port: int) -> bool:

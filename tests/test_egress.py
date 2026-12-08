@@ -28,6 +28,7 @@ import pydantic_ai._ssrf
 import pydantic_ai.capabilities.egress as egress_module
 from pydantic_ai import Agent
 from pydantic_ai._egress import (
+    check_construction_egress,
     current_egress_proxy,
     egress_proxy_cache_key,
     restore_run_egress_proxy,
@@ -43,9 +44,9 @@ from pydantic_ai.capabilities import (
     WebFetch,
     WrapperCapability,
 )
-from pydantic_ai.common_tools.web_fetch import web_fetch_tool
+from pydantic_ai.common_tools.web_fetch import WebFetchLocalTool, web_fetch_tool
 from pydantic_ai.durable_exec import DurableRunContext
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     ImageUrl,
     ModelMessage,
@@ -62,8 +63,6 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.usage import RunUsage
-
-MAX_HEAD_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -105,15 +104,14 @@ class ProxyServer:
         return self
 
     async def stop(self) -> None:
-        if self.server is not None:
-            self.server.close()
-        for task in self.connections:
+        assert self.server is not None
+        self.server.close()
+        for task in list(self.connections):
             task.cancel()
         await asyncio.gather(*self.connections, return_exceptions=True)
         self.connections.clear()
-        if self.server is not None:
-            await self.server.wait_closed()
-            self.server = None
+        await self.server.wait_closed()
+        self.server = None
 
     def _accepted(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.create_task(self._handle(reader, writer), name='local-proxy-connection')
@@ -125,39 +123,22 @@ class ProxyServer:
             method, target, headers = _parse_head(await _read_head(reader))
             self.requests.append(Recorded(method, target, headers))
             if method == 'CONNECT':
-                await self._tunnel(reader, writer, target)
+                writer.write(f'HTTP/1.1 {self.connect_status} Denied\r\n\r\n'.encode())
+                await writer.drain()
             else:
                 await self._forward(writer, method, target, headers)
-        except (ConnectionResetError, asyncio.IncompleteReadError):
+        except (ConnectionResetError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:
             writer.close()
             with suppress(OSError):
                 await writer.wait_closed()
 
-    async def _tunnel(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str) -> None:
-        if self.connect_status != 200:
-            writer.write(f'HTTP/1.1 {self.connect_status} Denied\r\n\r\n'.encode())
-            await writer.drain()
-            return
-        host, _, port = target.rpartition(':')
-        upstream_reader, upstream_writer = await asyncio.open_connection(*self.origins[(host.strip('[]'), int(port))])
-        writer.write(b'HTTP/1.1 200 Connection established\r\n\r\n')
-        await writer.drain()
-        try:
-            async with asyncio.TaskGroup() as group:
-                group.create_task(_pipe(upstream_reader, writer))
-                group.create_task(_pipe(reader, upstream_writer))
-        finally:
-            upstream_writer.close()
-
     async def _forward(self, writer: asyncio.StreamWriter, method: str, target: str, headers: dict[str, str]) -> None:
         parsed = urlsplit(target)
         port = parsed.port or 80
         upstream_reader, upstream_writer = await asyncio.open_connection(*self.origins[(parsed.hostname or '', port)])
         path = parsed.path or '/'
-        if parsed.query:
-            path = f'{path}?{parsed.query}'
         forwarded = {
             name: value for name, value in headers.items() if name not in ('proxy-authorization', 'proxy-connection')
         }
@@ -181,15 +162,7 @@ async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> Non
 
 
 async def _read_head(reader: asyncio.StreamReader) -> bytes:
-    head = bytearray()
-    while not head.endswith(b'\r\n\r\n'):
-        line = await reader.readline()
-        if not line:
-            raise ConnectionResetError
-        head.extend(line)
-        if len(head) > MAX_HEAD_BYTES:
-            raise ValueError('oversized request head')
-    return bytes(head)
+    return await reader.readuntil(b'\r\n\r\n')
 
 
 def _parse_head(head: bytes) -> tuple[str, str, dict[str, str]]:
@@ -213,30 +186,19 @@ class Origin:
     redirects: dict[str, str] = field(default_factory=dict[str, str])
     hits: list[str] = field(default_factory=list[str])
     received_headers: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
-    connections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
     server: asyncio.Server | None = None
     port: int = 0
 
     async def start(self) -> Origin:
-        self.server = await asyncio.start_server(self._accepted, '127.0.0.1', 0)
+        self.server = await asyncio.start_server(self._handle, '127.0.0.1', 0)
         self.port = self.server.sockets[0].getsockname()[1]
         return self
 
     async def stop(self) -> None:
-        if self.server is not None:
-            self.server.close()
-        for task in self.connections:
-            task.cancel()
-        await asyncio.gather(*self.connections, return_exceptions=True)
-        self.connections.clear()
-        if self.server is not None:
-            await self.server.wait_closed()
-            self.server = None
-
-    def _accepted(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.create_task(self._handle(reader, writer), name='origin-request')
-        self.connections.add(task)
-        task.add_done_callback(self.connections.discard)
+        assert self.server is not None
+        self.server.close()
+        await self.server.wait_closed()
+        self.server = None
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -725,9 +687,9 @@ class TestEgressConstruction:
             Egress(EgressProxy('http://proxy.internal:3128', verify=False))
 
     def test_a_header_that_would_split_the_handshake_is_refused(self) -> None:
-        with pytest.raises(UserError, match='CR, LF, NUL or non-latin-1'):
+        with pytest.raises(UserError, match='not a valid HTTP header value'):
             Egress(EgressProxy('http://proxy.internal:3128', headers={'X-A': 'bad\r\nX-B: c'}))
-        with pytest.raises(UserError, match='CR, LF, NUL or non-latin-1'):
+        with pytest.raises(UserError, match='not a valid HTTP header value'):
             Egress(EgressProxy('http://proxy.internal:3128', headers={'X-A': '☃'}))
         with pytest.raises(UserError, match='not a valid HTTP header name'):
             Egress(EgressProxy('http://proxy.internal:3128', headers={'Bad Name': '1'}))
@@ -751,6 +713,7 @@ class TestEgressConstruction:
         def custom_fetch(url: str) -> str:
             return url
 
+        assert custom_fetch('ok') == 'ok'
         with pytest.raises(UserError, match=r'does not receive `WebFetch\.proxy`'):
             WebFetch(native=False, local=custom_fetch, proxy='http://127.0.0.1:4750')
         with pytest.raises(UserError, match=r'does not receive `WebFetch\.proxy`'):
@@ -800,8 +763,8 @@ class TestEgressConstruction:
             capath: str | None = None,
             cadata: str | bytes | None = None,
         ) -> ssl.SSLContext:
-            if cafile == ca_path:
-                loader_threads.append(threading.get_ident())
+            assert cafile == ca_path
+            loader_threads.append(threading.get_ident())
             return real_create(purpose, cafile=cafile, capath=capath, cadata=cadata)
 
         monkeypatch.setattr(ssl, 'create_default_context', tracked_create)
@@ -816,9 +779,11 @@ class TestEgressConstruction:
         assert loader_threads
         assert all(tid != loop_thread for tid in loader_threads)
 
-    def test_egress_proxy_cache_key_distinguishes_proxies_without_leaking_credentials(self) -> None:
+    def test_egress_proxy_cache_key_distinguishes_credentials_without_leaking_secrets(self) -> None:
         base = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        same = EgressProxy('HTTP://user:other-pass@proxy.internal:3128', headers={'x-token': 'beta'})
+        same = EgressProxy('HTTP://user:secret-pass@proxy.internal:3128', headers={'x-token': 'alpha'})
+        diff_pass = EgressProxy('http://user:other-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
+        diff_hdr_val = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'beta'})
         no_pass = EgressProxy('http://user@proxy.internal:3128', headers={'X-Token': 'alpha'})
         diff_hdr = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Other': 'alpha'})
         ctx_a = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -831,11 +796,73 @@ class TestEgressConstruction:
         assert key_base == egress_proxy_cache_key(same)
         assert 'secret-pass' not in key_base
         assert 'alpha' not in key_base
+        assert key_base != egress_proxy_cache_key(diff_pass)
+        assert key_base != egress_proxy_cache_key(diff_hdr_val)
         assert key_base != egress_proxy_cache_key(no_pass)
         assert key_base != egress_proxy_cache_key(diff_hdr)
         # Cross-process deterministic: distinct `SSLContext` instances match across workers, while differing from `verify=True`.
         assert egress_proxy_cache_key(tls_a) == egress_proxy_cache_key(tls_b)
         assert egress_proxy_cache_key(tls_a) != egress_proxy_cache_key(tls_default)
+
+    async def test_proxy_header_validation_and_web_fetch_sanitize_proxy_errors(self) -> None:
+        """Trailing-whitespace or control-byte header values are rejected without echoing secrets, and `web_fetch_tool` hides raw proxy errors."""
+        for bad_value in ('Bearer super-secret-token ', ' leading-secret', 'secret\x01val'):
+            with pytest.raises(UserError, match='is not a valid HTTP header value') as exc_info:
+                Egress(EgressProxy('https://proxy.internal:8443', headers={'Proxy-Authorization': bad_value}))
+            assert 'secret' not in str(exc_info.value)
+
+        tool = WebFetchLocalTool(
+            max_content_length=None,
+            allow_local_urls=False,
+            timeout=1,
+            proxy=EgressProxy('http://127.0.0.1:1', headers={'X-Custom-Gate': 'gate-token'}),
+        )
+        with pytest.raises(ModelRetry, match='proxy request failed') as retry_info:
+            await tool('http://origin.internal/hello')
+        assert 'gate-token' not in str(retry_info.value)
+        assert '127.0.0.1' not in str(retry_info.value)
+
+    def test_durable_run_context_fails_closed_when_worker_lacks_matching_egress(self) -> None:
+        """`DurableRunContext.restore` rejects an activity whose worker agent lacks or disagrees with the workflow's `Egress`."""
+        from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+        spec = DurabilityEngineSpec(
+            engine_name='Temporal',
+            durable_unit_noun='activity',
+            durable_unit_plural='activities',
+            durable_container_noun='workflow',
+        )
+        workflow_agent = Agent(TestModel(), capabilities=[Egress('http://proxy-a.internal:3128')])
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), root_capability=workflow_agent.root_capability)
+        serialized = DurableRunContext.serialize_run_context(ctx)
+
+        restored = DurableRunContext.restore(serialized, deps=None, agent=workflow_agent, engine_spec=spec)
+        assert restored.root_capability is workflow_agent.root_capability
+
+        plain_worker_agent = Agent(TestModel())
+        with pytest.raises(UserError, match='Cannot restore the `Egress` proxy required by this Temporal activity'):
+            DurableRunContext.restore(serialized, deps=None, agent=plain_worker_agent, engine_spec=spec)
+
+        mismatched_worker_agent = Agent(TestModel(), capabilities=[Egress('http://proxy-b.internal:3128')])
+        with pytest.raises(UserError, match='Cannot restore the `Egress` proxy required by this Temporal activity'):
+            DurableRunContext.restore(serialized, deps=None, agent=mismatched_worker_agent, engine_spec=spec)
+
+        with pytest.raises(UserError, match='Cannot restore the `Egress` proxy required by this Temporal activity'):
+            DurableRunContext.restore(serialized, deps=None, agent=None, engine_spec=spec)
+
+        check_construction_egress(
+            workflow_agent.root_capability,
+            EgressProxy('http://proxy-a.internal:3128'),
+            engine_name='Temporal',
+            durable_unit_noun='activity',
+        )
+        with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
+            check_construction_egress(
+                workflow_agent.root_capability,
+                None,
+                engine_name='Temporal',
+                durable_unit_noun='activity',
+            )
 
     @pytest.mark.skipif(importlib.util.find_spec('prefect') is None, reason='prefect is not installed')
     def test_prefect_run_context_projection_includes_egress_proxy_digest(self) -> None:

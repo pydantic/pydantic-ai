@@ -6,7 +6,7 @@ import asyncio
 import base64
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Annotated, Self
 from urllib.parse import urlparse
 
@@ -27,7 +27,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
-from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args
+from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args, proxied_egress_policy
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
@@ -204,16 +204,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     def _request_policy(self) -> EgressPolicy:
         """What a paused request or navigation pre-check is judged by: `policy`, without the private-address block when proxied."""
         if self._proxied or resolve_egress_proxy(self.proxy) is not None:
-            return replace(self.policy, block_private_addresses=False)
+            return proxied_egress_policy(self.policy)
         return self.policy
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
-        policy = (
-            replace(self.policy, block_private_addresses=False)
-            if resolve_egress_proxy(self.proxy) is not None
-            else self.policy
-        )
+        policy = proxied_egress_policy(self.policy) if resolve_egress_proxy(self.proxy) is not None else self.policy
         default = policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
         instructions = INSTRUCTIONS.format(reach=reach, hosts=policy.describe())

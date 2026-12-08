@@ -17,11 +17,7 @@ from urllib.parse import urlparse
 
 import idna
 
-from pydantic_ai._ssrf import (
-    _decode_zone_id,  # pyright: ignore[reportPrivateUsage]
-    is_cloud_metadata_ip,
-    is_private_ip,
-)
+from pydantic_ai._ssrf import is_cloud_metadata_ip, is_private_ip
 from pydantic_ai.exceptions import UserError
 
 PRIVATE_ADDRESS_REASON = 'blocked private or link-local address'
@@ -310,8 +306,6 @@ class EgressPolicy:
         if request.url == BLANK_PAGE:
             return None
         host = url_host(request.url)
-        if host is not None and is_cloud_metadata_ip(_decode_zone_id(host.rstrip('.'))):
-            return PRIVATE_ADDRESS_REASON
         if host is not None and self.block_private_addresses and is_blocked_address(host):
             return PRIVATE_ADDRESS_REASON
         if self.block_private_addresses and request.resolution_failed:
@@ -366,12 +360,7 @@ class EgressPolicy:
 
     def enforced(self) -> bool:
         """Whether anything is restricted, i.e. whether a request guard is worth installing."""
-        return (
-            type(self).refuse is not EgressPolicy.refuse
-            or self.allowed_domains is not None
-            or bool(self.blocked_domains)
-            or self.block_private_addresses
-        )
+        return self.allowed_domains is not None or bool(self.blocked_domains) or self.block_private_addresses
 
     def describe(self) -> str:
         """The reach, phrased for the model's instructions."""

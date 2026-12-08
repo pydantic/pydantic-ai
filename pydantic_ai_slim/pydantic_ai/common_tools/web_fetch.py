@@ -20,7 +20,7 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
-from pydantic_ai._egress import validate_egress_proxy
+from pydantic_ai._egress import resolve_egress_proxy, validate_egress_proxy
 from pydantic_ai._ssrf import safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
 from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
@@ -187,7 +187,7 @@ class WebFetchLocalTool:
         # act on. `InvalidURL` (an IDNA hostname httpx2 rejects, say) subclasses neither `ValueError`
         # nor `HTTPError`, so it needs naming separately.
         except (ValueError, httpx2.InvalidURL, httpx2.HTTPStatusError, httpx2.RequestError) as e:
-            raise ModelRetry(f'Failed to fetch {url}: {e}') from e
+            raise ModelRetry(_fetch_error_message(url, e, self.proxy)) from e
 
         media_type = response.headers.get('content-type', '')
         media_type = media_type.split(';')[0].strip().lower()
@@ -238,6 +238,14 @@ class WebFetchLocalTool:
             content = content[: self.max_content_length] + '\n\n[Content truncated]'
 
         return WebFetchResult(url=url, title=title, content=content)
+
+
+def _fetch_error_message(url: str, exc: Exception, proxy: EgressProxyParam) -> str:
+    if isinstance(exc, httpx2.RequestError) and (
+        resolve_egress_proxy(proxy) is not None or isinstance(exc, httpx2.ProxyError)
+    ):
+        return f'Failed to fetch {url}: proxy request failed'
+    return f'Failed to fetch {url}: {exc}'
 
 
 def _decode_text(response: httpx2.Response) -> str:

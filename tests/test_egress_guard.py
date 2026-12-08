@@ -137,9 +137,8 @@ def _imported_names(tree: ast.Module, package_parts: tuple[str, ...]) -> tuple[d
             base = (
                 _resolve_relative_module(package_parts, node.level, node.module) if node.level else (node.module or '')
             )
-            if base:
-                for alias in node.names:
-                    names[alias.asname or alias.name] = f'{base}.{alias.name}'
+            for alias in node.names:
+                names[alias.asname or alias.name] = f'{base}.{alias.name}'
     return modules, names
 
 

@@ -25,7 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
-from pydantic_ai._egress import restore_run_egress_proxy, root_egress_proxy
+from pydantic_ai._egress import check_construction_egress, restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -127,13 +127,12 @@ class _RejectRuntimeEgressInWorkflow(AbstractCapability[Any]):
     construction_proxy: EgressProxy | None
 
     async def before_run(self, ctx: RunContext[Any]) -> None:
-        if root_egress_proxy(ctx.root_capability) != self.construction_proxy:
-            raise UserError(
-                'Under Temporal, `Egress` comes from the capabilities the agent is built with, '
-                'because each durable activity restores it from them on the worker. '
-                'This run selected a different egress proxy; configure `Egress` directly on the agent '
-                'instead of passing or resolving it per run.'
-            )
+        check_construction_egress(
+            ctx.root_capability,
+            self.construction_proxy,
+            engine_name=TEMPORAL_ENGINE_SPEC.engine_name,
+            durable_unit_noun=TEMPORAL_ENGINE_SPEC.durable_unit_noun,
+        )
 
 
 # TODO(v3): remove `TemporalAgent` in favor of the `TemporalDurability` capability.

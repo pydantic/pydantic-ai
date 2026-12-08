@@ -170,7 +170,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
-from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args
+from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args, proxied_egress_policy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 
 try:
@@ -1230,7 +1230,7 @@ class PlaywrightBrowserSession:
             and self._cdp_url_function is None
             and (self._tunnel_port is not None or resolve_egress_proxy(self._proxy_param) is not None)
         ):
-            return replace(self.policy, block_private_addresses=False)
+            return proxied_egress_policy(self.policy)
         return self.policy
 
     async def _ensure_egress_tunnel(self) -> None:

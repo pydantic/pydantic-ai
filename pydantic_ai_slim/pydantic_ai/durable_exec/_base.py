@@ -34,7 +34,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai._agent_graph import set_agent_graph_sleep
-from pydantic_ai._egress import restore_run_egress_proxy, root_egress_proxy
+from pydantic_ai._egress import check_construction_egress, restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
@@ -1197,13 +1197,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         transport = self.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
         if isinstance(transport, IdentityParameterTransport):
             return
-        if root_egress_proxy(ctx.root_capability) != root_egress_proxy(self._agent.root_capability):
-            raise UserError(
-                f'Under {self.engine_name}, `Egress` comes from the capabilities the agent is built with, '
-                f'because each durable {self.durable_unit_noun} restores it from them on the worker. '
-                'This run selected a different egress proxy; configure `Egress` directly on the agent instead '
-                'of passing or resolving it per run.'
-            )
+        check_construction_egress(
+            ctx.root_capability,
+            root_egress_proxy(self._agent.root_capability),
+            engine_name=self.engine_name,
+            durable_unit_noun=self.durable_unit_noun,
+        )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         if not self.in_durable_context:

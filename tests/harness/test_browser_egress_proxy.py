@@ -33,21 +33,12 @@ from pydantic_ai_harness._egress_tunnel import (
     proxied_chromium_args,
 )
 
-MAX_HEAD_BYTES = 64 * 1024
 PLAYWRIGHT_INSTALLED = importlib.util.find_spec('playwright') is not None
 WEBSOCKETS_INSTALLED = importlib.util.find_spec('websockets') is not None
 
 
 async def _read_head(reader: asyncio.StreamReader) -> bytes:
-    head = bytearray()
-    while not head.endswith(b'\r\n\r\n'):
-        line = await reader.readline()
-        if not line:
-            raise ConnectionResetError
-        head.extend(line)
-        if len(head) > MAX_HEAD_BYTES:
-            raise ValueError('oversized request head')
-    return bytes(head)
+    return await reader.readuntil(b'\r\n\r\n')
 
 
 def _parse_head(head: bytes) -> tuple[str, str, dict[str, str]]:
@@ -97,15 +88,14 @@ class Server:
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
-        if self.server is not None:
-            self.server.close()
-        for task in self.connections:
+        assert self.server is not None
+        self.server.close()
+        for task in list(self.connections):
             task.cancel()
         await asyncio.gather(*self.connections, return_exceptions=True)
         self.connections.clear()
-        if self.server is not None:
-            await self.server.wait_closed()
-            self.server = None
+        await self.server.wait_closed()
+        self.server = None
 
     def _accepted(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.create_task(self._handle(reader, writer), name=type(self).__name__)
@@ -188,8 +178,6 @@ class Socks5Proxy(Server):
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await self._greet(reader, writer)
-            if writer.is_closing():
-                return
             await self._connect(reader, writer)
         except (ConnectionResetError, asyncio.IncompleteReadError):
             pass
@@ -206,12 +194,7 @@ class Socks5Proxy(Server):
             writer.write(b'\x05\x00')
             await writer.drain()
             return
-        # The client always offers username/password authentication when credentials are set.
-        if 2 not in methods:  # pragma: no cover
-            writer.write(b'\x05\xff')
-            await writer.drain()
-            writer.close()
-            return
+        assert 2 in methods
         writer.write(b'\x05\x02')
         await writer.drain()
         _, user_length = await reader.readexactly(2)
@@ -219,12 +202,9 @@ class Socks5Proxy(Server):
         password_length = (await reader.readexactly(1))[0]
         password = (await reader.readexactly(password_length)).decode()
         self.authenticated.append((user, password))
-        accepted = (user, password) == self.credentials
-        writer.write(bytes((1, 0 if accepted else 1)))
+        assert (user, password) == self.credentials
+        writer.write(b'\x01\x00')
         await writer.drain()
-        # The configured test credentials match in the positive auth test.
-        if not accepted:  # pragma: no cover
-            writer.close()
 
     async def _connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         _, command, _, address_type = await reader.readexactly(4)
@@ -683,8 +663,10 @@ class TestEgressProxyTunnel:
                 await writer.wait_closed()
 
     async def test_cloud_metadata_ip_literals_are_refused_in_proxy_mode(self) -> None:
-        """Cloud-metadata IP literals fail closed in `EgressPolicy` and `egress_proxy_tunnel` even with private-IP blocking off."""
-        relaxed = EgressPolicy(block_private_addresses=False)
+        """Cloud-metadata IP literals fail closed in `proxied_egress_policy` and `egress_proxy_tunnel` even with private-IP blocking off."""
+        from pydantic_ai_harness._egress_tunnel import proxied_egress_policy
+
+        relaxed = proxied_egress_policy(EgressPolicy(block_private_addresses=False))
         assert relaxed.refuse(EgressRequest(url='http://10.0.0.5/', kind='navigation')) is None
         assert relaxed.refuse(EgressRequest(url='http://169.254.169.254/', kind='navigation')) == PRIVATE_ADDRESS_REASON
         assert (
@@ -1101,17 +1083,88 @@ class TestBrowserCapabilityProxy:
 
 
 @pytest.mark.skipif(not PLAYWRIGHT_INSTALLED, reason='playwright is not installed')
-def test_playwright_instructions_omit_local_address_block_under_proxy_and_custom_policy_is_enforced() -> None:
+def test_playwright_instructions_and_proxied_custom_policy_preserve_subclass_state_without_changing_direct_mode() -> (
+    None
+):
     from pydantic_ai import RunContext
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.usage import RunUsage
+    from pydantic_ai_harness._egress_tunnel import proxied_egress_policy
     from pydantic_ai_harness.playwright import PlaywrightBrowser
 
-    class CustomPolicy(EgressPolicy):
+    class StatefulPathPolicy(EgressPolicy):
+        denied_path: str
+
+        def __init__(self, denied_path: str) -> None:
+            super().__init__(allowed_domains=['internal.corp'], block_private_addresses=True)
+            object.__setattr__(self, 'denied_path', denied_path)
+
+        def refuse(self, request: EgressRequest) -> str | None:
+            if self.denied_path in request.url:
+                return 'denied path'
+            return super().refuse(request)
+
+    class BareCustomPolicy(EgressPolicy):
         def refuse(self, request: EgressRequest) -> str | None:
             return 'custom'
 
-    assert CustomPolicy(block_private_addresses=False).enforced() is True
+    # Direct-mode `EgressPolicy` stays untouched when no proxy is configured.
+    bare_direct = BareCustomPolicy(block_private_addresses=False)
+    assert bare_direct.enforced() is False
+    assert (
+        bare_direct.refuse(
+            EgressRequest(url='http://example.com/', kind='navigation', resource_type='document', top_level=True)
+        )
+        == 'custom'
+    )
+    assert (
+        EgressPolicy(block_private_addresses=False).refuse(
+            EgressRequest(url='http://169.254.169.254/', kind='navigation', resource_type='document', top_level=True)
+        )
+        is None
+    )
+
+    # Proxy-mode wrapping preserves extra subclass attributes/overrides, disables local DNS/private-IP blocking,
+    # and blocks cloud-metadata IP literals unconditionally.
+    proxied = proxied_egress_policy(StatefulPathPolicy('/private'))
+    assert proxied.enforced() is True
+    assert (
+        proxied.needs_resolution(
+            EgressRequest(url='http://internal.corp/ok', kind='navigation', resource_type='document', top_level=True)
+        )
+        is False
+    )
+    assert (
+        proxied.refuse(EgressRequest(url='about:blank', kind='navigation', resource_type='document', top_level=True))
+        is None
+    )
+    assert (
+        proxied.refuse(
+            EgressRequest(url='data:text/plain,ok', kind='subresource', resource_type='image', top_level=False)
+        )
+        is None
+    )
+    assert (
+        proxied.refuse(
+            EgressRequest(
+                url='http://internal.corp/private', kind='navigation', resource_type='document', top_level=True
+            )
+        )
+        == 'denied path'
+    )
+    assert (
+        proxied.refuse(
+            EgressRequest(url='http://169.254.169.254/', kind='navigation', resource_type='document', top_level=True)
+        )
+        == 'blocked private or link-local address'
+    )
+    assert (
+        proxied.refuse(
+            EgressRequest(url='http://10.0.0.5/asset.js', kind='subresource', resource_type='script', top_level=False)
+        )
+        is None
+    )
+
     browser = PlaywrightBrowser(proxy='http://127.0.0.1:4750')
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     instructions = browser.get_instructions()(ctx)

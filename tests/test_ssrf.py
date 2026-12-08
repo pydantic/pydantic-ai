@@ -2424,3 +2424,26 @@ class TestIpv6ZoneIdAndDirectValidationOrder:
         assert calls[0].kwargs['extensions'] == {}
         assert calls[1].kwargs['extensions'] == {}
         assert calls[2].kwargs['extensions'] == {'sni_hostname': 'example.com'}
+
+    async def test_direct_mode_percent_decoded_reg_name_matches_allowed_domains_and_rejects_malformed_hosts(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    ) -> None:
+        """Direct-mode (`proxy=None`) percent-decodes reg-name hostnames before domain checks and rejects malformed authorities."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
+
+        async def get(url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'decoded-ok', request=httpx2.Request('GET', url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        response = await safe_download('http://EXA%6Dple.com/', allowed_domains=['example.com'])
+        assert response.content == b'decoded-ok'
+        assert mock_dns.await_args is not None
+        assert mock_dns.await_args.args[1] == 'example.com'
+
+        with pytest.raises(ValueError, match='invalid hostname'):
+            await safe_download('http://evil%2Fhost.com/')
+        with pytest.raises(ValueError, match=r'invalid IPv6 literal|cannot be in brackets'):
+            await safe_download('http://[v1.api.internal:80]/')

@@ -16,7 +16,7 @@ from dataclasses import replace
 
 from pydantic_ai.capabilities.egress import EgressProxy
 from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, resolve_host, url_host
-from pydantic_ai_harness._egress_tunnel import Connection, open_via_egress_proxy, socks5_relay
+from pydantic_ai_harness._egress_tunnel import Connection, open_via_egress_proxy, proxied_egress_policy, socks5_relay
 
 __all__ = ['open_destination', 'proxy_args', 'websocket_proxy']
 
@@ -63,7 +63,7 @@ async def open_destination(
     if parsed is None or parsed != host.lower():
         return None
     if upstream_proxy is not None:
-        if replace(policy, block_private_addresses=False).refuse(request) is not None:
+        if proxied_egress_policy(policy).refuse(request) is not None:
             return None
         try:
             return await open_via_egress_proxy(upstream_proxy, parsed, port)

@@ -18,13 +18,7 @@ from .agent import (
     capture_run_messages,
 )
 from .agent.spec import AgentSpec, CapabilityNamespace
-from .capabilities import (
-    AgentCapability,
-    AgentInstructions,
-    Capability,
-    CapabilityFunc,
-    SourcedInstruction,
-)
+from .capabilities import AgentCapability, AgentInstructions, Capability, CapabilityFunc, SourcedInstruction
 from .concurrency import (
     AbstractConcurrencyLimiter,
     AnyConcurrencyLimit,

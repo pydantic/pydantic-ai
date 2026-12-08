@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 import ssl
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -26,6 +28,9 @@ if TYPE_CHECKING:
 
 _PROXY_SCHEMES = ('http', 'https', 'socks5', 'socks5h')
 _SOCKS_SCHEMES = ('socks5', 'socks5h')
+_HTTP_HEADER_NAME_RE = re.compile(r"^[-!#$%&'*+.^_`|~0-9a-zA-Z]+$")
+_HTTP_HEADER_VALUE_RE = re.compile(r'^(?:[\x21-\x7e\x80-\xff]+(?:[ \t]+[\x21-\x7e\x80-\xff]+)*)?$')
+EGRESS_PROXY_PAYLOAD_KEY = 'egress_proxy_key'
 
 _CURRENT_EGRESS_PROXY: ContextVar[EgressProxy | None] = ContextVar(
     'pydantic_ai._egress._CURRENT_EGRESS_PROXY', default=None
@@ -53,10 +58,10 @@ def validate_egress_proxy(proxy: EgressProxy) -> None:
     if scheme != 'https' and proxy.verify is not True:
         raise UserError('`EgressProxy.verify` is only supported for `https://` proxies.')
     for name, value in (proxy.headers or {}).items():
-        if not name or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c == ':' for c in name):
+        if not _HTTP_HEADER_NAME_RE.fullmatch(name):
             raise UserError(f'`EgressProxy.headers` name {name!r} is not a valid HTTP header name.')
-        if any(c in '\r\n\0' or ord(c) > 0xFF for c in value):
-            raise UserError(f'`EgressProxy.headers` entry {name!r} contains a CR, LF, NUL or non-latin-1 character.')
+        if not _HTTP_HEADER_VALUE_RE.fullmatch(value):
+            raise UserError(f'`EgressProxy.headers` entry {name!r} is not a valid HTTP header value.')
 
 
 async def prepare_egress_proxy_for_async(proxy: EgressProxy) -> EgressProxy:
@@ -134,6 +139,23 @@ def root_egress_proxy(root: AbstractCapability[Any] | None) -> EgressProxy | Non
     return None
 
 
+def check_construction_egress(
+    run_root: AbstractCapability[Any] | None,
+    construction_proxy: EgressProxy | None,
+    *,
+    engine_name: str,
+    durable_unit_noun: str,
+) -> None:
+    """Reject a run-level `Egress` proxy an out-of-context durable worker unit would not rebuild."""
+    if root_egress_proxy(run_root) != construction_proxy:
+        raise UserError(
+            f'Under {engine_name}, `Egress` comes from the capabilities the agent is built with, '
+            f'because each durable {durable_unit_noun} restores it from them on the worker. '
+            'This run selected a different egress proxy; configure `Egress` directly on the agent '
+            'instead of passing or resolving it per run.'
+        )
+
+
 @contextmanager
 def restore_run_egress_proxy(ctx: RunContext[Any] | None) -> Generator[None]:
     """Restore the run's active `Egress` proxy inside an out-of-context durable unit (e.g. a Temporal activity)."""
@@ -145,20 +167,34 @@ def restore_run_egress_proxy(ctx: RunContext[Any] | None) -> Generator[None]:
         yield
 
 
+@lru_cache(maxsize=64)
+def _derive_egress_proxy_cache_key(
+    scheme: str,
+    hostname: str | None,
+    port: int | None,
+    username: str | None,
+    password: str | None,
+    headers: tuple[tuple[str, str], ...],
+    verify_tag: str,
+) -> str:
+    endpoint = repr((scheme, hostname, port, username, verify_tag)).encode()
+    if password is None and not headers:
+        return hashlib.sha256(endpoint).hexdigest()
+    secret = repr((password, headers)).encode()
+    return hashlib.pbkdf2_hmac('sha256', secret, endpoint, 100_000).hex()
+
+
 def egress_proxy_cache_key(proxy: EgressProxy) -> str:
-    """Return a cross-process deterministic SHA-256 digest scoping `proxy` without hashing secret values."""
+    """Return a cross-process deterministic digest scoping `proxy` without exposing raw or unsalted secrets."""
     parsed = urlsplit(proxy.url)
-    header_names = sorted({k.lower() for k in (proxy.headers or ())})
+    headers = tuple(sorted((k.lower(), v) for k, v in (proxy.headers or {}).items()))
     verify_tag = 'ssl_context' if isinstance(proxy.verify, ssl.SSLContext) else f'val:{proxy.verify!r}'
-    material = repr(
-        (
-            parsed.scheme.lower(),
-            parsed.hostname,
-            parsed.port,
-            parsed.username,
-            parsed.password is not None,
-            header_names,
-            verify_tag,
-        )
+    return _derive_egress_proxy_cache_key(
+        parsed.scheme.lower(),
+        parsed.hostname,
+        parsed.port,
+        parsed.username,
+        parsed.password,
+        headers,
+        verify_tag,
     )
-    return hashlib.sha256(material.encode()).hexdigest()
