@@ -37,7 +37,7 @@ from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
-from pydantic_ai_pax.runtime.permissions import approved_as_held, require_tool_approval
+from pydantic_ai_pax.runtime.permissions import require_tool_approval
 
 LOAD_TOOL = 'load_plugin'
 
@@ -57,6 +57,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     _bound_at_start: dict[str, frozenset[str]] = field(
         default_factory=dict[str, frozenset[str]], init=False, repr=False
     )
+    # Per run, the `load_plugin` calls held for the host-code question.
+    _held: dict[str, set[str]] = field(default_factory=dict[str, set[str]], init=False, repr=False)
     # Built once per load, so a toolset keeps its state across the run's steps.
     _served: dict[str, AbstractToolset[DepsT]] = field(
         default_factory=dict[str, AbstractToolset[DepsT]], init=False, repr=False
@@ -86,7 +88,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return self._toolset
 
     def get_ordering(self) -> CapabilityOrdering:
-        # Outside `Permissions`, so a rule asking about the call can't stand in for the approval below.
+        # Outside `Permissions`, so its hold comes first.
         return CapabilityOrdering(wraps=[Permissions])
 
     async def before_tool_execute(
@@ -95,15 +97,25 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         if (
             tool_def.capability_id == self.id
             and call.tool_name == LOAD_TOOL
-            and not (_full_access(ctx) or approved_as_held(ctx))
             and isinstance(name := args.get('name'), str)
-            and not isinstance(found := await self._found(name), str)
+            and not isinstance(await self._found(name), str)
             and self._held_policy(name, self._mine(ctx.run_id or '', name)) is None
         ):
-            raise require_tool_approval(
-                f'Loads the plugin file {found.name}: its Python runs inside Pax, as you, with your environment.'
-            )
+            self._approve(ctx, name)
         return args
+
+    def _approve(self, ctx: RunContext[DepsT], name: str) -> None:
+        """Hold the call for the host-code question unless access is full or the user approved this hold.
+
+        Only a hold of ours counts, so an approval another rule asked for can't stand in for it.
+        """
+        held = self._held.setdefault(ctx.run_id or '', set())
+        if _full_access(ctx) or (ctx.tool_call_approved and ctx.tool_call_id in held):
+            return
+        held.add(ctx.tool_call_id or '')
+        raise require_tool_approval(
+            f'Loads the plugin file {name}.py: its Python runs inside Pax, as you, with your environment.'
+        )
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         run = ctx.run_id or ''
@@ -113,7 +125,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return await handler()
         finally:
             # The next run binds what this one loaded as a plugin capability.
-            for runs in (self._loaded_in_run, self._served, self._bound_at_start):
+            for runs in (self._loaded_in_run, self._served, self._bound_at_start, self._held):
                 runs.pop(run, None)
 
     async def load_plugin(self, ctx: RunContext[DepsT], name: str) -> str:
@@ -123,6 +135,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         """
         if isinstance(missing := await self._found(name), str):
             return missing
+        # Again here: a file written after `before_tool_execute` found none still loads only with approval.
+        self._approve(ctx, name)
         run = ctx.run_id or ''
         # Checked under the reload lock, against what this run loaded before the pop below.
         refuse = partial(self._held_policy, name, self._mine(run, name))

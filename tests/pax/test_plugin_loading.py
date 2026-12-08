@@ -289,10 +289,8 @@ async def converse(
     def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         script.asked.extend(call.tool_name for call in requests.approvals)
         script.reasons.extend(str(requests.metadata.get(call.tool_call_id, {})) for call in requests.approvals)
-        return DeferredToolResults(
-            approvals={call.tool_call_id: True for call in requests.approvals},
-            metadata={call.tool_call_id: requests.metadata.get(call.tool_call_id, {}) for call in requests.approvals},
-        )
+        # A plain approver, as a harness `ApprovalReviewer` or an embedding app answers: no metadata.
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
     extra = (
         Permissions[None](mode=mode, rules=rules),
@@ -366,6 +364,22 @@ async def test_a_served_toolsets_instructions_wait_for_the_next_prompt(tmp_path:
 async def test_a_rule_asking_first_does_not_stand_in_for_the_host_code_approval(tmp_path: Path) -> None:
     script, _, loader = await converse(tmp_path, mode='auto', rules=(PermissionRule[None]('ask', tools=[LOAD_TOOL]),))
     # One question, the host-code one: its approval answers the rule too.
+    assert script.asked == [LOAD_TOOL]
+    assert 'its Python runs inside Pax, as you' in script.reasons[0]
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
+    await loader.close('exit')
+
+
+async def test_a_file_written_after_the_hold_check_still_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    found = LoadAuthoredPlugin._found  # pyright: ignore[reportPrivateUsage]
+    looked: list[str] = []
+
+    async def written_late(self: LoadAuthoredPlugin[None], name: str) -> str | Path:
+        looked.append(name)
+        return 'not yet' if len(looked) == 1 else await found(self, name)
+
+    monkeypatch.setattr(LoadAuthoredPlugin, '_found', written_late)
+    script, _, loader = await converse(tmp_path, mode='auto')
     assert script.asked == [LOAD_TOOL]
     assert 'its Python runs inside Pax, as you' in script.reasons[0]
     assert returns(script.requests[3]) == ['Hello, Douwe!']
