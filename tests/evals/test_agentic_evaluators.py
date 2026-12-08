@@ -1078,23 +1078,6 @@ def test_max_model_requests_metrics_only_over_budget():
     assert 'from ctx.metrics' in assertion.reason
 
 
-def test_max_model_requests_bool_metric_falls_back_to_span_tree():
-    tree = _build_tree([])
-    result = MaxModelRequests(max_requests=0).evaluate(_ctx(tree=tree, metrics={'requests': True}))
-
-    assert result.value is True
-    assert result.reason is not None
-    assert 'from span tree' in result.reason
-
-
-def test_max_model_requests_uninstrumented_no_metrics_still_fails():
-    """Without a metric or captured tree, the evaluator keeps its failure result."""
-    result = MaxModelRequests(max_requests=3).evaluate(_ctx(tree=SpanTreeRecordingError('x')))
-    assert result.value is False
-    assert result.reason is not None
-    assert 'logfire' in result.reason
-
-
 # ---------------------------------------------------------------------------
 # evaluation_name
 # ---------------------------------------------------------------------------

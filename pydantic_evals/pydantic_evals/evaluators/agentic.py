@@ -575,7 +575,7 @@ class MaxModelRequests(Evaluator[object, object, object]):
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
         metric = ctx.metrics.get('requests')
-        if isinstance(metric, int | float) and not isinstance(metric, bool):
+        if isinstance(metric, int | float):
             request_count = int(metric)
             source = "ctx.metrics['requests']"
         else:

@@ -7,20 +7,25 @@ description: "Evaluate AI agent tool calls with Pydantic Evals: check the agent 
 Deterministic, span-based evaluators that grade an agent's *trajectory* — the sequence and arguments of tool calls — rather than just its final output.
 
 !!! note "Requires the logfire SDK"
-    These evaluators generally read the OpenTelemetry span tree captured during the run, so the
-    [`logfire`](../how-to/logfire-integration.md) SDK must be installed and configured. No Pydantic Logfire
-    account is needed: the SDK captures spans locally. `MaxModelRequests` can instead use a
-    `requests` metric recorded during the task and does not require span-tree instrumentation
-    when that metric is available.
+    [`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
+    [`TrajectoryMatch`][pydantic_evals.evaluators.TrajectoryMatch],
+    [`ArgumentCorrectness`][pydantic_evals.evaluators.ArgumentCorrectness] and
+    [`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls] read the OpenTelemetry span tree
+    captured during the run, so the [`logfire`](../how-to/logfire-integration.md) SDK must be installed
+    and configured. No Pydantic Logfire account is needed: the SDK captures spans locally.
+    [`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests] needs the span tree only when the
+    task has no `requests` metric. To record that metric yourself, call
+    [`increment_eval_metric('requests', ...)`][pydantic_evals.dataset.increment_eval_metric] in the task.
 
     ```bash
     pip install 'pydantic-evals[logfire]'
     ```
 
-    Without a span tree, span-tree-based evaluators return a failing result
+    Without a span tree, those four evaluators return a failing result
     (`False` for the boolean evaluators, `0.0` for `TrajectoryMatch`) with a
-    reason pointing at logfire configuration. `MaxModelRequests` only returns this
-    failure when no valid `requests` metric or span tree is available.
+    reason pointing at logfire configuration. `MaxModelRequests` returns this
+    failure only when it has neither a `requests` metric nor a span tree.
+
 !!! warning "Locally-executed tools only"
     These evaluators see tools whose execution produces a local OpenTelemetry
     span — i.e. tools that Pydantic AI invokes itself. Native tools
