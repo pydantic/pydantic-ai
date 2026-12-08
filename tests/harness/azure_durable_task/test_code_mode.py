@@ -233,6 +233,35 @@ def test_server_without_a_session_store_is_refused(durable_worker: InMemoryWorke
 def test_agent_without_durability_in_an_orchestration_is_refused(durable_worker: InMemoryWorker) -> None:
     """An agent an inline tool runs has no durability capability of its own, but its snippets would still replay."""
     inner = Agent(_model('1 + 1'), name='inner', capabilities=[CodeMode(monty_sandbox=stored_session_pool)])
+    message = _refusal(durable_worker, _delegating_agent(inner))
+    assert _REFUSED in message
+    assert 'add Azure Durable Task durability to the agent that runs `CodeMode`' in message
+
+
+def test_agent_with_another_engines_durability_in_an_orchestration_is_refused(durable_worker: InMemoryWorker) -> None:
+    """An inner agent's Temporal dispatcher runs turns inline outside a Temporal workflow, so it can't bound a snippet."""
+    temporal = pytest.importorskip('pydantic_ai.durable_exec.temporal')
+    calls: list[tuple[int, int]] = []
+
+    def add(a: int, b: int) -> int:  # pragma: no cover - the run is refused before any tool runs
+        """Add two numbers."""
+        calls.append((a, b))
+        return a + b
+
+    inner = Agent(
+        _model('await add(a=1, b=2)'),
+        name='inner',
+        tools=[add],
+        capabilities=[CodeMode(monty_sandbox=stored_session_pool), temporal.TemporalDurability()],
+    )
+    message = _refusal(durable_worker, _delegating_agent(inner))
+    assert _REFUSED in message
+    assert 'add Azure Durable Task durability to the agent that runs `CodeMode`' in message
+    assert calls == []
+
+
+def _delegating_agent(inner: Agent[None, str]) -> Agent[None, str]:
+    """An Azure Durable Task agent whose inline tool runs `inner` in orchestrator code."""
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('delegate', {})])
@@ -244,7 +273,7 @@ def test_agent_without_durability_in_an_orchestration_is_refused(durable_worker:
         """Ask the inner agent."""
         return (await inner.run('Hi')).output
 
-    assert _REFUSED in _refusal(durable_worker, outer)
+    return outer
 
 
 def test_dynamic_workflow_is_refused(durable_worker: InMemoryWorker) -> None:

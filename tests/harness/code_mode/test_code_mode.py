@@ -53,7 +53,6 @@ from pydantic_ai import (
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, ToolSearch, Toolset
 from pydantic_ai.computer_use import COMPUTER_KIND
-from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -110,7 +109,8 @@ from pydantic_ai_harness.code_mode._toolset import (
     _tool_search_addendum,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
-from tests.harness._recording_durability import RecordingDurability
+
+from .._recording_durability import RecordingDurability
 
 _entered_toolsets: list[CodeModeToolset[Never]] = []
 
@@ -1198,53 +1198,95 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow."""
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(self) -> None:
+        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow.
 
-        def in_durable_execution(ctx: object) -> bool:
-            return True
+        `RecordingDurability` doesn't declare `replays_orchestrator_code`, so it counts as replaying.
+        """
+        snippets = [
+            'total = 0\nfor item in range(100_000):\n    total += item\ntotal',
+            'values = [0] * 50_000_000\nlen(values)',
+        ]
 
-        orchestrator = dc_replace(
-            RecordingDurability.engine_spec, engine_name='orchestrator', replays_orchestrator_code=True
-        )
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(snippets):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[step]})])
+            return ModelResponse(parts=[TextPart('done')])
 
-        def replaying_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
-            return orchestrator
-
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset._replaying_engine', replaying_engine)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
         )
         for limits in options:
-            wrapper = CodeMode[object](resource_limits=limits).get_wrapper_toolset(_build_function_toolset(add))
-            assert isinstance(wrapper, CodeModeToolset)
-            ctx = await build_ctx(None, wrapper)
-            tools = await wrapper.get_tools(ctx)
+            agent = Agent(
+                FunctionModel(model),
+                name='replayed_limits',
+                deps_type=type(None),
+                capabilities=[CodeMode[None](resource_limits=limits), RecordingDurability()],
+            )
 
             with (
-                pytest.warns(UserWarning, match='`max_duration_seconds` is ignored under orchestrator')
-                if limits
+                pytest.warns(UserWarning, match='`max_duration_seconds` is ignored')
+                if limits and limits.get('max_duration_seconds')
                 else nullcontext()
             ):
-                result = await wrapper.call_tool(
-                    'run_code',
-                    {'code': 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'},
-                    ctx,
-                    tools['run_code'],
-                )
+                messages = (await agent.run('go')).all_messages()
 
-            assert result.return_value == 4_999_950_000
-            with pytest.raises(ModelRetry, match='memory limit exceeded'):
-                await wrapper.call_tool(
-                    'run_code',
-                    {'code': 'values = [0] * 50_000_000\nlen(values)'},
-                    ctx,
-                    tools['run_code'],
-                )
+            busy, large = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+            assert (busy.outcome, busy.content) == ('success', 4_999_950_000)
+            assert large.outcome == 'retried'
+            assert 'memory limit exceeded' in large.model_response_str()
+
+    @pytest.mark.parametrize(
+        ('engine', 'replays'),
+        [
+            ('DBOS', True),
+            ('AWS Lambda', True),
+            ('Absurd', True),
+            ('pgtask', True),
+            ('Prefect', False),
+            ('Render Workflows', False),
+        ],
+    )
+    async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replayed(
+        self, engine: str, replays: bool
+    ) -> None:
+        """The limit is read from the engine's `replays_orchestrator_code`, so only replayed code drops it.
+
+        Each fake engine copies one built-in engine's field. The engines' own test modules pin the real values, for
+        example `tests/durable_exec/test_prefect.py` (`False`) and `tests/durable_exec/test_dbos.py` (`True`), and
+        `tests/durable_exec/test_durable_exec_compat.py` pins the default (`True`). Not a VCR test: a recorded run
+        can't show which limits the sandbox was given.
+        """
+        busy = 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'
+
+        class Durability(RecordingDurability):
+            engine_spec = dc_replace(
+                RecordingDurability.engine_spec, engine_name=engine, replays_orchestrator_code=replays
+            )
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': busy})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            name='replayed_time_limit',
+            deps_type=type(None),
+            capabilities=[CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}), Durability()],
+        )
+
+        # A warning on a keeping engine would error here: the suite turns warnings into errors.
+        with pytest.warns(UserWarning, match='`max_duration_seconds` is ignored') if replays else nullcontext():
+            messages = (await agent.run('go')).all_messages()
+
+        request = messages[2]
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, ToolReturnPart)
+        assert (part.outcome == 'retried') is not replays
 
     async def test_ordinary_runtime_error_does_not_mention_restart(self) -> None:
         """A plain exception keeps the message it always had; the hint is not bolted onto everything."""
