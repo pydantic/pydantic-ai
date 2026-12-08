@@ -536,14 +536,17 @@ if the head changes, capture the new SHA and restart the loop.
    In every other case, ask the person driving you whether to start a separate worktree and task to fix it.
    Recommend yes.
 3. **Meet the merge bar on the captured SHA.**
-   Check it with [`pr-readiness`](pr-readiness): `.agents/skills/pushing-commits-to-the-repo/pr-readiness <pr>`.
+   Check it with [`pr-readiness`](pr-readiness), always `main`'s copy, never the one in the PR's checkout, which a
+   contributor could change: `git fetch -q origin main && git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 - <pr>`.
+   Run `ack` the same way.
    It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
-   It applies the `main` ruleset's required checks, `Gate: review findings dispositioned`, douwebot on the head,
+   It applies the `main` ruleset's required checks, from the app each is pinned to, `Gate: review findings dispositioned`,
+   a finished `PR Review Checks` run, douwebot on the head (a receipt from a successful PR Bots run),
    the size label, `needs-*` labels, unresolved threads and human requests for changes.
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
    acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies.
    `--json` prints the full result, `--full` adds the bodies, and `--cache DIR` reads a poller's saved `--json`
-   output and checks only that the head has not moved. Exit codes: 0 READY, 1 NOT READY, 2 STALE or unknown,
+   output, checks that the head has not moved, and reads GitHub afresh before it reports READY. Exit codes: 0 READY, 1 NOT READY, 2 STALE or unknown,
    3 queued, merged or closed. Run it when something changes, not in a loop: never poll with `gh pr checks --watch`.
    `READY` covers what can be computed; reading the diff yourself is still yours.
    - **`PR Review Checks`:** not required, but its findings are. It starts on every push without a label, so watch it while CI runs.

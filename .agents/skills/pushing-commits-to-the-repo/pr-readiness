@@ -6,13 +6,19 @@ Usage:
     pr-readiness [-R OWNER/REPO] ack <pr> <id>...
 
 Reads GitHub through `gh` (one GraphQL query per page of each list, plus the branch rules).
-With `--cache DIR`, it reads `DIR/<pr>.json`, written by a poller as this script's `--json` output,
-and checks only that the live head still matches. A moved head is reported as STALE.
+Checks are read for the captured head commit, and a head that moves during the read is reported as STALE.
+With `--cache DIR`, it reads `DIR/<pr>.json`, written by a poller as this script's `--json` output, and checks
+that the live head still matches: a moved head is reported as STALE. It reads GitHub afresh before reporting READY.
+
+Run `main`'s copy, not one from a PR's checkout:
+    git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 - <pr>
 
 The verdict follows the merge bar in `SKILL.md`:
-- every status check the base branch's ruleset requires passes on the head;
-- `Gate: review findings dispositioned` passes;
-- douwebot has approved the current head and is not running;
+- every status check the base branch's ruleset requires passes on the head, published by the app it is pinned to;
+- `Gate: review findings dispositioned` passes, published by the review-gates app;
+- `PR Review Checks` has finished, unless `pr-review-checks:accepted` is on;
+- douwebot has approved the current head, with a receipt from a successful PR Bots run for that head,
+  and is not running;
 - exactly one size label, no `needs-*` label, no unresolved thread, no human CHANGES_REQUESTED;
 - every review body and top-level comment with content has been read and acknowledged with `ack`.
 
@@ -38,11 +44,19 @@ from typing import Any
 SCHEMA = 1
 DISPOSITIONS = 'Gate: review findings dispositioned'
 DOUWEBOT_LABEL = 'douwebot'
-DOUWEBOT_MARKER = re.compile(r'<!-- douwebot:review run=[0-9]+ head=([0-9a-f]{40})(?: engine=[a-z-]+)? -->')
+DOUWEBOT_RUN = re.compile(r'<!-- douwebot:review run=([0-9]+) head=([0-9a-f]{40})(?: engine=[a-z-]+)? -->')
 # Bodies with nothing to act on once markers and the reviewer attribution are stripped.
 EMPTY_BODIES = frozenset({'', 'No blocking findings.', 'Blocking findings are recorded inline.'})
-HTML_COMMENT = re.compile(r'<!--.*?-->', re.DOTALL)
-ATTRIBUTION = re.compile(r'^\s*Reviewer: .*$', re.MULTILINE)
+# GitHub caps a body at 65,536 characters; anything longer is not GitHub's and is cut before parsing.
+MAX_BODY = 65_536
+DOUWEBOT_ACCOUNT = 'github-actions'
+DOUWEBOT_WORKFLOW = '.github/workflows/bots.yml'
+REVIEW_CHECKS = 'PR Review Checks'
+REVIEW_CHECKS_ACCEPTED = 'pr-review-checks:accepted'
+# The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
+# an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
+STATUS_APPS: dict[int, str] = {6050624: 'pydantic-ai-review-gates', 15368: 'github-actions'}
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f\x9b]')
 # Bots whose top-level comments are reports, not findings.
 NOISE_AUTHORS = re.compile(r'codspeed|codecov|netlify|vercel|cloudflare', re.IGNORECASE)
 RED = frozenset({'FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR'})
@@ -84,19 +98,18 @@ LISTS: dict[str, tuple[str, str]] = {
     ),
 }
 
+# Read for the captured head commit, never "the PR's latest commit", so a push mid-read can't mix heads.
 CONTEXTS_QUERY = """
-query($owner: String!, $name: String!, $number: Int!, $after: String) {
+query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          __typename
-          ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }
-          ... on StatusContext { context state description targetUrl createdAt }
-        }
-      } } } } }
-    }
+    object(oid: $oid) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        __typename
+        ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { app { databaseId } } }
+        ... on StatusContext { context state description targetUrl createdAt creator { __typename login } }
+      }
+    } } } }
   }
 }
 """
@@ -104,6 +117,10 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
 
 class GhError(RuntimeError):
     """A `gh` call failed."""
+
+
+class Stale(RuntimeError):
+    """The PR head moved while it was read."""
 
 
 def gh(*args: str) -> str:
@@ -139,14 +156,12 @@ def read_list(owner: str, name: str, number: int, field: str, selection: str) ->
         after = page['pageInfo']['endCursor']
 
 
-def read_contexts(owner: str, name: str, number: int) -> list[dict[str, Any]]:
+def read_contexts(owner: str, name: str, oid: str) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     after: str | None = None
     while True:
-        commits = graphql(CONTEXTS_QUERY, owner=owner, name=name, number=number, after=after)['repository'][
-            'pullRequest'
-        ]['commits']['nodes']
-        rollup = commits[0]['commit']['statusCheckRollup'] if commits else None
+        commit = graphql(CONTEXTS_QUERY, owner=owner, name=name, oid=oid, after=after)['repository']['object']
+        rollup = (commit or {}).get('statusCheckRollup')
         if rollup is None:
             return nodes
         nodes += rollup['contexts']['nodes']
@@ -155,16 +170,28 @@ def read_contexts(owner: str, name: str, number: int) -> list[dict[str, Any]]:
         after = rollup['contexts']['pageInfo']['endCursor']
 
 
-def required_contexts(owner: str, name: str, branch: str) -> list[str]:
-    """The status checks the rulesets active on `branch` require."""
+def required_contexts(owner: str, name: str, branch: str) -> dict[str, int | None]:
+    """The status checks the rulesets active on `branch` require, each with the app that must publish it, if pinned."""
     rules = json.loads(gh('api', f'repos/{owner}/{name}/rules/branches/{branch}'))
-    return sorted(
-        {
-            check['context']
-            for rule in rules
-            if rule.get('type') == 'required_status_checks'
-            for check in rule['parameters']['required_status_checks']
-        }
+    return {
+        check['context']: check.get('integration_id')
+        for rule in rules
+        if rule.get('type') == 'required_status_checks'
+        for check in rule['parameters']['required_status_checks']
+    }
+
+
+def verified_run(repo: str, run_id: str, head: str) -> bool:
+    """Whether a douwebot receipt points at a successful PR Bots run for `head`, as `review_gates.py` requires."""
+    try:
+        run = json.loads(gh('api', f'repos/{repo}/actions/runs/{run_id}'))
+    except (GhError, ValueError):
+        return False
+    return (
+        run.get('path') == DOUWEBOT_WORKFLOW
+        and run.get('event') in ('pull_request', 'pull_request_target')
+        and run.get('head_sha') == head
+        and run.get('conclusion') == 'success'
     )
 
 
@@ -175,45 +202,97 @@ def snapshot(repo: str, number: int) -> dict[str, Any]:
     pull = data['repository']['pullRequest']
     if pull is None:
         raise GhError(f'{repo}#{number} is not a pull request.')
+    head = pull['headRefOid']
     default = data['repository']['defaultBranchRef']['name']
     lists = {key: read_list(owner, name, number, field, selection) for key, (field, selection) in LISTS.items()}
-    return {
+    contexts = read_contexts(owner, name, head)
+    required = required_contexts(owner, name, pull['baseRefName'])
+    runs = {
+        match[1]
+        for review in lists['reviews']
+        if login(review) == DOUWEBOT_ACCOUNT
+        and is_bot(review)
+        and (match := DOUWEBOT_RUN.search(review['body'] or ''))
+        and match[2] == head
+    }
+    result = {
         'repo': repo,
         'viewer': data['viewer']['login'],
         'default_branch': default,
         'pull': pull,
         **lists,
-        'contexts': read_contexts(owner, name, number),
-        'required': required_contexts(owner, name, pull['baseRefName']),
+        'contexts': contexts,
+        'required': required,
+        'verified_runs': sorted(run for run in runs if verified_run(repo, run, head)),
     }
+    # Everything above belongs to `head` only if the PR still points there.
+    if gh('api', f'repos/{repo}/pulls/{number}', '--jq', '.head.sha').strip() != head:
+        raise Stale(f'the head moved from {head[:10]} while it was read')
+    return result
 
 
-def latest_contexts(contexts: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """One entry per check name, the latest run or status winning: a rerun replaces the failure it reran."""
+def latest_contexts(
+    contexts: list[dict[str, Any]], publishers: dict[str, int | None]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """One entry per check name, the latest run or status winning: a rerun replaces the failure it reran.
+
+    A check whose name `publishers` pins to an app counts only when that app published it, so another workflow
+    or app can't shadow it with a same-named success. Returns the entries and the names of ignored impostors.
+    """
     latest: dict[str, dict[str, Any]] = {}
+    ignored: list[str] = []
     for context in contexts:
         if context['__typename'] == 'CheckRun':
             key, when = context['name'], context.get('startedAt') or ''
             state = context['conclusion'] or context['status']
             url = context.get('detailsUrl') or ''
+            trusted = ((context.get('checkSuite') or {}).get('app') or {}).get('databaseId') == publishers.get(key)
         else:
             key, when = context['context'], context.get('createdAt') or ''
             state, url = context['state'], context.get('targetUrl') or ''
-        entry = {'name': key, 'state': state, 'when': when, 'url': url, 'description': context.get('description', '')}
+            creator = context.get('creator') or {}
+            expected_login = STATUS_APPS.get(publishers.get(key) or 0)
+            trusted = creator.get('__typename') == 'Bot' and (
+                expected_login is None or creator.get('login') == expected_login
+            )
+        if publishers.get(key) is not None and not trusted:
+            ignored.append(key)
+            continue
+        entry = {'name': key, 'state': state, 'when': when, 'url': url, 'description': context.get('description') or ''}
         if key not in latest or when >= latest[key]['when']:
             latest[key] = entry
-    return latest
+    return latest, ignored
+
+
+def visible_text(body: str | None) -> str:
+    """The body without HTML comments or the reviewer attribution line, in time linear in its length."""
+    text = (body or '')[:MAX_BODY]
+    parts: list[str] = []
+    start = 0
+    while (opening := text.find('<!--', start)) != -1:
+        parts.append(text[start:opening])
+        closing = text.find('-->', opening + 4)
+        if closing == -1:
+            start = len(text)
+            break
+        start = closing + 3
+    parts.append(text[start:])
+    lines = ''.join(parts).splitlines()
+    return '\n'.join(line for line in lines if not line.lstrip().startswith('Reviewer: ')).strip()
 
 
 def has_content(body: str | None) -> bool:
-    text = ATTRIBUTION.sub('', HTML_COMMENT.sub('', body or '')).strip()
-    return text not in EMPTY_BODIES
+    return visible_text(body) not in EMPTY_BODIES
 
 
 def first_line(body: str | None) -> str:
-    text = ATTRIBUTION.sub('', HTML_COMMENT.sub('', body or '')).strip()
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [line.strip() for line in visible_text(body).splitlines() if line.strip()]
     return next((line for line in lines if not line.startswith('#')), lines[0] if lines else '')[:120]
+
+
+def safe(text: object) -> str:
+    """Text for the terminal: control characters escaped, so untrusted text can't rewrite what is shown."""
+    return CONTROL.sub(lambda match: f'\\x{ord(match[0]):02x}', str(text))
 
 
 def login(node: dict[str, Any]) -> str:
@@ -258,7 +337,10 @@ def evaluate(snap: dict[str, Any], acked: set[int]) -> dict[str, Any]:
     if pull['baseRefName'] != snap['default_branch']:
         block('base', f'base is {pull["baseRefName"]}, not {snap["default_branch"]}')
 
-    contexts = latest_contexts(snap['contexts'])
+    gates_app = snap['required'].get('Gate: clean douwebot approval')
+    contexts, ignored = latest_contexts(snap['contexts'], {**snap['required'], DISPOSITIONS: gates_app})
+    for name in sorted(set(ignored)):
+        result['notes'].append(f'ignored {name!r} results from another publisher than the one the ruleset names')
     for name in snap['required']:
         context = contexts.get(name)
         if context is None:
@@ -269,11 +351,25 @@ def evaluate(snap: dict[str, Any], acked: set[int]) -> dict[str, Any]:
     if gate is None or gate['state'] != 'SUCCESS':
         state = gate['state'] if gate else 'missing'
         block('dispositions', f'{DISPOSITIONS!r} is {state}: reply to each bot thread', gate['url'] if gate else '')
+    labels = {label['name'] for label in pull['labels']['nodes']}
+    review_checks = contexts.get(REVIEW_CHECKS)
+    if REVIEW_CHECKS_ACCEPTED not in labels:
+        # Not required, but its findings are: a review that hasn't finished may still post some.
+        if review_checks is None or review_checks['state'] in ('PENDING', 'EXPECTED'):
+            state = review_checks['state'] if review_checks else 'missing'
+            block(
+                'review_checks',
+                f'{REVIEW_CHECKS!r} is {state}: wait for its findings',
+                (review_checks or {}).get('url', ''),
+            )
+        elif re.search(r'Incomplete|No result', review_checks['description']):
+            block(
+                'review_checks', f'{REVIEW_CHECKS!r} did not finish: rerun it once, then escalate', review_checks['url']
+            )
     for name, context in sorted(contexts.items()):
         if name not in snap['required'] and name != DISPOSITIONS and context['state'] in RED:
             result['notes'].append(f'non-required check {name!r} is {context["state"]}: triage it (infra or real)')
 
-    labels = {label['name'] for label in pull['labels']['nodes']}
     sizes = sorted(label for label in labels if label.startswith('size: '))
     if len(sizes) != 1:
         block('size', f'needs exactly one size label, has {sizes or "none"}')
@@ -283,14 +379,19 @@ def evaluate(snap: dict[str, Any], acked: set[int]) -> dict[str, Any]:
     if DOUWEBOT_LABEL in labels:
         block('douwebot', 'douwebot is running (its label is on): do not push or touch threads')
     else:
+        # Only the bot account's receipts, each pointing at a successful PR Bots run for this head, are douwebot's.
         marked = [
             review
             for review in snap['reviews']
-            if (match := DOUWEBOT_MARKER.search(review['body'] or '')) and match[1] == head
+            if login(review) == DOUWEBOT_ACCOUNT
+            and is_bot(review)
+            and (match := DOUWEBOT_RUN.search(review['body'] or ''))
+            and match[2] == head
+            and match[1] in snap['verified_runs']
         ]
         latest = max(marked, key=lambda review: review['submittedAt'] or '', default=None)
         if latest is None:
-            block('douwebot', 'no douwebot review of this head (exempt only for an obviously trivial S PR)')
+            block('douwebot', 'no verified douwebot review of this head (exempt only for an obviously trivial S PR)')
         elif latest['state'] != 'APPROVED':
             block('douwebot', f'douwebot left {latest["state"]} on this head', latest['url'])
 
@@ -431,32 +532,40 @@ def main(argv: list[str] | None = None) -> int:
     number = int(options.args[0])
     acked = load_acks(options.repo, number)
     try:
+        result = {}
         if options.cache:
             live_head = gh('api', f'repos/{options.repo}/pulls/{number}', '--jq', '.head.sha').strip()
             result = reapply_acks(from_cache(options.cache, options.repo, number, live_head), acked)
-        else:
+        # A cached READY may predate a new label, review or red gate on the same head: confirm it with a fresh read.
+        if not options.cache or result['verdict'] == 'READY':
             snap = snapshot(options.repo, number)
             result = evaluate(snap, acked)
             if options.full:
                 result['bodies'] = {
                     str(node['databaseId']): node['body'] for node in snap['reviews'] + snap['comments']
                 }
+    except Stale as error:
+        print(f'#{number} STALE: {error}; run it again')
+        return EXIT['STALE']
     except GhError as error:
-        print(f'#{number} UNKNOWN: {error}', file=sys.stderr)
+        print(f'#{number} UNKNOWN: {safe(error)}', file=sys.stderr)
         return EXIT['UNKNOWN']
     if options.json:
         print(json.dumps(result, indent=1))
     else:
-        print(line(result))
+        print(safe(line(result)))
         for item in result.get('blocking', []):
-            print(f'  - {item["check"]}: {item["detail"]}{" " + item["url"] if item["url"] else ""}')
+            print(safe(f'  - {item["check"]}: {item["detail"]}{" " + item["url"] if item["url"] else ""}'))
         for item in result.get('to_read', []):
             mark = 'acked' if item['acked'] else 'TO READ'
-            print(f'  * {mark} {item["kind"]} {item["id"]} by {item["author"]}: {item["first_line"]} {item["url"]}')
+            print(
+                safe(f'  * {mark} {item["kind"]} {item["id"]} by {item["author"]}: {item["first_line"]} {item["url"]}')
+            )
             if options.full and 'bodies' in result:
-                print('    ' + result['bodies'].get(str(item['id']), '').replace('\n', '\n    '))
+                body = result['bodies'].get(str(item['id']), '')[:MAX_BODY]
+                print('    ' + '\n    '.join(safe(text) for text in body.split('\n')))
         for note in result.get('notes', []):
-            print(f'  · {note}')
+            print(safe(f'  · {note}'))
     return EXIT[result['verdict']]
 
 

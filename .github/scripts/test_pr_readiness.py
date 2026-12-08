@@ -30,14 +30,31 @@ def bot(name: str) -> dict[str, str]:
     return {'__typename': 'Bot', 'login': name}
 
 
-def check(name: str, conclusion: str = 'SUCCESS', started: str = '2026-12-08T10:00:00Z') -> dict[str, Any]:
+ACTIONS = 15368
+GATES = 6050624
+
+
+def check(
+    name: str, conclusion: str = 'SUCCESS', started: str = '2026-12-08T10:00:00Z', app: int = ACTIONS
+) -> dict[str, Any]:
     return {'__typename': 'CheckRun', 'name': name, 'status': 'COMPLETED', 'conclusion': conclusion,
-            'startedAt': started, 'detailsUrl': f'https://ci/{name}'}  # fmt: skip
+            'startedAt': started, 'detailsUrl': f'https://ci/{name}', 'checkSuite': {'app': {'databaseId': app}}}  # fmt: skip
 
 
-def status(context: str, state: str = 'SUCCESS', created: str = '2026-12-08T10:00:00Z') -> dict[str, Any]:
-    return {'__typename': 'StatusContext', 'context': context, 'state': state, 'description': '',
-            'targetUrl': f'https://gate/{context}', 'createdAt': created}  # fmt: skip
+def status(
+    context: str,
+    state: str = 'SUCCESS',
+    created: str = '2026-12-08T10:00:00Z',
+    creator: dict[str, str] | None = None,
+    description: str = '',
+) -> dict[str, Any]:
+    return {'__typename': 'StatusContext', 'context': context, 'state': state, 'description': description,
+            'targetUrl': f'https://gate/{context}', 'createdAt': created,
+            'creator': creator or bot('pydantic-ai-review-gates')}  # fmt: skip
+
+
+def review_checks(state: str = 'SUCCESS', description: str = 'No blocking findings') -> dict[str, Any]:
+    return status('PR Review Checks', state, creator=bot('github-actions'), description=description)
 
 
 def review(
@@ -45,6 +62,14 @@ def review(
 ) -> dict[str, Any]:
     return {'databaseId': number, 'state': state, 'body': body, 'url': f'https://r/{number}', 'submittedAt': when,
             'author': author, 'commit': {'oid': HEAD}}  # fmt: skip
+
+
+CONTEXTS = [
+    check('check'),
+    status('Gate: clean douwebot approval'),
+    status(pr_readiness.DISPOSITIONS),
+    review_checks(),
+]
 
 
 def snap(**changes: Any) -> dict[str, Any]:
@@ -69,8 +94,9 @@ def snap(**changes: Any) -> dict[str, Any]:
         'threads': [],
         'reviews': [review(1, bot('github-actions'), 'APPROVED', f'No blocking findings.\n\nReviewer: x\n\n{MARKER}')],
         'comments': [],
-        'contexts': [check('check'), status('Gate: clean douwebot approval'), status(pr_readiness.DISPOSITIONS)],
-        'required': ['Gate: clean douwebot approval', 'check'],
+        'contexts': CONTEXTS,
+        'required': {'Gate: clean douwebot approval': GATES, 'check': ACTIONS},
+        'verified_runs': ['7'],
     }
     return data | changes
 
@@ -102,16 +128,21 @@ def test_a_queued_pull_request_is_terminal():
         ({'pull': {'mergeable': 'CONFLICTING'}}, 'mergeable'),
         ({'pull': {'mergeStateStatus': 'DIRTY'}}, 'mergeable'),
         ({'pull': {'baseRefName': 'other'}}, 'base'),
-        ({'contexts': [status('Gate: clean douwebot approval'), status(pr_readiness.DISPOSITIONS)]}, 'required_checks'),
-        (
-            {'contexts': [check('check', 'FAILURE'), status('Gate: clean douwebot approval'), status(pr_readiness.DISPOSITIONS)]},
-            'required_checks',
-        ),
-        ({'contexts': [check('check'), status('Gate: clean douwebot approval')]}, 'dispositions'),
-        (
-            {'contexts': [check('check'), status('Gate: clean douwebot approval'), status(pr_readiness.DISPOSITIONS, 'FAILURE')]},
-            'dispositions',
-        ),
+        ({'contexts': CONTEXTS[1:]}, 'required_checks'),
+        ({'contexts': [check('check', 'FAILURE'), *CONTEXTS[1:]]}, 'required_checks'),
+        ({'contexts': [c for c in CONTEXTS if c is not CONTEXTS[2]]}, 'dispositions'),
+        ({'contexts': [*CONTEXTS[:2], status(pr_readiness.DISPOSITIONS, 'FAILURE'), CONTEXTS[3]]}, 'dispositions'),
+        # A same-named success from another publisher doesn't count for a check the ruleset pins to an app.
+        ({'contexts': [check('check', app=99), *CONTEXTS[1:]]}, 'required_checks'),
+        ({'contexts': [CONTEXTS[0], status('Gate: clean douwebot approval', creator=bot('other')), *CONTEXTS[2:]]}, 'required_checks'),
+        ({'contexts': [*CONTEXTS[:2], status(pr_readiness.DISPOSITIONS, creator=user('someone')), CONTEXTS[3]]}, 'dispositions'),
+        # PR Review Checks is not required, but an unfinished run may still post findings.
+        ({'contexts': CONTEXTS[:3]}, 'review_checks'),
+        ({'contexts': [*CONTEXTS[:3], review_checks('PENDING')]}, 'review_checks'),
+        ({'contexts': [*CONTEXTS[:3], review_checks('FAILURE', 'Incomplete: general timed out')]}, 'review_checks'),
+        # Only the bot account's receipt for a verified PR Bots run is douwebot's.
+        ({'reviews': [review(1, user('mallory'), 'APPROVED', MARKER)]}, 'douwebot'),
+        ({'verified_runs': []}, 'douwebot'),
         ({'pull': {'labels': {'nodes': []}}}, 'size'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: S'}, {'name': 'size: M'}]}}}, 'size'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}}}, 'labels'),
@@ -142,12 +173,29 @@ def test_a_rerun_replaces_the_failure_it_reran():
         status('Gate: clean douwebot approval'),
         status(pr_readiness.DISPOSITIONS, 'FAILURE', '2026-12-08T09:00:00Z'),
         status(pr_readiness.DISPOSITIONS, 'SUCCESS', '2026-12-08T09:30:00Z'),
+        review_checks(),
     ]
     assert pr_readiness.evaluate(snap(contexts=contexts), set())['verdict'] == 'READY'
 
 
+def test_another_publisher_cannot_shadow_a_pinned_failure():
+    contexts = [
+        check('check', 'FAILURE', '2026-12-08T10:00:00Z'),
+        check('check', 'SUCCESS', '2026-12-08T10:30:00Z', app=99),
+        *CONTEXTS[1:],
+    ]
+    result = pr_readiness.evaluate(snap(contexts=contexts), set())
+    assert checks(result) == ['required_checks']
+    assert "ignored 'check' results from another publisher than the one the ruleset names" in result['notes']
+
+
+def test_an_accepted_label_waives_an_unfinished_review_checks_run():
+    labels = {'nodes': [{'name': 'size: M'}, {'name': 'pr-review-checks:accepted'}]}
+    assert pr_readiness.evaluate(snap(contexts=CONTEXTS[:3], pull={'labels': labels}), set())['verdict'] == 'READY'
+
+
 def test_a_red_check_the_ruleset_does_not_require_is_a_note():
-    contexts = snap()['contexts'] + [status('PR Review Checks', 'FAILURE'), check('wake', 'CANCELLED')]
+    contexts = [*CONTEXTS[:3], review_checks('FAILURE', 'Blocking findings: 1'), check('wake', 'CANCELLED')]
     result = pr_readiness.evaluate(snap(contexts=contexts), set())
     assert result['verdict'] == 'READY'
     assert result['notes'] == [
@@ -236,6 +284,8 @@ class FakeGh:
     def __init__(self, data: dict[str, Any]):
         self.data = data
         self.calls: list[tuple[str, ...]] = []
+        self.heads: list[str] = []
+        self.run_conclusion = 'success'
 
     def __call__(self, *args: str) -> str:
         self.calls.append(args)
@@ -260,15 +310,19 @@ class FakeGh:
                 'pageInfo': {'hasNextPage': after + 2 < len(self.data['contexts']), 'endCursor': str(after + 2)},
                 'nodes': nodes,
             }
-            commit = {'oid': HEAD, 'statusCheckRollup': {'contexts': contexts}}
-            return json.dumps({'data': {'repository': {'pullRequest': {'commits': {'nodes': [{'commit': commit}]}}}}})
+            assert variables['oid'] == HEAD
+            return json.dumps({'data': {'repository': {'object': {'statusCheckRollup': {'contexts': contexts}}}}})
         if args[1].endswith('/rules/branches/main'):
             return json.dumps([
                 {'type': 'pull_request', 'parameters': {}},
-                {'type': 'required_status_checks', 'parameters': {'required_status_checks': [{'context': name} for name in self.data['required']]}},
+                {'type': 'required_status_checks', 'parameters': {'required_status_checks': [
+                    {'context': name, 'integration_id': app} for name, app in self.data['required'].items()]}},
             ])  # fmt: skip
         if args[1].endswith('/pulls/7'):
-            return HEAD + '\n'
+            return self.heads.pop(0) if self.heads else HEAD + '\n'
+        if args[1] == 'repos/o/r/actions/runs/7':
+            return json.dumps({'path': '.github/workflows/bots.yml', 'event': 'pull_request', 'head_sha': HEAD,
+                               'conclusion': self.run_conclusion})  # fmt: skip
         raise AssertionError(args)
 
 
@@ -283,8 +337,12 @@ def test_the_live_read_pages_through_every_list(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(pr_readiness, 'gh', fake)
     monkeypatch.setenv('XDG_STATE_HOME', '/nonexistent')
     result = pr_readiness.snapshot('o/r', 7)
-    assert len(result['comments']) == 5 and len(result['contexts']) == 7
-    assert result['required'] == ['Gate: clean douwebot approval', 'check']
+    assert len(result['comments']) == 5 and len(result['contexts']) == 8
+    assert result['required'] == {'Gate: clean douwebot approval': GATES, 'check': ACTIONS}
+    assert result['verified_runs'] == ['7']
+    fake.run_conclusion = 'failure'
+    assert pr_readiness.snapshot('o/r', 7)['verified_runs'] == []
+    fake.run_conclusion = 'success'
     assert pr_readiness.main(['-R', 'o/r', '7']) == 0
     assert capsys.readouterr().out.startswith('#7 READY @aaaaaaaaaa; still yours: read the diff yourself')
     assert pr_readiness.main(['-R', 'o/r', '--json', '--full', '7']) == 0
@@ -303,6 +361,40 @@ def test_the_cache_mode_reads_only_the_live_head(
     out = capsys.readouterr().out
     assert out.startswith('#7 NOT READY @aaaaaaaaaa (cache ')
     assert '* TO READ top_level 8 by veria-ai: x u' in out
+
+
+def test_a_head_that_moves_during_the_read_is_stale(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    fake = FakeGh(snap())
+    fake.heads = [OLD + '\n']
+    monkeypatch.setattr(pr_readiness, 'gh', fake)
+    monkeypatch.setenv('XDG_STATE_HOME', '/nonexistent')
+    assert pr_readiness.main(['-R', 'o/r', '7']) == 2
+    assert capsys.readouterr().out == '#7 STALE: the head moved from aaaaaaaaaa while it was read; run it again\n'
+
+
+def test_a_cached_ready_is_confirmed_by_a_fresh_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    data = snap()
+    data['pull']['labels'] = {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}
+    fake = FakeGh(data)
+    monkeypatch.setattr(pr_readiness, 'gh', fake)
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+    directory = cached(tmp_path, verdict='READY', blocking=[], to_read=[])
+    assert pr_readiness.main(['-R', 'o/r', '--cache', str(directory), '7']) == 1
+    assert "label 'needs-durable-exec-review' is on" in capsys.readouterr().out
+
+
+def test_body_parsing_is_linear_and_output_escapes_control_characters():
+    assert pr_readiness.visible_text('a <!-- x --> b <!-- open') == 'a  b'
+    assert pr_readiness.visible_text('Finding\n  Reviewer: Claude\n<!-- m -->') == 'Finding'
+    # Bodies that made the old regular expressions backtrack for seconds.
+    assert pr_readiness.visible_text('<!--' * 16_000) == ''
+    assert pr_readiness.visible_text('\n' * 65_000 + 'x') == 'x'
+    assert len(pr_readiness.visible_text('y' * 200_000)) == pr_readiness.MAX_BODY
+    assert pr_readiness.safe('ok\x1b[2Jgone\x07') == 'ok\\x1b[2Jgone\\x07'
 
 
 def test_a_failed_read_is_unknown(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
