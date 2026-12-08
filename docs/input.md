@@ -445,8 +445,9 @@ async def main():
     ])
     print(result.output)
     #> This document outlines the PDF specification version 1.4.
-
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 !!! note
     You can optionally specify a `bucketOwner` query parameter if the bucket is not owned by the account making the request: `s3://my-bucket/document.pdf?bucketOwner=123456789012`

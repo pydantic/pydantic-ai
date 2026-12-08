@@ -1213,6 +1213,8 @@ async def main():
     #> Based on the collection, Pydantic is ...
 ```
 
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
+
 xAI's collections search also accepts options to control result count, ranking guidance, and retrieval strategy. Result count is configured with `max_num_results`; the xAI-specific `instructions` and `retrieval_mode` options belong under `provider_settings.xai`. When omitted, the server applies its own defaults (10 results, hybrid retrieval).
 
 ```py {title="file_search_xai_options.py"}
@@ -1242,8 +1244,9 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 ## Citations
 

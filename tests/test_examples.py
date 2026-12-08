@@ -1300,8 +1300,6 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     # docs/native-tools.md
     'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
     'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',
-    # docs/troubleshooting.md
-    'Who let the dogs out?': 'The Baha Men.',
 }
 
 
