@@ -4702,6 +4702,18 @@ class _PerRunWorkspace(AbstractCapability[None]):
         return None
 
 
+@dataclass
+class _ModelWrappingWrapper(WrapperCapability[None]):
+    def get_wrapper_model(self, model: Model) -> Model | None:  # pragma: no cover
+        return None
+
+
+@dataclass
+class _ToolsetWrappingWrapper(WrapperCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        return None
+
+
 class _ModelWrappingCombined(CombinedCapability[None]):
     def get_wrapper_model(self, model: Model) -> Model | None:  # pragma: no cover
         return None
@@ -4737,6 +4749,13 @@ class _ModelWrappingCombined(CombinedCapability[None]):
             False,
             id='toolset-wrapping-combined',
         ),
+        pytest.param(
+            _HooksOnlyWrapper(wrapped=CombinedCapability([_PerRunToolsetWrapper()])),
+            False,
+            id='wrapper-over-combined-wraps-toolsets',
+        ),
+        pytest.param(_ModelWrappingWrapper(wrapped=_SkipEveryModelRequest()), False, id='model-wrapping-wrapper'),
+        pytest.param(_ToolsetWrappingWrapper(wrapped=_SkipEveryModelRequest()), False, id='toolset-wrapping-wrapper'),
         pytest.param(_PerRunWorkspace(), False, id='supplies-workspace'),
     ],
 )

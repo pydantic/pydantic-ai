@@ -1242,9 +1242,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             "supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One "
             'that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, '
             f'because only the model ID reaches the model request {self.durable_unit_noun}, so it would be bypassed '
-            'there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest '
-            f'at agent construction time so `{type(self).__name__}.for_agent()` can register their durable '
-            f'{self.durable_unit_plural}.'
+            'there. Only capabilities that need nothing registered (hooks, instructions, settings or non-executing '
+            'toolsets) can be added per-run; attach the rest at agent construction time so '
+            f'`{type(self).__name__}.for_agent()` can register their durable {self.durable_unit_plural}.'
         )
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
