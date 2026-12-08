@@ -42,6 +42,7 @@ from pydantic_ai import (
     DocumentCitationSource,
     DocumentUrl,
     FilePart,
+    FunctionToolset,
     ImageUrl,
     MarkerCitationAnchor,
     ModelHTTPError,
@@ -65,7 +66,7 @@ from pydantic_ai._utils import group_by_temporal
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.embeddings import EmbeddingModel, infer_embedding_model
 from pydantic_ai.embeddings.test import TestEmbeddingModel
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.images import ImageGenerationModel, infer_image_generation_model
 from pydantic_ai.images.test import TestImageGenerationModel
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, infer_model
@@ -805,33 +806,48 @@ def test_docs_examples(
             example.source = restore_model_aliases(source, resolved, example.source)
 
 
-def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> None:
+def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> list[ModelMessage] | None:
     """Run the agent named by the fence's `run_agent` setting through `TestModel`.
 
     This exercises what constructing the agent skips: capability and toolset assembly, tool-name
     conflicts and model settings. `TestModel` calls no tools, since the arguments it would make up are
     not ones the example's tools expect. The output is not compared with anything. `run_agent="skip - <reason>"`
-    opts out, and `run_prompt` overrides the default `'Hello'` prompt.
+    opts out, and `run_prompt` overrides the default `'Hello'` prompt. Returns the run's messages, or `None`
+    when no agent was run.
     """
     name = prefix_settings.get('run_agent', '')
     if not name or name.startswith('skip'):
-        return
+        return None
     agent: Agent[Any, Any] | None = module_dict.get(name)
     assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
     with agent.override(model=TestModel(call_tools=[])):
-        agent.run_sync(prefix_settings.get('run_prompt', 'Hello'))
+        return agent.run_sync(prefix_settings.get('run_prompt', 'Hello')).all_messages()
 
 
 def test_run_agent_setting():
+    def user_prompts(messages: list[ModelMessage] | None) -> list[Any]:
+        assert messages is not None
+        return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+
     agent = Agent()
-    _run_agent_setting({}, {})
-    _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {})
-    _run_agent_setting({'run_agent': 'agent'}, {'agent': agent})
-    _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    assert _run_agent_setting({}, {}) is None
+    assert _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {}) is None
+    assert user_prompts(_run_agent_setting({'run_agent': 'agent'}, {'agent': agent})) == ['Hello']
+    assert user_prompts(
+        _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    ) == ['Something else']
     with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
         _run_agent_setting({'run_agent': 'agent'}, {})
     with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
         _run_agent_setting({'run_agent': 'agent'}, {'agent': 'not an agent'})
+
+    def lookup(city: str) -> str:
+        return city  # pragma: no cover
+
+    # Constructing this agent succeeds; only running it assembles the toolsets and finds the conflict.
+    conflicting = Agent(tools=[lookup], toolsets=[FunctionToolset([lookup])])
+    with pytest.raises(UserError, match='lookup'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': conflicting})
 
 
 def print_callback(s: str) -> str:
