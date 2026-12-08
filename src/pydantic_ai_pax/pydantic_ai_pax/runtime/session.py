@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
@@ -594,7 +594,15 @@ def _reaches_into(path: str, folder: Path) -> bool:
     # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
     with suppress(OSError, RuntimeError):
         expanded = expanded.resolve()
-    return expanded.is_relative_to(folder) or Path(path).expanduser().is_relative_to(folder)
+    return any(_within(candidate, folder) for candidate in (expanded, Path(path).expanduser()))
+
+
+def _within(path: Path, folder: Path) -> bool:
+    """Whether `path` is in `folder`, also when only their case differs, as it may not on a case-insensitive filesystem.
+
+    Conservative: a case-folded overlap counts, so a folder you rejected is never beaten by a longer spelling of it.
+    """
+    return path.is_relative_to(folder) or PurePath(str(path).casefold()).is_relative_to(str(folder).casefold())
 
 
 def local_workspace(

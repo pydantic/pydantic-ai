@@ -24,7 +24,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, collect
-from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session import Session, personal_files_authority
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -115,6 +115,23 @@ async def test_a_rejected_parent_outside_git_does_not_keep_your_skills_folder_yo
     _, instructions = await run_in(parent / 'src', trusted=False, decided_for=parent)
 
     assert '- theirs: Their skill.' not in instructions
+
+
+def test_a_rejected_checkout_spelled_in_another_case_does_not_keep_your_skills_folder_yours(home: Path) -> None:
+    """On a case-insensitive filesystem `~/.AGENTS` is `~/.agents`, so a skills folder in one is in the other."""
+    checkout = home / '.AGENTS'
+    (checkout / 'src').mkdir(parents=True)
+    skills = str(home / '.agents' / 'skills')
+
+    authority = personal_files_authority(
+        [skills],
+        workspace=checkout / 'src',
+        scope=trust_scope(checkout / 'src'),
+        authority='none',
+        decided_for=checkout,
+    )
+
+    assert authority.get(skills) != 'operator'
 
 
 async def test_your_home_files_stay_yours_in_an_untrusted_folder(repo: Path) -> None:
