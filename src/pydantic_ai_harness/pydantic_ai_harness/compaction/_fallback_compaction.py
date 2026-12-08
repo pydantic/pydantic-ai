@@ -108,9 +108,11 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         repr=False,
         compare=False,
     )
-    """The model and settings of each running conversation's latest request, which an earlier hook may have changed.
+    """The model and settings of each running run's latest request, by `RunContext.run_id`, which an earlier hook may
+    have changed.
 
-    `after_run` starts a background compaction with them, as the run's requests would have.
+    `after_run` starts a background compaction with them, as the run's requests would have. By run, not conversation:
+    concurrent runs on one conversation can be routed to different models, and each run's history goes to its own.
     """
 
     def __post_init__(self) -> None:
@@ -271,7 +273,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         # The request's model and settings, which an earlier hook may have changed: a background summary is written
         # with them, as a blocking one would be.
         request_ctx = context_for_request(ctx, request_context)
-        self._requested_with[ctx.conversation_id] = (request_ctx.model, request_ctx.model_settings)
+        self._requested_with[ctx.run_id] = (request_ctx.model, request_ctx.model_settings)
         if tokens <= trigger:
             await self._check_background(messages, tokens, trigger, request_ctx)
         return request_context
@@ -288,7 +290,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Start a background compaction for the finished history, so it can finish before the next run."""
         if self.background_start is not None:
-            model, settings = self._requested_with.pop(ctx.conversation_id, (ctx.model, ctx.model_settings))
+            model, settings = self._requested_with.pop(ctx.run_id, (ctx.model, ctx.model_settings))
             ctx = replace(ctx, model=model, model_settings=settings)
             trigger = resolve_token_trigger(
                 self.max_tokens, self.max_fraction, ctx.model, self.fallback_context_window, self.context_window

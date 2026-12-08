@@ -703,11 +703,18 @@ class Routed:
 
     main: Main
     summary_settings: list[ModelSettings | None] = field(default_factory=list[ModelSettings | None])
+    answer_after: asyncio.Event | None = None
+    """When set, the conversation's answer waits for it."""
+    answering: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if info.instructions is not None and 'summarization assistant' in info.instructions:
             self.summary_settings.append(info.model_settings)
             return ModelResponse(parts=[TextPart('routed summary')])
+        self.answering.set()
+        if self.answer_after is not None:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await self.answer_after.wait()
         return await self.main(messages, info)
 
 
@@ -722,6 +729,37 @@ class RouteTo(AbstractCapability[None]):
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         return replace(request_context, model=self.model, model_settings=self.settings)
+
+
+async def test_concurrent_runs_on_one_conversation_start_with_their_own_routes() -> None:
+    """A run's background summary goes to its own request's route while another run on the conversation goes elsewhere."""
+    first_done = asyncio.Event()
+    eu = Routed(Main([1_150]))
+    us = Routed(Main([10]), answer_after=first_done)
+    eu.answer_after = us.answering
+    compaction = FallbackCompaction(
+        fallback_chain=[SummarizingCompaction(keep_messages=1), SlidingWindowCompaction(keep_messages=1)],
+        max_tokens=TRIGGER,
+        background_start=0.5,
+    )
+    route_eu = RouteTo(FunctionModel(eu, model_name='eu'), {'extra_headers': {'x-route': 'eu'}})
+    route_us = RouteTo(FunctionModel(us, model_name='us'), {'extra_headers': {'x-route': 'us'}})
+
+    async def first_run() -> None:
+        # Below `background_start` at its request, above it once answered: its `after_run` starts the summary.
+        await agent(Main([]), compaction, before=(route_eu,)).run(
+            'next', message_history=opening(900), conversation_id='c'
+        )
+        first_done.set()
+
+    # The second run's request is routed while the first's is in flight, and it ends after the first.
+    await asyncio.gather(first_run(), agent(Main([]), compaction, before=(route_us,)).run('hi', conversation_id='c'))
+    (task,) = [task for task in asyncio.all_tasks() if task.get_name() == 'background_compaction']
+    await asyncio.wait((task,))
+
+    assert [settings and settings.get('extra_headers') for settings in eu.summary_settings] == [{'x-route': 'eu'}]
+    assert us.summary_settings == []
+    await compaction.aclose()
 
 
 async def test_a_background_summary_goes_to_the_model_and_settings_the_request_was_routed_to() -> None:
