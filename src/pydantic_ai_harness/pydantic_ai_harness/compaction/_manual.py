@@ -6,13 +6,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, overload
 
-from opentelemetry.trace import Tracer
+from opentelemetry.trace import NoOpTracer, Tracer
 
 from pydantic_ai import Agent
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, WrapperCapability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import infer_model
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._warn import warn_argument_ignored
@@ -29,6 +30,14 @@ class _OnTracer(WrapperCapability[AgentDepsT]):
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         return await self.wrapped.compact_history(replace(ctx, tracer=self.tracer), request)
+
+
+def _instrumentation_tracer() -> Tracer:
+    """The tracer of the instrumentation `Agent.instrument_all` set, or a no-op one when there is none."""
+    default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
+    if default is False:
+        return NoOpTracer()
+    return (InstrumentationSettings() if default is True else default).tracer
 
 
 @overload  # pragma: no cover -- a typing-only stub, never executed
@@ -92,7 +101,8 @@ async def compact_now(
         conversation_id: Conversation the compacted history belongs to, so a model call the strategy makes is filed
             under it.
         tracer: Tracer the strategy's `compact_messages` span is started on, rather than the one of the instrumentation
-            `Agent.instrument_all` set, if any.
+            `Agent.instrument_all` set, if any. That span records statistics only: the agent this compacts on isn't
+            instrumented, so no run span exports the history.
         tokenizer: Deprecated and ignored: the span measures with the strategy's own `tokenizer`, which every
             strategy now has.
 
@@ -116,9 +126,12 @@ async def compact_now(
             '`SummarizingCompaction(tokenizer=...)`.',
             stacklevel=2,
         )
-    capability = strategy if tracer is None else _OnTracer(strategy, tracer=tracer)
     resolved = infer_model(model)
+    # Not instrumented: its run span would export the history as its messages. Only the strategy's span, which records
+    # statistics, goes to the tracer.
+    capability = _OnTracer(strategy, tracer=tracer if tracer is not None else _instrumentation_tracer())
     agent = Agent[Any, str](resolved, capabilities=[capability])
+    agent.instrument = False
     result = await agent.compact_history(
         messages, focus=focus, reason='manual', deps=deps, usage=usage, conversation_id=conversation_id
     )

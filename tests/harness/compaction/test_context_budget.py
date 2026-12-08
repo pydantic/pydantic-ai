@@ -37,7 +37,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import AbstractModel, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentedModel
+from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
@@ -910,6 +910,23 @@ class TestCompactNowSpan:
 
         attributes = self._spans(capfire)[0]['attributes']
         assert attributes['compaction.tokens_before'] == characters, 'the 4-characters heuristic was used instead'
+
+    @pytest.mark.parametrize('instrument', [True, 'settings'], ids=['default', 'settings'])
+    async def test_records_only_the_statistics_span_not_the_history(
+        self, capfire: CaptureLogfire, instrument: bool | str
+    ):
+        """The agent `compact_now` compacts on isn't instrumented, so no run span exports the history it was given."""
+        history = _history(4)
+
+        Agent.instrument_all(True if instrument is True else InstrumentationSettings())
+        try:
+            await compact_now(SlidingWindowCompaction(keep_messages=2), history, model=TestModel())
+        finally:
+            Agent.instrument_all(False)
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert [span['name'] for span in spans] == ['compact_messages']
+        assert _message_text(history[0]) not in str(spans)
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_no_span_when_the_strategy_declines(self, capfire: CaptureLogfire):

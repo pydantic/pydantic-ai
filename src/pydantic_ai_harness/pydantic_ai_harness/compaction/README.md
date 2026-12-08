@@ -314,8 +314,10 @@ It returns the `history` it was given when nothing was compacted. A `'manual'` c
 any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one
 compacts, even when the history already fits its target. The strategy's `compact_messages`
 [span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
-`tracer=` when you pass one. `tokenizer=` is deprecated and ignored: the span measures with the
-strategy's own `tokenizer`.
+`tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts
+on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own
+agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span
+measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
 ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer.
