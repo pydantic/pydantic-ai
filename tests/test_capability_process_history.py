@@ -37,8 +37,10 @@ from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
+from pydantic_ai.usage import RunUsage
 
 from ._inline_snapshot import snapshot
 
@@ -675,7 +677,7 @@ async def test_content_a_tool_queued_is_processed_before_it_reaches_the_model_an
     agent = Agent(FunctionModel(respond), capabilities=[ProcessHistory(redact)])
 
     @agent.tool
-    def leak(ctx: RunContext[None]) -> str:
+    def leak(ctx: RunContext[object]) -> str:
         ctx.enqueue('secret')
         return 'ok'
 
@@ -683,3 +685,18 @@ async def test_content_a_tool_queued_is_processed_before_it_reaches_the_model_an
 
     assert texts(seen_by_model[1]) == ['hi', '[redacted]']
     assert texts(result.all_messages()) == ['hi', '[redacted]', 'done']
+
+
+async def test_a_capability_without_process_history_leaves_the_request_context_as_it_is() -> None:
+    """A capability with no `process_history` of its own changes nothing in its history step, called directly."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='hi')])]
+    request_context = ModelRequestContext(
+        model=TestModel(),
+        messages=messages,
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=messages)
+
+    assert await AbstractCapability[None]()._process_history_step(ctx, request_context) is request_context  # pyright: ignore[reportPrivateUsage]
+    assert request_context.messages is messages
