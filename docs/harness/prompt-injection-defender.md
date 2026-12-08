@@ -211,9 +211,9 @@ Tier 3 provider does not use the local classifier, so pass `enable_tier2=False` 
 ## Classifier failures
 
 When the defense blocks (`block_high_risk=True` on the capability or on a supplied
-`defense`) and the classifier's dependencies are installed, the run fails if the
-semantic classifier cannot classify a result, unless the defense already blocks that
-result. A result the classifier finds nothing to score in, such as one with no text, is not a failure. A report-only defense
+`defense`), the run fails if the semantic classifier cannot classify a result, unless
+the defense already blocks that result. This applies with `semantic_detection=True`,
+and to a supplied `defense` when the classifier's dependencies are installed. A result the classifier finds nothing to score in, such as one with no text, is not a failure. A report-only defense
 continues the run after an inference failure, and a report-only supplied defense after
 a load failure too. Tier 3 provider failures follow StackOne Defender's own handling.
 

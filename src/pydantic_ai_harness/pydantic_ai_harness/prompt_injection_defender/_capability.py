@@ -152,9 +152,9 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
 
-    When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`) and
-    the classifier's dependencies are installed, `classify` loads the classifier first and raises `UserError`
-    if it can't. A classifier failure on a result the defense doesn't already block fails the run too.
+    When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`), `classify`
+    loads the classifier first and raises `UserError` if it can't: always with `semantic_detection=True`, and for
+    a supplied `defense` when the classifier's dependencies are installed. A classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -332,7 +332,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
         # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
         # durable histories gain no operation. A no-op once loaded or without Tier 2.
-        if self._defense.get_config().block_high_risk and _has_classifier_runtime():
+        if self._defense.get_config().block_high_risk and (self.semantic_detection or _has_classifier_runtime()):
             try:
                 await anyio.to_thread.run_sync(self._defense.warmup_tier2)
             except Exception as error:

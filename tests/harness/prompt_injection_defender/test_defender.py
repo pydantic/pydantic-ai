@@ -261,6 +261,18 @@ async def test_supplied_defense_without_classifier_dependency_uses_patterns(
     assert 'withheld' in (await _run(cap, {'body': INJECTION})).return_value
 
 
+@requires_onnx
+@pytest.mark.parametrize('missing', ['tokenizers', 'numpy'])
+async def test_semantic_detection_without_classifier_dependency_is_a_user_error(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setitem(sys.modules, missing, None)
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(block_high_risk=True, semantic_detection=True)
+    with pytest.raises(UserError, match='could not load the semantic classifier'):
+        await _run(cap, PLAIN)
+
+
 # --- Classify / block / observe ------------------------------------------
 
 
