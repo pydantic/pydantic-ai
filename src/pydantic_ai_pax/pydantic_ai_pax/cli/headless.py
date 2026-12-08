@@ -2,7 +2,7 @@
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 
 from anyio import CancelScope
@@ -18,6 +18,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.plugins import SessionEndReason, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, agent_skip_notice
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
@@ -38,6 +39,18 @@ def _report_pending(project: ProjectSettings) -> None:
         print(project.pending_notice, file=sys.stderr)
 
 
+def _resume_warning(notice: str) -> str | None:
+    """The notice line that carries a warning (an interrupted restore or an automatic fork), else `None`.
+
+    `--fork-session` appends the fork notice on its own line, so check each line.
+    Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
+    """
+    for line in notice.splitlines():
+        if line.endswith(('No tools were replayed.', 'may still change files.')):
+            return line
+    return None
+
+
 async def run_headless(
     *,
     text: str,
@@ -49,6 +62,7 @@ async def run_headless(
     agent: AbstractAgent[None, object] | None = None,
     session_id: str | None = None,
     fork_session: bool = False,
+    only_plugins: Collection[str] | None = None,
     output_format: OutputFormat = 'text',
     launch_plugins: Sequence[str] = (),
 ) -> int:
@@ -56,8 +70,11 @@ async def run_headless(
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
-    A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
-    `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
+    A supplied `agent` runs without plugins unless `only_plugins` is passed (pass `only_plugins=()` with
+    `launch_plugins` to load only the launched ones, as `pax --agent ... -x NAME` does).
+    `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
+    `resume` needs an ID.
+    Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
     `'json'` prints `{"output": ...}` for any output.
@@ -67,7 +84,8 @@ async def run_headless(
         raise ValueError('A headless run needs an explicit `resume` (`--resume SESSION-ID`)')
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
     _report_pending(project)
-    load_plugins = agent is None
+    own_agent = agent is not None
+    load_plugins = not own_agent or only_plugins is not None
     agent = create_agent() if agent is None else agent
     if settings.model is None and agent.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
@@ -81,10 +99,11 @@ async def run_headless(
             console=Console(file=sink, force_terminal=False),
             settings=settings,
             store=store,
-            builtin_plugins=STOCK_PLUGINS if load_plugins else DEFAULT_PLUGINS,
+            builtin_plugins=DEFAULT_PLUGINS if own_agent else STOCK_PLUGINS,
             project=project,
             headless=True,
             load_plugins=load_plugins,
+            only_plugins=only_plugins,
             launch_plugins=launch_plugins,
         )
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
@@ -95,13 +114,18 @@ async def run_headless(
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
                     if resume is not None or session_id is not None:
-                        await shell.sessions.start(
-                            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                        notice = await shell.sessions.start(
+                            resume=resume,
+                            resume_from=resume_from,
+                            session_id=session_id,
+                            fork=fork_session,
+                            defer_notify=True,
                         )
+                        if warning := _resume_warning(notice):
+                            print(warning, file=sys.stderr)
                     await _load_plugins(shell.loader)
-                    if resume is not None:
-                        # Now that observability has subscribed, under the restored conversation.
-                        shell.session.record_resumed()
+                    # Now that observability has subscribed and plugins have loaded.
+                    await shell.sessions.finish_start()
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     try:
@@ -134,11 +158,14 @@ def _answer(output: object, output_format: OutputFormat) -> str:
 
 
 async def _load_plugins(loader: SessionPlugins[None]) -> None:
-    """Load every enabled or launched plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
+    """Load every enabled or launched plugin but `ask_user`, skipping one the agent or an earlier plugin includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
     for entry in loader.entries():
-        if loader.wanted(entry) and entry.name != 'ask_user':
-            # Read afresh: a plugin loaded earlier in this loop may include this one.
-            current = next(other for other in loader.entries() if other.name == entry.name)
-            if current.included_in is None:
-                await loader.load(entry.name)
+        if not loader.wanted(entry) or entry.name == 'ask_user':
+            continue
+        # Read afresh: a plugin loaded earlier in this loop may include this one.
+        current = next(other for other in loader.entries() if other.name == entry.name)
+        if current.included_in is None:
+            await loader.load(entry.name)
+        elif current.included_in == AGENT_OWNER:
+            print(agent_skip_notice(entry.name), file=sys.stderr)

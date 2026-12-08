@@ -5,6 +5,7 @@ import io
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -751,7 +752,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder, compaction),
     )
     try:
@@ -787,7 +788,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
 
@@ -884,7 +885,7 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         store=store,
         console=Console(file=io.StringIO(), force_terminal=True),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
 
@@ -1123,7 +1124,7 @@ async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> N
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
     try:
@@ -1285,3 +1286,250 @@ async def test_a_saved_window_applies_to_the_model_another_resolver_builds(tmp_p
     assert plugin.host.status.context_window == 8_000
     response = session.messages[-1]
     assert isinstance(response, ModelResponse) and response.text == 'from the custom resolver'
+
+
+async def test_compaction_records_auxiliary_usage_in_cost_usage_and_footer(tmp_path: Path) -> None:
+    """Manual `/compact` (with `/new`/`/resume` persistence), discarded summaries, and truncation record compaction usage."""
+
+    def summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('the gist')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=300, output_tokens=40, cost=Decimal('0.0050')),
+        )
+
+    def long_summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('gist ' * 500)],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=500, cost=Decimal('0.0040')),
+        )
+
+    # 1. Manual `/compact` records compaction usage, updates footer cost, and persists across `/resume`.
+    store = SettingsStore(tmp_path / 'config.db')
+    seeded: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hello there'),
+        ModelResponse(
+            parts=[TextPart(REPLY)],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=100, output_tokens=50, cost=Decimal('0.0100')),
+        ),
+        ModelRequest.user_text_prompt('and again'),
+        ModelResponse(
+            parts=[TextPart('yo')],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=120, output_tokens=10, cost=Decimal('0.0020')),
+        ),
+    ]
+    shell = create_shell(
+        Agent(FunctionModel(summary_model)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'protected_tokens': 0},
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=seeded,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        assert shell.status.cost == Decimal('0.0120')
+        notice = await shell.commands.execute_async('/compact')
+        assert notice is not None and notice.startswith('Compacted 4 messages down to 3')
+        # First response ($0.0100) was compacted away; kept tail ($0.0020) + compaction summary ($0.0050) = $0.0070.
+        assert shell.status.cost == Decimal('0.0070')
+        cost = await shell.commands.execute_async('/cost')
+        assert cost is not None and cost == (
+            'Retained history and auxiliary cost $0.0070: 470 tokens (420 in, 50 out) over 2 requests '
+            '(compaction 1 request, $0.0050)'
+        )
+        saved_id = shell.session.conversation_id
+        await shell.commands.execute_async('/new')
+        assert shell.status.cost is None
+        await shell.commands.execute_async(f'/resume {saved_id}')
+        assert shell.status.cost == Decimal('0.0070')
+        assert await shell.commands.execute_async('/cost') == cost
+
+        # 2. A discarded summary (not smaller) still records its billed summary request.
+        transcript = Transcript(messages=two_turns(), model=FunctionModel(long_summary_model))
+        plugin = make_plugin(transcript, protected_tokens=0)
+        assert (
+            await plugin.commands.execute_async('/compact')
+            == 'Nothing to compact: compacting would not make the conversation smaller.'
+        )
+        assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+        assert transcript.auxiliary_usage[0].usage.requests == 1
+        assert transcript.auxiliary_usage[0].usage.cost == Decimal('0.0040')
+
+        # 3. Truncation strategy makes no model request and records no auxiliary usage.
+        trunc_transcript = Transcript(messages=two_turns(), model=FunctionModel(summary_model))
+        await make_plugin(trunc_transcript, strategy='truncation', protected_tokens=0).commands.execute_async(
+            '/compact'
+        )
+        assert trunc_transcript.auxiliary_usage == ()
+    finally:
+        await shell.loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction')
+async def test_automatic_and_background_compaction_record_usage_once(tmp_path: Path) -> None:
+    """Automatic in-run compaction and background compaction record their summary request once per conversation."""
+    summary_calls = 0
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal summary_calls
+        summary_calls += 1
+        return ModelResponse(
+            parts=[TextPart('short summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
+        )
+
+    store = SettingsStore(tmp_path / 'config.db')
+    seeded: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('start'),
+        ModelResponse(
+            parts=[TextPart('old ' * 4_000)],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=9_000, output_tokens=50, cost=Decimal('0.0100')),
+        ),
+    ]
+    shell = create_shell(
+        Agent(FunctionModel(summarize, stream_function=reply)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'protected_tokens': 0, 'context_window': 10_000},
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=seeded,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        # Running through `_prompt` exercises `_run_prompt`'s live `on_usage_changed` footer update too.
+        await shell._prompt('continue')  # pyright: ignore[reportPrivateUsage]
+        assert summary_calls == 1
+        assert [entry.source for entry in shell.session.auxiliary_usage] == ['compaction']
+        assert shell.session.auxiliary_usage[0].usage.requests == 1
+        assert shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
+        assert shell.status.cost == Decimal('0.0030')
+        cost = await shell.commands.execute_async('/cost')
+        assert cost is not None and 'compaction 1 request, $0.0030' in cost
+    finally:
+        await shell.loader.close('exit')
+
+    # Background compaction: recorded once when the background task finishes, not again on take_background_compaction.
+    class PricedSummaries(Summaries):
+        async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            response = await super().__call__(messages, info)
+            return replace(
+                response,
+                model_name='gpt-4o-mini',
+                usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
+            )
+
+    bg_model = PricedSummaries()
+    bg_store = SettingsStore(tmp_path / 'bg.db')
+    bg_shell = create_shell(
+        Agent(FunctionModel(bg_model, stream_function=reply)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=bg_store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={
+                    'protected_tokens': 0,
+                    'context_window': 10_000,
+                    'background_compaction': True,
+                },
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=above_the_background_start(),
+        headless=True,
+    )
+    await bg_shell.loader.load_all()
+    try:
+        bg_shell.session.plugins = bg_shell.run_plugins()
+        await bg_shell.session.prompt('next')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await bg_model.started.wait()
+        bg_model.release.set()
+        notice = await bg_shell.commands.execute_async('/compact')
+        assert notice is not None and notice.startswith('Compacted 4 messages down to ')
+        assert bg_model.written == 1
+        assert [entry.source for entry in bg_shell.session.auxiliary_usage] == ['compaction']
+        assert bg_shell.session.auxiliary_usage[0].usage.requests == 1
+        assert bg_shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
+    finally:
+        await bg_shell.loader.close('exit')
+
+
+async def test_relevance_compaction_records_judge_and_summary_usage() -> None:
+    """With `run.decision_model` set, `CompactionPlugin` records both judge and summary requests under `compaction`."""
+    judge_calls = 0
+
+    def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal judge_calls
+        judge_calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})],
+            model_name='judge-model',
+            usage=RequestUsage(input_tokens=80, output_tokens=10, cost=Decimal('0.0010')),
+        )
+
+    def summarize_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('reduced summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=30, cost=Decimal('0.0050')),
+        )
+
+    transcript = Transcript()
+    plugin_host = decision_host(
+        'compaction',
+        decision_model=NAME,
+        judge=FunctionModel(judge_respond),
+        conversation=transcript,
+        threshold=0.5,
+        protected_tokens=1,
+        context_window=1000,
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    await compact_now(
+        compaction.chain,
+        tool_rounds(4, 400),
+        model=FunctionModel(summarize_respond),
+        conversation_id=transcript.conversation_id,
+    )
+    assert judge_calls >= 1
+    assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+    recorded = transcript.auxiliary_usage[0].usage
+    assert recorded.requests == judge_calls + 1
+    assert recorded.input_tokens == judge_calls * 80 + 200
+    assert recorded.output_tokens == judge_calls * 10 + 30
+    assert recorded.cost == Decimal('0.0010') * judge_calls + Decimal('0.0050')

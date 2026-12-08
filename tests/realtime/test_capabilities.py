@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Self
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent
@@ -31,9 +32,11 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     Instrumentation,
+    ModelInstructions,
     NativeTool,
     PrefixTools,
     ProcessEventStream,
+    ProcessHistory,
     WebSearch,
     WrapperCapability,
 )
@@ -1956,6 +1959,21 @@ async def test_compact_hook_warns() -> None:
     assert [str(warning.message) for warning in record] == [_uncalled_hooks_warning('`_Compacts`', '`compact_history`')]
 
 
+def _unchanged(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return messages  # pragma: no cover
+
+
+async def test_process_history_hook_warns() -> None:
+    """A session doesn't process its history yet, so a history processor never runs."""
+    with pytest.warns(UserWarning) as record:
+        await _drain(
+            Agent[None, str](capabilities=[ProcessHistory(_unchanged)], deps_type=type(None)), _RecordingModel()
+        )
+    assert [str(warning.message) for warning in record] == [
+        _uncalled_hooks_warning('`ProcessHistory`', '`process_history`')
+    ]
+
+
 async def test_batching_warns_that_a_session_sends_no_model_requests() -> None:
     """A session sends no model requests, so `BatchModelRequests`' `get_wrapper_model` has nothing to wrap."""
     with pytest.warns(UserWarning) as record:
@@ -2037,13 +2055,13 @@ class _ActivationLog(AbstractCapability[None]):
 
     log: list[str] = field(default_factory=list[str])
 
-    def get_toolset(self) -> FunctionToolset[None]:
+    def get_toolset(self) -> FunctionToolset[None] | None:
         toolset = FunctionToolset[None](id=f'{self.id}-tools')
 
-        @toolset.tool_plain
+        @toolset.tool_plain(name=f'get_forecast_{self.id}')  # a name of its own, as two toolsets can't share one
         async def get_forecast(city: str) -> str:
             """Look up the weather forecast for a city."""
-            return f'Sunny in {city}.'
+            return f'Sunny in {city}.'  # pragma: no cover — these tests activate it; the model never calls the tool
 
         return toolset
 
@@ -2076,3 +2094,41 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
         assert log == ['audit: activate', 'weather: activate']
 
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
+
+
+async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
+    """Cancelling a session as it opens, while a later capability's `on_activate` waits, still deactivates the ones before it."""
+    log: list[str] = []
+    scope = anyio.CancelScope()
+
+    @dataclass
+    class _CancelsWhileActivating(_ActivationLog):
+        def get_toolset(self) -> None:
+            return None
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+            raise NotImplementedError  # pragma: no cover
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        capabilities=[_ActivationLog(log=log, id='audit'), _CancelsWhileActivating(log=log, id='slow')],
+    )
+
+    with scope:
+        async with agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session():
+            raise NotImplementedError  # pragma: no cover
+
+    assert scope.cancelled_caught
+    assert log == ['audit: activate', 'audit: deactivate']
+
+
+async def test_model_instructions_match_a_realtime_model() -> None:
+    """A realtime model has no `Model.profile`, but its name is matched like any other model's."""
+    agent = Agent(instructions='Be helpful.')
+    model = _RecordingModel()
+    await _drain(agent, model, capabilities=[ModelInstructions({'claude-*': 'Claude.', 'gpt-realtime*': 'Realtime.'})])
+    assert model.instructions is not None
+    assert 'Realtime.' in model.instructions
+    assert 'Claude.' not in model.instructions

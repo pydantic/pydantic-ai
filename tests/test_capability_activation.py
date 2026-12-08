@@ -1,4 +1,8 @@
-"""`on_activate` and `on_deactivate` fire once per activation of a capability, including one loaded mid-run."""
+"""`on_activate` and `on_deactivate` fire once per activation of a capability, including one loaded mid-run.
+
+Network-free: these pin when the framework fires the hooks relative to toolset entry and exit and to model requests,
+which no recorded provider exchange shows, so they drive `Agent.run` with a `FunctionModel`.
+"""
 
 from __future__ import annotations
 
@@ -24,20 +28,26 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from ._inline_snapshot import snapshot
 
-pytestmark = pytest.mark.anyio
-
 
 class _Toolset(FunctionToolset[Any]):
     """A toolset that writes when it's entered and exited, to the log it was given."""
 
-    def __init__(self, log: list[str], name: str) -> None:
+    def __init__(self, log: list[str], name: str, *, fail_relisting: bool = False) -> None:
         super().__init__(id=f'{name}-tools')
         self.log = log
         self.name = name
+        self.fail_relisting = fail_relisting
+        self.listings = 0
 
         @self.tool_plain
         def lookup() -> str:
-            return f'{name} looked up'
+            return f'{name} looked up'  # pragma: no cover — these tests activate the toolset; the model never calls it
+
+    async def get_tools(self, ctx: RunContext[Any]):
+        self.listings += 1
+        if self.fail_relisting and self.listings == 2:
+            raise RuntimeError('listing failed')
+        return await super().get_tools(ctx)
 
     async def __aenter__(self):
         self.log.append(f'{self.name}: toolset enter')
@@ -56,9 +66,13 @@ class _Recorder(AbstractCapability[Any]):
     fail_activate: int = 0
     fail_deactivate: bool = False
     with_toolset: bool = True
+    fail_relisting: bool = False
+    cancel_activate: bool = False
 
     def __post_init__(self) -> None:
-        self.toolset = _Toolset(self.log, self.id or 'anon') if self.with_toolset else None
+        self.toolset = (
+            _Toolset(self.log, self.id or 'anon', fail_relisting=self.fail_relisting) if self.with_toolset else None
+        )
 
     def get_toolset(self) -> _Toolset | None:
         return self.toolset
@@ -67,6 +81,8 @@ class _Recorder(AbstractCapability[Any]):
         self.log.append(f'{self.id}: before_run')
 
     async def on_activate(self, ctx: RunContext[Any]) -> None:
+        if self.cancel_activate:
+            raise anyio.get_cancelled_exc_class()()
         if self.fail_activate:
             self.fail_activate -= 1
             raise RuntimeError(f'{self.id} cannot activate')
@@ -306,6 +322,23 @@ async def test_a_run_that_fails_still_deactivates() -> None:
     assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
 
 
+async def test_a_run_whose_metadata_fails_to_resolve_still_deactivates() -> None:
+    log: list[str] = []
+
+    def metadata(ctx: RunContext[Any]) -> dict[str, Any]:
+        # Resolves as the run starts, and fails once the model has answered.
+        if any(isinstance(message, ModelResponse) for message in ctx.messages):
+            raise RuntimeError('metadata unavailable')
+        return {}
+
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log)], metadata=metadata)
+
+    with pytest.raises(RuntimeError, match='metadata unavailable'):
+        await agent.run('hi')
+
+    assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
+
+
 async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellation() -> None:
     log: list[str] = []
     scope = anyio.CancelScope()
@@ -353,8 +386,10 @@ async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_
 
     result = await agent.run('hi')
 
+    # The model reads only the error's type, not its message.
     assert "Couldn't load capability 'billing'" in str(result.output)
-    assert 'billing cannot activate' in str(result.output)
+    assert '(RuntimeError)' in str(result.output)
+    assert 'billing cannot activate' not in str(result.output)
     # Its toolset is exited again, it stays unloaded, and it was never active to deactivate.
     assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit', 'model request'])
 
@@ -386,12 +421,20 @@ async def test_a_failing_rollback_is_raised_with_the_failed_activation() -> None
         description='A group.',
         defer_loading=True,
     )
-    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+    hooks = Hooks[Any]()
 
-    result = await agent.run('hi')
+    @hooks.on.before_run
+    def load(ctx: RunContext[Any]) -> None:
+        # Loaded from code, so the failure reaches the application rather than being reported to the model.
+        ctx.load_capability('group')
 
-    assert 'two cannot activate' in str(result.output)
-    assert log == ['model request', 'one: activate (active=True)', 'one: deactivate', 'model request']
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks])
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await agent.run('hi')
+
+    assert [str(error) for error in exc_info.value.exceptions] == ['two cannot activate', 'one cannot deactivate']
+    assert log == ['one: activate (active=True)', 'one: deactivate']
 
 
 async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards() -> None:
@@ -419,6 +462,108 @@ async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards()
     )
     with pytest.raises(RuntimeError, match='only cannot deactivate'):
         await single.run('hi')
+
+
+async def test_a_load_whose_tool_listing_fails_after_activation_deactivates_it_before_exiting_its_toolsets() -> None:
+    log: list[str] = []
+    capability = _recorder('billing', log, deferred=True, fail_relisting=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+
+    result = await agent.run('hi')
+
+    assert '(RuntimeError)' in str(result.output)
+    # Not left active with a lease held: the hook's work is undone, then the toolset exits.
+    assert log == snapshot(
+        [
+            'model request',
+            'billing: toolset enter',
+            'billing: activate (active=True)',
+            'billing: deactivate',
+            'billing: toolset exit',
+            'model request',
+        ]
+    )
+
+
+async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
+    log: list[str] = []
+    group = CombinedCapability[Any](
+        [_recorder('one', log, with_toolset=False), _recorder('two', log, cancel_activate=True, with_toolset=False)],
+        id='group',
+        description='A group.',
+        defer_loading=True,
+    )
+    hooks = Hooks[Any]()
+
+    @hooks.on.before_run
+    def load(ctx: RunContext[Any]) -> None:
+        ctx.load_capability('group')
+
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks])
+
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('hi')
+
+    assert log == ['one: activate (active=True)', 'one: deactivate']
+
+
+async def test_a_cancelled_load_by_the_model_exits_the_toolsets_it_entered() -> None:
+    log: list[str] = []
+    capability = _recorder('billing', log, deferred=True, cancel_activate=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('hi')
+
+    assert log == ['model request', 'billing: toolset enter', 'billing: toolset exit']
+
+
+async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -> None:
+    log: list[str] = []
+    hooks = Hooks[Any]()
+
+    @hooks.on.deactivate
+    def first(ctx: RunContext[Any]) -> None:
+        log.append('first')
+        raise RuntimeError('first failed')
+
+    @hooks.on.deactivate
+    def second(ctx: RunContext[Any]) -> None:
+        log.append('second')
+
+    with pytest.raises(RuntimeError, match='first failed'):
+        await Agent(FunctionModel(_answers([])), capabilities=[hooks]).run('hi')
+
+    assert log == ['first', 'second']
+
+
+async def test_several_failing_on_deactivate_callbacks_of_one_hooks_are_raised_together() -> None:
+    hooks = Hooks[Any]()
+
+    @hooks.on.deactivate
+    def first(ctx: RunContext[Any]) -> None:
+        raise RuntimeError('first failed')
+
+    @hooks.on.deactivate
+    def second(ctx: RunContext[Any]) -> None:
+        raise RuntimeError('second failed')
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await Agent(FunctionModel(_answers([])), capabilities=[hooks]).run('hi')
+
+    assert sorted(str(error) for error in exc_info.value.exceptions) == ['first failed', 'second failed']
+
+
+async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports_both_failures() -> None:
+    log: list[str] = []
+    capability = _recorder('billing', log, deferred=True, fail_relisting=True, fail_deactivate=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+
+    result = await agent.run('hi')
+
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert 'billing: deactivate' in log
+    assert log.count('billing: toolset exit') == 1
 
 
 async def test_wrappers_and_hooks_receive_the_pair() -> None:
@@ -487,3 +632,14 @@ async def test_a_run_resumed_with_deferred_tool_results_activates_before_it_exec
     )
 
     assert log == ['audit: before_run', 'audit: activate (active=True)', 'refund', 'audit: deactivate']
+
+
+async def test_a_run_resumed_from_a_suspended_response_activates_before_the_request_that_continues_it() -> None:
+    log: list[str] = []
+    suspended = ModelResponse(parts=[TextPart('working')], provider_response_id='job', state='suspended')
+
+    await Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log, with_toolset=False)]).run(
+        message_history=[ModelRequest.user_text_prompt('hi'), suspended]
+    )
+
+    assert log == ['audit: before_run', 'audit: activate (active=True)', 'model request', 'audit: deactivate']
