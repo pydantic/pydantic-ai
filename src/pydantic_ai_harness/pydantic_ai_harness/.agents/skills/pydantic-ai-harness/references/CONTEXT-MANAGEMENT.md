@@ -327,8 +327,9 @@ handlers compact before the run's next model request (the span's `compaction.rea
 nothing itself: register a strategy next to it. `strategy=` and its durable `compact` operation were
 removed (passing a strategy raises `TypeError`). The tool answers that compaction is scheduled even when no
 capability can compact; core then drops the request with a `UserWarning`. Under durable execution the compaction is the run's
-own durable compaction step. Below `min_tokens`, after `max_per_run` accepted requests, or with one
-already scheduled, the tool return says why nothing happens. A request made while another is pending
+own durable compaction step. Below `min_tokens`, or once `max_per_run` of its requests compacted the
+history (one still pending counts; a cancelled, dropped or declined one doesn't), the tool return says
+why nothing happens. A request made while another is pending
 merges into it, keeping the model's reason and focus.
 
 ```python

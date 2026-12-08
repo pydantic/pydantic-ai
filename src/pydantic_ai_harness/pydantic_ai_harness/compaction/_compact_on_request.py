@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic_ai import ToolKind
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import CompactionPart, ModelMessage, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._warn import register_init_shim
@@ -37,6 +37,20 @@ async def _compact_context(focus: str | None = None) -> str:
     """
     del focus
     return 'Compaction scheduled: older history will be compacted before your next turn.'
+
+
+@dataclass(frozen=True)
+class _PendingRequest:
+    """A `compact_context` request the run hasn't made a model request since."""
+
+    step: int
+    """The run step whose response made the request."""
+    parts: tuple[CompactionPart, ...]
+    """The `CompactionPart`s the history held then, compared by identity."""
+
+
+def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
+    return tuple(part for message in messages for part in message.parts if isinstance(part, CompactionPart))
 
 
 def _is_strategy(value: object) -> bool:
@@ -109,7 +123,12 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     """Refuse a request while the history is estimated at fewer tokens than this. `None` disables the check."""
 
     max_per_run: int | None = field(default=None, kw_only=True)
-    """Refuse requests once this many have been accepted in the run. `None` disables the check."""
+    """Refuse requests once this many have compacted the history in the run. `None` disables the check.
+
+    A request counts once a compaction after it is kept, and while it's still waiting for the next model request.
+    One that compacted nothing, because a `CompactionStartEvent` listener cancelled it, no capability could
+    compact, or the strategy declined, doesn't count. Calls merged into one compaction count once.
+    """
 
     tokenizer: Callable[[str], int] | None = field(default=None, kw_only=True)
     """Optional token counter for `min_tokens`; defaults to the built-in text estimate."""
@@ -117,6 +136,9 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     id: str | None = field(default='compact_on_request', kw_only=True)
 
     _accepted: int = field(default=0, init=False, repr=False, compare=False)
+    """How many of this run's requests a kept compaction served."""
+    _pending: _PendingRequest | None = field(default=None, init=False, repr=False, compare=False)
+    """The request made last, until the run's next model request shows whether it compacted the history."""
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `compact_context` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -160,7 +182,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         """
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return result
-        if self.max_per_run is not None and self._accepted >= self.max_per_run:
+        self._settle(ctx)
+        if self.max_per_run is not None and self._accepted + (self._pending is not None) >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
         if self.min_tokens is not None:
             tokens = estimate_context_tokens(ctx.messages, self.tokenizer)
@@ -171,5 +194,20 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
                 )
         focus = args.get('focus')
         ctx.request_compaction(reason='model_requested', focus=focus if isinstance(focus, str) and focus else None)
-        self._accepted += 1
+        if self._pending is None:
+            self._pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
         return result
+
+    def _settle(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Count the pending request if a model request since it kept a compaction, or forget it if none did.
+
+        Core settles a request at the next model request: it compacts the history, or it's cancelled, dropped or
+        declined. A kept compaction leaves a `CompactionPart` the history didn't hold when the request was made.
+        Read from the run's history in workflow code, so a durable replay counts as the run it replays did.
+        """
+        pending = self._pending
+        if pending is None or ctx.run_step == pending.step:
+            return
+        self._pending = None
+        if any(all(part is not seen for seen in pending.parts) for part in _compaction_parts(ctx.messages)):
+            self._accepted += 1

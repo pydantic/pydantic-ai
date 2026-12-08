@@ -469,7 +469,10 @@ weight; others pass it over.
 The tool return tells the model when a request is refused:
 
 - the history is below `min_tokens`, estimated the way the context estimate is;
-- `max_per_run` requests were already accepted in the run.
+- `max_per_run` of its requests already compacted the history in the run, counting one still waiting
+  for the next model request. A request that compacted nothing, because a `CompactionStartEvent`
+  listener cancelled it, nothing could compact or the strategy declined, doesn't count, and calls
+  merged into one compaction count once.
 
 Otherwise it says compaction is scheduled, even when nothing on the agent can compact. With no
 capability that has a `compact_history` hook, or only one that isn't loaded yet, Pydantic AI drops

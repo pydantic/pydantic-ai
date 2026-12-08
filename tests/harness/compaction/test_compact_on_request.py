@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,6 +44,14 @@ class Tail(AbstractCapability[None]):
         return CompactionResult(
             messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='tail', kept_from=1
         )
+
+
+@dataclass
+class Decline(AbstractCapability[None]):
+    """A handler that compacts nothing."""
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        return None
 
 
 @dataclass
@@ -167,6 +176,47 @@ class TestCompactOnRequest:
         script.responses += [ModelResponse(parts=[_compact('c3')]), ModelResponse(parts=[TextPart('done')])]
         await agent.run('again')
         assert len(handler.calls) == 2
+
+    @pytest.mark.parametrize(
+        'compactors',
+        [pytest.param([Decline()], id='declined'), pytest.param([], id='nothing_compacts')],
+    )
+    async def test_a_request_that_compacted_nothing_does_not_count_against_max_per_run(
+        self, compactors: list[AbstractCapability[None]]
+    ) -> None:
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = _agent(script, *compactors, CompactOnRequest(max_per_run=1))
+
+        with warnings.catch_warnings():
+            # With nothing that compacts, core drops the request with a warning.
+            warnings.simplefilter('ignore', UserWarning)
+            result = await agent.run('continue', message_history=_history())
+
+        assert result.compactions == []
+        assert _returns(result.all_messages()) == [SCHEDULED, SCHEDULED]
+
+    async def test_a_second_call_while_one_is_pending_counts_against_max_per_run(self) -> None:
+        """A request waiting for the next model request counts, so a second call in its response is refused."""
+        handler = Tail()
+        script = Script(
+            [ModelResponse(parts=[_compact('c1'), _compact('c2')]), ModelResponse(parts=[TextPart('done')])]
+        )
+
+        result = await _agent(script, handler, CompactOnRequest(max_per_run=1)).run(
+            'continue', message_history=_history()
+        )
+
+        assert len(handler.calls) == 1
+        assert _returns(result.all_messages()) == [
+            SCHEDULED,
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.',
+        ]
 
     async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self) -> None:
         """Each run's copy contributes the toolset the engine registered, and still counts its own requests."""

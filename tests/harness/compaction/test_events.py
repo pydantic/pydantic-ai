@@ -307,26 +307,6 @@ def compact_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
-async def test_a_cancelled_compaction_request_is_dropped_and_still_counts_against_max_per_run() -> None:
-    """The tool accepts the request before core's start event, so a cancelled one counts against `max_per_run`."""
-    recorder = Recorder(cancel=1)
-    strategy = Counted()
-    built = Agent(
-        requesting('c1', 'c2'),
-        deps_type=type(None),
-        capabilities=[strategy, CompactOnRequest(max_per_run=1), recorder],
-    )
-
-    result = await built.run('go', message_history=history())
-
-    started = [event for event in recorder.events if isinstance(event, CompactionStartEvent)]
-    assert [(event.reason, event.focus, event.cancelled) for event in started] == [('model_requested', None, True)]
-    assert strategy.calls == [], 'the cancelled request was dropped'
-    first, second = compact_returns(result.all_messages())
-    assert first.startswith('Compaction scheduled')
-    assert not second.startswith('Compaction scheduled')
-
-
 @dataclass
 class WritesSummary(AbstractCapability[None]):
     """A compaction capability of your own, which names itself with its result's `handler`."""
@@ -336,6 +316,29 @@ class WritesSummary(AbstractCapability[None]):
         # Keeps the step that asked for it: the `compact_context` call and its return.
         kept = request.messages[-2:]
         return CompactionResult(messages=[ModelRequest(parts=[part]), *kept], part=part, handler='counted_custom')
+
+
+async def test_a_cancelled_compaction_request_is_dropped_and_does_not_count_against_max_per_run() -> None:
+    """Only a request whose compaction is kept counts: after a cancelled one, the model can ask again."""
+    recorder = Recorder(cancel=1)
+    built = Agent(
+        requesting('c1', 'c2', 'c3'),
+        deps_type=type(None),
+        capabilities=[WritesSummary(), CompactOnRequest(max_per_run=1), recorder],
+    )
+
+    result = await built.run('go', message_history=history())
+
+    started = [event for event in recorder.events if isinstance(event, CompactionStartEvent)]
+    assert [(event.reason, event.cancelled) for event in started] == [
+        ('model_requested', True),
+        ('model_requested', False),
+    ]
+    assert [record.handler for record in result.compactions] == ['counted_custom']
+    # The compaction kept the second call's step; the second request was accepted, the third refused.
+    second, third = compact_returns(result.all_messages())
+    assert second.startswith('Compaction scheduled')
+    assert third == 'Not compacted: the limit of 1 compaction requests for this run has been reached.'
 
 
 async def test_a_compaction_request_reports_its_focus_and_the_handler_id() -> None:
