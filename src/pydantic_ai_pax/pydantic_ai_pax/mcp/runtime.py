@@ -310,10 +310,6 @@ class MCPServers:
         """Where the server's stderr and lifecycle lines go."""
         return self.store.logs / f'{name}.log'
 
-    def tool_names(self) -> frozenset[str]:
-        """Prefixed tool names (`{server}_{tool}`) of every currently connected MCP server."""
-        return frozenset(tool for connection in self._connections.values() for tool in connection.tools)
-
     def _set_enabled(self, entry: ServerEntry, *, enabled: bool) -> None:
         if entry.source == 'user':
             self.store.put(entry.name, entry.server.model_copy(update={'enabled': enabled}))

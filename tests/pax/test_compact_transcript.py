@@ -2,7 +2,7 @@
 
 import gc
 import io
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,7 +105,6 @@ def _live(
     show_tool_output: bool = False,
     shell_lines: int = 20,
     renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
-    mcp_tools: Callable[[], Collection[str]] = frozenset,
     clock_values: list[float] | None = None,
 ) -> tuple[PromptSurface, StreamRenderer]:
     surface = PromptSurface(output=io.StringIO(), size=lambda: (width, 30))
@@ -120,7 +119,6 @@ def _live(
         tool_calls='grouped' if tool_calls == 'grouped' else 'detailed',
         transcript='compact',
         renderers=renderers,
-        mcp_tools=mcp_tools,
         smooth=smooth,
         clock=(lambda: next(ticks)) if ticks is not None else (lambda: 0.0),
     )
@@ -178,7 +176,7 @@ def test_set_menu_previews_transcript_modes(tmp_path: Path, monkeypatch: pytest.
 
 
 async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_dots() -> None:
-    surface, renderer = _live(width=100, mcp_tools=lambda: frozenset({'github_list_prs'}))
+    surface, renderer = _live(width=100)
     await renderer.on_stream_event(_call('read_file', 'r1', path='docs/herdr.md'))
     await renderer.on_stream_event(_call('file_info', 'r2', path='docs/agent-messaging.md'))
     await renderer.on_stream_event(_call('list_files', 'r3', path='src/pax', glob='*.py'))
@@ -219,10 +217,22 @@ async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_d
         provider_name='anthropic',
     )
     await renderer.on_stream_event(PartStartEvent(index=2, part=mcp_return))
-    # Client-side Pax MCP server tool (`{server}_{tool}` from `MCPServers.tool_names()`) also groups as MCP.
-    await renderer.on_stream_event(_call('github_list_prs', 'm2', repo='pydantic/pydantic-ai'))
-    await renderer.on_stream_event(_result('github_list_prs', 'm2'))
-    # Generic custom tool (not in `mcp_tools`, so stays in `tool` group).
+    # Second provider-native MCP tool call also groups into `Called 2 MCP tools`.
+    mcp_call2 = NativeToolCallPart(
+        tool_name='mcp_server:github',
+        args={'action': 'call_tool', 'tool_name': 'list_prs', 'tool_args': {'repo': 'pydantic/pydantic-ai'}},
+        tool_call_id='m2',
+        provider_name='anthropic',
+    )
+    await renderer.on_stream_event(PartEndEvent(index=3, part=mcp_call2))
+    mcp_return2 = NativeToolReturnPart(
+        tool_name='mcp_server:github',
+        content={'content': [{'text': 'ok'}]},
+        tool_call_id='m2',
+        provider_name='anthropic',
+    )
+    await renderer.on_stream_event(PartStartEvent(index=4, part=mcp_return2))
+    # Ordinary function tool stays in `tool` group.
     await renderer.on_stream_event(_call('lookup_ticket', 't1', ticket='123'))
     await renderer.on_stream_event(_result('lookup_ticket', 't1'))
     await renderer.finish()
@@ -232,7 +242,7 @@ async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_d
         rendered[0]
         == "● Explored 3 files, 1 listing, 2 searches (+2 · pax *.py, 'StreamRenderer', '*.md', file=\"bad-arg\")"
     )
-    assert rendered[1] == '● Called 2 MCP tools · 1 failed (chrome-devtools/list_pages, github_list_prs)'
+    assert rendered[1] == '● Called 2 MCP tools · 1 failed (chrome-devtools/list_pages, github/list_prs)'
     assert rendered[2] == '● Called 1 tool (lookup_ticket) · ctrl+o to expand'
     mcp_row_ansi = surface.transcript.frame(width=100, height=20).rows[1]
     assert Text.from_ansi(mcp_row_ansi).get_style_at_offset(console, 0).color == console.get_style(theme.ERROR).color
@@ -444,7 +454,7 @@ async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_exp
 
 
 async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> None:
-    surface, renderer = _live(width=100, mcp_tools=lambda: frozenset({'srv_ping'}))
+    surface, renderer = _live(width=100)
     # Create 13 alternating groups -> head 3 + fold (7 groups) + tail 3 = 7 rows.
     await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Initial plan')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Initial plan')))
@@ -459,8 +469,28 @@ async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> 
     await renderer.on_stream_event(_result('shell', 'c4', 'boom', outcome='failed'))
     await renderer.on_stream_event(_call('edit_file', 'c5', path='b.py'))
     await renderer.on_stream_event(_result('edit_file', 'c5'))
-    await renderer.on_stream_event(_call('srv_ping', 'c5m'))
-    await renderer.on_stream_event(_result('srv_ping', 'c5m'))
+    await renderer.on_stream_event(
+        PartEndEvent(
+            index=5,
+            part=NativeToolCallPart(
+                tool_name='mcp_server:srv',
+                args={'action': 'call_tool', 'tool_name': 'ping', 'tool_args': {}},
+                tool_call_id='c5m',
+                provider_name='anthropic',
+            ),
+        )
+    )
+    await renderer.on_stream_event(
+        PartStartEvent(
+            index=6,
+            part=NativeToolReturnPart(
+                tool_name='mcp_server:srv',
+                content={'content': [{'text': 'pong'}]},
+                tool_call_id='c5m',
+                provider_name='anthropic',
+            ),
+        )
+    )
     await renderer.on_stream_event(_call('run_code', 'c5s', code='1 + 1'))
     await renderer.on_stream_event(_result('run_code', 'c5s'))
     await renderer.on_stream_event(_call('custom_lookup', 'c5t'))
@@ -1255,12 +1285,12 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     for turn in range(4):
         compact_evict.add_note(f'turn-{turn} ' + 'x' * 70)
         compact_evict.add_tool_call(_call('read_file', f't{turn}-a', path=f'first_{turn}.py'))
-        compact_evict.add_tool_call(_call('read_file', f't{turn}-b', path=f'dropped_{turn}.py'))
+        compact_evict.add_tool_call(_call('read_file', f't{turn}-b', path=f'recent_{turn}.py'))
         compact_evict.close(trailing_blank=True)
     rows_evict = '\n'.join(_rows(surf_evict, width=80))
-    assert 'first_3.py' in rows_evict
+    assert 'recent_3.py' in rows_evict
+    assert '… 1 earlier action omitted …' in rows_evict
     assert 'first_0.py' not in rows_evict
-    assert 'dropped_3.py' not in rows_evict
 
     # Calling `invalidate()` without `extra_chars` refreshes a block without altering its charged size.
     def _echo(*, source: str, width: int) -> str:
@@ -1331,11 +1361,10 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
             truncated=False,
         )
     )
-    # Overflow command with distinct call ID fails -> must NOT overwrite `sh-1`.
-    compact_sh.add_tool_call(_call('shell', 'sh-2', command='false'))
+    # Unknown explicit `tool_call_id` must NOT overwrite `sh-1`.
     compact_sh.handle_capability(
         CommandFinishedEvent(
-            tool_call_id='sh-2',
+            tool_call_id='sh-unknown',
             exit_code=9,
             pid=202,
             output_path='/tmp/second.log',
@@ -1387,8 +1416,11 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     surf_prov, rend_prov = _live(width=100)
     await rend_prov.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
     await rend_prov.on_stream_event(PartEndEvent(index=0, part=TextPart('')))
+    block_ref = rend_prov._provisional_texts[-1].block_ref  # pyright: ignore[reportPrivateUsage]
+    assert block_ref is not None and block_ref() is not None
     surf_prov.transcript.clear()
     gc.collect()
+    assert block_ref() is None
     await rend_prov.finish()
     assert _rows(surf_prov, width=100) == []
 
@@ -1407,34 +1439,49 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     assert 'p0' in out_many.getvalue() and 'p259' in out_many.getvalue()
 
 
-async def test_mcp_runtime_expanded_caching_shell_lines_and_live_overflow(tmp_path: Path) -> None:
-    # 1. `MCPServers.tool_names()` surfaces connected server tools; non-MCP plugins are ignored.
-    from pydantic_ai.mcp import MCPToolset
-    from pydantic_ai_pax.mcp import MCPPlugin, MCPServers
-    from pydantic_ai_pax.mcp.client import StdioTransport
-    from pydantic_ai_pax.mcp.runtime import _Connection  # pyright: ignore[reportPrivateUsage]
-    from pydantic_ai_pax.mcp.settings import StdioServer
-    from pydantic_ai_pax.mcp.store import MCPStore
-    from pydantic_ai_pax.runtime.session_runtime import _mcp_tool_names  # pyright: ignore[reportPrivateUsage]
+async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow() -> None:
+    # 1. Entry cap retains head + recent tail (never silently hiding late edits), reports omitted count
+    #    and omitted failures in both collapsed and Ctrl+O expanded views, and folds into `… N more actions …`.
+    surf_cap = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    con_cap = Console(file=surf_cap, force_terminal=True, color_system=None, width=100)
+    compact_cap = CompactTranscript(con_cap, render_markdown=render_markdown, max_entries=5)
+    for idx in range(4):
+        compact_cap.add_tool_call(_call('read_file', f'r-{idx}', path=f'f{idx}.py'))
+        compact_cap.add_tool_result(_result('read_file', f'r-{idx}', outcome='failed' if idx == 3 else 'success'))
+    # Index 4 is a `tool_call_id=None` shell entry; two later calls evict index 3 (failed read) then index 4 (anon).
+    compact_cap.handle_capability(CommandStartedEvent(tool_call_id=None, command='echo anon', pid=44))
+    compact_cap.add_tool_call(_call('read_file', 'r-4', path='f4.py'))
+    compact_cap.add_tool_result(_result('read_file', 'r-4'))
+    compact_cap.add_tool_call(_call('edit_file', 'late-edit', path='src/late.py'))
+    compact_cap.add_tool_result(_result('edit_file', 'late-edit'))
+    compact_cap.close(trailing_blank=True)
+    collapsed_cap = _rows(surf_cap, width=100)
+    assert collapsed_cap == [
+        '● Explored 4 files (f0.py, f1.py, f2.py, f4.py)',
+        '… 2 earlier actions omitted (1 failed) …',
+        '● Edited 1 file (late.py) · ctrl+o to expand',
+    ]
+    surf_cap.transcript.toggle_details()
+    expanded_cap = '\n'.join(_rows(surf_cap, width=100))
+    assert '… 2 earlier actions omitted (1 failed) …' in expanded_cap
+    assert 'edit_file src/late.py' in expanded_cap
 
-    servers = MCPServers(MCPStore(tmp_path, workspace=tmp_path))
-    assert servers.tool_names() == frozenset()
-    stub_server = StdioServer(type='stdio', command='echo')
-    toolset: MCPToolset[None] = MCPToolset(StdioTransport(command='echo', args=[]))
-    conn = _Connection(
-        server=stub_server,
-        toolset=toolset,
-        prefixed=toolset.prefixed('github'),
-        tools=('github_list_prs', 'github_get_issue'),
-    )
-    servers._connections['github'] = conn  # pyright: ignore[reportPrivateUsage]
-    assert servers.tool_names() == frozenset({'github_list_prs', 'github_get_issue'})
+    # When > MAX_VISIBLE_ROWS alternating groups overflow `max_entries`, the fold row includes omitted count.
+    surf_fold = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    con_fold = Console(file=surf_fold, force_terminal=True, color_system=None, width=100)
+    compact_fold = CompactTranscript(con_fold, render_markdown=render_markdown, max_entries=8)
+    for idx in range(10):
+        if idx % 2 == 0:
+            compact_fold.add_tool_call(_call('read_file', f'fr-{idx}', path=f'f{idx}.py'))
+            compact_fold.add_tool_result(_result('read_file', f'fr-{idx}'))
+        else:
+            compact_fold.add_tool_call(_call('shell', f'fs-{idx}', command=f'echo {idx}'))
+            compact_fold.add_tool_result(_result('shell', f'fs-{idx}'))
+    compact_fold.close(trailing_blank=True)
+    assert any('2 omitted' in row for row in _rows(surf_fold, width=100))
 
-    fake_mcp = MCPPlugin.__new__(MCPPlugin)
-    fake_mcp.servers = servers
-    assert _mcp_tool_names([object(), fake_mcp]) == frozenset({'github_list_prs', 'github_get_issue'})
-
-    # 2. Collapsed thinking deltas after line 1 do not invalidate the block; expanded view caches finished entries.
+    # 2. Incremental O(1) thinking preview handles leading blank lines, latches after line 1 (or max preview len),
+    #    does not invalidate while collapsed, and expanded view caches finished entries across frames.
     render_calls = 0
 
     def counting_render(*, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str:
@@ -1445,22 +1492,28 @@ async def test_mcp_runtime_expanded_caching_shell_lines_and_live_overflow(tmp_pa
     surf_cache = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     con_cache = Console(file=surf_cache, force_terminal=True, color_system=None, width=100)
     compact_cache = CompactTranscript(con_cache, render_markdown=counting_render, shell_lines=2)
-    compact_cache.start_thinking('Line one\n')
+    compact_cache.start_thinking('\n   \n')
+    compact_cache.feed_thinking('Line ')
+    compact_cache.feed_thinking('one\n')
     block = compact_cache._block  # pyright: ignore[reportPrivateUsage]
     assert block is not None
     rev_after_line_one = block._revision  # pyright: ignore[reportPrivateUsage]
     compact_cache.feed_thinking('Line two still collapsed')
     assert block._revision == rev_after_line_one  # pyright: ignore[reportPrivateUsage]
     compact_cache.end_thinking()
+    # Long single-line thinking latches `preview_done` once `_MAX_PREVIEW_CHARS` is reached.
+    compact_cache.start_thinking('a' * 300)
+    assert compact_cache._thinking is not None and compact_cache._thinking.preview_done  # pyright: ignore[reportPrivateUsage]
+    compact_cache.end_thinking()
     compact_cache.add_note('Finished note.')
-    # Expand mid-turn and stream a second thinking block; finished thinking + note hit cache on subsequent frames.
+    # Expand mid-turn and stream another thinking block; finished entries hit cache on subsequent frames.
     surf_cache.transcript.toggle_details()
     compact_cache.start_thinking('Second thought')
     _rows(surf_cache, width=100)
     calls_first_frame = render_calls
     compact_cache.feed_thinking(' more')
     _rows(surf_cache, width=100)
-    # Only the in-progress second thinking entry re-rendered (+1), not the finished first thinking or note!
+    # Only the in-progress thinking entry re-rendered (+1), not the finished thinking steps or note!
     assert render_calls == calls_first_frame + 1
 
     # 3. `shell_lines` clips expanded shell output and appends `… +N more lines`.

@@ -4,7 +4,7 @@ import io
 import re
 import time
 import weakref
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
@@ -472,7 +472,6 @@ class StreamRenderer:
         tool_calls: ToolCallDisplay = 'detailed',
         transcript: TranscriptDisplay = 'full',
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
-        mcp_tools: Callable[[], Collection[str]] = frozenset,
         smooth: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -491,7 +490,6 @@ class StreamRenderer:
                 measure_thinking=smooth,
                 clock=clock,
                 render_markdown=render_markdown,
-                mcp_tools=mcp_tools,
             )
             if transcript == 'compact'
             else None

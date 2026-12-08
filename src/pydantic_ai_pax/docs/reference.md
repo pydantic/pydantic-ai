@@ -2049,7 +2049,8 @@ process layout (overriding `display.tool_calls` and inline `display.tool_output`
 streaming):
 
 - Consecutive same-kind actions collapse to one line with brief previews (`Explored 2 files (...)`,
-  `Ran 3 commands (...)`, `Edited 1 file (...)`, `Called 1 MCP tool (...)`). The leading dot turns
+  `Ran 3 commands (...)`, `Edited 1 file (...)`, `Called 1 MCP tool (...)` for provider-native MCP
+  calls, and `Called 2 tools (...)` for other function tools). The leading dot turns
   green when all calls in the group succeed and red (with `· N failed` in the summary text) when
   any call fails or is refused.
 - `run_code` wrapper headers stay hidden while nested sandbox calls render directly.

@@ -403,7 +403,7 @@ class MarkdownBlock(io.StringIO):
         if extra_chars is not None:
             self._extra_chars = min(extra_chars, max(0, self._stream.max_chars - 1))
         self._revision += 1
-        self._changed()
+        self.changed()
 
     def clear(self) -> None:
         """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
@@ -415,7 +415,7 @@ class MarkdownBlock(io.StringIO):
         self.expanded = None
         self._extra_chars = 0
         self._rows, self._continued = ((), ()), ()
-        self._changed()
+        self.changed()
 
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())

@@ -6,7 +6,7 @@ import io
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import PurePosixPath
@@ -106,6 +106,9 @@ class _ThinkingEntry:
     started_at: float | None = None
     duration: float | None = None
     done: bool = False
+    preview: str = ''
+    preview_buf: str = ''
+    preview_done: bool = False
     rendered_cache: tuple[_RenderCacheKey, str] | None = None
 
 
@@ -162,6 +165,9 @@ class _ProcessState:
     trailing_blank: bool = False
     retained_chars: int = 0
     overhead_chars: int = 0
+    dropped_entries: int = 0
+    dropped_failed: int = 0
+    omitted_at: int = 0
     block: MarkdownBlock | None = None
 
     @property
@@ -182,6 +188,27 @@ def _thinking_preview(text: str) -> str:
     if line.startswith('**') and line.endswith('**') and len(line) > 4:
         line = line[2:-2].strip()
     return terminal_text(line, keep='')
+
+
+def _update_thinking_preview(entry: _ThinkingEntry, chunk: str) -> bool:
+    """Incrementally update `entry.preview` from `chunk`, stopping once line 1 is complete."""
+    if entry.preview_done or not chunk:
+        return False
+    before = entry.preview
+    for part in chunk.splitlines(keepends=True):
+        line = part.rstrip('\r\n')
+        if not entry.preview_buf:
+            line = line.lstrip()
+            if not line:
+                continue
+        remaining = _MAX_PREVIEW_CHARS - len(entry.preview_buf)
+        entry.preview_buf += line[:remaining]
+        if part.endswith(('\n', '\r')) or len(entry.preview_buf) >= _MAX_PREVIEW_CHARS:
+            entry.preview_done = True
+            break
+    if entry.preview_buf:
+        entry.preview = _thinking_preview(entry.preview_buf)
+    return entry.preview != before
 
 
 def _basename(path: str) -> str:
@@ -322,8 +349,8 @@ def _render_collapsed_thinking(entry: _ThinkingEntry) -> Text:
     else:
         label = 'Thought'
     text = Text.assemble(('○ ', muted), (label, theme.color(theme.THINKING)))
-    if preview := _thinking_preview(entry.text):
-        text.append(f' ({preview})', style=muted)
+    if entry.preview:
+        text.append(f' ({entry.preview})', style=muted)
     return text
 
 
@@ -355,9 +382,19 @@ def _fold_noun(call: _ToolEntry) -> tuple[str, str]:
     return _FOLD_SIMPLE_NOUNS[call.kind]
 
 
-def _render_fold_row(middle: Sequence[_CollapsedRow]) -> Text:
+def _omitted_row(dropped: int, failed: int) -> Text:
+    muted = theme.color(theme.MUTED)
+    label = _plural(dropped, 'earlier action', 'earlier actions')
+    text = Text(f'… {label} omitted', style=muted)
+    if failed:
+        text.append(f' ({failed} failed)', style=theme.color(theme.ERROR))
+    text.append(' …', style=muted)
+    return text
+
+
+def _render_fold_row(middle: Sequence[_CollapsedRow], *, dropped: int = 0, dropped_failed: int = 0) -> Text:
     counts: Counter[tuple[str, str]] = Counter()
-    failed = 0
+    failed = dropped_failed
     for row in middle:
         if isinstance(row, _CollapsedThinking):
             counts[('thought', 'thoughts')] += 1
@@ -365,6 +402,8 @@ def _render_fold_row(middle: Sequence[_CollapsedRow]) -> Text:
             for call in row.calls:
                 counts[_fold_noun(call)] += 1
                 failed += int(call.failed)
+    if dropped:
+        counts[('omitted', 'omitted')] = dropped
     total = sum(counts.values())
     breakdown = ', '.join(_plural(count, one, many) for (one, many), count in counts.items())
     muted = theme.color(theme.MUTED)
@@ -388,18 +427,24 @@ def _append_expand_hint(row: Text, *, width: int) -> Text:
 
 def _collapsed_lines(state: _ProcessState) -> list[Text]:
     rows = _collapse(state.entries)
-    if not rows:
+    if len(rows) > MAX_VISIBLE_ROWS:
+        head = [_render_collapsed_row(row) for row in rows[:HEAD_ROWS]]
+        fold = _render_fold_row(
+            rows[HEAD_ROWS:-TAIL_ROWS], dropped=state.dropped_entries, dropped_failed=state.dropped_failed
+        )
+        tail = [_render_collapsed_row(row) for row in rows[-TAIL_ROWS:]]
+        return [*head, fold, *tail]
+    if rows:
+        lines = [_render_collapsed_row(row) for row in rows]
+    else:
         notes = [entry for entry in state.entries if isinstance(entry, _NoteEntry)]
         muted = theme.color(theme.MUTED)
         preview = terminal_text(_first_line(notes[-1].text), keep='')
         label = _plural(len(notes), 'intermediate note', 'intermediate notes')
-        return [Text(f'○ {label} ({preview})', style=muted)]
-    if len(rows) <= MAX_VISIBLE_ROWS:
-        return [_render_collapsed_row(row) for row in rows]
-    head = [_render_collapsed_row(row) for row in rows[:HEAD_ROWS]]
-    fold = _render_fold_row(rows[HEAD_ROWS:-TAIL_ROWS])
-    tail = [_render_collapsed_row(row) for row in rows[-TAIL_ROWS:]]
-    return [*head, fold, *tail]
+        lines = [Text(f'○ {label} ({preview})', style=muted)]
+    if state.dropped_entries:
+        lines.insert(min(state.omitted_at, len(lines) - 1), _omitted_row(state.dropped_entries, state.dropped_failed))
+    return lines
 
 
 def _render_collapsed(
@@ -506,6 +551,10 @@ def _render_expanded(
     for index, entry in enumerate(state.entries):
         if index:
             output.write('\n')
+        if state.dropped_entries and index == state.omitted_at:
+            notice = Console(file=output, force_terminal=True, color_system=colors, width=width, height=24)
+            notice.print(_omitted_row(state.dropped_entries, state.dropped_failed), overflow='ellipsis', no_wrap=True)
+            output.write('\n')
         output.write(
             _render_expanded_entry(
                 entry,
@@ -545,7 +594,6 @@ class CompactTranscript:
         measure_thinking: bool = True,
         clock: Callable[[], float] = time.monotonic,
         render_markdown: RenderMarkdown,
-        mcp_tools: Callable[[], Collection[str]] = frozenset,
         max_expanded_chars: int = _MAX_EXPANDED_CHARS,
         max_entries: int = _MAX_ENTRIES,
     ) -> None:
@@ -556,7 +604,6 @@ class CompactTranscript:
         self.measure_thinking = measure_thinking
         self.clock = clock
         self._render_markdown = render_markdown
-        self._mcp_tools = mcp_tools
         self._max_expanded_chars = max_expanded_chars
         self._max_entries = max_entries
         self._state = _ProcessState()
@@ -594,10 +641,12 @@ class CompactTranscript:
         """Begin a thinking step; defer appending until non-whitespace text arrives."""
         self.end_thinking()
         started = self.clock() if self.measure_thinking else None
-        entry = _ThinkingEntry(text=self._bound_text(self._state, content), started_at=started)
+        text = self._bound_text(self._state, content)
+        entry = _ThinkingEntry(text=text, started_at=started)
+        _update_thinking_preview(entry, text)
         self._thinking = entry
         self._thinking_attached = False
-        if entry.text.strip():
+        if entry.preview_buf:
             self._add_entry(entry)
             self._thinking_attached = True
             self._touch()
@@ -605,16 +654,18 @@ class CompactTranscript:
     def feed_thinking(self, delta: str) -> None:
         """Append streamed thinking text to the open thinking step."""
         assert self._thinking is not None
-        prev_preview = _thinking_preview(self._thinking.text) if self._thinking_attached else ''
-        self._thinking.text += self._bound_text(self._state, delta)
-        if not self._thinking.text.strip():
-            return
-        newly_attached = not self._thinking_attached
-        if newly_attached:
+        added = self._bound_text(self._state, delta)
+        self._thinking.text += added
+        preview_changed = _update_thinking_preview(self._thinking, added)
+        newly_attached = False
+        if not self._thinking_attached:
+            if not self._thinking.preview_buf:
+                return
             self._add_entry(self._thinking)
             self._thinking_attached = True
+            newly_attached = True
         expanded = self._block is not None and self._block.details
-        if newly_attached or expanded or _thinking_preview(self._thinking.text) != prev_preview:
+        if newly_attached or expanded or preview_changed:
             self._touch()
 
     def end_thinking(self) -> None:
@@ -652,8 +703,7 @@ class CompactTranscript:
             if part.tool_call_id not in self._wrapped_run_codes:
                 self._pending_run_code[part.tool_call_id] = part
             return
-        is_mcp = isinstance(event, NativeMCPToolCallEvent) or part.tool_name in self._mcp_tools()
-        self._record_call(part, is_mcp=is_mcp)
+        self._record_call(part, is_mcp=isinstance(event, NativeMCPToolCallEvent))
 
     def add_tool_result(self, event: FunctionToolResultEvent) -> None:
         """Update a tool call's status, failure reason, or captured masked output."""
@@ -786,7 +836,17 @@ class CompactTranscript:
 
     def _add_entry(self, entry: _Entry) -> None:
         if len(self._state.entries) >= self._max_entries:
-            return
+            evict_index = HEAD_ROWS if self._max_entries > HEAD_ROWS else 0
+            evicted = self._state.entries.pop(evict_index)
+            self._state.omitted_at = evict_index
+            self._state.dropped_entries += 1
+            if isinstance(evicted, _ToolEntry):
+                self._state.dropped_failed += int(evicted.failed)
+                self._state.overhead_chars = max(
+                    0, self._state.overhead_chars - len(evicted.preview) - len(evicted.file_path)
+                )
+                if evicted.tool_call_id is not None:
+                    self._by_id.pop(evicted.tool_call_id, None)
         self._state.entries.append(entry)
         if isinstance(entry, _ToolEntry):
             self._state.overhead_chars += len(entry.preview) + len(entry.file_path)
@@ -795,7 +855,7 @@ class CompactTranscript:
         self._add_entry(entry)
         self._touch()
         tracked = _TrackedCall(entry=entry, state=self._state)
-        if entry.tool_call_id is not None and len(self._by_id) < self._max_entries:
+        if entry.tool_call_id is not None:
             self._by_id[entry.tool_call_id] = tracked
         return tracked
 
