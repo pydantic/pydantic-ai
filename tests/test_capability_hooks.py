@@ -5958,3 +5958,36 @@ async def test_tool_stages_work_on_own_copy_of_args(where: str, defer: bool):
         # An edit made during validation is part of the validated arguments.
         items = [['a', 1], 'edited'] if where.endswith('validate') else [['a', 1]]
         assert result.output.validated_args['call-1']['o'] == {'items': items}
+
+
+async def test_tool_stages_copy_containers_inside_tuples():
+    """Not a VCR test: argument copying is in-memory framework behavior."""
+
+    def call_args() -> dict[str, Any]:
+        return {'o': ({'n': []},)}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', call_args())])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def edit(
+        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        assert isinstance(args, dict)
+        args['o'][0]['n'].append('edited')
+        return args
+
+    agent = Agent(FunctionModel(model), capabilities=[Hooks(before_tool_validate=edit)])
+    seen: list[Any] = []
+
+    @agent.tool_plain
+    def my_tool(o: Any) -> str:
+        seen.append(o)
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    assert seen == [({'n': ['edited']},)]
+    call = next(part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart))
+    assert call.args == call_args()
