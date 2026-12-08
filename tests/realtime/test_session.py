@@ -13399,7 +13399,18 @@ async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approv
     Not a VCR test: the claim is about which call holds the slot while a handler waits, which a recording can't schedule.
     """
     executed: list[str] = []
-    agent: Agent[None, str] = Agent(max_tool_concurrency=1)
+    slots: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            await super().acquire(source)
+            slots.append(f'take {source}')
+
+        def release(self) -> None:
+            slots.append('give back')
+            super().release()
+
+    agent: Agent[None, str] = Agent(max_tool_concurrency=RecordingLimiter(1))
     answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
     @agent.tool_plain(requires_approval=True)
@@ -13435,3 +13446,11 @@ async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approv
 
     assert results == ['balance', 'transfer']
     assert executed == ['ran']
+    assert slots == [
+        'take tool:transfer_funds',
+        'give back',
+        'take tool:look_up_balance',
+        'give back',
+        'take tool:transfer_funds',
+        'give back',
+    ]
