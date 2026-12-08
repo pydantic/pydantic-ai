@@ -453,19 +453,15 @@ class TestInputGuardrail:
 
         assert 'sk-bound' not in str(error.value)
 
-    async def test_an_unannotated_first_parameter_with_an_optional_second_receives_the_value(self):
-        """`(ctx, prompt=None)` with no annotations is called with the guarded value alone."""
-        seen: list[object] = []
+    async def test_an_unannotated_first_parameter_with_an_optional_second_is_a_usage_error(self):
+        """`(ctx, prompt=None)` with no annotations could mean either argument, so it isn't called."""
 
-        def guard(ctx: object, prompt: object = None) -> bool:
-            seen.extend([ctx, prompt])
-            return True
+        def guard(ctx: object, prompt: object = None) -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
-        await agent.run('hello')
-
-        assert seen == ['hello', None]
+        with pytest.raises(UserError, match='Annotate it'):
+            await agent.run('hello')
 
     async def test_retry_action_is_a_usage_error(self):
         agent = Agent(
@@ -1936,21 +1932,23 @@ class TestTakesCtx:
 
         assert takes_ctx(guard) is True
 
-    def test_an_unannotated_first_parameter_is_the_value(self):
+    def test_an_unannotated_first_parameter_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     @pytest.mark.parametrize(
         'annotation',
         [Any, object, Annotated[Any, 'meta'], Annotated[object, 'meta'], Annotated[Annotated[Any, 'a'], 'b']],
     )
-    def test_a_first_parameter_that_fits_either_is_the_value(self, annotation: object):
+    def test_a_first_parameter_that_fits_either_is_a_usage_error(self, annotation: object):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = annotation
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_forward_reference_to_run_context_is_the_context(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
@@ -1958,11 +1956,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = Optional[ForwardRef('RunContext[None]')]  # noqa: UP045
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_forward_reference_is_the_value(self):
+    def test_an_unresolvable_forward_reference_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = Optional[ForwardRef('UndefinedAlias')]  # noqa: UP045
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_guard_taking_args_receives_the_context(self):
         """A wrapper written without `functools.wraps` passes `(ctx, value)` on, as it always has."""
@@ -2003,11 +2002,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = 'RunContext[UndefinedDeps]'
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_annotation_is_the_value(self):
+    def test_an_unresolvable_annotation_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = 'UndefinedAlias'
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
 
 class TestInputGuardrailOrdering:

@@ -197,6 +197,6 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
             idle_timeout=self.idle_timeout,
             working_dir=self.working_dir,
             env=self.env,
-            network=self.network_options,
+            network=self.network_options if self.network is None else self.network,
             desktop=self.desktop,
         )

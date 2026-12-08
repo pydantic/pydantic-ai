@@ -723,6 +723,8 @@ async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Pat
     )
     with pytest.warns(HarnessDeprecationWarning, match=r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed'):
         assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
+    with pytest.warns(HarnessDeprecationWarning, match=r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed'):
+        assert BubblewrappedWorkspace(wrapped, network=False).allow_internet_access is False
     with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
         BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
     agent = Agent(TestModel(), capabilities=[from_root(wrapped)])

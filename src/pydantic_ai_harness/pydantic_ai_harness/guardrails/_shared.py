@@ -173,9 +173,10 @@ def takes_ctx(func: Callable[..., object]) -> bool:
     parameter's annotation: `RunContext` (also in a union or `Annotated`)
     means the run context, and any other type means the guarded value. A first
     parameter with no annotation, `Any`, `object`, or a type that cannot be
-    resolved gets the guarded value, unless the unresolved annotation names
-    `RunContext`. A callable whose signature cannot be introspected is treated
-    as taking the value only.
+    resolved raises `UserError`, unless the unresolved annotation names
+    `RunContext`: either reading would hand some guards the wrong argument. A
+    callable whose signature cannot be introspected is treated as taking the
+    value only.
     """
     try:
         parameters = tuple(inspect.signature(func).parameters.values())
@@ -189,7 +190,14 @@ def takes_ctx(func: Callable[..., object]) -> bool:
     if len(positional) < 2:
         has_args = any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters)
         return has_args and len(parameters) > 1
-    return takes_context(func, parameters=parameters) is True
+    decision = takes_context(func, parameters=parameters)
+    if decision is None:
+        raise UserError(
+            f'Guard {_guard_name(func)} has a second positional parameter with a default and a first parameter that '
+            "is unannotated, `Any`, `object` or unresolvable, so it can't tell whether the first takes the RunContext "
+            "or the guarded value. Annotate it with `RunContext[...]` or with the guarded value's type."
+        )
+    return decision
 
 
 async def evaluate(
