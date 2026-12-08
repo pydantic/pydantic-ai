@@ -38,10 +38,14 @@ def test_fold_withdrawal_is_kept_and_forget_moves_a_key_to_the_end():
 
 def test_folded_instructions_show_their_statements_in_repr():
     from pydantic_ai._instructions import LoadedInstructionValues, LoweredInstructions
-    from pydantic_ai.messages import InstructionDeltaPart
+    from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 
     lowered = LoweredInstructions()
-    lowered.apply(InstructionDeltaPart(id='capability:a', content='lowered text', authority='user'))
+    lowered.apply(
+        InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('a')), content='lowered text', authority='user'
+        )
+    )
     assert "Statement(text='lowered text', authority='user')" in repr(lowered)
 
     loaded = LoadedInstructionValues()
