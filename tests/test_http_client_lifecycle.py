@@ -504,9 +504,10 @@ async def test_run_closes_client_of_model_its_capability_resolves(provider_clien
     agent = Agent(capabilities=[ResolveModelId(resolve)])
 
     await agent.run('What is the capital of France?', model='my-model')
+    assert [client.is_closed for client in provider_clients] == [True]
     async with agent:
         await agent.run('What is the capital of France?', model='my-model')
-    assert [client.is_closed for client in provider_clients] == [True, True]
+        assert [client.is_closed for client in provider_clients] == [True, True]
 
 
 @pytest.mark.skipif(not huggingface_imports_successful(), reason='huggingface_hub not installed')

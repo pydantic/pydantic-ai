@@ -4110,8 +4110,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         A name that only `infer_model` can resolve builds a new model, with its own provider and HTTP client.
         While the agent is entered and has no `resolve_model_id` capability, that model is entered on the agent's
-        exit stack and reused by later runs. Otherwise it, or the model a `resolve_model_id` capability returns,
-        is added to `run_built_models` so the run can enter it and close its client when it ends.
+        exit stack and reused by later runs. Otherwise it, or the model a `resolve_model_id` capability returns when
+        the agent has no durability capability, is added to `run_built_models` so the run can enter it and close its
+        client when it ends.
         """
         if not isinstance(selection, str):
             return selection
@@ -4124,10 +4125,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             resolved_model = await capability.resolve_model_id(resolution_ctx, model_id=selection)
         else:
             resolved_model = await self._entered_model_for_name(selection)
-        entered_on_agent = resolved_model is not None and not capability.has_resolve_model_id
         if resolved_model is None:
             resolved_model = models.infer_model(selection)
-        if run_built_models is not None and not entered_on_agent:
+            run_owned = True
+        else:
+            # A durability capability manages the lifetime of the models its run resolves.
+            run_owned = capability.has_resolve_model_id and find_durability(capability) is None
+        if run_owned and run_built_models is not None:
             run_built_models.append(resolved_model)
         if resolved_models is not None:
             resolved_models[cache_key] = resolved_model
