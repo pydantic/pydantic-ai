@@ -264,6 +264,8 @@ _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] =
     # by the client's transport.
     # https://ai.google.dev/gemini-api/docs/thinking
     ('gemini-3.1-flash-lite-image', frozenset(('MINIMAL', 'HIGH'))),
+    # Both APIs 400 `LOW`: the Gemini API verified live 2026-12-07, Vertex `global` 2026-12-08.
+    ('gemini-nano-banana-3', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
     ('gemini-3.7-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
     ('gemini-3.8-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
     ('gemini-3.1-pro-preview', frozenset(('LOW', 'MEDIUM', 'HIGH'))),

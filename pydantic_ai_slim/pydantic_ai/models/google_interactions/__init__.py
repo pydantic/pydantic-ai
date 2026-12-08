@@ -248,7 +248,7 @@ class GoogleInteractionsModel(Model[Client]):
     def profile(self) -> GoogleModelProfile:
         """The model profile.
 
-        On the Gemini API, `gemini-3.1-flash-image` and the Nano Banana models get the thinking levels that API
+        On the Gemini API, `gemini-3.1-flash-image` and `gemini-nano-banana-2.1` get the thinking levels that API
         enforces for them, as on `GoogleModel`, unless the provider or the `profile=` argument sets
         `google_thinking_levels`.
         `ImageGenerationTool` is only supported when `supports_image_output` is true.

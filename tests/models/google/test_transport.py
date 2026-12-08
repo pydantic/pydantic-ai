@@ -403,6 +403,23 @@ def test_neon_thinking_levels_on_every_transport(
 
 
 @pytest.mark.parametrize(
+    'make_provider',
+    [
+        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), id='gemini_api'),
+        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), id='google_cloud'),
+    ],
+)
+def test_nano_banana_3_thinking_levels_on_every_transport(make_provider: Callable[[], Provider[Client]]) -> None:
+    """`gemini-nano-banana-3` rejects `LOW` on both the Gemini API and Vertex, so `'low'` sends `MINIMAL`.
+
+    Not a VCR test: the level is decided before the request is built.
+    """
+    m = GoogleModel('gemini-nano-banana-3', provider=make_provider())
+    sent = m._translate_thinking(GoogleModelSettings(), ModelRequestParameters(thinking='low'))  # pyright: ignore[reportPrivateUsage]
+    assert sent == {'include_thoughts': True, 'thinking_level': 'MINIMAL'}
+
+
+@pytest.mark.parametrize(
     ('make_provider', 'profile', 'expected'),
     [
         pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), None, 512, id='gemini_api'),
