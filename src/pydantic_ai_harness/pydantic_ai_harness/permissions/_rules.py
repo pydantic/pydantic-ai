@@ -32,7 +32,6 @@ _GLOB = re.compile(r'[*?]|\[[^\[\]]*\]')
 _LITERAL = re.compile(r'[^*?\[\]]')
 _OPTIONS = re.compile(r'-[A-Za-z]+')
 _ABSOLUTE = re.compile(r'[/~]|[A-Za-z]:')
-_COMPOUND = re.compile(r'[;&|]')
 _REDIRECTION = re.compile(r'(?<!\d)\d*[<>]+&?\s*[^\s;&|<>()]*')
 _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
@@ -492,10 +491,13 @@ def _shell_rule(
     if '*' in command:
         # A command rule matches words in order, so the wildcard would be a literal word and the rule match nothing.
         raise UserError(f'Permission rule {rule!r} has a `*` that is not at its end: a command rule matches words.')
-    if _COMPOUND.search(command):
-        # A call is split at its operators and each command matched alone, so a compound rule would match nothing.
+    # A call is split into simple commands without their redirections, each matched alone, so this would match nothing.
+    if (segments := _segments(command)) and (
+        len(segments) > 1 or segments[0].redirected or segments[0].words != _words(command)
+    ):
         raise UserError(
-            f'Permission rule {rule!r} joins commands: write one rule per command, such as `{name}(git push)`.'
+            f'Permission rule {rule!r} is not one simple command: write one rule per command, without redirections, '
+            f'such as `{name}(git push)`.'
         )
     if command.split()[:1] == ['run_in_background']:
         raise UserError(

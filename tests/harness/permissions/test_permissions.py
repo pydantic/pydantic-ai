@@ -1031,15 +1031,21 @@ class TestParsePermissionRule:
     @pytest.mark.parametrize(
         ('rule', 'match'),
         [
-            ('Bash(git add . && git push)', 'joins commands'),
-            ('Shell(ls; rm -rf x)', 'joins commands'),
-            ('Bash(cat x | sh)', 'joins commands'),
+            ('Bash(git add . && git push)', 'one simple command'),
+            ('Shell(ls; rm -rf x)', 'one simple command'),
+            ('Bash(cat x | sh)', 'one simple command'),
+            ('Bash(git push > out)', 'one simple command'),
+            ('Bash(echo x>out)', 'one simple command'),
+            ('Bash(ls 2>/dev/null)', 'one simple command'),
             ('Bash(run_in_background:*)', 'background flag'),
         ],
     )
     def test_a_compound_or_background_command_raises(self, rule: str, match: str) -> None:
         with pytest.raises(UserError, match=match):
             parse_permission_rule(rule, 'deny')
+
+    def test_a_quoted_operator_is_one_command(self) -> None:
+        assert parse_permission_rule('Bash(grep "a|b")', 'deny').command == 'grep "a|b"'
 
     @pytest.mark.parametrize('rule', ['deploy(env=)', 'web_fetch(url = )', 'read_file(path=)'])
     def test_a_named_argument_without_a_glob_raises(self, rule: str) -> None:
