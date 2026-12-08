@@ -273,14 +273,14 @@ Hooks can live on deferred capabilities too. They do not run until the capabilit
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DeferLoading
 
 
 @dataclass
 class AccountSecurityWorkflow(AbstractCapability):
     id: str | None = 'account-security'
     description: str | None = 'Use when the next action may be destructive.'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
 
     def get_instructions(self) -> str:
         return 'Confirm the customer identity before taking destructive action.'
@@ -330,7 +330,7 @@ For those workflows, turn 1 exposes only the two-line catalog. Base instructions
 from dataclasses import dataclass
 
 from pydantic_ai import Agent, ModelSettings, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability, DeferLoading
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 
 
@@ -369,7 +369,7 @@ def revoke_sessions(ctx: RunContext[Store], account_id: str) -> str:
 class AccountSecurity(AbstractCapability[Store]):
     id: str | None = 'account-security'
     description: str | None = 'Use for suspicious logins, account takeover, or session revocation.'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
 
     def get_instructions(self) -> str:
         return 'Confirm the customer identity before revoking sessions.'
@@ -633,6 +633,8 @@ Approving a load approves the capability the model named. If your application ap
 The gate decides whether the model can use the capability's tools and instructions, not whether the capability's setup runs: an [`MCP`][pydantic_ai.capabilities.MCP] capability with a local transport still connects to its server and lists its tools during run setup, before any approval.
 
 The gate is on the model's call only. A [load from code](#loading-from-code), with `ctx.load_capability()`, isn't gated: your application deciding to load is its own approval. `'require-approval'` is accepted wherever `True` is, with the same requirements (a stable `id`, and a `description` to help the model route) and the same restrictions: it's rejected on a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] and on a member of a [deferred group](#deferring-several-capabilities-as-one), where it goes on the group instead. It applies to capabilities only; a tool's `defer_loading` stays a plain `bool`.
+
+To take `'require-approval'`, [`AbstractCapability.defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading] is typed [`DeferLoading`][pydantic_ai.capabilities.DeferLoading], `bool | Literal['require-approval']`. A capability subclass that redeclares the field as `defer_loading: bool = True` now fails strict type checking, since a field can't narrow its base class's type: annotate it `defer_loading: DeferLoading = True` instead. A `defer_loading: bool` parameter of your own `__init__` still type-checks.
 
 ## Loading skills from Markdown files
 

@@ -134,7 +134,8 @@ WrapOutputProcessHandler: TypeAlias = Callable[[Any], Awaitable[Any]]
 DeferLoading: TypeAlias = bool | Literal['require-approval']
 """The values of [`AbstractCapability.defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading].
 
-Annotate a `defer_loading` parameter of your own capability's `__init__` with it.
+Annotate a `defer_loading` parameter of your own capability's `__init__` with it, and the field itself if your
+subclass redeclares it: a field annotated `bool` can't narrow this type.
 """
 
 CapabilityPosition = Literal['outermost', 'innermost']

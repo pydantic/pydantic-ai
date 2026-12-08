@@ -20,8 +20,15 @@ from pydantic_ai import (
     UserError,
 )
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
-from pydantic_ai.capabilities import MCP, Capability, CombinedCapability, DynamicCapability
-from pydantic_ai.capabilities.abstract import DeferLoading
+from pydantic_ai.capabilities import (
+    MCP,
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    DeferLoading,
+    DynamicCapability,
+    PrefixTools,
+)
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
 from pydantic_ai.models import ModelRequestContext
@@ -217,6 +224,66 @@ async def test_resume_from_history_keeps_an_approved_load() -> None:
     assert resumed.output == 'ok'
     assert 'open_page' in tools[0]
     assert parse_loaded_capabilities(resumed.all_messages()) == {'browser'}
+
+
+def _editing(shape: str) -> AbstractCapability[object]:
+    """A `'require-approval'` capability with the id `editing`, as a group, a wrapper, or a wrapper over a group."""
+
+    def edit_document(doc_id: str) -> str:
+        return f'edited {doc_id}'
+
+    member = Capability[object](instructions='Editing instructions.', tools=[edit_document])
+    if shape == 'group':
+        return CombinedCapability[object](
+            [member], id='editing', description='Editing.', defer_loading='require-approval'
+        )
+    if shape == 'wrapper':
+        return PrefixTools[object](
+            wrapped=member, prefix='doc', id='editing', description='Editing.', defer_loading='require-approval'
+        )
+    # The wrapper adopts the group's `id` and `defer_loading`, and is registered for the pair.
+    group = CombinedCapability[object]([member], id='editing', description='Editing.', defer_loading='require-approval')
+    return PrefixTools[object](wrapped=group, prefix='doc')
+
+
+@pytest.mark.parametrize('shape', ['group', 'wrapper', 'wrapped_group'])
+async def test_require_approval_container_pauses_then_loads(shape: str) -> None:
+    """A `'require-approval'` group or wrapper is deferred as a whole, and its load waits for approval."""
+    tool_name = 'edit_document' if shape == 'group' else 'doc_edit_document'
+    visible_tools: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        visible_tools.append(sorted(tool.name for tool in info.function_tools))
+        returns = {part.tool_name for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)}
+        if LOAD_CAPABILITY_TOOL_NAME not in returns:
+            return ModelResponse(
+                parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'editing'}, tool_call_id='load-editing')]
+            )
+        if tool_name in visible_tools[-1] and tool_name not in returns:
+            return ModelResponse(parts=[ToolCallPart(tool_name, {'doc_id': 'd1'}, tool_call_id='edit')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[_editing(shape)], output_type=[str, DeferredToolRequests])
+    paused = await agent.run('Edit d1.')
+
+    assert visible_tools == [[LOAD_CAPABILITY_TOOL_NAME]]
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert paused.output.metadata == {'load-editing': {'capability_id': 'editing'}}
+    assert parse_loaded_capabilities(paused.all_messages()) == set()
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=paused.output.build_results(approvals={'load-editing': True}),
+    )
+
+    assert result.output == 'done'
+    assert visible_tools[1:] == [sorted([LOAD_CAPABILITY_TOOL_NAME, tool_name])] * 2
+    assert parse_loaded_capabilities(result.all_messages()) == {'editing'}
+    assert [
+        part.content
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.tool_name == tool_name
+    ] == ['edited d1']
 
 
 def test_require_approval_validation_matches_true() -> None:
