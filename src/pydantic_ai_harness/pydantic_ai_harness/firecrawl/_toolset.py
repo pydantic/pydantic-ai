@@ -235,12 +235,23 @@ def _domain(domain: str) -> str:
     return to_idna(domain.strip().lower().strip('.'))
 
 
-def _host(url: str) -> str | None:
+def _web_host(url: str) -> str | None:
+    """Normalized host of a bounded, unambiguous absolute `http(s)` URL, or `None`."""
+    if not url or len(url) > _MAX_URL_CHARS or any(char.isspace() for char in url):
+        return None
     try:
-        host = httpx2.URL(url).host
+        parsed = httpx2.URL(url)
     except httpx2.InvalidURL:
         return None
-    return _domain(host) or None
+    if (
+        parsed.scheme not in ('http', 'https')
+        or not parsed.host
+        or parsed.userinfo
+        or '%' in parsed.host
+        or '\\' in parsed.host
+    ):
+        return None
+    return _domain(parsed.host) or None
 
 
 def _in_domains(host: str, domains: Sequence[str]) -> bool:
@@ -256,21 +267,9 @@ def _check_page_url(url: str) -> None:
     """
     if len(url) > _MAX_URL_CHARS:
         raise ModelRetry(f'URL exceeds {_MAX_URL_CHARS} characters, which `get_page` does not read.')
-    try:
-        parsed = httpx2.URL(url)
-    except httpx2.InvalidURL:
-        parsed = None
-    if (
-        parsed is None
-        or parsed.scheme not in ('http', 'https')
-        or not parsed.host
-        or parsed.userinfo
-        or '%' in parsed.host
-        or '\\' in parsed.host
-        or any(c.isspace() for c in url)
-    ):
+    host = _web_host(url)
+    if host is None:
         raise ModelRetry(f'{url!r} is not an absolute http(s) URL.')
-    host = _domain(parsed.host)
     address = _ip_address(host)
     if (
         host == 'localhost'
@@ -428,14 +427,12 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
         return truncate_head_within(one_line(_text(result.get('description'))), self._max_text_chars)
 
     def _is_usable_result_url(self, url: str) -> bool:
-        """Whether a result URL is one to show: well formed, bounded, and inside the domain lists.
+        """Whether a result URL is one to show: well formed, bounded, unambiguous `http(s)`, and inside the domain lists.
 
         Firecrawl applies the lists as `site:` operators, which some self-hosted search
         backends treat as hints, so they are enforced on what comes back as well.
         """
-        if not url or len(url) > _MAX_URL_CHARS or any(char.isspace() for char in url):
-            return False
-        host = _host(url)
+        host = _web_host(url)
         if host is None:
             return False
         if self._include_domains and not _in_domains(host, self._include_domains):
@@ -508,11 +505,7 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
         if not markdown:
             raise ModelRetry(f'No content could be retrieved for {url!r}. Check the URL or try another page.')
         raw_resolved = _text(details.get('url')).strip()
-        resolved = (
-            raw_resolved
-            if raw_resolved and len(raw_resolved) <= _MAX_URL_CHARS and not any(char.isspace() for char in raw_resolved)
-            else url
-        )
+        resolved = raw_resolved if _web_host(raw_resolved) is not None else url
         title = _title(details.get('title'))
         return ToolReturn(
             _format_result(title, resolved, truncate_head_within(markdown, self._max_text_chars)),

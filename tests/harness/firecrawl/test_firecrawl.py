@@ -451,6 +451,9 @@ class TestFirecrawlSearchToolset:
             'https://bücher.example/6',
             'https://fass.de/7',
             'https://xn--fa-hia.de/8',
+            'https://outside.example\\@a.dev/9',
+            'https://outside.example\\%61.dev/10',
+            'javascript://a.dev/%0aalert(1)',
             'http://[::1',
             'https:///path',
         ]
