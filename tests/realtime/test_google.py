@@ -94,6 +94,7 @@ from ..conftest import (
     IsDatetime,
     IsSameStr,
     IsStr,
+    caller_client_api_version,
     google_genai_merges_user_agent_spellings,
     legacy_retry_prompt_part,
     try_import,
@@ -940,6 +941,28 @@ async def test_non_gateway_handshake_has_no_bearer_auth(monkeypatch: pytest.Monk
             pass  # pragma: no cover
 
     assert 'Authorization' not in captured['headers']
+
+
+@pytest.mark.parametrize(('http_options_api_version', 'api_version'), [(None, None), ('v1alpha', 'v1alpha')])
+async def test_caller_built_client_live_api_version(
+    monkeypatch: pytest.MonkeyPatch, http_options_api_version: str | None, api_version: str | None
+) -> None:
+    # A client the caller built without a version dials Live on `v1beta`, as the provider's own does, and one
+    # with a version keeps it. See `caller_client_api_version`.
+    client = Client(api_key='k', http_options=genai_types.HttpOptions(api_version=http_options_api_version))
+    model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr('google.genai.live.ws_connect', _capture_ws_connect(captured))
+    with pytest.raises(_StopDial):
+        async with _connect(model, 'hi'):
+            pass  # pragma: no cover
+
+    version = api_version or caller_client_api_version()
+    assert captured['uri'] == (
+        f'wss://generativelanguage.googleapis.com//ws/google.ai.generativelanguage.{version}'
+        '.GenerativeService.BidiGenerateContent'
+    )
 
 
 # --- provider resolution & capabilities --------------------------------------

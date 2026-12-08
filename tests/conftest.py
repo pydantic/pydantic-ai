@@ -307,6 +307,16 @@ def google_genai_merges_user_agent_spellings() -> bool:
     return Version(version('google-genai')) >= Version('3.4.0')
 
 
+def caller_client_api_version() -> str:
+    """The Gemini API version requests reach through a client the caller built without setting one.
+
+    `v1beta`, google-genai 2's default, which Pydantic AI also sends per request from google-genai 3.7, the first
+    release that reports whether the caller set a version. 3.0 to 3.6 leave the client on their default, `v1`.
+    """
+    sdk_version = Version(version('google-genai'))
+    return 'v1' if Version('3') <= sdk_version < Version('3.7') else 'v1beta'
+
+
 SNAPSHOT_BYTES_COLLAPSE_THRESHOLD = 50
 
 

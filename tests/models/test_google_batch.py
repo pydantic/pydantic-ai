@@ -40,7 +40,7 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 
 from ..batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, UNRUN_MESSAGES
-from ..conftest import try_import
+from ..conftest import caller_client_api_version, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client, errors
@@ -682,6 +682,36 @@ async def test_gemini_batch_results_survive_failing_to_delete_the_input_file(
     batch = await model.batch_status(await model.batch_create([await model.batch_encode(_request('ok'))]))
     [result] = await model.batch_results(batch)
     assert result.status == 'succeeded'
+
+
+async def test_gemini_batch_caller_built_client_api_version(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client the caller built without a version runs batch jobs on `v1beta`, as the provider's own does.
+
+    Not a VCR test: the claim is about the request paths. See `caller_client_api_version`.
+    """
+    created_by = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    _fake_jobs(monkeypatch, created_by, {'state': 'JOB_STATE_RUNNING'})
+    batch = await created_by.batch_create([await created_by.batch_encode(_request())])
+    paths: list[str] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        paths.append(f'{request.method} {request.url.path}')
+        return httpx2.Response(200, json={'name': 'batches/1', 'metadata': {'state': 'BATCH_STATE_RUNNING'}})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+        model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(client=client))
+        await model.batch_status(batch)
+        await model.batch_cancel(batch)
+
+    api_version = caller_client_api_version()
+    assert paths == [
+        f'GET /{api_version}/batches/1',
+        f'POST /{api_version}/batches/1:cancel',
+        f'GET /{api_version}/batches/1',
+    ]
 
 
 @pytest.mark.parametrize('method', ['batch_create', 'batch_status', 'batch_results', 'batch_cancel'])

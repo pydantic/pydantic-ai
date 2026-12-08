@@ -13,7 +13,13 @@ from packaging.version import Version
 
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 
-from ..conftest import TestEnv, google_genai_merges_user_agent_spellings, google_user_agents, try_import
+from ..conftest import (
+    TestEnv,
+    caller_client_api_version,
+    google_genai_merges_user_agent_spellings,
+    google_user_agents,
+    try_import,
+)
 
 with try_import() as imports_successful:
     from google.auth import crypt
@@ -244,8 +250,52 @@ async def test_google_provider_api_version(
     assert [request.url.path for request in requests] == [path]
 
 
-async def test_google_cloud_provider_keeps_sdk_api_version(allow_model_requests: None, env: TestEnv) -> None:
-    """Google Cloud stays on google-genai's own default, `v1beta1`, which 3.x did not change."""
+@pytest.mark.parametrize(
+    ('http_options_api_version', 'env_api_version', 'api_version'),
+    [
+        pytest.param(None, None, None, id='sdk-default'),
+        pytest.param('v1alpha', None, 'v1alpha', id='http-options'),
+        pytest.param(None, 'v1alpha', 'v1alpha', id='GOOGLE_GENAI_API_VERSION'),
+    ],
+)
+async def test_caller_built_client_api_version(
+    allow_model_requests: None,
+    env: TestEnv,
+    http_options_api_version: str | None,
+    env_api_version: str | None,
+    api_version: str | None,
+) -> None:
+    """A client the caller built without a version is sent to `v1beta` too, and one with a version keeps it.
+
+    From google-genai 3.7, `Client.is_default_api_version` tells the two apart: see `caller_client_api_version`.
+    """
+    if env_api_version is None:
+        env.remove('GOOGLE_GENAI_API_VERSION')
+    else:
+        if Version(version('google-genai')) < Version('3'):
+            pytest.skip('google-genai 2 ignores `GOOGLE_GENAI_API_VERSION`')
+        env.set('GOOGLE_GENAI_API_VERSION', env_api_version)
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        http_options = HttpOptions(api_version=http_options_api_version, httpx_async_client=http_client)
+        provider = GoogleProvider(client=Client(api_key='test-key', http_options=http_options))
+        await Agent(GoogleModel('gemini-2.5-flash', provider=provider)).run('What is the capital of France?')
+
+    assert [request.url.path for request in requests] == [
+        f'/{api_version or caller_client_api_version()}/models/gemini-2.5-flash:generateContent'
+    ]
+
+
+@pytest.mark.parametrize('caller_built', [False, True])
+async def test_google_cloud_provider_keeps_sdk_api_version(
+    allow_model_requests: None, env: TestEnv, caller_built: bool
+) -> None:
+    """Google Cloud stays on google-genai's own default, `v1beta1`, which 3.x did not change, with any client."""
     env.remove('GOOGLE_GENAI_API_VERSION')
     requests: list[httpx2.Request] = []
 
@@ -254,7 +304,15 @@ async def test_google_cloud_provider_keeps_sdk_api_version(allow_model_requests:
         return httpx2.Response(200, json=_GEMINI_RESPONSE)
 
     async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
-        provider = GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        provider = (
+            GoogleCloudProvider(
+                client=Client(
+                    vertexai=True, api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client)
+                )
+            )
+            if caller_built
+            else GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        )
         await Agent(GoogleModel('gemini-2.5-flash', provider=provider)).run('What is the capital of France?')
 
     assert [request.url.path for request in requests] == [

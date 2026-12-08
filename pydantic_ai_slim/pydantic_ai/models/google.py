@@ -585,6 +585,8 @@ def _request_http_options(client: Client, model_settings: ModelSettings, headers
     if not _move_caller_user_agent(headers, client_headers) and get_user_agent() not in client_user_agent:
         headers['user-agent'] = f'{client_user_agent} {get_user_agent()}'.strip()
     http_options: HttpOptionsDict = {'headers': headers}
+    if (api_version := _google_common.caller_api_version(client)) is not None:
+        http_options['api_version'] = api_version
     if (timeout := model_settings.get('timeout')) is not None:
         if isinstance(timeout, int | float):
             http_options['timeout'] = int(1000 * timeout)

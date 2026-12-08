@@ -76,6 +76,7 @@ from .conftest import (
     IsStr,
     RequestCapture,
     TestEnv,
+    caller_client_api_version,
     gave_up_on,
     google_genai_merges_user_agent_spellings,
     google_user_agents,
@@ -1186,6 +1187,31 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
         await model.generate('a robot', settings={'extra_headers': extra_headers})
 
     assert google_user_agents(requests[0]) == expected
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+async def test_google_image_generation_caller_built_client_api_version():
+    """A client the caller built without a version generates on `v1beta`, as the provider's own does.
+
+    Not recorded: the claim is about the request path. See `caller_client_api_version`.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GOOGLE_IMAGE_RESPONSE)
+
+    async with _mock_google_provider(
+        handle_request,
+        build_provider=lambda http_options: GoogleProvider(
+            client=GoogleClient(api_key='test-api-key', http_options=http_options)
+        ),
+    ) as provider:
+        await GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider).generate('a robot')
+
+    assert [request.url.path for request in requests] == [
+        f'/{caller_client_api_version()}/models/gemini-2.5-flash-image:generateContent'
+    ]
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')

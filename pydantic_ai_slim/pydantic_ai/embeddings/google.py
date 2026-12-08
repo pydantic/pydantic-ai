@@ -10,6 +10,7 @@ from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
+from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
@@ -20,7 +21,15 @@ from .settings import EmbeddingSettings
 
 try:
     from google.genai import Client, errors
-    from google.genai.types import Content, ContentListUnion, EmbedContentConfig, EmbedContentResponse, Part
+    from google.genai.types import (
+        Content,
+        ContentListUnion,
+        CountTokensConfig,
+        EmbedContentConfig,
+        EmbedContentResponse,
+        HttpOptions,
+        Part,
+    )
 except ImportError as _import_error:
     raise ImportError(
         'Please install `google-genai` to use the Google embeddings model, '
@@ -255,6 +264,7 @@ class GoogleEmbeddingModel(EmbeddingModel):
             texts, config = self._task_type_request(inputs, input_type, settings)
 
         contents: ContentListUnion = [Content(parts=[Part(text=text)]) for text in texts]
+        config.http_options = self._http_options()
 
         with _map_api_errors(self._model_name), map_decode_errors(self._model_name, errors.UnknownApiResponseError):
             response = await self._client.aio.models.embed_content(
@@ -326,6 +336,11 @@ class GoogleEmbeddingModel(EmbeddingModel):
         )
         return inputs, config
 
+    def _http_options(self) -> HttpOptions | None:
+        """Per-request HTTP options: the API version a client the caller built is sent on, if it needs one."""
+        api_version = caller_api_version(self._client)
+        return None if api_version is None else HttpOptions(api_version=api_version)
+
     async def max_input_tokens(self) -> int | None:
         return _MAX_INPUT_TOKENS.get(self._model_name)
 
@@ -336,6 +351,7 @@ class GoogleEmbeddingModel(EmbeddingModel):
             response = await self._client.aio.models.count_tokens(
                 model=self._model_name,
                 contents=text,
+                config=CountTokensConfig(http_options=self._http_options()),
             )
 
         if response.total_tokens is None:

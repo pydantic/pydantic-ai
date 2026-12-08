@@ -67,7 +67,7 @@ from pydantic_ai.settings import ThinkingEffort
 from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
-from ..conftest import try_import
+from ..conftest import caller_client_api_version, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client, __version__ as google_genai_version, interactions as gi
@@ -212,6 +212,28 @@ async def test_no_server_timeout_without_a_client_timeout(allow_model_requests: 
     await model_request(model, [ModelRequest.user_text_prompt('hello')])
 
     assert mock_google.headers[-1].get_list('x-server-timeout') == []
+
+
+async def test_caller_built_client_api_version(allow_model_requests: None, mock_google: MockGoogle):
+    """A client the caller built without a version creates interactions on `v1beta`, as the provider's own does.
+
+    Not recorded: the claim is about the request path. See `caller_client_api_version`.
+    """
+    paths: list[str] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        return mock_google.handle(request)
+
+    client = Client(
+        api_key='test-key',
+        http_options=HttpOptions(httpx_async_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))),
+    )
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+
+    await model_request(model, [ModelRequest.user_text_prompt('hello')])
+
+    assert paths == [f'/{caller_client_api_version()}/interactions']
 
 
 @pytest.mark.parametrize('stream', [False, True])

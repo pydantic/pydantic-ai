@@ -97,7 +97,7 @@ from ..models import (
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
-from ..models._google_common import snap_thinking_level, thinking_effort_to_level
+from ..models._google_common import caller_api_version, snap_thinking_level, thinking_effort_to_level
 from ..models._speech import assistant_speech_text
 
 # Reuse the classic `GoogleModel`'s native tool mappers so a realtime turn's grounding / code-execution
@@ -1234,10 +1234,9 @@ class GoogleRealtimeModel(RealtimeModel):
         `gemini-2.5-flash-native-audio-latest`, `gemini-3.1-flash-live-preview`, `gemini-3.8-live`, and
         `gemini-3.8-live-extended-thinking`, all of which accept it on `v1alpha`).
 
-        `google-genai` builds the Live WebSocket path from the client's `api_version` and rejects a
-        per-connect `http_options`. The version is a property of the *client*, which ordinary `GoogleModel`
-        requests on it read too, so it isn't ours to change: a provider that built its client from an API
-        key builds a separate `v1alpha` client for the session instead (see `_build_v1alpha_client`). A
+        `google-genai` builds the Live WebSocket path from the client's `api_version`, which ordinary
+        `GoogleModel` requests on it read too, so a provider that built its client from an API key builds a
+        separate `v1alpha` client for the session (see `_build_v1alpha_client`). A
         client the caller built can't be reproduced, so for that one this raises
         [`UserError`][pydantic_ai.exceptions.UserError] saying how to build one that carries the setting,
         rather than letting the session fail to open. Checked before anything else `connect` does, so a
@@ -1570,6 +1569,8 @@ class GoogleRealtimeModel(RealtimeModel):
                 resumption_handle=handle,
                 initial_history_in_client_content=history_in_client_content,
             )
+            if (api_version := caller_api_version(client)) is not None:
+                config.http_options = genai_types.HttpOptions(api_version=api_version)
             dialed = True
             opening = client.aio.live.connect(model=self.model, config=config)
             session = await _open_live_session(opening, client, handshake_timeout=handshake_timeout)

@@ -144,6 +144,13 @@ def scrub_cloudflare_account_id(uri: str) -> str:
     return uri
 
 
+def scrub_vertex_project(uri: str) -> str:
+    """Record a Vertex AI request under the `pydantic-ai` project, the `vertex_provider` fixture's default."""
+    if (urllib.parse.urlparse(uri).hostname or '').endswith('aiplatform.googleapis.com'):
+        return _VERTEX_PROJECT.sub('/projects/pydantic-ai/', uri, count=1)
+    return uri
+
+
 def normalize_uri(uri: str) -> str:
     """Erase the region, project, account and SDK version a cassette was recorded with before matching.
 
@@ -314,6 +321,7 @@ def before_record_request(request: RawRequest) -> RawRequest:
         raise SkipRecording
     request.uri = scrub_aws_account_id(request.uri)
     request.uri = scrub_cloudflare_account_id(request.uri)
+    request.uri = scrub_vertex_project(request.uri)
     request.headers = filter_headers(request.headers)
     request.body = scrub_body(request.body, request.headers)
     return request

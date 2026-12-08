@@ -256,6 +256,16 @@ def test_aws_account_id_is_scrubbed_from_request_uri():
     )
 
 
+def test_vertex_project_is_scrubbed_from_request_uri():
+    """A recording's GCP project id stays out of the cassette; other hosts' `/projects/` segments are kept."""
+    uri = 'https://aiplatform.googleapis.com/v1beta1/projects/my-project-123/locations/global/publishers/google/models/gemini-embedding-2:embedContent'
+    assert before_record_request(_request(uri)).uri == snapshot(
+        'https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-embedding-2:embedContent'
+    )
+    uri = 'https://api.example.com/v1/projects/my-project-123/items'
+    assert before_record_request(_request(uri)).uri == uri
+
+
 def test_normalize_uri_erases_region_project_and_account():
     assert normalize_uri(
         'https://bedrock-runtime.eu-west-2.amazonaws.com/model/arn:aws:bedrock:eu-west-2:111122223333:inference-profile/x/converse'

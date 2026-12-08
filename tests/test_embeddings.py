@@ -45,7 +45,17 @@ from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
-from .conftest import IsDatetime, IsFloat, IsInt, IsList, IsStr, RequestCapture, TestEnv, try_import
+from .conftest import (
+    IsDatetime,
+    IsFloat,
+    IsInt,
+    IsList,
+    IsStr,
+    RequestCapture,
+    TestEnv,
+    caller_client_api_version,
+    try_import,
+)
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -88,8 +98,8 @@ with try_import() as bedrock_imports_successful:
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as google_imports_successful:
-    from google.genai import __version__ as google_genai_version
-    from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse
+    from google.genai import Client, __version__ as google_genai_version
+    from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse, HttpOptions
 
     from pydantic_ai.embeddings import google as google_embeddings
     from pydantic_ai.embeddings.google import (
@@ -2070,6 +2080,33 @@ class TestGoogle:
         assert exc_info.value.phase == 'connect'
         assert exc_info.value.message == 'connection refused'
         assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
+
+    async def test_caller_built_client_api_version(self):
+        """A client the caller built without a version embeds and counts tokens on `v1beta`, as the provider's own does.
+
+        Not recorded: the claim is about the request path. See `caller_client_api_version`.
+        """
+        paths: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            paths.append(request.url.path)
+            if request.url.path.endswith(':countTokens'):
+                return httpx2.Response(200, json={'totalTokens': 4})
+            return httpx2.Response(200, json={'embeddings': [{'values': [0.1]}]})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+            # A local base URL keeps the cassette engine off the mock transport.
+            http_options = HttpOptions(base_url='http://localhost', httpx_async_client=http_client)
+            client = Client(api_key='test-key', http_options=http_options)
+            embedder = Embedder(GoogleEmbeddingModel('gemini-embedding-2', provider=GoogleProvider(client=client)))
+            await embedder.embed_documents(['Hello, world!'])
+            assert await embedder.count_tokens('Hello, world!') == 4
+
+        api_version = caller_client_api_version()
+        assert paths == [
+            f'/{api_version}/models/gemini-embedding-2:batchEmbedContents',
+            f'/{api_version}/models/gemini-embedding-2:countTokens',
+        ]
 
     async def test_count_tokens_error(self, gemini_api_key: str):
         model = GoogleEmbeddingModel('nonexistent-model', provider=GoogleProvider(api_key=gemini_api_key))
