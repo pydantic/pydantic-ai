@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "False positive: `TrajectoryJudge` still inherits `wrap_run` from `AbstractCapability` with the same signature. Griffe reports the removed override, not a removed method; the run's in-flight registry, `ctx.in_flight`, now cancels unfinished evaluations (#16508).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16553"
+}
