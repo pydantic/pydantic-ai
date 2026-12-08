@@ -2,8 +2,10 @@
 
 import io
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import get_args
 
 import anyio
@@ -58,6 +60,7 @@ from pydantic_ai_pax.runtime.permissions import (
     HEADER,
     MODES,
     UNANSWERED,
+    _model_call,  # pyright: ignore[reportPrivateUsage]
     approval_handler,
     approval_question,
     ask_call_approvals,
@@ -541,7 +544,7 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
         pytest.param('ls', 'yes', True, 'c', id='flagged'),
         pytest.param('ls', 'maybe', True, 'c', id='review-failed'),
         pytest.param(COMMAND, 'no', True, 'c', id='ask-pattern-floor'),
-        pytest.param('ls', 'yes', False, 'session', id='delegate-run-keeps-rules'),
+        pytest.param('ls', 'yes', True, 'session', id='other-conversation-reviewed-without-the-prompt'),
         pytest.param('rm notes', 'no', True, 'c', id='denied-before'),
     ],
 )
@@ -592,12 +595,28 @@ async def test_auto_asks_the_runs_model_before_the_user(
 
     assert ran == [command]
     assert [held.subject for held in asked] == ([command] if asks else [])
-    if command in (COMMAND, 'rm notes') or conversation != 'c':
+    if command in (COMMAND, 'rm notes'):
         assert reviewed == []
     else:
         prompt = reviewed[0]
-        assert 'please list the files' in prompt and command in prompt
-        assert 'REVIEWERS' not in prompt
+        assert command in prompt and 'REVIEWERS' not in prompt
+        assert ('please list the files' in prompt) is (conversation == 'c')
+
+
+def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide() -> None:
+    """A cell whose id is another cell's call id isn't taken for that call: the call's cell is its longest id prefix."""
+    tool = ToolDefinition(name='shell', metadata={'code_arg_name': 'command'})
+    other = ToolCallPart('run_code', {'code': 'pass'}, tool_call_id='cell__1')
+    cell = ToolCallPart('run_code', {'code': "await shell(command='ls')"}, tool_call_id='cell')
+    ctx = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), messages=[ModelResponse(parts=[other, cell])]
+    )
+
+    def get_tool_def(name: str) -> ToolDefinition:
+        return tool
+
+    ctx = replace(ctx, tool_manager=SimpleNamespace(get_tool_def=get_tool_def))
+    assert _model_call(ctx, ToolCallPart('shell', {'command': 'ls'}, tool_call_id='cell__1')) is cell
 
 
 class _RealtimeLikeModel(AbstractModel):

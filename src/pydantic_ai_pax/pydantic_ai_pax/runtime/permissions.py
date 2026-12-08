@@ -100,16 +100,16 @@ def session_permissions(
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
 
-    The reviewer sees `typed_prompt`, what the user typed for the turn. Only the session's own runs, in conversation
-    `conversation_id`, are reviewed. A delegate's prompt is the parent
-    model's task, not the user's, so its commands keep the rule-based `auto`. The runtime keeps them for the session,
+    The reviewer sees `typed_prompt`, what the user typed for the turn, in the session's own conversation
+    `conversation_id` only: a delegate's or fork's run gets no user prompt, as its prompt isn't what the user typed
+    for it. The runtime keeps them for the session,
     so approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         own = conversation_id()
-        return own is None or ctx.conversation_id != own or await review_call(ctx, call, typed_prompt())
+        return await review_call(ctx, call, typed_prompt() if own is not None and ctx.conversation_id == own else None)
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
@@ -142,15 +142,13 @@ async def review_call(
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
     """The call in the model's latest response that is `call`, or the `run_code` cell whose code holds its command."""
     response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    for part in response.parts if response is not None else ():
-        if not isinstance(part, ToolCallPart):
-            continue
-        if part.tool_call_id == call.tool_call_id:
-            return part
-        # Code mode numbers a cell's calls `<cell id>__<n>`.
-        if call.tool_call_id.startswith(f'{part.tool_call_id}__'):
-            return part if _written_in(ctx, call, str(part.args_as_dict().get('code', ''))) else None
-    return None
+    parts = [part for part in response.parts if isinstance(part, ToolCallPart)] if response is not None else []
+    if any(part.tool_call_id == call.tool_call_id and part.tool_name == call.tool_name for part in parts):
+        return call
+    # Code mode numbers a cell's calls `<cell id>__<n>`; the longest matching id is the cell's own.
+    cells = [part for part in parts if call.tool_call_id.startswith(f'{part.tool_call_id}__')]
+    cell = max(cells, key=lambda part: len(part.tool_call_id), default=None)
+    return cell if cell is not None and _written_in(ctx, call, str(cell.args_as_dict().get('code', ''))) else None
 
 
 def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> bool:
