@@ -2,14 +2,16 @@
 
 `capture.sh` renders Pax screenshots with VHS: fixed terminal size, a throwaway home, and the scripted
 `demo:tour` model for sample data. It runs the checkout's Pax code and tapes as you, and a throwaway home doesn't
-stop that code reading host files: capture locally only for trusted checkouts, and use a disposable sandbox without
-host credentials or home-directory mounts for anything else.
+stop that code reading host files: capture locally only for trusted checkouts. For anything else, use a disposable sandbox
+without host credentials or writable host mounts: clone the repo inside it and export only the PNG.
 
 ## A screenshot for a PR
 
 - Run `capture.sh <tape>` for only the tape you need: with no arguments it re-renders every README image. Use the
   tape that already shows the feature, or add one under `tapes/`. Commit a new tape only if a docs page shows it
   (then add it to the default list in `capture.sh`); otherwise delete it once the shot is taken.
+- For a before shot, run the same tape from a separate worktree of `main` (`git worktree add <dir> origin/main`,
+  then `make install` there), never by switching or stashing the PR's checkout.
 - `capture.sh` writes into `docs/images/`, overwriting the README images. Move your PNG out, then run
   `git checkout -- src/pydantic_ai_pax/docs/images && git clean -f -- src/pydantic_ai_pax/docs/images` before
   committing, so `docs/images/` matches `main`. With `PAX_SHOTS_KEEP=1`, the shot also stays in the kept temp
