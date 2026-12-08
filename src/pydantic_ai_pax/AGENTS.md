@@ -126,6 +126,9 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   they came from under that lock (`ProcessPlugins.change`), then every other live
   session `follow`s them, also when the origin failed; `/plugins add` and settings
   edits are followed once saved. Each session follows under the `turn()` rule above.
+  The exception is `reload_here`, the model's `load_plugin`: it reloads under the lock
+  in its own session only, with no `follow`, and refuses a process-scoped plugin
+  (`_session_only`) before it is registered or shared.
   `PluginLoader` is the former name of `SessionPlugins`, kept for tests; built with
   `store=` and no `process=`, it gets a process of its own, as one-session hosts do.
 - **`Plugin.scope = 'process'` builds a plugin once per process.** `observability`,
