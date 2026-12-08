@@ -12,7 +12,6 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models.claude_agent import ClaudeAgentModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -21,7 +20,14 @@ from pydantic_ai_pax.models.accounts import accounts, login_choices, pool, sign_
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.ui.menus.accounts_menu import sign_out_account
+from tests.conftest import try_import
 from tests.pax.dialog_script import Confirm, ScriptedDialogs
+
+with try_import() as imports_successful:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModel
+
+# The `pydantic-ai-pax` test cell installs no `claude-agent` extra; the cells with every extra do.
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='needs the `claude-agent` extra')
 
 CLI = '/opt/claude'
 

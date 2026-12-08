@@ -25,7 +25,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import sys
 import tempfile
 import time
@@ -215,6 +214,21 @@ async def _cli_version(cli: str) -> str:
     """What `claude --version` prints."""
     result = await anyio.run_process([cli, '--version'], check=False)
     return result.stdout.decode(errors='replace')
+
+
+def _cli_on_path() -> str | None:
+    """The `claude` in the `PATH`'s absolute directories, as the shell finds it, never one in the working directory.
+
+    `shutil.which` on Windows looks in the working directory first on Python 3.11, where a checkout could plant one.
+    """
+    names = ('claude.exe', 'claude.cmd') if sys.platform == 'win32' else ('claude',)
+    for directory in os.get_exec_path():
+        if os.path.isabs(directory):
+            for name in names:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    return candidate
+    return None
 
 
 def _bundled_cli() -> Path:
@@ -834,6 +848,8 @@ class ClaudeCodeSessions:
     cli_version: Callable[[str], Awaitable[str]] = _cli_version
     """Asks a `claude` executable its version; replaced in tests."""
     _version_checked: bool = field(default=False, repr=False)
+    _cli: str | Path | None = field(default=None, repr=False)
+    """The `claude` the version check asked, which the SDK then runs; `None` runs the SDK's bundled one."""
     _version_check: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
     fork_points: dict[_ForkKey, _ForkPoint] = field(default_factory=dict[_ForkKey, _ForkPoint])
     """Where this provider's sessions ended an answer, oldest first, by the conversation, the session's config and the
@@ -926,7 +942,7 @@ class ClaudeCodeSessions:
             effort=config.effort,
             task_budget={'total': config.task_budget} if config.task_budget is not None else None,
             output_format={'type': 'json_schema', 'schema': request.output_schema} if request.output_schema else None,
-            cli_path=self.options.cli_path,
+            cli_path=self._cli,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
             env=_session_env(config, self.options),
@@ -943,12 +959,13 @@ class ClaudeCodeSessions:
                 return
             cli = self.options.cli_path
             if cli is None and not await anyio.Path(_bundled_cli()).is_file():
-                # Without a bundled one, the SDK runs the `claude` on the `PATH`.
-                cli = await anyio.to_thread.run_sync(shutil.which, 'claude')
+                # Without a bundled one, the SDK would run the `claude` on the `PATH`: this one, asked first.
+                cli = await anyio.to_thread.run_sync(_cli_on_path)
             if cli is not None:
                 found = re.search(r'\b(\d+)\.(\d+)\.(\d+)\b', await self.cli_version(str(cli)))
                 if found is None or tuple(map(int, found.groups())) < VERBATIM_MINIMUM_VERSION:
                     raise ClaudeCodeTooOld(str(cli), found and found.group(0))
+            self._cli = cli
             self._version_checked = True
 
     async def _find_user_mcp_servers(self) -> dict[str, str]:
@@ -964,7 +981,7 @@ class ClaudeCodeSessions:
             strict_mcp_config=False,
             setting_sources=[],
             skills=[],
-            cli_path=self.options.cli_path,
+            cli_path=self._cli,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
             env={**_ENV, **self.options.account_env},
@@ -1308,7 +1325,7 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         except ClaudeCodeTooOld as e:
             minimum = '.'.join(map(str, VERBATIM_MINIMUM_VERSION))
             message = (
-                f'Claude Code {e.version or "of an unknown version"} at {e.cli} is older than {minimum}, the first that '
+                f'Claude Code {e.version or "of an unknown version"} is older than {minimum}, the first that '
                 "keeps the text it's sent verbatim: update it, or leave `cli_path` unset to run the Claude Agent SDK's own."
             )
             return _error_response(400, 'invalid_request_error', message, retry=False)

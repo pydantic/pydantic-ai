@@ -12,6 +12,7 @@ from types import TracebackType
 from typing import Self
 
 from pydantic_ai._genai_prices import lookup_context_window
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.claude_agent import claude_agent_model_profile
 
@@ -56,7 +57,13 @@ class ClaudeAgentProvider(AnthropicProvider):
                 in to another account with `CLAUDE_CONFIG_DIR=<dir> claude auth login`, and give each account its own
                 provider to use several in one process. A login token in the environment, such as
                 `CLAUDE_CODE_OAUTH_TOKEN`, doesn't reach Claude Code when this is set, so the directory's login is used.
+                It must be absolute (or start with `~`): Claude Code would take a relative one from `cwd`, not from
+                where you signed in.
         """
+        if config_dir is not None:
+            config_dir = Path(config_dir).expanduser()
+            if not config_dir.is_absolute():
+                raise UserError(f'`config_dir` must be an absolute path, not {str(config_dir)!r}.')
         self._sessions = ClaudeCodeSessions(ClaudeCodeOptions(cli_path=cli_path, cwd=cwd, config_dir=config_dir))
         transport = ClaudeCodeTransport(self._sessions)
         client = AsyncAnthropic(
