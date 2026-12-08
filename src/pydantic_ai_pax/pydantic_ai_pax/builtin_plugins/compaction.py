@@ -144,17 +144,19 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
     def rows(self) -> tuple[FieldRow, ...]:
         fields = CompactionSettings.model_fields
 
-        def row(key: str, label: str, choices: tuple[str, ...] = ()) -> FieldRow:
+        def row(key: str, label: str, choices: tuple[str, ...] = (), *, note: str = '') -> FieldRow:
             default: JsonValue = fields[key].default
+            description = fields[key].description or ''
             return FieldRow(
                 key=key,
                 label=label,
-                description=fields[key].description or '',
+                description=f'{description} {note}' if note else description,
                 default=shown(default),
                 choices=choices,
                 allow_custom=not choices,
             )
 
+        recall_note = "Currently inactive while coder's session_recall is on." if self._coder_recall_active() else ''
         return (
             self._compact_at(),
             row('strategy', 'Strategy', ('summarization', 'truncation')),
@@ -163,7 +165,20 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             row('summarization_model', 'Summarization model'),
             row('background_compaction', 'Background compaction', ('true', 'false')),
             row('background_start', 'Background start'),
-            row('search_history', 'Search history', ('true', 'false')),
+            row('search_history', 'Search history', ('true', 'false'), note=recall_note),
+        )
+
+    def _coder_recall_active(self) -> bool:
+        """Whether `coder` is loaded with `session_recall` on, which already covers compacted history."""
+        catalog = self.host.plugins
+        if catalog is None:
+            return False
+        return any(
+            info.status == 'on'
+            and info.source == 'pydantic_ai_pax.builtin_plugins.coder'
+            and info.settings is not None
+            and getattr(info.settings, 'session_recall', False) is True
+            for info in catalog.listing()
         )
 
     def _compact_at(self) -> FieldRow:
@@ -204,6 +219,8 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
         self.save(settings)
         if row.key == COMPACT_AT and (note := _beyond_window(settings, self.host.status.window)):
             return f'Saved {row.label}{note}.'
+        if row.key == 'search_history' and settings.search_history and self._coder_recall_active():
+            return f"Saved {row.label} (inactive while coder's session_recall is on)."
         return f'Saved {row.label}.'
 
     def reset(self, row: FieldRow) -> str:
