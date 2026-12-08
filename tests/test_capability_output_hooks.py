@@ -69,7 +69,10 @@ class TestBeforeOutputValidate:
     """before_output_validate can transform raw output before parsing."""
 
     async def test_works_on_own_copy_of_args(self):
-        """The output validation stage works on its own copy of the call arguments."""
+        """The output validation stage works on its own copy of the call arguments.
+
+        Not a VCR test: argument copying is in-memory framework behavior.
+        """
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             assert info.output_tools

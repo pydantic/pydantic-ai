@@ -19,7 +19,17 @@ from typing import Annotated, Any, Literal, cast
 import pydantic_core
 import pytest
 from griffe import Docstring
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+)
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
 from pytest import LogCaptureFixture
@@ -69,6 +79,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
@@ -83,6 +94,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
 
 
@@ -7084,3 +7096,73 @@ async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> N
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
     assert result.output.kind('approval') == 'question'
+
+
+_RESOURCE = object()
+
+
+async def test_tool_receives_the_object_a_validator_returns():
+    """A value other than a dict, list or tuple reaches the tool as the validator returned it.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[Any] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'r': 'name'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def my_tool(r: Annotated[Any, AfterValidator(lambda _: _RESOURCE)]) -> str:
+        seen.append(r)
+        return 'ok'
+
+    await agent.run('hi')
+
+    assert seen == [_RESOURCE]
+
+
+async def test_tool_call_with_deeply_nested_args():
+    """Deeply nested dict and list arguments are copied without a `RecursionError`.
+
+    Not a VCR test: `FunctionModel` can't serialize arguments this deep.
+    """
+    nested: Any = 1
+    for _ in range(2000):
+        nested = {'a': [nested]}
+
+    def my_tool(o: Any) -> str:
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+
+    assert await tool_manager.handle_call(ToolCallPart('my_tool', {'o': nested})) == 'ok'
+
+
+def _append_item(value: list[str]) -> list[str]:
+    value.append('validated')
+    return value
+
+
+async def test_validation_works_on_own_copy_without_capabilities():
+    """Validation works on its own copy of the arguments, including on a `ToolManager` with no root capability.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[list[str]] = []
+
+    def my_tool(items: Annotated[list[str], BeforeValidator(_append_item)]) -> str:
+        seen.append(items)
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+    call = ToolCallPart('my_tool', {'items': ['a']})
+
+    assert await tool_manager.handle_call(call) == 'ok'
+    assert seen == [['a', 'validated']]
+    assert call.args == {'items': ['a']}
