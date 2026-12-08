@@ -67,7 +67,7 @@ def _hint(function: Callable[..., object], name: str, cls: type | None) -> dict[
     """The resolved type hint of parameter `name` of `function`, in the module declaring its field if `cls` is given.
 
     A `@dataclass`-generated `__init__` resolves every annotation in the module of `cls`, which doesn't have the names
-    an inherited field's annotation uses, as `Literal` in `AbstractCapability.defer_loading`.
+    an inherited field's annotation uses, as `DeferLoading` in `AbstractCapability.defer_loading`.
     """
     try:
         return get_function_type_hints(function, include_keys={name})

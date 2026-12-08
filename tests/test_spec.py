@@ -1004,9 +1004,11 @@ class TestBuildSchemaTypes:
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_inherited_field_hints_without_json_form_capability_schema(self):
-        """A subclass whose inherited hints all resolve, but whose spec forms can't be built, keeps only its name.
+        """A subclass inheriting a required field with no JSON form publishes no entry, since no spec entry can load it.
 
-        Building the schema emits no warning. Not a VCR test: schema generation runs before any model request.
+        Its inherited hints resolve in the modules declaring them, so it's described like a class declaring the fields
+        itself. Building the schema emits no warning. Not a VCR test: schema generation and `Agent.from_spec` run
+        before any model request.
         """
 
         @dataclass
@@ -1018,7 +1020,9 @@ class TestBuildSchemaTypes:
             schema = AgentSpec.model_json_schema_with_capabilities([GroupedCapabilities])
         assert [key for key in schema['$defs'] if key.endswith('_GroupedCapabilities')] == []
         name_only = {'model': 'test', 'capabilities': ['GroupedCapabilities']}
-        assert list(validator_for(schema)(schema).iter_errors(name_only)) == []
+        assert list(validator_for(schema)(schema).iter_errors(name_only)) != []
+        with pytest.raises(ValueError, match="missing 1 required positional argument: 'capabilities'"):
+            Agent.from_spec(name_only, custom_capability_types=[GroupedCapabilities])
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(
@@ -1116,7 +1120,7 @@ class TestBuildSchemaTypes:
     ):
         """A decorated `__init__` taking a required callable publishes no entry, as when every hint resolves as written.
 
-        `Thinking.defer_loading` names `Literal`, which this class's module doesn't import. Not a VCR test: schema
+        `Thinking.defer_loading` names `DeferLoading`, which this class's module doesn't import. Not a VCR test: schema
         generation runs before any model request.
         """
         bare_module = ModuleType('bare_callable_thinking')
@@ -1145,25 +1149,76 @@ class TestBuildSchemaTypes:
         assert list(validator_for(schema)(schema).iter_errors(name_only)) != []
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
-    def test_inherited_field_hints_final_field_capability_schema(self):
-        """A subclass of `Thinking` with a `Final` field keeps the name-only entry, with no warning.
+    def test_inherited_field_hints_module_without_imports_capability_schema(self, monkeypatch: pytest.MonkeyPatch):
+        """Subclasses in a module that imports nothing are described as if they declared the fields they inherit.
 
-        Every hint resolves, but no spec form can take a `Final` type. Not a VCR test: schema generation and
+        `AbstractCapability.defer_loading`'s hint names `DeferLoading`, which resolves in the module declaring it. So
+        one subclass publishes forms that load with `defer_loading='requires_approval'`, and one with a required
+        callable publishes no entry, not a name-only entry that can't load. Not a VCR test: schema generation and
+        `Agent.from_spec` run before any model request.
+        """
+        bare_module = ModuleType('bare_capabilities')
+        monkeypatch.setitem(sys.modules, 'bare_capabilities', bare_module)
+
+        class Labeled(AbstractCapability[None]):
+            label: 'str' = 'x'
+
+        class Keyed(AbstractCapability[None]):
+            key: 'Callable[[str], str]'
+
+        Labeled.__module__ = Keyed.__module__ = 'bare_capabilities'
+        bare_module.__dict__['Callable'] = Callable
+        labeled = dataclass(Labeled)
+        keyed = dataclass(Keyed)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            schema = AgentSpec.model_json_schema_with_capabilities([labeled, keyed])
+        assert schema['$defs']['spec_params_Labeled']['properties']['defer_loading'] == snapshot(
+            {'anyOf': [{'type': 'boolean'}, {'const': 'requires_approval', 'type': 'string'}], 'title': 'Defer Loading'}
+        )
+        assert [key for key in schema['$defs'] if key.endswith('_Keyed')] == []
+        validator = validator_for(schema)(schema)
+        entry: JsonValue = {'Labeled': {'id': 'labeled', 'defer_loading': 'requires_approval', 'label': 'y'}}
+        spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [entry]}
+        assert list(validator.iter_errors(spec)) == []
+        capabilities = Agent.from_spec(spec, custom_capability_types=[labeled]).root_capability.capabilities
+        assert [(c.defer_loading, c.label) for c in capabilities if isinstance(c, labeled)] == [
+            ('requires_approval', 'y')
+        ]
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': ['Keyed']})) != []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_inherited_field_hints_final_field_capability_schema(self):
+        """A subclass of `Thinking` with `Final` fields takes the fields' types for them, with no warning.
+
+        `@dataclass` copies the `Final[int]` annotation to the `__init__` parameter, which takes an `int`, and a bare
+        `Final` names no type, so its parameter takes any value. Not a VCR test: schema generation and
         `Agent.from_spec` run before any model request.
         """
 
         @dataclass
         class FinalThinking(Thinking):
             budget: Final[int] = 1
+            label: Final = 'x'
 
         with warnings.catch_warnings():
             warnings.simplefilter('error')
             schema = AgentSpec.model_json_schema_with_capabilities([FinalThinking])
-        assert [key for key in schema['$defs'] if key.endswith('_FinalThinking')] == []
-        name_only = {'model': 'test', 'capabilities': ['FinalThinking']}
-        assert list(validator_for(schema)(schema).iter_errors(name_only)) == []
-        capabilities = Agent.from_spec(name_only, custom_capability_types=[FinalThinking]).root_capability.capabilities
-        assert [c.budget for c in capabilities if isinstance(c, FinalThinking)] == [1]
+        properties = schema['$defs']['spec_params_FinalThinking']['properties']
+        assert (properties['budget'], properties['label']) == snapshot(
+            ({'title': 'Budget', 'type': 'integer'}, {'title': 'Label'})
+        )
+        validator = validator_for(schema)(schema)
+        entries: list[JsonValue] = ['FinalThinking', {'FinalThinking': {'budget': 2}}]
+        loaded: list[int] = []
+        for entry in entries:
+            spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [entry]}
+            assert list(validator.iter_errors(spec)) == []
+            capabilities = Agent.from_spec(spec, custom_capability_types=[FinalThinking]).root_capability.capabilities
+            loaded.extend(c.budget for c in capabilities if isinstance(c, FinalThinking))
+        assert loaded == [1, 2]
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'FinalThinking': {'budget': 'x'}}]}))
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(not model_router_imports_successful(), reason='pydantic-ai-harness not installed')

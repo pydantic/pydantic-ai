@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 import pytest
 
 from pydantic_ai import (
@@ -23,6 +21,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai.capabilities import MCP, Capability, CombinedCapability, DynamicCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
 from pydantic_ai.models import ModelRequestContext
@@ -34,7 +33,7 @@ from .conftest import iter_message_parts
 APPROVAL_SUFFIX = " (needs the user's approval to load)"
 
 
-def _browser(defer_loading: bool | Literal['requires_approval'] = 'requires_approval') -> Capability[object]:
+def _browser(defer_loading: DeferLoading = 'requires_approval') -> Capability[object]:
     def open_page(url: str) -> str:
         return f'opened {url}'
 
@@ -238,11 +237,16 @@ def test_requires_approval_validation_matches_true() -> None:
 
 
 def test_misspelled_requires_approval_is_rejected() -> None:
-    """A typo like `'require_approval'` would leave the capability always on, so it's an error."""
+    """A typo like `'require_approval'` would leave the capability always on, so it's an error.
+
+    The server is native only, so no local MCP toolset is built, which would need the `mcp` package.
+    """
     mcp = {
         'url': 'https://mcp.example.com/sse',
         'id': 'search-mcp',
         'description': 'Search MCP server.',
+        'native': True,
+        'local': False,
         'defer_loading': 'require_approval',
     }
     with pytest.raises(UserError, match="`defer_loading='require_approval'`, which isn't `True`, `False` or"):

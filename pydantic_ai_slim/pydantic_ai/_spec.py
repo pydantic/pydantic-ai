@@ -12,7 +12,7 @@ import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NotRequired, TypeVar, cast
 
 from pydantic import (
     BaseModel,
@@ -402,7 +402,7 @@ def _spec_param_type_hints(
     hints.pop('return', None)
 
     # Filter out non-serializable types (TypeVars, Callables) from unions
-    type_hints = {k: fv for k, v in hints.items() if (fv := filter_serializable_type(v)) is not None}
+    type_hints = {k: fv for k, v in hints.items() if (fv := filter_serializable_type(_without_final(v))) is not None}
     unrepresentable = hints.keys() - type_hints.keys()
 
     required_type_hints: dict[str, Any] = {}
@@ -456,7 +456,7 @@ def _hints_by_parameter(
         # Any other target may take parameters its signature doesn't show, so a schema of the others could mislead.
         if not _takes_only_its_signature(target, cls):
             raise
-    # A hint inherited from a base class may name something that `cls`'s module doesn't import, like `Literal`. It
+    # A hint inherited from a base class may name something that `cls`'s module doesn't import, like `DeferLoading`. It
     # resolves in the module of the class declaring it, so only a hint that resolves nowhere leaves the schema partial.
     hints, all_resolved = _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver])
     return hints, not all_resolved
@@ -469,17 +469,22 @@ def _takes_only_its_signature(target: Callable[..., object], cls: type[Any]) -> 
     return target is cls.__init__ and _is_generated_init(inspect.unwrap(target))
 
 
-def init_hints_resolve_in_declaring_modules(cls: type[Any]) -> bool:
-    """Whether `cls.__init__` is one `@dataclass` generated, perhaps decorated, and every hint resolves in its declaring module.
+def init_hints_resolve(cls: type[Any]) -> bool:
+    """Whether every type hint of `cls.__init__` resolves.
 
-    A hand-written `__init__` may take parameters its signature doesn't show, so it never counts.
+    An `__init__` that `@dataclass` generated, perhaps decorated, resolves each field's hint in the module of the class
+    declaring it, as `typing.get_type_hints` does for the class, so a hint inherited from a base class that names
+    something `cls`'s module doesn't import, like `DeferLoading`, still resolves.
     """
-    names = list(inspect.signature(cls.__init__).parameters)[1:]
+    init = cls.__init__
+    if not _is_generated_init(inspect.unwrap(init)):
+        try:
+            get_function_type_hints(init)
+        except (NameError, TypeError, AttributeError):
+            return False
+        return True
     try:
-        return (
-            _is_generated_init(inspect.unwrap(cls.__init__))
-            and _resolve_hints_one_at_a_time(cls.__init__, cls, names)[1]
-        )
+        return _resolve_hints_one_at_a_time(init, cls, list(inspect.signature(init).parameters)[1:])[1]
     except Exception:  # A hint that raises something else, like a syntax error, doesn't resolve either.
         return False
 
@@ -490,7 +495,7 @@ def _resolve_hints_one_at_a_time(
     """The type hints of `target`'s `names` that resolve, resolved one at a time, and whether every one did.
 
     Each resolves in the module of the class declaring it, so a hint inherited from a base class that names
-    something `cls`'s module doesn't import, like `Literal`, still resolves.
+    something `cls`'s module doesn't import, like `DeferLoading`, still resolves.
     """
     hints: dict[str, Any] = {}
     all_resolved = True
@@ -525,6 +530,18 @@ def _declaring_module(target: Callable[..., object], cls: type[Any], name: str) 
         None,
     )
     return None if declaring is None else sys.modules.get(declaring.__module__)
+
+
+def _without_final(type_hint: object) -> object:
+    """`type_hint` without a `Final` qualifier, which `@dataclass` copies from a field's annotation to its `__init__`.
+
+    The parameter takes a value of the qualified type, and a bare `Final` names none.
+    """
+    if type_hint is Final:
+        return Any
+    if typing.get_origin(type_hint) is Final:
+        [type_hint] = typing.get_args(type_hint)
+    return type_hint
 
 
 def _without_not_required(type_hint: object) -> object:

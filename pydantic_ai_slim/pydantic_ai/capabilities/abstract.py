@@ -131,6 +131,12 @@ WrapOutputValidateHandler: TypeAlias = Callable[[RawOutput], Awaitable[Any]]
 WrapOutputProcessHandler: TypeAlias = Callable[[Any], Awaitable[Any]]
 """Handler type for wrap_output_process."""
 
+DeferLoading: TypeAlias = bool | Literal['requires_approval']
+"""The values of [`AbstractCapability.defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading].
+
+Annotate a `defer_loading` parameter of your own capability's `__init__` with it.
+"""
+
 CapabilityPosition = Literal['outermost', 'innermost']
 """Position tier for a capability in the middleware chain.
 
@@ -397,7 +403,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     Not a constructor argument, so capabilities with their own `__init__` and their spec schemas are unaffected.
     """
 
-    defer_loading: bool | Literal['requires_approval'] = False
+    defer_loading: DeferLoading = False
     """If True, model-facing tools and instructions are hidden until the model explicitly
     loads the capability via the `load_capability` tool.
 
@@ -2012,12 +2018,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         from .prefix_tools import PrefixTools
 
         return PrefixTools(wrapped=self, prefix=prefix)
-
-
-# The annotations here are strings (`from __future__ import annotations`), so a subclass's generated `__init__`
-# resolves `defer_loading`'s hint in the subclass's module, which needn't import `Literal`. A type object resolves
-# anywhere, so the agent spec schema still describes the subclass's parameters, as it did when this was `bool`.
-AbstractCapability.__dataclass_fields__['defer_loading'].type = bool | Literal['requires_approval']
 
 
 def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:

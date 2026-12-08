@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal, overload
+from typing import Any, overload
 
 from pydantic.json_schema import GenerateJsonSchema
 
@@ -15,7 +15,7 @@ from pydantic_ai._instructions import (
     validate_instruction_name,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityDescription
+from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityDescription, DeferLoading
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     InstructionChangePolicy,
@@ -89,7 +89,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         tools: Sequence[Tool[AgentDepsT] | ToolFuncEither[AgentDepsT, ...]] = (),
         id: str | None = None,
         description: CapabilityDescription[AgentDepsT] | None = None,
-        defer_loading: bool | Literal['requires_approval'] = False,
+        defer_loading: DeferLoading = False,
     ) -> None:
         """Build a capability from instructions, tools, toolsets, and an optional description.
 

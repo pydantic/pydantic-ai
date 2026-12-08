@@ -7,10 +7,11 @@ import math
 import posixpath
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Literal, TypeVar
+from typing import TypeVar
 
 import anyio
 
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
@@ -63,7 +64,7 @@ def require_asyncio(message: str) -> None:
         raise UserError(message)
 
 
-def reject_defer_loading(owner: str, defer_loading: bool | Literal['requires_approval']) -> None:
+def reject_defer_loading(owner: str, defer_loading: DeferLoading) -> None:
     """Raise `UserError` if the workspace capability `owner` is set to load deferred.
 
     Core picks the run's workspace from the always-on capabilities only.
