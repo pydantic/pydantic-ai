@@ -18,6 +18,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
     SearchScope,
+    check_scope,
 )
 
 _INSTRUCTIONS_PREFIX = (
@@ -156,6 +157,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 new='conversation',
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
+        check_scope(self.effective_scope)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
