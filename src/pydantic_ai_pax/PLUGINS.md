@@ -3283,7 +3283,7 @@ in a test, unless you pass `submit_prompt=` to `PluginHost`.
 `host.append_to_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
 `False` when no editor holds a draft, as in a headless run, or when the draft is a `!` or `/` line.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.idle`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.idle`, `host.process_idle`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -4633,6 +4633,7 @@ A `LiveSession` is one live session:
 | `forks` | its background `/fork` runs, oldest first, each a `ForkInfo` as `/forks` lists it |
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
+| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |

@@ -256,8 +256,11 @@ class LiveRuntime:
 
     @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits in the session, background `/fork` runs and delegated tasks included."""
-        return not self.busy if self._idle is None else self._idle()
+        """Whether nothing runs or waits in the session, background `/fork` runs included.
+
+        Delegated tasks count only when the session gave an `idle` check, as Pax's sessions do.
+        """
+        return not self.busy and not self.forks if self._idle is None else self._idle()
 
     @property
     def waiting_for(self) -> str | None:
