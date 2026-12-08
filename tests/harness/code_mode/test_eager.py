@@ -1290,3 +1290,36 @@ class TestEagerCodeMode:
 
         assert calls == [value]
         assert result.return_value == value
+
+    async def test_inactive_during_ephemeral_tools_none(self):
+        """`run_ephemeral(..., tools='none')` blocks `CodeMode(eager=True)` and `speculate` streaming execution."""
+        calls: list[str] = []
+
+        def write_item(value: str) -> str:
+            calls.append(value)  # pragma: no cover
+            return value  # pragma: no cover
+
+        code = 'answer = await write_item(value="bad")\nx = 1\nanswer'
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if prior_run_code_calls(messages):
+                yield 'answered directly'
+                return
+            yield {1: DeltaToolCall(name='run_code')}
+            for chunk in stream_json_args(code):
+                yield {1: DeltaToolCall(json_args=chunk)}
+            await asyncio.sleep(0)
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code),
+            name='eager-ephemeral',
+            deps_type=type(None),
+            capabilities=[CodeMode(eager=True, speculate=['write_item'])],
+        )
+        agent.tool_plain(write_item)
+
+        result = await agent.run_ephemeral('Explain without tools', tools='none')
+
+        assert result.output == 'answered directly'
+        assert calls == []
+        assert result.all_messages() == []

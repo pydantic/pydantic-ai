@@ -58,7 +58,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
-    reject_run_timeout,
+    reject_unsupported_run,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
@@ -606,7 +606,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='DBOS')
-        reject_run_timeout(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
+        reject_unsupported_run(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
         if model is not None and not isinstance(model, DBOSModel):
             raise UserError(
                 'Non-DBOS model cannot be set at agent run time inside a DBOS workflow, it must be set at agent creation time.'
@@ -668,7 +668,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         `timeout` or a model that isn't a DBOS model raises `UserError`.
         """
         reject_cancellation_token(cancellation_token, engine='DBOS')
-        reject_run_timeout(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
+        reject_unsupported_run(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
         if model is not None and not isinstance(model, DBOSModel):
             raise UserError(
                 'Non-DBOS model cannot be set at agent run time inside a DBOS workflow, it must be set at agent creation time.'
@@ -844,7 +844,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
 
         reject_cancellation_token(cancellation_token, engine='DBOS')
 
-        reject_run_timeout(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
+        reject_unsupported_run(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
         if model is not None and not isinstance(model, DBOSModel):  # pragma: lax no cover
             raise UserError(
                 'Non-DBOS model cannot be set at agent run time inside a DBOS workflow, it must be set at agent creation time.'
@@ -1016,7 +1016,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='DBOS')
-        reject_run_timeout(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
+        reject_unsupported_run(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
         if DBOS.workflow_id is not None and DBOS.step_id is None:
             raise UserError(
                 '`agent.run_stream()` cannot be used inside a DBOS workflow. '
@@ -1207,7 +1207,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             handle over `AgentStreamEvent`s ending with a final `AgentRunResultEvent` carrying the run result.
         """
         reject_cancellation_token(cancellation_token, engine='DBOS')
-        reject_run_timeout(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
+        reject_unsupported_run(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
 
         @asynccontextmanager
         async def run_stream_events_context() -> AsyncGenerator[AgentRunEvents[Any]]:
@@ -1409,7 +1409,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='DBOS')
-        reject_run_timeout(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
+        reject_unsupported_run(timeout, wrapper='DBOSAgent', capability='DBOSDurability')
         if model is not None and not isinstance(model, DBOSModel):  # pragma: lax no cover
             raise UserError(
                 'Non-DBOS model cannot be set at agent run time inside a DBOS workflow, it must be set at agent creation time.'

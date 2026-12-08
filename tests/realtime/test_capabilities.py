@@ -96,7 +96,7 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
-from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
+from pydantic_ai.tools import EphemeralTurn, RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -932,6 +932,28 @@ async def test_run_context_realtime_is_false_for_classic_run() -> None:
             assert not ctx.realtime
 
     await Agent(TestModel(), capabilities=[ClassicCapability()], deps_type=type(None)).run('hello')
+
+
+async def test_session_started_inside_a_side_turn_is_nested_in_it() -> None:
+    """A realtime session a side-turn tool starts carries the nested marker, so persistence capabilities skip it."""
+    seen: list[EphemeralTurn | None] = []
+
+    class Observer(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.ephemeral_turn)
+
+    voice: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Observer()])
+    host = Agent(TestModel(call_tools=['talk']), deps_type=type(None))
+
+    @host.tool_plain
+    async def talk() -> str:
+        async with voice.realtime(FakeRealtimeModel(FakeRealtimeConnection([]), profile=_profile())).session():
+            return 'ok'
+
+    await host.run_ephemeral('Side question', tools=['talk'])
+    async with voice.realtime(FakeRealtimeModel(FakeRealtimeConnection([]), profile=_profile())).session():
+        pass
+    assert seen == [EphemeralTurn(nested=True), None]
 
 
 async def test_wrap_run_event_stream_transforms_session_view_only() -> None:

@@ -62,7 +62,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from .._runtime_toolsets import (
     realtime_in_container_error,
-    reject_run_timeout,
+    reject_unsupported_run,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
@@ -543,7 +543,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             if event_stream_handler is not None:
                 raise UserError(
@@ -772,7 +772,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             raise UserError(
                 '`agent.run_sync()` cannot be used inside a Temporal workflow. Use `await agent.run()` instead.'
@@ -945,7 +945,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             raise UserError(
                 '`agent.run_stream()` cannot be used inside a Temporal workflow. '
@@ -1137,7 +1137,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             An async context manager that yields an [`AgentRunEvents`][pydantic_ai.agent.AgentRunEvents]
             handle over `AgentStreamEvent`s ending with a final `AgentRunResultEvent` carrying the run result.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         super_run_stream_events = super().run_stream_events
 
         @asynccontextmanager
@@ -1368,7 +1368,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             if not self._temporal_overrides_active.get():
                 raise UserError(

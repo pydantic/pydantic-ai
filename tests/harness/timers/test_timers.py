@@ -32,6 +32,7 @@ from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import AgentStreamEvent, ModelSource
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
@@ -839,6 +840,44 @@ async def test_zero_delay_timer_delivers_during_active_run() -> None:
         assert res.output == 'Handled immediate wake.'
         assert woken == []
         assert not registry.waiting(conversation_id='c1')
+
+
+async def test_side_turn_neither_waits_for_nor_consumes_wakeups() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1 and 'Schedule' in str(messages[0]):
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Check PR', 'delay_seconds': 60})])
+        return ModelResponse(parts=[TextPart(f'wakeups={len(_rendered_wakeup_texts(messages))}')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry, conversation_id='conv-1')])
+    async with registry.opened():
+        await agent.run('Schedule')
+        assert registry.has_active(conversation_id='conv-1')
+
+        # An active timer doesn't keep a side turn alive.
+        assert (await agent.run_ephemeral('btw')).output == 'wakeups=0'
+
+        await clock.advance(60)
+        assert (await agent.run_ephemeral('btw')).output == 'wakeups=0'
+        assert registry.waiting(conversation_id='conv-1')
+
+        assert (await agent.run(None)).output == 'wakeups=1'
+
+        # A side turn's timer tools still reach the registry.
+        listed = await agent.run_ephemeral('List', tools=['list_timers'], model=TestModel(call_tools=['list_timers']))
+        assert 'list_timers' in str(listed.ephemeral_messages())
+
+    # Without a registry of its own, a side turn's timer tools ask the model to answer without them.
+    async def list_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('list_timers', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    local = Agent(_streaming_model(list_once), capabilities=[Timers()])
+    side = await local.run_ephemeral('List', tools='all')
+    assert 'Timers are unavailable in this side turn' in str(side.ephemeral_messages())
 
 
 async def test_overlapping_run_settles_earlier_runs_timer_work() -> None:

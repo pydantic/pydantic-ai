@@ -1637,7 +1637,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         function_tools, tool_choice = self._get_responses_tool_choice(
             resolved_tool_choice, model_settings, wire_request_parameters
         )
-        extra_native_tools = model_settings.get('openai_native_tools', ())
+        side_turn = model_request_parameters.ephemeral_turn
+        extra_native_tools = (
+            () if side_turn is not None and side_turn.restricts_tools else model_settings.get('openai_native_tools', ())
+        )
         tools: list[responses.ToolParam] = (
             self._get_native_tools(wire_request_parameters) + list(extra_native_tools) + function_tools
         )
@@ -1645,7 +1648,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             tool_choice = None
 
         previous_response_id, conversation_id, new_messages = await self._resolve_server_side_state(
-            model_settings, messages, chained_instructions=chained_instructions
+            model_settings, messages, chained_instructions=chained_instructions, side_turn=side_turn is not None
         )
         server_computer_calls = self._server_stored_computer_calls(
             messages,
@@ -1986,6 +1989,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         self,
         messages: list[ModelRequest | ModelResponse],
         model_settings: OpenAIResponsesModelSettings,
+        model_request_parameters: ModelRequestParameters,
     ) -> OpenAIResponsesModelSettings:
         """Adjust the settings of a single request; subclasses override this to derive settings from the messages."""
         return model_settings
@@ -2200,7 +2204,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             profile,
         )
         # These helpers mutate the settings they receive.
-        model_settings = self._prepare_responses_settings(messages, OpenAIResponsesModelSettings(**model_settings))
+        model_settings = self._prepare_responses_settings(
+            messages, OpenAIResponsesModelSettings(**model_settings), model_request_parameters
+        )
         drop_sampling_params_for_reasoning(profile, model_settings, model_request_parameters)
         keep_implicit_cache_without_breakpoints(model_settings, request_params.input)
         drop_unsupported_params(profile, model_settings)
@@ -2835,6 +2841,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         messages: list[ModelMessage],
         *,
         chained_instructions: Sequence[str],
+        side_turn: bool = False,
     ) -> tuple[str | None, str | None, list[ModelMessage]]:
         previous_response_id_setting = model_settings.get('openai_previous_response_id')
         conversation_id_setting = model_settings.get('openai_conversation_id')
@@ -2845,6 +2852,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         if conversation_id_setting is not None:
+            if side_turn:
+                raise UserError(
+                    '`openai_conversation_id` cannot be used during `run_ephemeral()`: provider-side durable '
+                    'conversations automatically record every turn. Run without `openai_conversation_id` '
+                    'for ephemeral side turns.'
+                )
             conversation_id, messages = await self._resolve_conversation_id(
                 conversation_id_setting, messages, model_settings
             )

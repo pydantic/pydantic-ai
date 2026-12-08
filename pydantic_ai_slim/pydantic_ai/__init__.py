@@ -11,6 +11,7 @@ from .agent import (
     CapturedConversation,
     CompactionOptions,
     EndStrategy,
+    EphemeralTools,
     InstrumentationSettings,
     ModelRequestNode,
     UserPromptNode,
@@ -133,6 +134,7 @@ from .messages import (
     DocumentMediaType,
     DocumentUrl,
     EnqueuedMessagesEvent,
+    EphemeralTurnSummaryPart,
     FilePart,
     FileUrl,
     FinalResultEvent,
@@ -252,13 +254,14 @@ from .profiles import (
     ModelProfile,
     ModelProfileSpec,
 )
-from .run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
+from .run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult, EphemeralRunResult
 from .settings import ModelSettings, ToolChoice, ToolOrOutput
 from .template import TemplateStr
 from .tools import (
     AgentNativeTool,
     DeferredToolRequests,
     DeferredToolResults,
+    EphemeralTurn,
     RunContext,
     Tool,
     ToolAnnotations,
@@ -295,6 +298,7 @@ __all__: tuple[str, ...] = (
     'AgentModelSettings',
     'AgentRetries',
     'CompactionOptions',
+    'EphemeralTools',
     'AgentSpec',
     'CapabilityNamespace',
     'EndStrategy',
@@ -415,6 +419,7 @@ __all__: tuple[str, ...] = (
     'ImportedSource',
     'ModelSource',
     'DataCapabilityPart',
+    'EphemeralTurnSummaryPart',
     'InstructionCapabilityPart',
     'OperatorSource',
     'OperatorText',
@@ -586,6 +591,8 @@ __all__: tuple[str, ...] = (
     'AgentRunResult',
     'AgentRunResultEvent',
     'CompactionRunResult',
+    'EphemeralRunResult',
+    'EphemeralTurn',
     'Conversation',
     'ConversationTypeAdapter',
 )

@@ -127,6 +127,16 @@ class TestCodeModeReplStore:
         assert fresh.startswith('retry: Type error') and '`x` used when not defined' in fresh
         assert store.loads == ['c1', 'c1', 'c2']
 
+    async def test_side_turn_neither_loads_nor_saves(self) -> None:
+        store = MemoryReplStore()
+        agent = agent_with(store)
+        turn = await agent.run('set', conversation_id='c1')
+
+        side = await agent.run_ephemeral('get', conversation=turn.conversation, tools='all')
+        assert side.output.startswith('retry: Type error')
+        assert store.loads == ['c1']
+        assert [cid for cid, _ in store.saves] == ['c1']
+
     async def test_streamed_statements_run_in_the_restored_repl(self) -> None:
         store = MemoryReplStore()
         scripts = {**SCRIPTS, 'stream': {'code': 'y = x + 1\nz = await add(a=y, b=0)\nz'}}

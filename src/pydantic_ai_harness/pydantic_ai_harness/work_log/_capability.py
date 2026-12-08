@@ -172,7 +172,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Record a tool's result as the model sees it, before an outer capability reduces it."""
         if tool_def.tool_kind not in _OWN_KINDS:
-            await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(result)))
+            await self._log(ctx, _tool_record(ctx, call, 'success', _result_text(result)))
         return result
 
     async def wrap_tool_execute(
@@ -204,7 +204,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
                     # The type only, as `ReportToolErrors` reports it: the model never saw this message, which can
                     # carry file paths, hostnames or connection strings.
                     record = _tool_record(ctx, call, 'failed', type(error).__name__)
-                await self._append(ctx, record)
+                await self._log(ctx, record)
             raise
 
     async def after_model_request(
@@ -236,7 +236,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
                 record = _record(ctx, key=key, kind='thinking', content=part.content)
             else:
                 continue
-            await self._append(ctx, record)
+            await self._log(ctx, record)
         return response
 
     async def after_output_process(
@@ -252,14 +252,19 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         of a log the model can read.
         """
         if (call := output_context.tool_call) is not None and not ctx.partial_output:
-            await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(call.args_as_dict())))
+            await self._log(ctx, _tool_record(ctx, call, 'success', _result_text(call.args_as_dict())))
         return output
+
+    async def _log(self, ctx: RunContext[AgentDepsT], record: UnstampedWorkLogRecord) -> None:
+        """Append `record`, unless the run is part of an ephemeral side turn, whose records are discarded."""
+        if ctx.ephemeral_turn is None:
+            await self._append(ctx, record)
 
     # --- durable operations ---
 
     def _target(self, ctx: RunContext[AgentDepsT]) -> tuple[WorkLogStore, str]:
         """The store, bound to the run's workspace when it keeps logs there, and this conversation's log id."""
-        log_id = ctx.conversation_id
+        log_id = ctx.scope_conversation_id
         assert log_id is not None, 'every run resolves a conversation id at its start'
         store = self.store
         return (store.bind(ctx.workspace) if isinstance(store, WorkspaceWorkLogStore) else store), log_id

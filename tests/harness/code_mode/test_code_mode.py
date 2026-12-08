@@ -42,6 +42,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import (
     AbstractToolset,
     Agent,
+    EphemeralRunResult,
     ExternalToolset,
     RunContext,
     Tool,
@@ -6004,3 +6005,164 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'code',
         True,
     )
+
+
+async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> None:
+    """A selector must name `run_code` to expose it, and `run_code` then only reaches the selected tools."""
+    write_calls: list[str] = []
+    seen_instructions: list[str] = []
+    seen_tool_names: list[list[str]] = []
+    seen_tool_choices: list[object] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tool_names.append([t.name for t in info.function_tools])
+        seen_instructions.append(info.instructions or '')
+        seen_tool_choices.append((info.model_settings or {}).get('tool_choice'))
+        if len(messages) == 1 and info.function_tools and isinstance(messages[0], ModelRequest):
+            prompt_text = next(
+                (p.content for p in messages[0].parts if isinstance(p, UserPromptPart) and isinstance(p.content, str)),
+                '',
+            )
+            if prompt_text == 'read-only':
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'run_code',
+                            {'code': 'await read_item()'},
+                            tool_call_id='rc-read',
+                        )
+                    ]
+                )
+            if prompt_text == 'try-write':
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'run_code',
+                            {'code': 'await write_item("bad")'},
+                            tool_call_id='rc-write',
+                        )
+                    ]
+                )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
+
+    @agent.tool_plain
+    def read_item() -> str:
+        """Read a safe item."""
+        return 'read-ok'
+
+    @agent.tool_plain
+    def write_item(value: str) -> str:
+        """Mutate state."""
+        write_calls.append(value)  # pragma: no cover
+        return f'wrote:{value}'  # pragma: no cover
+
+    # 1. `tools=['read_item']` alone hides `run_code`, so no code can run.
+    hidden = await agent.run_ephemeral('no-code', tools=['read_item'])
+    assert hidden.output == 'done'
+    assert seen_tool_names == [[]]
+    seen_tool_names.clear()
+    seen_instructions.clear()
+
+    # `tools=['read_item', 'run_code']`: `run_code` sees and can execute `read_item`, while `write_item` is absent.
+    side_read = await agent.run_ephemeral('read-only', tools=['read_item', 'run_code'])
+    assert side_read.output == 'done'
+    assert seen_tool_names[0] == ['run_code']
+    assert 'read_item' in seen_instructions[0]
+    assert 'write_item' not in seen_instructions[0]
+    tool_returns = [
+        part.content
+        for msg in side_read.ephemeral_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert any('read-ok' in str(content) for content in tool_returns)
+
+    # 2. `run_code` cannot call `write_item` when only `read_item` is selected.
+    seen_tool_names.clear()
+    seen_instructions.clear()
+    side_blocked_write = await agent.run_ephemeral('try-write', tools=['read_item', 'run_code'])
+    assert side_blocked_write.output == 'done'
+    assert len(seen_tool_names) == 2
+    assert write_calls == []
+
+    # 3. `tools=['run_code']`: no underlying tools match the selector, so `run_code` exposes neither tool.
+    seen_tool_names.clear()
+    seen_instructions.clear()
+    side_run_code_only = await agent.run_ephemeral('try-write', tools=['run_code'])
+    assert side_run_code_only.output == 'done'
+    assert len(seen_tool_names) == 2
+    assert seen_tool_names[0] == ['run_code']
+    assert 'read_item' not in seen_instructions[0]
+    assert 'write_item' not in seen_instructions[0]
+    assert write_calls == []
+
+    # 4. `tools='none'` keeps `run_code` declared with `tool_choice='none'` and blocks execution if called anyway.
+    seen_tool_names.clear()
+    seen_tool_choices.clear()
+    side_none = await agent.run_ephemeral('try-write', tools='none')
+    assert side_none.output == 'done'
+    assert seen_tool_names[0] == ['run_code']
+    assert seen_tool_choices[0] == 'none'
+    assert len(seen_tool_names) == 2
+    assert write_calls == []
+
+    # 5. `tools='all'` preserves `run_code` with both tools intact.
+    seen_tool_names.clear()
+    seen_instructions.clear()
+    side_all = await agent.run_ephemeral('all-tools', tools='all')
+    assert side_all.output == 'done'
+    assert seen_tool_names == [['run_code']]
+    assert 'read_item' in seen_instructions[0]
+    assert 'write_item' in seen_instructions[0]
+
+
+async def test_code_mode_ephemeral_restricted_tools_downgrade_mounts(tmp_path: Path) -> None:
+    """A side turn with restricted tools gets read-only mounts; `tools='all'` keeps them writable."""
+    target = tmp_path / 'note.txt'
+    target.write_text('before')
+    snippet = (
+        'import pathlib\n'
+        'try:\n'
+        '    pathlib.Path("/work/note.txt").write_text("after")\n'
+        '    result = "wrote"\n'
+        'except PermissionError:\n'
+        '    result = "blocked"\n'
+        'result\n'
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[CodeMode(mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write'))],
+    )
+
+    @agent.tool_plain
+    def read_item() -> str:
+        """Read a safe item."""
+        return 'read-ok'  # pragma: no cover
+
+    def run_code_returns(result: EphemeralRunResult[str]) -> str:
+        return str(
+            [
+                part.content
+                for msg in result.ephemeral_messages()
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+        )
+
+    restricted = await agent.run_ephemeral('write', tools=['read_item', 'run_code'])
+    assert 'blocked' in run_code_returns(restricted)
+    assert target.read_text() == 'before'
+
+    unrestricted = await agent.run_ephemeral('write', tools='all')
+    assert 'wrote' in run_code_returns(unrestricted)
+    assert target.read_text() == 'after'

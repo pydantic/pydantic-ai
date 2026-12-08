@@ -1717,7 +1717,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         `may_use_thread` and `_first_attempt`), and the record gets the fingerprint to stamp on the response when it
         did, or when threads don't support the request.
         """
-        if thread_record is not None and not may_use_thread(self, model_settings, compaction):
+        if thread_record is not None and (
+            # A side turn writes nothing durable, so it neither starts a thread nor continues the parent's.
+            model_request_parameters.ephemeral_turn is not None or not may_use_thread(self, model_settings, compaction)
+        ):
             thread_record = None
         prepared = await self._prepare_messages_create(
             messages,

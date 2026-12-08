@@ -10,6 +10,7 @@ from ..profiles import ModelProfileSpec, merge_profile
 from ..profiles.openai import OpenAIModelProfile
 from ..providers import Provider
 from ..settings import ModelSettings
+from . import ModelRequestParameters
 
 try:
     from openai import AsyncOpenAI
@@ -74,8 +75,12 @@ class OpenAICodexModel(OpenAIResponsesModel):
         self,
         messages: list[ModelRequest | ModelResponse],
         model_settings: OpenAIResponsesModelSettings,
+        model_request_parameters: ModelRequestParameters,
     ) -> OpenAIResponsesModelSettings:
-        session_id = next((m.conversation_id for m in reversed(messages) if m.conversation_id), None)
+        side_turn = model_request_parameters.ephemeral_turn
+        session_id = (side_turn.grounding_conversation_id if side_turn is not None else None) or next(
+            (m.conversation_id for m in reversed(messages) if m.conversation_id), None
+        )
         if session_id is None:
             return model_settings
 

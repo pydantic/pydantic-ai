@@ -614,6 +614,11 @@ def model_metric_attributes(
 def model_request_parameters_attributes(
     model_request_parameters: ModelRequestParameters, *, include_content: bool = True
 ) -> dict[str, AttributeValue]:
+    if (turn := model_request_parameters.ephemeral_turn) is not None and turn.grounding_conversation_id is not None:
+        # An application's conversation id can name a user or tenant; the trace only needs to know it's a side turn.
+        model_request_parameters = replace(
+            model_request_parameters, ephemeral_turn=replace(turn, grounding_conversation_id='<redacted>')
+        )
     serialized = _serialize_model_request_parameters(model_request_parameters)
     if not include_content:
         serialized = _redact_model_request_parameters(serialized)

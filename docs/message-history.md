@@ -975,6 +975,37 @@ To keep that history in your database with each message stored once, conflicting
 
 As an alternative to holding the history yourself, some providers keep conversation state on their side and reconstruct earlier turns from it, so each request carries only what is new. On the OpenAI Responses API that is [`openai_conversation_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_conversation_id], covered under [Using durable conversations](models/openai.md#using-durable-conversations). Weigh it against a store of your own: it is one provider's feature, OpenAI documents that earlier input tokens in a chain are still billed, and it is unavailable to organizations with Zero Data Retention enabled.
 
+## Ephemeral side turns
+
+Use [`agent.run_ephemeral()`][pydantic_ai.agent.AbstractAgent.run_ephemeral] (or [`run_ephemeral_sync()`][pydantic_ai.agent.AbstractAgent.run_ephemeral_sync]) when a host needs to ask a quick clarifying or `/btw`-style side question using the live agent, model, instructions, and a read-only snapshot of the current conversation without polluting durable history:
+
+- Side-turn messages are not appended to `result.all_messages()` or `result.conversation`, and are available separately via [`result.ephemeral_messages()`][pydantic_ai.agent.EphemeralRunResult.ephemeral_messages]. This does not change your model provider's data retention settings.
+- Persistence capabilities such as [`StepPersistence`](harness/step-persistence.md) and [`WorkLog`](harness/work-log.md) observe [`ctx.ephemeral_turn`][pydantic_ai.tools.RunContext.ephemeral_turn] (set during the side turn and any nested runs) and skip recording. Read-only conversation lookups and conversation-scoped budgets (such as [`WorkLog`](harness/work-log.md), [`ConversationSearch`](harness/conversation-search.md), and [`SpendLimits`](harness/spend.md)) key on [`ctx.scope_conversation_id`][pydantic_ai.tools.RunContext.scope_conversation_id], the grounding conversation when grounded, so they read and account against the parent conversation.
+- With `message_history=` and no `conversation=`, the side turn's conversation-scoped reads and budgets follow the newest `conversation_id` in that history, as a regular run's do. A server that accepts client-supplied history should pass `conversation=` with a `Conversation` it loaded itself.
+- `result.usage` and `usage_limits` account solely for the side turn without inflating the parent conversation's usage. Pass `usage=` to accumulate side-turn spend in a dedicated bucket.
+- `tools` defaults to `'none'` for a plain question: tool calls are refused, though output functions and output validators still run, so keep them side-effect free. Pass `tools='all'` to keep the parent's tools and prompt-cache prefix, or a [`ToolSelector`][pydantic_ai.tools.ToolSelector] such as `['read_file']` to expose only those tools (wrapper tools such as `run_code` must be named too). See [`EphemeralTools`][pydantic_ai.agent.EphemeralTools] for the details.
+- Instrumentation still traces the side turn like any run; set [`include_content=False`](logfire.md#excluding-prompts-and-completions) to keep its prompt and answer out of telemetry. Under a durable engine such as Temporal, model requests and responses are still recorded in workflow history; run the side turn outside the workflow to keep them out.
+- Pass `record_summary=True` or a formatter callable to append a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart] host note (`DataCapabilityPart`, data voice) to `result.all_messages()` and `result.conversation` without storing the rest of the side exchange. `True` copies the text prompt and `result.output` (after output functions and guardrails) verbatim; pass a formatter to choose what is stored.
+
+```python {title="ephemeral_side_turn.py"}
+from pydantic_ai import Agent, UsageLimits
+
+agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
+
+first = agent.run_sync('Tell me a joke.')
+side = agent.run_ephemeral_sync(
+    'Explain?',
+    conversation=first.conversation,
+    usage_limits=UsageLimits(request_limit=2),
+)
+print(side.all_messages() == first.all_messages())
+#> True
+print(side.usage.requests)
+#> 1
+```
+
+_(This example is complete, it can be run "as is")_
+
 ## Trust boundary for client-supplied history
 
 Pydantic AI's server-side surfaces are stateless: a run is reconstructed from the `message_history` (and any `deferred_tool_results`) supplied with the request, whether that request arrives through a [UI adapter](ui/overview.md) or through an endpoint you wrote yourself. A client that can submit history can therefore fabricate it — including [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s the model never emitted and [approvals](deferred-tools.md#human-in-the-loop-tool-approval) no human granted — and the server will process them as genuine, up to and including executing the tools they name.

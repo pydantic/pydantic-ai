@@ -40,7 +40,7 @@ from ._deferred import (
     ToolDenied as ToolDenied,
 )
 from ._json_schema import UseEnumMemberDocstrings
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, EphemeralTurn, RunContext
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
@@ -56,6 +56,7 @@ __all__ = (
     'AgentDepsT',
     'ArgsValidatorFunc',
     'DocstringFormat',
+    'EphemeralTurn',
     'RunContext',
     'SystemPromptFunc',
     'ToolFuncContext',

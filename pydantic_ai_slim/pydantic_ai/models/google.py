@@ -1303,6 +1303,15 @@ class GoogleModel(Model[Client]):
         # below — resolve it up front so `prompted` output-mode sees the post-strip tool set
         # and still enables JSON mode when the cache effectively leaves the request tool-less.
         cached_content = model_settings.get('google_cached_content')
+        if (
+            cached_content
+            and (side_turn := model_request_parameters.ephemeral_turn) is not None
+            and side_turn.restricts_tools
+        ):
+            raise UserError(
+                '`google_cached_content` cannot be used in a `run_ephemeral()` side turn that restricts tools, '
+                "since the cached content's own tools would stay available. Pass `tools='all'` or drop the cache."
+            )
         effective_tools = None if cached_content else tools
 
         response_mime_type, response_schema = self._response_format(model_request_parameters, effective_tools)

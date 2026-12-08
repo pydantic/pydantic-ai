@@ -1310,3 +1310,18 @@ class TestPeers:
             Peers(network=network, max_listed=limit)
         with pytest.raises(UserError, match='positive'):
             Peers(network=network, max_message_bytes=limit)
+
+
+async def test_side_turn_leaves_peer_messages_for_the_next_turn() -> None:
+    network = InMemoryPeerNetwork()
+    sender = network.join(handle='api')
+    inbox = LocalPeerInbox()
+    receiving = network.join(handle='client', inbox=inbox)
+    await sender.send((await sender.peers())[0].id, 'peer context', key='peer context')
+    agent = Agent(text_model(), capabilities=[Peers(network=receiving, inbox=inbox)])
+
+    await agent.run_ephemeral('btw')
+    assert len(await inbox.pending()) == 1
+
+    await agent.run('go')
+    assert await inbox.pending() == []

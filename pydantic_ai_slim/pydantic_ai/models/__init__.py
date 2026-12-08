@@ -115,7 +115,7 @@ from .._json_schema import (
 from .._output import StructuredTextOutputSchema
 from .._parts_manager import ModelResponsePartsManager
 from .._removed_names import removed_names_getattr
-from .._run_context import RunContext
+from .._run_context import EphemeralTurn, RunContext
 from .._special_tokens import (
     StreamRestorer,
     break_special_tokens,
@@ -540,6 +540,14 @@ class ModelRequestParameters:
     Like [`thinking`][pydantic_ai.models.ModelRequestParameters.thinking], this is the requested
     unified value: provider-specific cache settings take precedence in the model's request mapping
     without changing it.
+    """
+
+    ephemeral_turn: Annotated[EphemeralTurn | None, Field(exclude_if=lambda turn: turn is None)] = None
+    """The [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] side turn this request belongs to, if any.
+
+    Also set, with `nested=True`, on the requests of runs nested inside it. Models refuse provider-side conversation
+    state for any of them, since a side turn writes nothing durable, and drop provider-native passthrough tools from
+    their settings when it [`restricts_tools`][pydantic_ai.tools.EphemeralTurn.restricts_tools].
     """
 
     def instruction_visibility_of(self, part: InstructionPart) -> InstructionVisibility:
@@ -2021,6 +2029,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 | model_request_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
             ),
             _telemetry_mcp_url_tool_names=tool_names,
+            # The side-turn marker isn't the model's to drop: adapters refuse durable provider state by it.
+            ephemeral_turn=model_request_parameters.ephemeral_turn,
         )
         params = prepare_return_schemas(
             params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)

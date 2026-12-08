@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolsetInstructionSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
@@ -189,6 +190,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # Ephemeral side turns must not share cached task results with durable runs (or vice versa).
+        # Projected only when set, so the keys of normal runs are unchanged.
+        **({'ephemeral_turn': value.ephemeral_turn} if value.ephemeral_turn is not None else {}),
     }
 
 
@@ -260,6 +264,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}
+    if isinstance(obj, ModelRequestParameters) and obj.ephemeral_turn is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'ephemeral_turn'}
     return excluded_fields
 
 

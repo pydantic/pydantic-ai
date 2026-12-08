@@ -57,7 +57,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
-    reject_run_timeout,
+    reject_unsupported_run,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
@@ -410,7 +410,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
 
         @flow(name=f'{self._name} Run')
         async def wrapped_run_flow() -> AgentRunResult[Any]:
@@ -649,7 +649,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
 
         reject_cancellation_token(cancellation_token, engine='Prefect')
 
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
 
         @flow(name=f'{self._name} Sync Run')
         def wrapped_run_sync_flow() -> AgentRunResult[Any]:
@@ -834,7 +834,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
         if FlowRunContext.get() is not None:
             raise UserError(
                 '`agent.run_stream()` cannot be used inside a Prefect flow. '
@@ -1025,7 +1025,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             handle over `AgentStreamEvent`s ending with a final `AgentRunResultEvent` carrying the run result.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
         super_run_stream_events = super().run_stream_events
 
         @asynccontextmanager
@@ -1254,7 +1254,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
         if model is not None and not isinstance(model, PrefectModel):
             raise UserError(
                 'Non-Prefect model cannot be set at agent run time inside a Prefect flow, it must be set at agent creation time.'

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, overload
@@ -10,7 +11,7 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
+from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, EphemeralTurn, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
@@ -49,6 +50,7 @@ AgentDepsT = TypeVar('AgentDepsT', default=object, covariant=True)
 _str_set_ta: TypeAdapter[set[str]] = TypeAdapter(set[str])
 _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
     ('usage', dict, TypeAdapter(RunUsage)),
+    ('ephemeral_turn', dict, TypeAdapter(EphemeralTurn)),
     ('usage_limits', dict, TypeAdapter(UsageLimits)),
     ('deadline', str, TypeAdapter(datetime)),
     ('loaded_capability_ids', list, _str_set_ta),
@@ -105,6 +107,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
+    ('ephemeral_turn', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -343,6 +346,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        if (ephemeral_turn := ctx.ephemeral_turn) is not None:
+            serialized['ephemeral_turn'] = dataclasses.asdict(ephemeral_turn)
         return serialized
 
     @classmethod

@@ -259,6 +259,22 @@ def context_window_fraction(messages: Sequence[_messages.ModelMessage], context_
     return None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class EphemeralTurn:
+    """How a run takes part in an ephemeral side turn, as [`RunContext.ephemeral_turn`][pydantic_ai.tools.RunContext.ephemeral_turn]."""
+
+    grounding_conversation_id: str | None = None
+    """The parent conversation the side turn is grounded on, if any. `None` on a nested run."""
+    restricts_tools: bool = False
+    """Whether the side turn restricts its tools (`tools` isn't `'all'`), so `CodeMode` makes mounts read-only and
+    models drop provider-native passthrough tools. `False` on a nested run."""
+    nested: bool = False
+    """Whether this run was started inside the side turn, like a sub-agent a delegated tool runs, rather than being it.
+
+    A nested run keeps its own tools and conversation, but still writes no durable records.
+    """
+
+
 @dataclasses.dataclass(repr=False, kw_only=True)
 class RunContext(Generic[RunContextAgentDepsT]):
     """Information about the current call."""
@@ -339,6 +355,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """Metadata from `DeferredToolResults.metadata[tool_call_id]`, available when `tool_call_approved=True`."""
     partial_output: bool = False
     """Whether the output passed to an output validator is partial."""
+    ephemeral_turn: EphemeralTurn | None = None
+    """The ephemeral side turn this run is part of, or `None` for a durable run.
+
+    Set on a [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] side turn and on every agent run nested
+    inside it. Persistence capabilities (such as `StepPersistence` and `WorkLog`) skip writing durable records when
+    it's set.
+    """
     run_id: str | None = None
     """Unique identifier for the agent run.
 
@@ -656,6 +679,18 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         realtime = sys.modules.get('pydantic_ai.realtime')
         return realtime is not None and isinstance(self.model, realtime.RealtimeModel)
+
+    @property
+    def scope_conversation_id(self) -> str | None:
+        """The conversation whose stored state this run reads and accounts against.
+
+        A grounded side turn's [`grounding_conversation_id`][pydantic_ai.tools.EphemeralTurn.grounding_conversation_id],
+        otherwise [`conversation_id`][pydantic_ai.tools.RunContext.conversation_id]. Capabilities keying
+        conversation-scoped stores or budgets (such as `WorkLog`, `ConversationSearch` and `SpendLimits`) use it.
+        """
+        if (turn := self.ephemeral_turn) is not None and turn.grounding_conversation_id is not None:
+            return turn.grounding_conversation_id
+        return self.conversation_id
 
     @property
     def in_durable_context(self) -> bool:

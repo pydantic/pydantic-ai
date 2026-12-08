@@ -6557,3 +6557,16 @@ async def test_empty_stream_raises_model_empty_response_error(allow_model_reques
     with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with Agent(model).run_stream('hello'):
             pass
+
+
+async def test_compound_refuses_restricted_side_turn(allow_model_requests: None):
+    mock_client = MockGroq.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    agent = Agent(GroqModel('groq/compound', provider=GroqProvider(groq_client=mock_client)))
+
+    with pytest.raises(UserError, match='always runs its hosted web search'):
+        await agent.run_ephemeral('Side question')
+    assert (await agent.run_ephemeral('Side question', tools='all')).output == 'ok'
+
+    plain_client = MockGroq.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    plain = Agent(GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=plain_client)))
+    assert (await plain.run_ephemeral('Side question')).output == 'ok'

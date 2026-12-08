@@ -509,7 +509,9 @@ class GoogleInteractionsModel(Model[Client]):
             request['system_instruction'] = '\n\n'.join(instructions)
         response_format: gi.CreateModelInteractionResponseFormatParam | None
         tools, response_format = self._map_tools(params)
-        if 'google_interactions_native_tools' in settings:
+        if 'google_interactions_native_tools' in settings and not (
+            (side_turn := params.ephemeral_turn) is not None and side_turn.restricts_tools
+        ):
             tools.extend(_NATIVE_TOOLS.validate_python(settings['google_interactions_native_tools']))
         if tools:
             request['tools'] = tools

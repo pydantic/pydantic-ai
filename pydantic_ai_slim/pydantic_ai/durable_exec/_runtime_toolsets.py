@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
+from .._ephemeral import ephemeral_run_pending
 from ..exceptions import UserError
 from ..toolsets import AbstractToolset
 
@@ -43,12 +44,17 @@ def reject_cancellation_token(cancellation_token: object | None, *, engine: str)
         raise cancellation_token_unsupported_error(engine)
 
 
-def reject_run_timeout(timeout: float | None, *, wrapper: str, capability: str) -> None:
-    """Reject a run `timeout` on a deprecated durable wrapper agent, which has no replay-safe clock."""
+def reject_unsupported_run(timeout: float | None, *, wrapper: str, capability: str) -> None:
+    """Reject a run `timeout` or a `run_ephemeral()` side turn on a deprecated durable wrapper agent."""
     if timeout is not None:
         raise UserError(
             f'`timeout` is not supported by the deprecated `{wrapper}`. Use the `{capability}` capability, '
             "which keeps the run's deadline when the durable execution is replayed or recovered."
+        )
+    if ephemeral_run_pending():
+        raise UserError(
+            f'`run_ephemeral()` is not supported by the deprecated `{wrapper}`. Use the `{capability}` capability '
+            'on `Agent` instead.'
         )
 
 

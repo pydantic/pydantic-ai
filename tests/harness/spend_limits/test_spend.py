@@ -4070,3 +4070,33 @@ def test_spend_composition_warning_is_a_deprecated_alias() -> None:
 
     with pytest.raises(AttributeError, match='has no attribute'):
         _ = spend.NotAnExport
+
+
+async def test_conversation_budget_accounts_grounded_ephemeral_side_turns() -> None:
+    """`Budget(window='conversation')` charges grounded side turns against the parent conversation bucket."""
+    store = InMemorySpendStore()
+    guard = SpendLimits[None](
+        budgets=[Budget(usd=Decimal('2'), window='conversation')],
+        store=store,
+        price=lambda _response: Decimal('1'),
+    )
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=[], custom_output_text='ok'),
+        deps_type=type(None),
+        capabilities=[guard],
+    )
+
+    turn1 = await agent.run('Main turn', conversation_id='conv-cap')
+    side = await agent.run_ephemeral('Side check', conversation=turn1.conversation)
+    assert side.side_conversation_id != 'conv-cap'
+
+    # Both turns charged the parent conversation bucket ($2), with no orphan bucket for the side ID.
+    parent_status = (await guard.status(_run_ctx(conversation_id='conv-cap')))[0]
+    side_status = (await guard.status(_run_ctx(conversation_id=side.side_conversation_id)))[0]
+    assert parent_status.spent.usd == Decimal('2')
+    assert parent_status.spent.requests == 2
+    assert side_status.spent.requests == 0
+
+    # Further grounded side turns are blocked once the parent conversation's budget is exhausted.
+    with pytest.raises(SpendLimitExceeded):
+        await agent.run_ephemeral('Second side check', conversation=turn1.conversation)

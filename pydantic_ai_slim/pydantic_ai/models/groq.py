@@ -318,6 +318,15 @@ class GroqModel(Model[AsyncGroq]):
                 "Use a compound model such as 'groq/compound', or a local fallback such as "
                 "`WebSearch(local='duckduckgo')`."
             )
+        if (
+            self.profile.get('groq_always_has_web_search_builtin_tool', False)
+            and (side_turn := model_request_parameters.ephemeral_turn) is not None
+            and side_turn.restricts_tools
+        ):
+            raise UserError(
+                f'Groq model {self.model_name!r} always runs its hosted web search, so it cannot take a `run_ephemeral()` '
+                "side turn that restricts tools. Pass `tools='all'` or use another model."
+            )
         return super().prepare_request(model_settings, model_request_parameters)
 
     async def request(

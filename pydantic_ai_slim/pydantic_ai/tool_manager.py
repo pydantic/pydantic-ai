@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._ephemeral import DISABLED_TOOL_CALL_MESSAGE, DisabledFunctionToolset
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -919,6 +920,9 @@ class ToolManager(Generic[AgentDepsT]):
             raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}')
         if (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
             raise _ToolUnavailable(unavailable, tool)
+        if isinstance(tool.toolset, DisabledFunctionToolset):
+            # Refused before validation and execution hooks, so a disabled call reaches no hook.
+            raise _ToolUnavailable(DISABLED_TOOL_CALL_MESSAGE, tool)
         return name, tool
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:
