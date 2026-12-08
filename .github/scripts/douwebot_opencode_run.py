@@ -77,6 +77,8 @@ OPENCODE_GO = Provider(
     frozenset({'provider.go-limit', 'provider.quota'}),
     restart_on_failure=True,
 )
+# A second OpenCode Go subscription, which only a configured chain runs.
+OPENCODE_GO_2 = replace(OPENCODE_GO, secret_variable='OPENCODE_API_KEY_2', plan='OpenCode Go 2')
 # The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only. A configured
 # chain's next link takes a run the Coding Plan's quota or rate limit refused, and restarts a run it rate-limited after
 # steps.
@@ -141,7 +143,8 @@ MISTRAL = Provider(
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
-    (provider.name, provider.secret_variable): provider for provider in (OPENCODE_GO, ZAI, OPENCODE_ZEN_FREE, MISTRAL)
+    (provider.name, provider.secret_variable): provider
+    for provider in (OPENCODE_GO, OPENCODE_GO_2, ZAI, OPENCODE_ZEN_FREE, MISTRAL)
 }
 
 

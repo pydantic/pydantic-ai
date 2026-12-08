@@ -204,16 +204,22 @@ class BrowserAnswerer:
             diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
-        return decision(await self._ask(approval_question(request), approval=approval, terminal=terminal))
+        response = await self._ask(
+            approval_question(request), approval=approval, needs_user_approval=True, terminal=terminal
+        )
+        return decision(response)
 
     async def approve_plan(self, request: PlanApprovalRequest) -> PlanApprovalDecision:
         """Ask whether a proposed plan is approved, in the browser and racing the terminal when present."""
         terminal = None if self._terminal_plan_approval is None else partial(self._terminal_plan_approval, request)
-        return plan_approval_decision(await self._ask(plan_approval_question(request), terminal=terminal))
+        response = await self._ask(plan_approval_question(request), needs_user_approval=True, terminal=terminal)
+        return plan_approval_decision(response)
 
     async def approve_call(self, call: ToolCallPart) -> PermissionDecision:
         """Ask whether a held call `/permissions` does not hold may run, such as a `requires_approval=True` tool's."""
-        return decision(await self(call_approval_question(call)))
+        request = call_approval_question(call)
+        terminal = None if self._terminal is None else partial(self._terminal, request)
+        return decision(await self._ask(request, needs_user_approval=True, terminal=terminal))
 
     async def _ask(
         self,
@@ -221,9 +227,15 @@ class BrowserAnswerer:
         *,
         terminal: Callable[[], Awaitable[AskUserResponse]] | None,
         approval: ApprovalInfo | None = None,
+        needs_user_approval: bool = False,
     ) -> AskUserResponse:
         child = DelegationTasks.child_id()
-        questions = questions_info(request, asker=None if child is None else f'Task [{child[:8]}]', approval=approval)
+        questions = questions_info(
+            request,
+            asker=None if child is None else f'Task [{child[:8]}]',
+            approval=approval,
+            needs_user_approval=needs_user_approval,
+        )
         session = self._session()
         entry = _Open(
             questions=questions, request=request, answered=asyncio.get_running_loop().create_future(), session=session

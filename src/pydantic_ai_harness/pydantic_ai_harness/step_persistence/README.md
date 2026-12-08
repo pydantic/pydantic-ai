@@ -378,17 +378,17 @@ compacted history, and retention may delete older ones.
 
 ## Backends
 
-- `InMemoryStepStore` -- process-local; for tests.
-- `FileStepStore(directory)` -- one directory per run, `<directory>/<run_id>/`:
-    - `run.json` -- the `RunRecord` (lineage)
-    - `events.jsonl` -- append-only `StepEvent`s
-    - `tool_effects.jsonl` -- append-only `ToolEffectRecord`s
-    - `snapshot-keys.jsonl` -- replay-suppression keys, kept through snapshot
+- `InMemoryStepStore`: process-local; for tests.
+- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`:
+    - `run.json`: the `RunRecord` (lineage)
+    - `events.jsonl`: append-only `StepEvent`s
+    - `tool_effects.jsonl`: append-only `ToolEffectRecord`s
+    - `snapshot-keys.jsonl`: replay-suppression keys, kept through snapshot
       pruning
-    - `snapshots/{seq}.json` -- `ContinuableSnapshot`s, named by a per-run
+    - `snapshots/{seq}.json`: `ContinuableSnapshot`s, named by a per-run
       counter rather than `step_index`, which resets to 0 each `Agent.run` call
       and would collide when a `run_id` is reused.
-- `SqliteStepStore(database='runs.db')` -- one SQLite file with tables `runs`,
+- `SqliteStepStore(database='runs.db')`: one SQLite file with tables `runs`,
   `events`, `snapshots`, `snapshot_idempotency_keys`, `tool_effects`,
   `snapshot_messages` and `snapshot_message_refs` (see
   [Storing each message once](#storing-each-message-once)), and `media` (see
@@ -400,7 +400,7 @@ compacted history, and retention may delete older ones.
   `connection=` instead of `database=` to share a `sqlite3.Connection`, opened
   with `check_same_thread=False` because hooks run on a worker thread; the store
   leaves its busy timeout and journal mode as you set them.
-- `MongoStepStore(client= or db_url=, database=...)` -- collections `runs`,
+- `MongoStepStore(client= or db_url=, database=...)`: collections `runs`,
   `events`, `snapshots`, `snapshot_messages`, `snapshot_idempotency_keys`,
   `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration
   atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs
@@ -413,7 +413,7 @@ compacted history, and retention may delete older ones.
   `MongoMediaStore` on the same client by default. The threshold is per value, so
   a message of many smaller parts can still exceed MongoDB's 16 MiB document limit
   and fail on insert; lower it if that is a risk.
-- `PostgresStepStore(pool, table='step_persistence')` -- tables `{table}_runs`,
+- `PostgresStepStore(pool, table='step_persistence')`: tables `{table}_runs`,
   `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`,
   `{table}_messages`, `{table}_tool_effects`, and `{table}_media` (see
   [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a
@@ -435,17 +435,20 @@ natively async.
 ### What `MongoStepStore` creates on first write
 
 On its first write, `MongoStepStore` creates the indexes its collections need
-(the default `MongoMediaStore` creates its own; see the
-[media docs](../media/)). Before pointing the store at an existing deployment:
+(the default `MongoMediaStore` creates its own; see
+[Media Externalization](../media/)). Before pointing the store at an existing
+deployment:
 
-- The connecting user needs privilege to create indexes; a restricted Atlas role
+- The connecting user needs index-creation privileges; a restricted Atlas role
   fails on the first write, not at construction.
 - Unique index creation fails if `tool_effects` already holds duplicate
   `(run_id, tool_call_id)` pairs.
 - Building indexes on populated collections adds latency and I/O on that first
   call.
 - `RunRecord.metadata` and `StepEvent.metadata` keys containing `.` or starting
-  with `$` require MongoDB 5.0 or later.
+  with `$` require
+  [MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/),
+  and keys containing a NULL byte are rejected client-side by the BSON encoder.
 
 Install MongoDB support:
 
@@ -476,9 +479,10 @@ pointing the store at an existing database:
   operation, not at construction.
 - Processes starting together serialize schema creation rather than colliding in
   the catalog.
-- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase
-  only, since PostgreSQL folds unquoted identifiers). Anything else raises
-  `ValueError` at construction.
+- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters, so derived
+  names fit PostgreSQL's 63-byte identifier limit; lowercase only, since
+  PostgreSQL folds unquoted identifiers. Anything else raises `ValueError` at
+  construction.
 - There is no migration: an existing same-named table with a different layout is
   left as is, and fails on the first statement that references a missing column.
 
@@ -625,7 +629,7 @@ FileStepStore('runs', media_store=None)
 SqliteStepStore(database='runs.db', media_store=None)
 ```
 
-See the [media docs](../media/) for the built-in `MediaStore` backends
+See [Media Externalization](../media/) for the built-in `MediaStore` backends
 (`FileMediaStore`, `SqliteMediaStore`, `S3MediaStore`, `MongoMediaStore`,
 `PostgresMediaStore`), `public_url` resolvers, `MediaContext`, `key_strategy`,
 and the walker helpers.

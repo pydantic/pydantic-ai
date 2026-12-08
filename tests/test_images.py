@@ -479,6 +479,7 @@ def test_known_openai_image_generation_model_names():
         'openai:gpt-image-1-mini',
         'openai:gpt-image-1.5',
         'openai:gpt-image-2',
+        'openai:gpt-image-2.5-flare',
         'openai:gpt-image-2.6-flare',
         'openai:gpt-image-2.6-sunburst',
     }
@@ -699,7 +700,10 @@ def test_google_extended_ratio_dimensions_match_the_live_api(aspect_ratio: str, 
         google_geometry.resolve_google_dimensions('gemini-3.1-flash-lite-image', tiers['512'])
 
 
-@pytest.mark.parametrize('model_name', ['gpt-image-2', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'])
+@pytest.mark.parametrize(
+    'model_name',
+    ['gpt-image-2', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'],
+)
 @pytest.mark.parametrize(
     ('dimensions', 'error_message'),
     [
@@ -711,10 +715,11 @@ def test_google_extended_ratio_dimensions_match_the_live_api(aspect_ratio: str, 
 def test_openai_gpt_image_2_rejects_out_of_bounds_dimensions(
     model_name: str, dimensions: tuple[int, int], error_message: str
 ):
-    """GPT Image 2.6 takes the GPT Image 2 size limits.
+    """GPT Image 2.5 and 2.6 take the GPT Image 2 size limits.
 
-    The live Images API rejects `1000x1000`, `800x800`, `3856x1296`, `3840x1024` and `3840x2224` for
-    both 2.6 models with the same messages as for `gpt-image-2`.
+    OpenAI's image generation guide gives GPT Image 2.5 the GPT Image 2 limits. The live Images API
+    rejects `1000x1000`, `800x800`, `3856x1296`, `3840x1024` and `3840x2224` for both 2.6 models with
+    the same messages as for `gpt-image-2`.
     """
     with pytest.raises(UserError, match=error_message):
         openai_geometry.resolve_openai_dimensions(model_name, dimensions)
@@ -3812,6 +3817,10 @@ def _openai_png_response() -> ImagesResponse:
     [
         'gpt-image-2',
         'gpt-image-2-2026-04-21',
+        'gpt-image-2.5-flare',
+        'gpt-image-2.5-flare-2026-09-08',
+        'gpt-image-2.5-sunburst',
+        'gpt-image-2.5-sunburst-2026-09-08',
         'gpt-image-2.6-flare',
         'gpt-image-2.6-flare-2026-12-01',
         'gpt-image-2.6-sunburst',
