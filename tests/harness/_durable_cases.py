@@ -2,9 +2,9 @@
 
 `tests/harness/test_durable_tool_io.py` runs the suite under DBOS, `tests/harness/test_durable_temporal_replay.py`
 under Temporal, `tests/harness/test_durable_prefect.py` under Prefect, `tests/harness/test_durable_aws_lambda.py` under
-AWS Lambda, and `tests/harness/test_durable_absurd.py` under Absurd. `BuiltInEngineSuite` feeds them every case D1
-applies to and every scenario the public `SCENARIO_RUNS` scripts, and pins the units each case records to its
-`durable_steps`.
+AWS Lambda, `tests/harness/test_durable_absurd.py` under Absurd, and `tests/harness/test_durable_pgtask.py` under
+pgtask. `BuiltInEngineSuite` feeds them every case D1 applies to and every scenario the public `SCENARIO_RUNS` scripts,
+and pins the units each case records to its `durable_steps`.
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
     aren't pinned.
     """
 
-    durable_steps: ClassVar[Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd']]
+    durable_steps: ClassVar[Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask']]
     """The `DurableSteps` field that pins the units each case records under the engine."""
     model_request_units: ClassVar[tuple[str, str]]
     """The engine's unit for a model request, and for a streamed one."""
