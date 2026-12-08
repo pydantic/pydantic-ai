@@ -137,10 +137,12 @@ def _run_otel_messages(
 
     The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
     """
-    from pydantic_ai.models.instrumented import InstrumentationSettings
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
 
     convert = settings.messages_to_otel_messages
-    if getattr(convert, '__func__', None) is InstrumentationSettings.messages_to_otel_messages:
+    if getattr(convert, '__func__', None) is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
         # The built-in conversion converts each message on its own, so the history can be converted in two
         # pieces, converting each message once.
         old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)

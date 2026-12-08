@@ -6075,15 +6075,19 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
     Each conversion walks every tool result, which for a large one blocks the event loop.
     """
     converted: list[int] = []
-    convert = InstrumentationSettings.messages_to_otel_messages
+    convert_request = InstrumentationSettings._request_otel_messages  # pyright: ignore[reportPrivateUsage]
+    convert_response = InstrumentationSettings._response_otel_message  # pyright: ignore[reportPrivateUsage]
 
-    def counting_convert(
-        self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
-    ) -> list[Any]:
-        converted.extend(id(message) for message in messages)
-        return convert(self, messages, mcp_url_ids=mcp_url_ids)
+    def counting_request(self: InstrumentationSettings, message: ModelRequest) -> list[Any]:
+        converted.append(id(message))
+        return convert_request(self, message)
 
-    monkeypatch.setattr(InstrumentationSettings, 'messages_to_otel_messages', counting_convert)
+    def counting_response(self: InstrumentationSettings, message: ModelResponse, sensitive_names: set[str]) -> Any:
+        converted.append(id(message))
+        return convert_response(self, message, sensitive_names)
+
+    monkeypatch.setattr(InstrumentationSettings, '_request_otel_messages', counting_request)
+    monkeypatch.setattr(InstrumentationSettings, '_response_otel_message', counting_response)
     agent = Agent(FunctionModel(_answer), tools=[a_tool], capabilities=[Instrumentation()])
     result = agent.run_sync('call a tool')
     converted.clear()
@@ -6097,36 +6101,42 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize('on', ['class', 'instance'])
+@pytest.mark.parametrize('on', ['class', 'base_class', 'instance'])
 def test_run_span_passes_an_override_the_whole_history(
-    on: Literal['class', 'instance'],
+    on: Literal['class', 'base_class', 'instance'],
     capfire: CaptureLogfire,
     get_logfire_summary: Callable[[], LogfireSummary],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An override of `messages_to_otel_messages` still converts the run's whole history in one call."""
-
+    default_convert = InstrumentationSettings.messages_to_otel_messages
     recorded: list[Any] = []
+    seen_lengths: list[int] = []
 
     def first_message(
         self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
     ) -> list[Any]:
+        seen_lengths.append(len(messages))
         # Refills one list, so the whole history's result has to be recorded before the tail is converted.
-        recorded[:] = InstrumentationSettings.messages_to_otel_messages(self, messages[:1], mcp_url_ids=mcp_url_ids)
+        recorded[:] = default_convert(self, messages[:1], mcp_url_ids=mcp_url_ids)
         return recorded
 
     class FirstMessageSettings(InstrumentationSettings):
         messages_to_otel_messages = first_message
 
+    if on == 'base_class':
+        monkeypatch.setattr(InstrumentationSettings, 'messages_to_otel_messages', first_message)
     settings = FirstMessageSettings() if on == 'class' else InstrumentationSettings()
     if on == 'instance':
         monkeypatch.setattr(settings, 'messages_to_otel_messages', first_message.__get__(settings))
     agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=settings)])
     history = agent.run_sync('question 1').all_messages()
     capfire.exporter.clear()
+    seen_lengths.clear()
 
-    agent.run_sync('question 2', message_history=history)
+    result = agent.run_sync('question 2', message_history=history)
 
+    assert len(result.all_messages()) in seen_lengths
     run_span = get_logfire_summary().attributes[0]
     assert json.loads(run_span['pydantic_ai.all_messages']) == snapshot(
         [{'role': 'user', 'parts': [{'type': 'text', 'content': 'question 1'}]}]
