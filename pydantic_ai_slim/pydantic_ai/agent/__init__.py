@@ -3669,8 +3669,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3857,8 +3857,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it

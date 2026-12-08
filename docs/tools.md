@@ -547,14 +547,15 @@ remain stricter: those tools execute one at a time, regardless of a higher numer
 
 ## Behavior Annotations {#behavior-annotations}
 
-You can declare what a tool _does to the world_ using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
-a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`:
+You can declare how a tool behaves using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
+a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`:
 
 - `read_only`: the tool does not modify its environment.
 - `destructive`: the tool may perform destructive updates (only meaningful when not `read_only`).
 - `idempotent`: calling the tool repeatedly with the same arguments has no additional effect (only meaningful when not `read_only`).
 - `open_world`: the tool interacts with an "open world" of external entities (e.g. a web search), rather than a closed domain (e.g. a memory store).
 - `long_running`: the tool typically takes seconds or more to complete. MCP has no equivalent, so tools from an MCP server never set it.
+- `model_facing`: the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at), so it only does its job when the model calls it and sees the result directly. MCP has no equivalent, so tools from an MCP server never set it. Pydantic AI sets it on `search_tools` and `load_capability`, and [Code Mode](harness/code-mode.md) keeps such tools as direct tool calls instead of moving them into `run_code`.
 
 ```python {title="tool_annotations.py"}
 from pydantic_ai import Agent, ToolAnnotations
@@ -576,7 +577,7 @@ Annotations are facts you state about a tool, and they're never sent to the mode
 annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
 anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
 [`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
-default. How a tool runs is also set by separate fields on the tool:
+default, and [Code Mode](harness/code-mode.md) keeps a `model_facing` tool out of `run_code`. How a tool runs is also set by separate fields on the tool:
 
 - `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
