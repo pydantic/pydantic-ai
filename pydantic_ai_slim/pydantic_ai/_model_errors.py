@@ -2,6 +2,7 @@
 
 from __future__ import annotations as _annotations
 
+import re
 import sys
 from collections.abc import Iterator, Mapping
 from typing import Protocol, cast
@@ -126,13 +127,22 @@ def openai_compatible_status(code: str | None, error_type: str | None) -> int | 
     return None
 
 
-def rejects_forced_tool_choice(status_code: int | None, message: object) -> bool:
+def rejects_forced_tool_choice(status_code: int | None, message: object, param: object = None) -> bool:
     """Whether an OpenAI-compatible 400 says it rejects the request's `tool_choice`, e.g. one that only accepts `"auto"`.
 
-    Providers word it differently, so this only reads that the message names `tool_choice`. The caller must know the
-    request sent a forced one, or the rejection could be of anything else about it.
+    That's an error whose `param` is `tool_choice`, or whose message names `tool_choice` as something it only
+    supports, or doesn't support, so a rejection that merely quotes the request isn't taken for one. The caller must
+    know the request sent a forced `tool_choice`, or the rejection could be of anything else about it.
     """
-    return status_code == 400 and isinstance(message, str) and 'tool_choice' in message.lower()
+    if status_code != 400:
+        return False
+    if param == 'tool_choice':
+        return True
+    return isinstance(message, str) and _TOOL_CHOICE_REJECTION.search(message) is not None
+
+
+_TOOL_CHOICE_REJECTION = re.compile(r'(?=.*tool_choice)(?=.*(?:\bsupport|\bonly\b))', re.IGNORECASE | re.DOTALL)
+"""A message naming `tool_choice` along with what it supports, like Meta's `only "auto" is supported for tool_choice`."""
 
 
 def openai_compatible_category(

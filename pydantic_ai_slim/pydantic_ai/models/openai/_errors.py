@@ -153,7 +153,9 @@ def status_error(
     if (
         forced_tool_choice
         and category is ModelRequestRejectedError
-        and _model_errors.rejects_forced_tool_choice(status_code, message)
+        and _model_errors.rejects_forced_tool_choice(
+            status_code, message, reported.get('param') if _utils.is_str_dict(reported) else None
+        )
     ):
         return _HTTPModelFeatureUnsupportedError(
             status_code,

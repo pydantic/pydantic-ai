@@ -1397,8 +1397,12 @@ class GraphAgentState:
     """Internal: the default output mode each model's first request this run resolved to, keyed by model ID.
 
     See `_keep_default_output_mode`."""
-    unforced_tool_choice_models: set[str] = dataclasses.field(default_factory=set[str])
-    """Internal: the IDs of the models that rejected a forced `tool_choice` Pydantic AI resolved itself this run.
+    unforced_tool_choice_models: set[tuple[type[models.Model], str]] = dataclasses.field(
+        default_factory=set[tuple[type[models.Model], str]]
+    )
+    """Internal: the class and ID of the models that rejected a forced `tool_choice` Pydantic AI resolved itself this run.
+
+    The class tells apart models of the same ID that speak different APIs, like Chat Completions and Responses.
 
     Their requests leave it unforced from then on; see `_unforce_tool_choice`."""
     compactions: list[_messages.CompactionRecord] = dataclasses.field(default_factory=list[_messages.CompactionRecord])
@@ -2593,11 +2597,16 @@ def _switch_to_tool_output(
     return True
 
 
+def _tool_choice_route(model: models.Model) -> tuple[type[models.Model], str]:
+    """The class and ID of the model serving `model`, which is what a rejection of a forced `tool_choice` is about."""
+    return type(unwrap_model(model)), model.model_id
+
+
 def _with_unforced_tool_choice(
     state: GraphAgentState, model: models.Model, params: models.ModelRequestParameters
 ) -> models.ModelRequestParameters:
     """`params`, with the forced `tool_choice` Pydantic AI resolved itself left unforced if the run found `model` rejects it."""
-    if model.model_id not in state.unforced_tool_choice_models:
+    if _tool_choice_route(model) not in state.unforced_tool_choice_models:
         return params
     return replace(params, _unforced_tool_choice=True)
 
@@ -2633,7 +2642,7 @@ def _unforce_tool_choice(state: GraphAgentState, request_context: ModelRequestCo
         or not _forces_tool_choice_itself(request_context)
     ):
         return False
-    state.unforced_tool_choice_models.add(request_context.model.model_id)
+    state.unforced_tool_choice_models.add(_tool_choice_route(request_context.model))
     return True
 
 
