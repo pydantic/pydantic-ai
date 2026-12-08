@@ -65,4 +65,5 @@ class BubblewrappedWorkspace(WrapperCapability[AgentDepsT]):
         if backend is None:
             return None
         workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-        return BubblewrapWorkspace(workspace, network=self.allow_internet_access, bwrap_args=self.bwrap_args)
+        network = self.allow_internet_access if self.network is None else self.network
+        return BubblewrapWorkspace(workspace, network=network, bwrap_args=self.bwrap_args)

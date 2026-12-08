@@ -731,6 +731,11 @@ async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Pat
     result = await agent.run('go')
     assert workspace_layers(result.workspace) == [BubblewrapWorkspace, LocalWorkspaceBackend]
 
+    capability = BubblewrappedWorkspace(wrapped, allow_internet_access=True)
+    capability.network = False
+    result = await Agent(TestModel(), capabilities=[capability]).run('go')
+    assert isinstance(result.workspace, BubblewrapWorkspace) and result.workspace.durable_policy()[0] is False
+
 
 @pytest.mark.parametrize(
     ('works', 'require_live', 'outcome'),
