@@ -2084,3 +2084,51 @@ async def test_a_task_saved_without_usage_reads_it_from_its_history(tmp_path: Pa
     async with DelegationTasks(directory=tmp_path).opened() as old:
         assert old.records[task_id].usage is None
         assert await anyio.to_thread.run_sync(old.usage, task_id) == EXPECTED_USAGE
+
+
+def retained(owner: DelegationTasks) -> list[int]:
+    """How many entries `owner` keeps besides its records, and the largest digest of a task saved with its history."""
+    state = owner._workers, owner._released, owner._save_locks, owner._stopping  # pyright: ignore[reportPrivateUsage]
+    digests = owner._history_on_disk.values()  # pyright: ignore[reportPrivateUsage]
+    return [*map(len, state), max(map(len, digests), default=0)]
+
+
+async def test_settled_tasks_leave_only_their_records(tmp_path: Path) -> None:
+    """A settled task keeps no worker, lock, release event or saved copy of itself, and still resumes."""
+    child = Agent(TestModel(custom_output_text='x' * 4096), deps_type=object, name='worker')
+
+    async def run(record: DelegationTask) -> str:
+        return (await child.run(record.prompt, message_history=record.messages)).output
+
+    async def delegate(conversation_id: str, *, background: bool = False, resume: str | None = None) -> str:
+        return await owner.delegate(
+            agent_name='worker',
+            prompt='p' * 512,
+            conversation_id=conversation_id,
+            model=None,
+            background=background,
+            resume=resume,
+            run=run,
+        )
+
+    owner = DelegationTasks(directory=tmp_path)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with owner.opened():
+            for conversation_id in ('a', 'b'):
+                for background in (False, True):
+                    await delegate(conversation_id, background=background)
+            await owner.wait_children(None)
+            await asyncio.sleep(0)
+            assert len(owner.records) == 4
+            assert retained(owner) == [0, 0, 0, 0, 16]
+
+            first = next(iter(owner.records.values()))
+            history = await saved_history(owner, first.id)
+            assert (await delegate(first.conversation_id, resume=first.id)).startswith(f'Task {first.id} (ok)')
+            assert first.generation == 2
+            assert (await saved_history(owner, first.id))[: len(history)] == history
+            assert retained(owner) == [0, 0, 0, 0, 16]
+
+    async with DelegationTasks(directory=tmp_path).opened() as restored:
+        assert restored.records.keys() == owner.records.keys()
+        assert retained(restored) == [0, 0, 0, 0, 16]
