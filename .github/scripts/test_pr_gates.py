@@ -364,6 +364,14 @@ def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher()
     for job in observer.jobs.values():
         assert not job.permissions
         assert all(not step.uses for step in job.steps)
+    # A burst of events on one PR wakes the gates once: each wake-up waits before it completes, so the next
+    # event's run cancels it, and the gates skip a cancelled wake-up.
+    raw = yaml.load(WORKFLOW.with_name('pr-review-gates-events.yml').read_text(), Loader=yaml.BaseLoader)
+    assert raw['concurrency'] == {
+        'group': 'pr-review-gates-events-${{ github.event.pull_request.number }}',
+        'cancel-in-progress': 'true',
+    }
+    assert observer.jobs['wake'].steps[0].run == 'sleep 15'
     bots = _Workflow.model_validate(yaml.load(WORKFLOW.with_name('bots.yml').read_text(), Loader=yaml.BaseLoader))
     assert bots.run_name is None
     reviewer = bots.jobs['review']

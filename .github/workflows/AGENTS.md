@@ -395,7 +395,9 @@ reflects them only from the next wake-up.
 
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
-review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
+review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. A wake-up waits
+15 seconds before it completes, and a newer event on the PR cancels it, so a burst of reviews and replies wakes the gates once.
+Each evaluation spends the repository's `GITHUB_TOKEN` API budget. Its completion wakes
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
