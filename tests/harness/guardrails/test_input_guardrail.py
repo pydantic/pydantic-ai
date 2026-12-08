@@ -838,6 +838,31 @@ class TestInputGuardrailRedaction:
         assert 'secret' not in sent[0]
         assert task.content == '[redacted]'
 
+    async def test_a_resume_without_a_prompt_screens_the_user_message_beside_a_later_delegated_message(self):
+        """A deferred-tool resume has no prompt: the user's message still in the history is screened with the other."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        user = UserPromptPart('the secret user message')
+        steering = ParentMessagePart(
+            content='the steering', source=ModelSource('agent that delegated your task to you')
+        )
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[user]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret user message', 'the steering']
+        assert (user.content, steering.content) == ('[redacted]', 'the steering')
+
     async def test_a_resume_with_a_user_message_and_a_steering_message_screens_both_once(self):
         """The user's message fills `ctx.prompt`, and the delegating agent's message in the same request is screened too."""
         seen_prompts: list[str] = []

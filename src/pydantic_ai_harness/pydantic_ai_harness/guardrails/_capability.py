@@ -144,7 +144,7 @@ def _find_prompt_part(
     latest = _latest_prompt_parts(ctx.messages, skip_harness_data=skip_harness_data)
     if not latest:
         return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
-    if _all_delegated(latest):
+    if _screened_separately(latest):
         return _sent_copies(messages, latest) or latest, None
     prompt = latest[0]
     if any(part is prompt for request in messages for part in request.parts):
@@ -224,14 +224,32 @@ def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data:
             # as a prompt before. They're all the user's authority on entering a request, so none is left out for
             # another being the latest.
             if skip_harness_data and isinstance(part, _parent_message_type()):
-                return _delegated_messages(messages)
+                return _delegated_and_user_messages(messages)
     return []
 
 
-def _delegated_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
-    """Every message a delegating agent sent, in history order."""
+def _delegated_and_user_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """Every message a delegating agent sent, and the latest user prompt, in history order.
+
+    A deferred-tool resume has no prompt of its own, so the user's message that is still in the history enters the
+    request beside the delegating agent's: each is the user's authority on entering a request, and none is left out.
+    """
     delegated = _parent_message_type()
-    return [part for message in messages for part in message.parts if isinstance(part, delegated)]
+    user = next(
+        (
+            part
+            for message in reversed(messages)
+            for part in reversed(message.parts)
+            if isinstance(part, UserPromptPart) and not (is_task_report(part) or is_peer_message(part))
+        ),
+        None,
+    )
+    return [
+        cast('_PromptPart', part)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, delegated) or part is user
+    ]
 
 
 def _delegated_in_latest_request(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
@@ -254,8 +272,9 @@ def _sent_copies(messages: Sequence[ModelMessage], held: Sequence[_PromptPart]) 
     return [copy for part in held for copy in sent.get(getattr(part, 'record_id', ''), [part])]
 
 
-def _all_delegated(parts: Sequence[object]) -> bool:
-    return len(parts) > 1 and all(isinstance(part, _parent_message_type()) for part in parts)
+def _screened_separately(parts: Sequence[object]) -> bool:
+    """Whether `parts` are several messages, some a delegating agent's, which are each screened on their own."""
+    return len(parts) > 1 and any(isinstance(part, _parent_message_type()) for part in parts)
 
 
 def _prompt_text(content: str | Sequence[UserContent]) -> str:
@@ -520,7 +539,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             content = ctx.prompt
         if content is None:
             return await handler(request_context)
-        if _all_delegated(parts):
+        if _screened_separately(parts):
             # Messages a delegating agent sent: each is screened, and redacted, on its own.
             await self._screen_delegated(
                 ctx, request_context.messages, _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
