@@ -2838,7 +2838,8 @@ Besides `allowed_domains`, the built-in accepts `headless` (for a visible window
 note that a visible window lets the model paste from your desktop clipboard),
 `block_private_addresses` (set `false` to reach a local dev server; `file:` URLs
 remain refused either way), and `chromium_sandbox` (set `false` in a container
-where Chromium's renderer sandbox cannot start), keeping Pax's approval hold,
+where Chromium's renderer sandbox cannot start and pages are trusted, as it
+removes the isolation around a compromised renderer), keeping Pax's approval hold,
 deferred loading, and Chromium check:
 
 ```text
