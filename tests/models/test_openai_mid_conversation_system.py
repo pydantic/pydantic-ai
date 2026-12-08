@@ -227,6 +227,28 @@ async def test_gpt_oss_announcement_joins_a_standing_system_prompt(allow_model_r
     )
 
 
+@pytest.mark.vcr(ignore_hosts=['nim.example'])
+async def test_gpt_oss_responses_announcement_opens_the_instructions_field(allow_model_requests: None):
+    """On the Responses API, gpt-oss gets the announcement ahead of the instructions in the top-level field.
+
+    With no standing system prompt, the announcement opens the instructions, as it does on Chat Completions. A mock
+    transport stands in for a cassette because the claim is the field the code builds, not how a server answers;
+    `ignore_hosts` keeps the module's `vcr` mark from answering `nim.example` before the mock sees it.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_completion(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = OpenAIResponsesModel('openai/gpt-oss-120b', provider=compatible_provider(client))
+        await Agent(model, instructions=INSTRUCTIONS).run('Hi')
+
+    [body] = bodies
+    assert body['instructions'] == f'{ANNOUNCEMENT}\n\n{INSTRUCTIONS}'
+
+
 def chat_completion(request: httpx2.Request) -> httpx2.Response:
     if request.url.path.endswith('/chat/completions'):
         return httpx2.Response(
