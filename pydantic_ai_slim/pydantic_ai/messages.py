@@ -3834,24 +3834,22 @@ def _init_instruction_delta(
 InstructionDeltaPart.__init__ = _init_instruction_delta
 
 
-def _translate_stored_instruction_delta(part: Any) -> Any:
+def _translate_stored_instruction_delta(part: Mapping[str, Any]) -> dict[str, Any]:
     """Load a history stored with `authority` in place of `source`, as the matching source.
 
     A lowered authority becomes a tagged `CapabilitySource` mapping, so validation checks the level against `Authority`
     as the old field did: a value that isn't one is an error, not a source that renders wrongly.
     """
-    if isinstance(part, Mapping) and 'authority' in part and 'source' not in part:
-        stored = dict(cast(Mapping[str, Any], part))
-        authority = stored.pop('authority')
-        if authority != 'operator':
-            id_text = str(_deserialize_instruction_id(stored.get('id')) or '')
-            stored['source'] = {
-                'source_kind': 'capability',
-                'capability_id': id_text.removeprefix('capability:') if id_text.startswith('capability:') else '',
-                'authority': authority,
-            }
-        return stored
-    return part
+    stored = dict(part)
+    authority = stored.pop('authority')
+    if authority != 'operator':
+        id_text = str(_deserialize_instruction_id(stored.get('id')) or '')
+        stored['source'] = {
+            'source_kind': 'capability',
+            'capability_id': id_text.removeprefix('capability:') if id_text.startswith('capability:') else '',
+            'authority': authority,
+        }
+    return stored
 
 
 def _validate_instruction_delta(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
@@ -4727,9 +4725,9 @@ class SpeechPart:
     def source(self) -> CapabilityPartSource:
         """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
 
-        The user's speech: a request holds only that.
+        The user's speech from a user, and the model's own words from the assistant.
         """
-        return UserSource()
+        return UserSource() if self.speaker == 'user' else ModelSource('model')
 
     @property
     def content(self) -> str:

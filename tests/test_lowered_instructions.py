@@ -406,7 +406,7 @@ def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_val
     from_json = TypeAdapter(InstructionDeltaPart).validate_json(json.dumps(stored))
     in_union = TypeAdapter(ModelRequestPart).validate_python(stored)
 
-    assert direct.source == from_json.source == in_union.source == source  # pyright: ignore[reportAttributeAccessIssue]
+    assert direct.source == from_json.source == in_union.source == source
     assert direct.authority == authority
 
 
@@ -421,11 +421,17 @@ def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
 
 def test_a_part_that_already_has_a_source_is_loaded_as_it_is():
     """Only a stored mapping with `authority` and no `source` is translated; a part or a mapping with a source isn't."""
-    part = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp')), content='Note.')
+    part = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource('mcp')),
+        content='Note.',
+        source=CapabilitySource(capability_id='mcp', authority='none'),
+    )
     adapter = TypeAdapter(InstructionDeltaPart)
 
     assert adapter.validate_python(part) == part
-    assert adapter.validate_python(adapter.dump_python(part, exclude={'authority'})) == part
+    loaded = adapter.validate_python(adapter.dump_python(part, exclude={'authority'}))
+    assert loaded == part
+    assert loaded.authority == 'none'
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
@@ -470,7 +476,9 @@ def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     }
 
     assert TypeAdapter(InstructionDeltaPart).validate_python(stored).authority == expected
-    assert TypeAdapter(ModelRequestPart).validate_json(json.dumps(stored)).authority == expected  # pyright: ignore[reportAttributeAccessIssue]
+    in_union = TypeAdapter(ModelRequestPart).validate_json(json.dumps(stored))
+    assert isinstance(in_union, InstructionDeltaPart)
+    assert in_union.authority == expected
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
