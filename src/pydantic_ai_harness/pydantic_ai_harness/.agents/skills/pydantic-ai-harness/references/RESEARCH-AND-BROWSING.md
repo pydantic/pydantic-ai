@@ -77,7 +77,7 @@ Gotchas:
   capability, or pass `store=LocalFileOverflowStore()` (`from pydantic_ai_harness.tool_output_limits import
   LocalFileOverflowStore`) to spill on the agent's host. Custom delegates need their own store.
 - `Researcher` has no search-backend parameter. For Exa or You.com, compose the parts yourself:
-  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...], agent_folders=None)`,
+  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...])`,
   `ToolOutputLimits()`. The search capability goes on the delegate that searches (see the Exa
   example below).
 - `researcher_agent` (`pydantic_ai_harness.researcher`) is a model-less `Agent` for CLIs:
@@ -162,7 +162,7 @@ orchestrator = Agent(
     instructions='Split the question, delegate each part, then write a cited answer.',
     capabilities=[
         LocalWorkspace('.'),  # ToolOutputLimits spills oversized results here
-        SubAgents(agents=[SubAgent(researcher)], agent_folders=None),
+        SubAgents(agents=[SubAgent(researcher)]),
     ],
 )
 ```
@@ -307,8 +307,10 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Under `TemporalDurability`, `Agent(...)` raises
-  `UserError` with either scope (its toolset has no stable id).
+  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+- Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
+  Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
+  Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
 - Default `'call'` scope launches one Chromium per concurrent call.
 - `file://` navigation is always prohibited. Without an allowlist, a `browser_profile.prohibited_domains`
   that reaches 100 entries once the harness's `file://` rules (and, with `block_ip_addresses`, its
