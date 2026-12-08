@@ -714,7 +714,11 @@ async def safe_download(
                 non-default port, and cannot be overridden. Sensitive headers (`Authorization`,
                 `Cookie`, `Proxy-Authorization`) are stripped when a redirect
                 crosses origins (scheme + host + port), except for a same-host
-                http:80→https:443 upgrade.
+                http:80→https:443 upgrade. Caller-supplied headers are sent to the
+                initial URL, and headers outside that sensitive set (such as `X-API-Key`)
+                are forwarded across origins on redirects. Avoid passing credentials
+                when fetching untrusted URLs; for authenticated downloads, validate
+                the full HTTPS origin first and pass `max_redirects=0`.
         allowed_domains: If set, only these hostnames are permitted (exact match, ignoring case,
                 a trailing dot, and IDNA spelling). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
