@@ -83,7 +83,7 @@ class _IssueEvent(BaseModel):
 
 
 class PullFile(BaseModel):
-    """One file of the pull request's diff. GitHub omits `patch` when the diff is too large to show."""
+    """One file of the pull request's diff. GitHub omits `patch` for some files, such as a diff too large to show."""
 
     filename: str
     patch: str = ''
@@ -113,8 +113,11 @@ def _changed_lines(patch: str) -> dict[tuple[str, int], str]:
 
 
 def finding_key(check: str, finding: ReviewFinding, lines: Mapping[str, Mapping[tuple[str, int], str]]) -> str:
-    """Identify a finding by its line's text rather than its number, so a push that shifts the line keeps the key."""
-    text = lines[finding.path][finding.side, finding.line]
+    """Identify a finding by its line's text rather than its number, so a push that shifts the line keeps the key.
+
+    A file whose patch GitHub omitted has no line text, so the line number stands in for it.
+    """
+    text = lines[finding.path].get((finding.side, finding.line), finding.line)
     fields = [check, finding.path, finding.side, text, finding.severity, finding.body]
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
@@ -239,7 +242,8 @@ def review_payload(
                 repeated += 1
                 continue
             text = f'**{finding.severity}** · `{result.check}` check\n\n{finding.body}\n\n<!-- pr-review-checks finding={key} -->'
-            if inline:
+            # A finding on a file whose patch GitHub omitted has no line an inline comment can land on.
+            if inline and (finding.side, finding.line) in lines[finding.path]:
                 comments.append({'path': finding.path, 'line': finding.line, 'side': finding.side, 'body': text})
             else:
                 sections += f'\n\n### `{finding.path}:{finding.line}` (`{finding.side}`)\n\n{text}'
@@ -247,7 +251,7 @@ def review_payload(
         f'- `{result.check}` ({result.outcome.lower()}): {result.coverage}' for result in results
     )
     if repeated:
-        body += f'\n\n{repeated} more findings repeat comments an earlier run posted on the same lines.'
+        body += f'\n\n{repeated} more findings repeat findings an earlier run posted.'
     body += '\n\n<details><summary>Usage</summary>\n\n' + usage_table(results) + '\n\n</details>' + sections
     body += f'\n\n<!-- pr-review-checks run={run_id} head={head} -->'
     return json.dumps({'commit_id': head, 'event': 'COMMENT', 'body': body, 'comments': comments})
@@ -267,20 +271,25 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         return
     results = load_results(Path(env['RESULTS_DIR']), checks)
     # The review job already left out findings off git's changed lines. GitHub's patches are what an inline
-    # comment lands on, so a finding on a file whose patch GitHub omitted is dropped here too.
-    changed = {file.filename: _changed_lines(file.patch) for file in github.pull_files()}
+    # comment lands on, so a finding on a line a patch shows but does not change is dropped here too. A finding on a
+    # file whose patch GitHub did not return, such as a diff too large to show, stays, and the review body carries it.
+    files = github.pull_files()
+    changed = {file.filename: _changed_lines(file.patch) for file in files}
+    omitted = {file.filename for file in files if not file.patch}
     for check, result in results.items():
-        outside = [f for f in result.findings if (f.side, f.line) not in changed.get(f.path, {})]
+        outside = [
+            f for f in result.findings if f.path not in omitted and (f.side, f.line) not in changed.get(f.path, {})
+        ]
         if dropped := len(outside) + sum(result.dropped.values()):
             print(f'{check}: dropped {dropped} findings outside the changed lines.')
         update: dict[str, object] = {'findings': [f for f in result.findings if f not in outside]}
-        # A blocking finding placed on an unchanged line, or on a file whose patch GitHub omitted, must not pass.
+        # A blocking finding placed on an unchanged line must not pass.
         if any(f.severity in BLOCKING for f in outside) or not BLOCKING.isdisjoint(result.dropped):
             update['outcome'] = 'INCOMPLETE'
         results[check] = result.model_copy(update=update)
     state, description = verdict(checks, results)
     ordered = [results[check] for check in checks if check in results]
-    # A finding an earlier run already posted on the same line still counts toward the verdict, but is not posted again.
+    # A finding an earlier run already posted still counts toward the verdict, but is not posted again.
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
     if any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings):
         run_id = int(env['GITHUB_RUN_ID'])
@@ -380,13 +389,19 @@ class ReviewChecksGhCli(GhCli):
         return _PostedReview.model_validate_json(posted).html_url
 
     def posted_finding_keys(self) -> set[str]:
-        """Keys only `GITHUB_TOKEN` wrote count: a key hides a repeat but never changes the verdict."""
-        pages = _COMMENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._pull}/comments?per_page=100'))
+        """Keys only `GITHUB_TOKEN` wrote count: a key hides a repeat but never changes the verdict.
+
+        A finding no inline comment could carry has its key in its review's body.
+        """
         return {
-            key[1]
-            for page in pages
-            for comment in page
-            if comment.user.login == 'github-actions[bot]' and (key := FINDING_KEY.search(comment.body))
+            key
+            for endpoint in ('comments', 'reviews')
+            for page in _COMMENT_PAGES.validate_json(
+                self._api('--paginate', '--slurp', f'{self._pull}/{endpoint}?per_page=100')
+            )
+            for posted in page
+            if posted.user.login == 'github-actions[bot]'
+            for key in FINDING_KEY.findall(posted.body)
         }
 
 

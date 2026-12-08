@@ -10,12 +10,14 @@ A decision model answers typed questions about a text rather than writing text: 
 
 A decision model can also work together with a language model. When it picks a route it cannot continue down — a tool with an argument it cannot fill, such as a free-form `str`, or one of several output types with such a field — it escalates: with [`ModelFallback`](../capabilities/model-fallback.md), a language model takes that whole step, with the same tools and output types to choose from. The same fallback can take the steps the decision model [was unsure about](#falling-back-on-low-confidence). The cheap model answers what it can, and the expensive one only runs when it is needed.
 
-Pydantic AI supports four decision model backends out of the box:
+Pydantic AI supports six decision model backends out of the box:
 
 - TypeSafe's Jev, through [`TypeSafeModel`](typesafe.md), as `typesafe:jev-latest`.
 - Any other decision model behind the same `/v1/systemone` API as Jev, such as [Contrastive Language Models](https://huggingface.co/Contrastive-LM/CLM-v0.1-8B) (CLM), [Laya](https://huggingface.co/convaiinnovations/laya), or the models [Ollama](system-one.md#ollama) runs locally, through [`SystemOneModel`](system-one.md), as `system-one:<model>`.
 - OpenAI's `gpt-6-luna` on its Decisions API, with image input support, through [`OpenAIDecisionsModel`](openai.md#decisions-api), as `openai-decisions:gpt-6-luna`.
 - Google's Gemini decision model on the Gemini API, with image input support, through [`GoogleDecisionsModel`](google.md#decisions-api), as `google-decisions:gemini-decision-1`.
+- Cloudflare's Clef on Workers AI, with image input support, through [`CloudflareDecisionsModel`](cloudflare.md#decisions), as `cloudflare-decisions:@cf/cloudflare/clef`.
+- The decision models OpenRouter serves, such as Liquid's, Microsoft's and Perplexity's, through [`OpenRouterDecisionsModel`](openrouter.md#decision-models), as `openrouter-decisions:<vendor>/<model>`.
 
 The examples on this page use Jev, and run on any other decision model by changing the model name. This page covers what `DecisionModel` does for any backend; each backend's page covers its setup, its own limits and what it answers badly. To use another backend, [implement `decide`](#implementing-a-decision-model).
 
@@ -274,7 +276,12 @@ Dependencies and anything else on the run context are not sent, unless a prompt,
 
 Prefer an output type with fields to a bare output with its question in `instructions`: each field carries its own question, so several questions can be asked in one request. Reach for `instructions` for framing that applies to every question — the voice to judge in, the domain, what the material is — and for the question itself only when there is one question and no field to describe.
 
+The same split is what [`StructuredJudge`](../evals/evaluators/llm-judge.md#several-measures-in-one-request) gives a Pydantic Evals suite: the case's output is the prompt, the measures are the fields, and a decision model answers all of them in one request.
+
 Unless the schema describes an option, the model sees it by its name alone, so name `Literal` and `Enum` options for what they mean. A `Literal` has nowhere to write a meaning per option; where the difference between two options needs explaining, use an `Enum` that mixes in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] and put a docstring under each member, which is what puts a description on each option in the schema.
+
+!!! note "Docstrings in a notebook"
+    Docstrings under fields and enum members are read from the class's source. In a Jupyter or IPython notebook, an `Enum` mixing in `UseEnumMemberDocstrings` is read from the cell it was defined in, and it warns when its source cannot be read at all. A field's docstring is read by Pydantic's `use_attribute_docstrings`, which cannot find a class defined in a cell, so there the field is left without its question and nothing says so. In a notebook, write each field's question with `Field(description=...)`, describe options that have no source with [`Choices()`][pydantic_ai.output.Choices], or keep the output types in a `.py` file, for example written by a `%%writefile` cell, and import them.
 
 In short:
 
@@ -381,9 +388,9 @@ A `Literal[True, False]` has nowhere to write the two meanings at all, and asks 
 
 A rubric is a set of ordered levels rather than a set of alternatives: the whole numbers from 0 upwards, at least two of them and no more than the backend's [`max_score_levels`][pydantic_ai.models.decision.DecisionModel.max_score_levels], and every level needs a description in the schema saying what it means. The ordering is the numbers' own, so the order the levels are declared in does not matter. The model answers with a position along the rubric, which lands between levels, and the field gets the nearest one — a half rounds up. The unrounded position is in `provider_details['scores']`.
 
-A level's description reaches the schema the [same way an option's meaning does](#where-the-wording-comes-from), which makes an `IntEnum` mixing in `UseEnumMemberDocstrings` the way to declare one. The descriptions are all the model sees of the levels: the member names, `opaque` and `actionable` below, are not sent. So each description has to stand alone, and should, as TypeSafe [put it](https://docs.typesafe.ai/primitives/score), "describe situations, not degrees": "A reader who did not already know could act on it" gives the model something to match the text against, where "Very clear" does not.
+A level's description reaches the schema the [same way an option's meaning does](#where-the-wording-comes-from), which makes an `IntEnum` mixing in `UseEnumMemberDocstrings` the usual way to declare one. The descriptions are all the model sees of the levels: the member names, `opaque` and `actionable` below, are not sent. So each description has to stand alone, and should, as TypeSafe [put it](https://docs.typesafe.ai/primitives/score), "describe situations, not degrees": "A reader who did not already know could act on it" gives the model something to match the text against, where "Very clear" does not.
 
-Any other whole numbers are labels rather than levels, and are a pick-one like strings: `Literal[200, 404, 500]`, an `IntEnum` of codes, or `Literal['a', 1]` mixing the two. That includes numbers from 0 upwards that miss being a rubric only because a level says nothing about itself — a bare `Literal[0, 1, 2]`, a plain `IntEnum` — or because there are more of them than the backend scores against. A pick-one weighs its options without their order, so describe every level of a rubric you mean as one. The model picks a number by its digits, and the field gets back the option itself, number and all. A number whose digits are already a string option is offered as `1 (number)`, so `Literal['1', 1]` is still two options.
+Any other whole numbers are labels rather than levels, and are a pick-one like strings: `Literal[200, 404, 500]`, an `IntEnum` of codes, or `Literal['a', 1]` mixing the two. That includes numbers from 0 upwards that miss being a rubric only because a level says nothing about itself — a bare `Literal[0, 1, 2]`, a plain `IntEnum` — or because there are more of them than the backend scores against. A pick-one weighs its options without their order, so describe every level of a rubric you mean as one. When some levels from 0 upwards are described and others are not, the field is asked as a pick-one with a [`PartialRubricWarning`][pydantic_ai.exceptions.PartialRubricWarning]; if a pick-one is what you meant, silence it with `warnings.filterwarnings('ignore', category=PartialRubricWarning)`. The model picks a number by its digits, and the field gets back the option itself, number and all. A number whose digits are already a string option is offered as `1 (number)`, so `Literal['1', 1]` is still two options.
 
 ```python {title="grade_with_a_rubric.py"}
 from enum import IntEnum
@@ -968,6 +975,8 @@ result = judge.run_sync(message_history=conversation.all_messages())
 print(result.output)
 #> True
 ```
+
+To ask a question like this about the output of every case in a dataset, use the [`StructuredJudge`](../evals/evaluators/built-in.md#structuredjudge) evaluator from Pydantic Evals: `StructuredJudge('Was the reply polite?')` with a decision model as its `model` asks it in one request per case, and reports the model's confidence as each answer's reason.
 
 A new prompt on top of a history is judged as `text` beside it; the latest prompt with no history before it is the whole state, as plain text. Once a tool has returned or a retry was sent since the latest prompt, the state is split at that prompt: the conversation before it is `history`, the prompt is `text`, and everything since — the calls, their results, retry feedback — is `done`, so the text being judged stays the request, whether the agent made those calls itself or they came in a `message_history`, such as another agent's finished run. Either way the conversation in the history goes to the backend — system prompts, tool arguments and tool results included, though a `CachePoint` is left out and a file is refused — so trim it to what the question is about: `message_history=conversation.all_messages()[-4:]`, a [history processor](../message-history.md#processing-message-history), or a compaction capability, which works on a decision model agent as on any other. A summary it writes goes along as a `summary` entry when it is a [`CompactionPart`][pydantic_ai.messages.CompactionPart], or as a `system` entry when it was written as a system prompt, which the [harness's compaction](../harness/compaction.md) does.
 

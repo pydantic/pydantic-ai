@@ -25,12 +25,15 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -78,7 +81,20 @@ def coder_host(*, terminal: bool = False, **settings: JsonValue) -> PluginHost[o
 def test_settings_source_validates_saves_and_resets() -> None:
     host = coder_host(sub_agents=False, instructions='Keep this guidance.')
     source = CoderSource(host)
-    unrestricted, sub_agents, folders, _skill_folders, skills, _delegate_models, _review_agent, stale = source.rows()
+    (
+        unrestricted,
+        sub_agents,
+        folders,
+        _skill_folders,
+        skills,
+        _delegate_models,
+        _review_agent,
+        _verify,
+        session_recall,
+        _cache,
+        stale,
+    ) = source.rows()
+    assert source.current(session_recall) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
     assert source.current(unrestricted) == 'false'
     assert source.apply(unrestricted, 'true') == 'Saved Unrestricted filesystem.'
@@ -223,7 +239,7 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     coder, *_skills = loader.capabilities()
@@ -234,6 +250,97 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
     assert delegation.agent_folders == (CoderSettings(agent_folders=folders).folders(home=Path.home()) or None)
     assert store.plugins() == [declaration]
     await loader.unload('coder')
+
+
+async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penultimate_request(tmp_path: Path) -> None:
+    # `DEFAULT_PLUGINS` loads `coder` before `compaction`; `WrapUpAtLimits` must still run after compaction
+    # so a summary request charged to `ctx.usage` is counted before deciding whether the next request is last.
+    coder_plugin = CoderPlugin[None].from_host(
+        PluginHost[None](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'sub_agents': False, 'skill_folders': []},
+        )
+    )
+    await coder_plugin.prepare()
+    compaction_plugin = CompactionPlugin.from_host(
+        PluginHost[None](
+            name='compaction',
+            console=Console(file=io.StringIO()),
+            settings={'strategy': 'summarization', 'threshold_tokens': 1, 'protected_tokens': 0},
+        )
+    )
+    await compaction_plugin.prepare()
+    capabilities = [
+        *collect(coder_plugin).capabilities,
+        *collect(compaction_plugin).capabilities,
+        LocalWorkspace(tmp_path),
+    ]
+
+    summarized = False
+
+    def summarize(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal summarized
+        assert not info.function_tools
+        summarized = True
+        return ModelResponse(parts=[TextPart('summary of earlier work')])
+
+    async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (info.model_settings or {}).get('tool_choice') == 'none':
+            yield 'wrapped up after compaction'
+            return
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        yield {0: DeltaToolCall('write_file', json.dumps({'path': f'{step}.txt', 'content': 'x' * 200}))}
+
+    agent = Agent(
+        FunctionModel(summarize, stream_function=respond_streamed), deps_type=type(None), capabilities=capabilities
+    )
+    result = await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+
+    assert summarized
+    assert result.output == 'wrapped up after compaction'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+
+
+async def test_coder_plugin_combines_with_plain_wrap_up_at_limits(tmp_path: Path) -> None:
+    coder_plugin = CoderPlugin[None].from_host(
+        PluginHost[None](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'sub_agents': False, 'skill_folders': []},
+        )
+    )
+    await coder_plugin.prepare()
+    capabilities = [
+        *collect(coder_plugin).capabilities,
+        WrapUpAtLimits[None](prompt='Custom wrap up.'),
+        LocalWorkspace(tmp_path),
+    ]
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=capabilities)
+
+    combined = await agent.run('go', usage_limits=UsageLimits(request_limit=1))
+    combined_parts = [
+        part
+        for msg in combined.new_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, WrapUpPart)
+    ]
+    assert [(part.content, part.limit) for part in combined_parts] == [('Custom wrap up.', 'request_limit')]
+
+    overridden = await agent.run(
+        'go',
+        capabilities=[WrapUpAtLimits[None](prompt='Run override.')],
+        usage_limits=UsageLimits(request_limit=1),
+    )
+    overridden_parts = [
+        part
+        for msg in overridden.new_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, WrapUpPart)
+    ]
+    assert [(part.content, part.limit) for part in overridden_parts] == [('Run override.', 'request_limit')]
 
 
 CHANGED = (
@@ -278,10 +385,9 @@ def reads_then_answers(call: ToolCallPart) -> FunctionModel:
 
 def test_report_stale_files_is_off_by_default() -> None:
     assert CoderSettings().report_stale_files is False
-    [coder] = coder_capabilities()
-    assert isinstance(coder, Coder)
-    [coder, stale] = coder_capabilities(report_stale_files=True)
-    assert isinstance(coder, Coder) and isinstance(stale, ReportStaleFiles)
+    assert not any(isinstance(capability, ReportStaleFiles) for capability in coder_capabilities())
+    on = coder_capabilities(report_stale_files=True)
+    assert sum(isinstance(capability, ReportStaleFiles) for capability in on) == 1
 
 
 @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)

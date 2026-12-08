@@ -293,7 +293,7 @@ async def test_settling_a_cancelled_stream_is_refused() -> None:
     agent = Agent(TestModel(custom_output_text='a much longer streamed response'), instructions='Be helpful.')
 
     async with agent.run_stream('Stream this') as streamed:
-        await anext(streamed.stream_text(delta=True))
+        await anext(streamed.stream_text(delta=True, debounce_by=None))
         await streamed.cancel()
 
         assert streamed.is_complete
