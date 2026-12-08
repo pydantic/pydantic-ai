@@ -206,7 +206,11 @@ def _ctx() -> Any:
 
 async def _end_run(ctx: MagicMock) -> None:
     """Settle the in-flight work as a run does when it ends: these direct-hook tests have no run to do it."""
-    await ctx.in_flight._aclose(raise_callback_errors=True)
+    works = ctx.in_flight.live()
+    for work in works:
+        work.cancel()
+    for work in works:
+        await work.wait()
 
 
 def _failing_judge_agent(*capabilities: AbstractCapability[object]) -> tuple[Agent[object, str], list[str]]:
@@ -1163,7 +1167,7 @@ class TestFailureHandling:
 
         @dataclass
         class Recover(AbstractCapability[object]):
-            async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[Any]:
+            async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[str]:
                 assert str(error) == 'judge exploded'
                 return AgentRunResult(output='recovered')
 
