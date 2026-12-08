@@ -1072,7 +1072,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
-        """End this session's plugins and leave the process's live sessions."""
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        dropped = [
+            *(f'{text} (steering)' for text in self.session.unread_steering),
+            *(entry.text for entry in self._queued_prompts()),
+        ]
+        if dropped:
+            self.console.print(
+                '\n'.join(['Input that never ran is dropped:', *(f'  {text}' for text in dropped)]),
+                style=theme.color(theme.WARNING),
+                markup=False,
+            )
         self.process.live.leaving(self)
         try:
             try:

@@ -1129,3 +1129,57 @@ async def test_a_cleared_edit_left_once_idle_brings_back_a_command_draft() -> No
         with pytest.raises(PromptWakeup):
             await live.read()
         assert live.buffer.text == '!ls'
+
+
+async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Path) -> None:
+    """Steering the model never read and input still queued are listed when the session closes, not lost silently."""
+    agent = Agent(TestModel())
+    started = anyio.Event()
+
+    @agent.tool_plain
+    async def wait_for_input() -> str:
+        started.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = StringIO()
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await started.wait()
+        assert shell.steer('also the parser')
+        shell.send_input('then the lexer')
+        tasks.cancel_scope.cancel()
+    await shell.close('exit')
+    dropped = transcript.getvalue().partition('dropped')[2]
+    assert 'also the parser (steering)' in dropped and 'then the lexer' in dropped
+
+
+async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:
+    transcript = StringIO()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.session.prompt('start')
+    await shell.close('exit')
+    assert 'dropped' not in transcript.getvalue()
