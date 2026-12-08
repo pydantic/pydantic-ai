@@ -2500,7 +2500,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         Those are no `<system>` block for a note to name.
         """
         native = _native_system_prompt_indices(request, leading, enabled=self._sends_system_prompts_before_user_turn)
-        return [part for part in parts if not any(part is request.parts[i] for i in native)]
+        native_ids = {id(request.parts[i]) for i in native}
+        return [part for part in parts if id(part) not in native_ids]
 
     @property
     def _system_entries_follow_user_turn(self) -> bool:

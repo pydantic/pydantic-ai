@@ -4,6 +4,7 @@ import base64
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -2751,6 +2752,49 @@ async def test_system_prompt_before_a_user_prompt_with_nothing_to_send_is_a_syst
     steps = TypeAdapter(list[dict[str, JsonValue]]).validate_python(mock_google.requests[-1]['input'])
     assert steps[-1] == {'type': 'user_input', 'content': [{'type': 'text', 'text': '<system>Be brief.</system>'}]}
     assert 'system_input' not in [step['type'] for step in steps]
+
+
+async def test_empty_unprepared_system_prompt_sends_no_system_input_step(
+    allow_model_requests: None, mock_google: MockGoogle, hydrogen_model: GoogleInteractionsModel
+):
+    """An empty system prompt has no text to send, so the request carries no `system_input` step.
+
+    `prepare_messages` drops such a prompt, so this sends the messages unprepared. Not recorded: the claim is about the request we send.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('You are a support bot.'), UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello!')]),
+        ModelRequest(parts=[SystemPromptPart(''), UserPromptPart('And now?')]),
+    ]
+    await model_request(hydrogen_model, messages)
+
+    steps = TypeAdapter(list[dict[str, JsonValue]]).validate_python(mock_google.requests[-1]['input'])
+    assert steps[-1] == {'type': 'user_input', 'content': [{'type': 'text', 'text': 'And now?'}]}
+    assert 'system_input' not in [step['type'] for step in steps]
+
+
+def test_dropping_native_system_prompts_is_linear_in_the_parts(hydrogen_model: GoogleInteractionsModel):
+    """A client can send thousands of system prompts before a user prompt, so the filter reads each part a bounded number of times.
+
+    Not recorded: the claim is about how often the history is read, which no response shows.
+    """
+
+    class CountingParts(list[ModelRequestPart]):
+        reads = 0
+
+        def __getitem__(self, index: Any) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]
+            type(self).reads += 1
+            return super().__getitem__(index)
+
+    count = 2000
+    request = ModelRequest(parts=[])
+    parts = CountingParts([*(SystemPromptPart(f'Rule {i}.') for i in range(count)), UserPromptPart('Hi')])
+    request.parts = parts
+
+    kept = hydrogen_model._without_native_system_prompts(request, list(parts), leading=0)  # pyright: ignore[reportPrivateUsage]
+
+    assert [type(part) for part in kept] == [UserPromptPart]
+    assert CountingParts.reads <= 2 * count
 
 
 async def test_system_prompt_with_no_user_turn_is_a_system_block(
