@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     OperatorText,
     PartEndEvent,
     PartStartEvent,
+    SpeechPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -2391,3 +2392,54 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         await agent.run('next', message_history=history)
 
         assert 'SECRET' not in sent[0] and '[redacted]' in sent[0]
+
+    async def test_two_queued_messages_with_the_same_timestamp_are_each_screened(self) -> None:
+        seen, guard = self._guard()
+        calls = 0
+        stamp = datetime(2026, 1, 1, tzinfo=UTC)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue(UserPromptPart('harmless', timestamp=stamp), UserPromptPart('FORBIDDEN', timestamp=stamp))
+            return 'queued'
+
+        result = await agent.run('hello')
+
+        assert seen == ['hello', 'harmless', 'FORBIDDEN']
+        assert calls == 1 and result.output == 'no'
+
+    async def test_a_users_speech_is_screened_as_the_prompt_it_becomes(self) -> None:
+        seen, guard = self._guard()
+        calls = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            return ModelResponse(parts=[TextPart('sent')])
+
+        history: list[ModelMessage] = [ModelRequest(parts=[SpeechPart(speaker='user', transcript='FORBIDDEN words')])]
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        result = await agent.run(None, message_history=history)
+
+        assert 'FORBIDDEN words' in seen
+        assert calls == 0 and result.output == 'no'
+
+    async def test_a_redaction_of_speech_is_written_over_the_transcript(self) -> None:
+        def guard(prompt: str) -> GuardrailResult:
+            return GuardrailResult.replace('[redacted]') if 'SECRET' in prompt else GuardrailResult.allow()
+
+        history: list[ModelMessage] = [ModelRequest(parts=[SpeechPart(speaker='user', transcript='a SECRET word')])]
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+
+        result = await agent.run(None, message_history=history)
+
+        speech = result.all_messages()[0].parts[0]
+        assert isinstance(speech, SpeechPart) and speech.transcript == '[redacted]'
