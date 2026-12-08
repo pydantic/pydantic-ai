@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -15,7 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import BaseModel, field_validator
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelResponseRejectedEvent, ModelRetry, NativeOutput
-from pydantic_ai.capabilities import CapabilityOrdering, Instrumentation, ProcessEventStream
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, ProcessEventStream
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -834,6 +834,48 @@ class TestStreamGuardrail:
             for event in released
             if isinstance(event, ModelResponseEndEvent) and event.response is not None
         ]
+        assert digests == [None, None]
+
+    async def test_the_redaction_outlasts_the_tool_round_trip_that_follows_it(self):
+        """Each model request streams as its own node, but the history still holds what the guard redacted.
+
+        So the digest the next request's end event carries, which covers it, goes too.
+        """
+
+        @dataclass
+        class Digest(AbstractCapability[object]):
+            async def wrap_run_event_stream(
+                self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+            ) -> AsyncIterable[AgentStreamEvent]:
+                async for event in stream:
+                    if isinstance(event, ModelResponseEndEvent) and event.response is not None:
+                        event = replace(event, response=replace(event.response, history_digest='digest'))
+                    yield event
+
+        async def ssn_then_tool_then_answer(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls]:
+            if len(messages) == 1:
+                yield 'SSN 123'
+                yield {1: DeltaToolCall(name='weather', json_args='{}', tool_call_id='call-1')}
+            else:
+                yield 'Sunny'
+
+        agent = Agent(
+            FunctionModel(stream_function=ssn_then_tool_then_answer),
+            capabilities=[StreamGuardrail(guard=_redact_ssn), Digest()],
+        )
+
+        @agent.tool_plain
+        def weather() -> str:
+            return 'sunny'
+
+        digests: list[str | None] = []
+        async with agent.run_stream_events('weather?') as events:
+            async for event in events:
+                if isinstance(event, ModelResponseEndEvent) and event.response is not None:
+                    digests.append(event.response.history_digest)
+
         assert digests == [None, None]
 
     async def test_a_superseded_response_end_passes_through_without_a_response(self):

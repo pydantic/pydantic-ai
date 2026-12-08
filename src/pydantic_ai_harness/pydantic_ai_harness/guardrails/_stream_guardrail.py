@@ -104,6 +104,13 @@ def _error_types_only(attempts: list[ModelRequestAttempt]) -> list[ModelRequestA
 
 
 @dataclass
+class _Redaction:
+    """Whether the guard has replaced or dropped a part so far in a run, shared by the streams of its model requests."""
+
+    done: bool = False
+
+
+@dataclass
 class _Hold:
     """The events of one model response's stream that wait on a verdict.
 
@@ -120,14 +127,18 @@ class _Hold:
     """
 
     screen: _Screen
+    run: _Redaction = field(default_factory=_Redaction)
     held: list[AgentStreamEvent] = field(default_factory=list[AgentStreamEvent])
     streaming: set[int] = field(default_factory=set[int])
     calls: dict[int, ToolCallPart] = field(default_factory=dict[int, ToolCallPart])
     released: set[int] = field(default_factory=set[int])
     screened: dict[int, StreamGuardrailPart] = field(default_factory=dict[int, StreamGuardrailPart])
     """The current response's screened parts by index, as the guard left them."""
-    redacted: bool = False
-    """Whether the guard has replaced or dropped a part so far in this run."""
+
+    @property
+    def redacted(self) -> bool:
+        """Whether the guard has replaced or dropped a part so far in this run, across its model requests."""
+        return self.run.done
 
     async def feed(self, event: AgentStreamEvent) -> list[AgentStreamEvent]:
         """Take `event` and return the events that can be released now."""
@@ -190,7 +201,7 @@ class _Hold:
         end = next(event for event in reversed(self.held) if isinstance(event, PartEndEvent) and event.index == index)
         assert _is_part(end.part)
         self.screened[index] = end.part
-        self.redacted = self.redacted or end.part != part
+        self.run.done = self.run.done or end.part != part
 
     def _release(self) -> list[AgentStreamEvent]:
         if self.streaming or self.calls:
@@ -217,7 +228,7 @@ class _Hold:
             if not _is_part(part) or index in self.screened
         ]
         if parts != response.parts:
-            self.redacted = True
+            self.run.done = True
             # The digest covers the parts as the model sent them, and would let a reader check a guess at what was
             # redacted, and provider details can quote them, like the logprobs of an OpenAI Chat model, so a copy
             # whose parts the guard changed keeps neither.
@@ -292,10 +303,18 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     In a chain the first `block` ends it, and a `replace` substitutes the part the remaining guards see.
     """
 
+    _redaction: _Redaction = field(default_factory=_Redaction, init=False, repr=False, compare=False)
+
     @classmethod
     def get_serialization_name(cls) -> str | None:
         """Exclude a callable policy from YAML and JSON agent specifications."""
         return None
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> StreamGuardrail[AgentDepsT]:
+        """Give the run its own record of redactions, which its model requests' streams share."""
+        run = replace(self)
+        run._redaction = _Redaction()
+        return run
 
     def get_ordering(self) -> CapabilityOrdering:
         """Sit outermost (inside `Instrumentation`) so the guard screens what every other capability streams."""
@@ -322,7 +341,7 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
         stream: AsyncIterable[AgentStreamEvent],
     ) -> AsyncIterable[AgentStreamEvent]:
         """Hold each screened part's events until the guard has decided on the complete part."""
-        hold = _Hold(partial(self._screen, ctx))
+        hold = _Hold(partial(self._screen, ctx), self._redaction)
         async for event in stream:
             if isinstance(event, ModelResponseRejectedEvent):
                 # The verdicts apply to the part events, so the rejected response's own parts are as the model
