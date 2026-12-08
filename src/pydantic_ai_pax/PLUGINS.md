@@ -4568,7 +4568,8 @@ What changes for a process-scoped plugin:
   that session. Outside one, they act on the session that loaded the plugin, or the
   oldest live session once that one has closed; a status segment, painted outside
   any moment, sees that session too. Its other attributes, such as
-  `conversation`, `status`, and `console`, always belong to the session that loaded it.
+  `conversation`, `status`, and `console`, belong to the session that loaded it; once that one
+  closes, they move to the oldest live session holding the plugin, so a closed session is not kept.
   Reach any other session through `host.live`.
 
 `self.host.live` is a `LiveSessions`; a plugin with the default scope gets `None`:

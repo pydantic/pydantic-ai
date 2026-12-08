@@ -88,8 +88,6 @@ _LOGGER = logging.getLogger(__name__)
 FAILED_SESSION_END_TIMEOUT = 5.0
 """Seconds a plugin that failed to load may spend in `on_session_end` before loading continues without it."""
 TURN_NOTICE = 'The running turn keeps the plugins it started with; the agent sees the change on the next prompt.'
-# What a process-scoped plugin's host keeps when another session takes it over; the rest is the session's.
-_HOST_OWN = frozenset({'name', '_settings', '_requirements', '_persist'})
 
 
 class PluginError(Exception):
@@ -287,6 +285,8 @@ class SessionPlugins(Generic[DepsT]):
             plugins=self,
             tasks=tasks,
             workspace=workspace,
+            default_model=default_model,
+            default_model_name=default_model_name,
             resolve_model=resolve_model,
             model_settings=model_settings,
             composer=composer,
@@ -563,7 +563,7 @@ class SessionPlugins(Generic[DepsT]):
             entry.loaded = loaded
             self._loaded[name] = loaded
             if process:
-                self._process.register_shared(name, loaded=loaded, origin=self)
+                self._process.register_shared(name, loaded=loaded)
             with handling(self.live_session):
                 await loaded.dispatch(self._session_start())
         except asyncio.CancelledError:
@@ -586,14 +586,20 @@ class SessionPlugins(Generic[DepsT]):
         # Taken now: `/plugins disable` or `remove` drops the name from the launch before other sessions unload it.
         launched = entry.name in self._process.launch
 
-        process_plugins = self._process
+        # A process-scoped host reaches sessions through `process_plugins` only, so none it outlives stays pinned.
+        process_plugins, name = self._process, entry.name
+        if process:
+            process_plugins.bind(name, self)
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
             _save(process_plugins, entry, host, settings, launched=launched)
 
+        def here_plugins() -> SessionPlugins[DepsT]:
+            return process_plugins.here(process_plugins.bound(name))
+
         def here() -> PluginHost[None]:
-            return self._process.here(self)._base
+            return here_plugins()._base
 
         async def ask_here(
             request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
@@ -622,12 +628,12 @@ class SessionPlugins(Generic[DepsT]):
             commands=self._commands,
             sessions=self._sessions,
             setting=(lambda key: here().setting(key)) if process and setting else setting,
-            plugins=_HerePlugins(lambda: self._process.here(self)) if process else self,
+            plugins=_HerePlugins(here_plugins) if process else self,
             tasks=(lambda: here().tasks) if process else self._tasks,
             workspace=(lambda: here().workspace) if process else self._workspace,
             live=self._process.live if process else None,
-            default_model=self._default_model,
-            default_model_name=self._default_model_name,
+            default_model=(lambda: here().default_model()) if process else self._default_model,
+            default_model_name=(lambda: here().default_model_name()) if process else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
@@ -665,11 +671,9 @@ class SessionPlugins(Generic[DepsT]):
         self._loaded[name] = loaded
         await self._unload_included(entry, loaded)
 
-    def adopt(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
-        """Bind a process-scoped plugin's host to this session as `origin`, the session it was bound to, closes."""
-        entry = origin._entries[name]
-        fresh = self._host(entry, entry.declaration, process=True)
-        vars(loaded.host).update({key: value for key, value in vars(fresh).items() if key not in _HOST_OWN})
+    def adopt(self, loaded: LoadedPlugin[DepsT]) -> None:
+        """Take over a process-scoped plugin's host from the session it was bound to, which has closed."""
+        loaded.host.rebind(self._base)
 
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
         """Whether this session has `loaded` as its plugin `name`."""

@@ -1212,9 +1212,17 @@ class PluginHost(Generic[DepsT]):
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `interrupt`,
         and `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
         else the session that loaded it (once that one has closed, the oldest live session). Its other
-        attributes, such as `conversation` and `status`, name the session that loaded it, and once that one
-        has closed, the oldest live session.
+        attributes, such as `conversation`, `status` and `console`, name the session that loaded it; once that one
+        has closed, the oldest live session holding the plugin.
         """
+
+    def rebind(self, to: 'PluginHost[None]', /) -> None:
+        """Take `console`, `full_screen`, `conversation`, `status`, `sessions` and the commands from `to`.
+
+        Pax calls it on a process-scoped plugin's host when the session it was bound to closes.
+        """
+        self.console, self.full_screen, self.conversation = to.console, to.full_screen, to.conversation
+        self.status, self.sessions, self._commands = to.status, to.sessions, to._commands
 
     def warn(self, message: str) -> None:
         """Print a warning to `console`, with Rich markup disabled so untrusted text is safe."""

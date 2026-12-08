@@ -1269,7 +1269,8 @@ async def test_a_process_plugin_is_built_once_and_hears_every_session(tmp_path: 
     assert 'shared stopped' not in a.text and 'shared' not in a.commands
     assert [entry.loaded for entry in b.loader.entries()] == [in_b.loaded] and 'shared' in b.commands
     await b.loader.close('eof')
-    assert 'shared stopped' not in a.text and b.text.endswith('shared stopped eof\n'), 'b took over from closed a'
+    assert 'shared stopped' not in a.text, 'b took over from closed a'
+    assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
 
 
 async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_closes(tmp_path: Path) -> None:
@@ -1288,7 +1289,23 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
     await b.loader.fire(TurnEnd(text='hi', outcome='completed'))
     assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
     await b.loader.close('eof')
-    assert b.text.endswith('shared stopped eof\n')
+    assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
+
+
+async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_path: Path) -> None:
+    """A session with plugins off takes the host only once no live session holds the plugin."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    a, off, c = (Harness(tmp_path, process=process, name=name) for name in ('a', 'off', 'c'))
+    off.loader.enabled = False
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    for session in (a, off, c):
+        await session.loader.load_all()
+    await a.loader.close('exit')
+    await c.loader.fire(TurnEnd(text='hi', outcome='completed'))
+    assert (c.text, off.text) == ('turn in c for conversation-c\n', '')
+    await c.loader.close('exit')
+    await off.loader.close('eof')
+    assert off.text == 'shared stopped eof\n'
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:
