@@ -10,6 +10,7 @@ lookalike note. The note for a `<pyai:context>` lookalike in particular, with it
 from __future__ import annotations as _annotations
 
 import json
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, cast
@@ -22,6 +23,7 @@ from pydantic_ai._framing import (
     LookalikeSource,
     lookalike_frame_note,
     lookalike_note_announcement,
+    lookalike_tags,
     second_model_prompt,
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -1830,3 +1832,39 @@ def test_a_sealed_user_note_names_no_request_scoped_block():
 
     [note] = [text for text in texts if 'user message contains' in text]
     assert 'block in this turn applies' not in note
+
+
+def test_a_long_run_of_combining_marks_is_cut_before_it_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NFKC reorders a run of combining marks in time quadratic in its length, so a long run is cut to 32 marks first.
+
+    Without the cut, 160k alternating marks of two combining classes took seconds to normalize, on every request.
+    """
+    normalize = unicodedata.normalize
+    normalized: list[str] = []
+
+    def recording(form: Any, text: str) -> str:
+        normalized.append(text)
+        return normalize(form, text)
+
+    monkeypatch.setattr(unicodedata, 'normalize', recording)
+
+    assert lookalike_tags('<a' + '\u0301\u0327' * 100_000) == []
+    assert lookalike_tags('<system>' + '\u0301\u0327' * 100_000) == ['system']
+
+    assert [len(text) for text in normalized] == [2 + 32, 8 + 32]
+
+
+def test_a_run_of_combining_marks_up_to_the_cap_is_normalized_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run of 32 marks or fewer, as ordinary accented text has, reaches NFKC as it is."""
+    normalize = unicodedata.normalize
+    normalized: list[str] = []
+
+    def recording(form: Any, text: str) -> str:
+        normalized.append(text)
+        return normalize(form, text)
+
+    monkeypatch.setattr(unicodedata, 'normalize', recording)
+    text = '<ｓｙｓｔｅｍ> café' + '\u0301' * 32
+
+    assert lookalike_tags(text) == ['system']
+    assert normalized == [text]

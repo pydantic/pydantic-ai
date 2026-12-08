@@ -28,8 +28,10 @@ re-exported from `pydantic_ai.framing`.
 
 from __future__ import annotations as _annotations
 
+import functools
 import html
 import re
+import sys
 import threading
 import unicodedata
 import warnings
@@ -846,6 +848,28 @@ _COULD_FOLD_TO_A_TAG: Final = ('<', '&', '\uff1c', '\ufe64', '\uff06', '\ufe60')
 """The characters NFKC folds to a `<` or a `&`, one of which text needs to hold anything `_comparable` reads as a tag."""
 
 
+_MAX_COMBINING_RUN: Final = 32
+"""The most combining marks in a row that `_comparable` normalizes; the rest of a longer run is dropped."""
+
+
+@functools.cache
+def _long_combining_runs() -> re.Pattern[str]:
+    """A pattern matching a run of more than `_MAX_COMBINING_RUN` combining marks, as this Python's Unicode data has them.
+
+    Built on first use, from every code point with a nonzero combining class: the ones NFKC reorders.
+    """
+    ranges: list[str] = []
+    start: int | None = None
+    for code_point in range(sys.maxunicode + 2):
+        combining = code_point <= sys.maxunicode and unicodedata.combining(chr(code_point)) != 0
+        if combining and start is None:
+            start = code_point
+        elif not combining and start is not None:
+            ranges.append(f'{re.escape(chr(start))}-{re.escape(chr(code_point - 1))}')
+            start = None
+    return re.compile(f'[{"".join(ranges)}]{{{_MAX_COMBINING_RUN + 1},}}')
+
+
 def _comparable(text: str) -> str:
     """`text` as a model reads it, for matching lookalike frames.
 
@@ -855,13 +879,16 @@ def _comparable(text: str) -> str:
     folding can leave one behind, such as from a full-width `&`.
 
     Every history item is checked on every request, so text that can't hold a `<` once folded, or is plain ASCII,
-    skips the folding, and every pass that runs is a C-level one, linear in the length of the text.
+    skips the folding, and every pass that runs is a C-level one. NFKC reorders each run of combining marks, which
+    takes time quadratic in the run's length, so a run longer than `_MAX_COMBINING_RUN` is cut to that length first:
+    no tag needs more marks than that on a letter, and the cut leaves the folding linear in the length of the text.
     """
     if not any(char in text for char in _COULD_FOLD_TO_A_TAG):
         return text
     text = _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
     if text.isascii():
         return text
+    text = _long_combining_runs().sub(lambda run: run[0][:_MAX_COMBINING_RUN], text)
     text = _FORMAT_CHARACTERS.sub('', unicodedata.normalize('NFKC', text)).translate(_CONFUSABLES)
     return _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
 
