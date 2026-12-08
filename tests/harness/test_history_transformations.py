@@ -103,8 +103,8 @@ class Transform:
     """One transformation of history, and what it may legitimately change."""
 
     name: Transformation
-    apply: Callable[[RouteRun, Path], Awaitable[list[ModelMessage]]]
-    """Takes C1's native `RouteRun` for the case (or reruns the case, for run-level transforms) and returns the
+    apply: Callable[[NativeRun, Path], Awaitable[list[ModelMessage]]]
+    """Takes C1's `NativeRun` for the case (or reruns the case, for run-level transforms) and returns the
     transformed history."""
     drops: Callable[[ModelRequestPart], bool] = lambda _: False
     """Parts the transformation may legitimately leave out (e.g. everything before a compaction boundary)."""
@@ -144,11 +144,6 @@ class NativeRun(RouteRun):
 # --- Authority and signature ---------------------------------------------------------------------------------------
 
 
-def _authority(part: ModelRequestPart) -> Authority:
-    """`effective_authority`, which covers every request part, so nothing here drifts from what the model is sent."""
-    return effective_authority(part)
-
-
 _RANK: list[Authority] = ['none', 'user', 'operator']
 
 Signature = tuple[str, CapabilityPartSource | None, Authority, tuple[str, str | None] | None]
@@ -157,8 +152,8 @@ Signature = tuple[str, CapabilityPartSource | None, Authority, tuple[str, str | 
 def signature(part: ModelRequestPart) -> Signature:
     """What the model is told about who wrote `part`: its type, source, effective authority and frame."""
     if isinstance(part, CapabilityPart):
-        return type(part).__name__, part.source, _authority(part), (part.rendering.voice, part.rendering.tag)
-    return type(part).__name__, None, _authority(part), None
+        return type(part).__name__, part.source, effective_authority(part), (part.rendering.voice, part.rendering.tag)
+    return type(part).__name__, None, effective_authority(part), None
 
 
 def _request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
@@ -168,11 +163,11 @@ def _request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
 # --- The transformations -------------------------------------------------------------------------------------------
 
 
-async def _type_adapter(native: RouteRun, directory: Path) -> list[ModelMessage]:
+async def _type_adapter(native: NativeRun, directory: Path) -> list[ModelMessage]:
     return ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
 
 
-async def _sanitize(native: RouteRun, directory: Path) -> list[ModelMessage]:
+async def _sanitize(native: NativeRun, directory: Path) -> list[ModelMessage]:
     with warnings.catch_warnings():
         # It warns about the system prompts, capability parts and reserved metadata it strips, as `drops` expects.
         warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
@@ -181,7 +176,7 @@ async def _sanitize(native: RouteRun, directory: Path) -> list[ModelMessage]:
         return sanitize_messages(native.messages, strip_system_prompts=True)
 
 
-async def _vercel_ai(native: RouteRun, directory: Path) -> list[ModelMessage]:
+async def _vercel_ai(native: NativeRun, directory: Path) -> list[ModelMessage]:
     return VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(native.messages))
 
 
@@ -200,14 +195,14 @@ def _ag_ui_exempt() -> dict[str, Exempt]:
     return dict.fromkeys(('DeduplicateFileReads', 'FileSystem'), known)
 
 
-async def _ag_ui(native: RouteRun, directory: Path) -> list[ModelMessage]:
+async def _ag_ui(native: NativeRun, directory: Path) -> list[ModelMessage]:
     with warnings.catch_warnings():
         # The lowest supported ag-ui-protocol can't carry encrypted reasoning, which the adapter warns about.
         warnings.filterwarnings('ignore', 'ag-ui-protocol .* predates the `encrypted_value` field', UserWarning)
         return AGUIAdapter.load_messages(AGUIAdapter.dump_messages(native.messages))
 
 
-async def _sub_agent_handoff(native: RouteRun, directory: Path) -> list[ModelMessage]:
+async def _sub_agent_handoff(native: NativeRun, directory: Path) -> list[ModelMessage]:
     """The history a resumed child starts from: its finished task saved by the task store and read back from the file,
     with any calls left without results closed out, as `SubAgents` does before the child's next prompt."""
     owner = DelegationTasks(directory=directory / 'tasks')
@@ -329,8 +324,14 @@ _MIN_CARRIED_TEXT = 20
 
 def _text(part: ModelRequestPart) -> str:
     """The text a part carries, for checking that a note holds none of what it replaces."""
+    if isinstance(part, ToolReturnPart):
+        return part.model_response_str(wrap_if_error=False)
+    if isinstance(part, RetryFeedbackPart):
+        return part.model_response()
+    if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+        return ''.join(item for item in part.content if isinstance(item, str))
     content = getattr(part, 'content', None)
-    return content if isinstance(content, str) else str(content or '')
+    return content if isinstance(content, str) else ''
 
 
 @dataclass
@@ -383,7 +384,7 @@ class _Compared:
             if (
                 any(text in _text(part) for text in replaced_texts)
                 if self.transform.notes(part)
-                else _RANK.index(_authority(part)) > _RANK.index(ceiling)
+                else _RANK.index(effective_authority(part)) > _RANK.index(ceiling)
             )
         ]
 
