@@ -222,7 +222,7 @@ Channel = Literal['instructions', 'tool_definitions', 'tool_returns', 'capabilit
 """Where a stream reaches the model: the instruction blocks, the tools it is offered, the returns of the tools it
 called, or the capability parts enqueued into the conversation."""
 
-SourceKind = Literal['operator', 'workspace', 'tool-result', 'user', 'model', 'capability']
+SourceKind = Literal['operator', 'workspace', 'tool-result', 'user', 'model', 'imported', 'capability']
 """Who wrote a stream's text, as a `CapabilityPartSource`'s `source_kind` names them. Text a capability sends in
 a channel other than `'capability_parts'` has the author the channel gives it: the application's own code for
 instructions and tool definitions, a tool for a tool return."""

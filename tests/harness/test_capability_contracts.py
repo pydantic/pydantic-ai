@@ -60,7 +60,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces._authority_paths import AUTHORITY_RANK  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.workspaces._authority_paths import AUTHORITY_RANK
 
 from ..append_only import OneCallPerResponse, build_calls, build_capabilities, drain_events, skip_unless_installed
 from ..capability_cases import (
@@ -786,7 +786,7 @@ def _read_request(request: RecordedRequest, sent: _Sent) -> None:
     # neither the run's prompt nor framed that way was added by a hook or a history processor, with no part to
     # classify it by.
     for message in request.messages:
-        for part in message.parts if isinstance(message, ModelRequest) else []:
+        for part in message.parts if isinstance(message, ModelRequest) else ():
             if type(part) is UserPromptPart and part.content != RUN_PROMPT and not _is_framed(part):
                 sent.unclaimed.add((type(part).__name__, effective_authority(part)))
 
