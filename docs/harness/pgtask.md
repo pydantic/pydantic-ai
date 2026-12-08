@@ -52,7 +52,7 @@ pip/uv-add "pydantic-ai-harness[pgtask]" "pydantic-ai-slim[openai]"
 
 pgtask keeps its state in tables in your database. Create them once per database:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for pgtask"}
 from pgtask import Client
 
 client = await Client.connect('postgresql://localhost/agents')
@@ -64,7 +64,7 @@ await client.migrate()
 Give the agent a `name` and write a pgtask task that runs it. Then add tasks to the queue, and run a
 worker to process them:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for pgtask"}
 from pgtask import Client, Task, TaskRegistry, Worker
 from pydantic_ai import Agent
 from pydantic_ai_harness.pgtask import PGTaskDurability

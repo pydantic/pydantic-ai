@@ -1,6 +1,32 @@
-"""Build argv for Git commands Pax runs on its own, disabling selected config-driven helpers."""
+"""Build argv and sanitized environments for Git commands Pax runs on its own."""
 
 import os
+from collections.abc import Mapping
+from fnmatch import fnmatchcase
+
+from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+
+
+class GitError(RuntimeError):
+    """A `git` or `gh` command failed or timed out; the message is what it printed."""
+
+
+def without_api_keys(environment: Mapping[str, str]) -> dict[str, str]:
+    """`environment` minus LLM API keys: hooks and helpers Git runs need none."""
+    return {
+        name: value
+        for name, value in environment.items()
+        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
+    }
+
+
+def git_environment(*, batch_ssh: bool = False) -> dict[str, str]:
+    """API-key-free environment for Pax's Git calls, disabling terminal prompts and optional locks."""
+    env = {**without_api_keys(os.environ), 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'}
+    if batch_ssh:
+        # Never wait on a password or passphrase prompt nobody can see; the user's own SSH command is theirs.
+        env.setdefault('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes')
+    return env
 
 
 def git_options(*, hooks: bool = False) -> tuple[str, ...]:

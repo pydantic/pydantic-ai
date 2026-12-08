@@ -125,6 +125,7 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
@@ -765,7 +766,9 @@ async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: 
 
     from pydantic_ai.mcp import MCPToolset
 
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT
+    )
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='configured'),
