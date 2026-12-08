@@ -74,6 +74,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     NativeTool,
     ProcessHistory,
+    ToolSearch,
 )
 from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
@@ -21501,3 +21502,69 @@ async def test_openai_service_tier_fast_and_ultrafast(
     model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
     result = await Agent(model).run('Say hi.', model_settings=OpenAIResponsesModelSettings(openai_service_tier=tier))
     assert (result.response.provider_details or {}).get('service_tier') == tier
+
+
+async def test_openai_responses_chained_client_tool_search_emits_tool_search_output(
+    allow_model_requests: None,
+) -> None:
+    """Chained requests (`openai_previous_response_id='auto'`) trim the prior `ModelResponse`.
+
+    The local `ToolSearchReturnPart` must still be serialized as `tool_search_output` with the
+    discovered tool definitions rather than falling back to `function_call_output`.
+    """
+    from openai.types.responses import ResponseToolSearchCall
+
+    def get_weather(city: str) -> str:
+        """Get the weather for a city."""
+        return f'sunny in {city}'
+
+    mock_client = MockOpenAIResponses.create_mock(
+        [
+            response_message(
+                [
+                    ResponseToolSearchCall(
+                        id='tsc_1',
+                        call_id='call_search',
+                        execution='client',
+                        status='completed',
+                        type='tool_search_call',
+                        arguments={'queries': ['weather']},
+                    )
+                ]
+            ).model_copy(update={'id': 'resp_1'}),
+            response_message(
+                [
+                    ResponseOutputMessage(
+                        id='msg_1',
+                        role='assistant',
+                        status='completed',
+                        type='message',
+                        content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    )
+                ]
+            ).model_copy(update={'id': 'resp_2'}),
+        ]
+    )
+    model = OpenAIResponsesModel(
+        'gpt-5.5',
+        provider=OpenAIProvider(openai_client=mock_client),
+        settings=OpenAIResponsesModelSettings(openai_store=True, openai_previous_response_id='auto'),
+    )
+    agent = Agent(
+        model,
+        tools=[Tool(get_weather, defer_loading=True)],
+        capabilities=[ToolSearch(strategy='keywords')],
+    )
+    result = await agent.run('Weather in Paris?')
+
+    assert result.output == 'done'
+    response_kwargs = get_mock_responses_kwargs(mock_client)
+    assert len(response_kwargs) == 2
+    second_call = response_kwargs[1]
+    assert second_call['previous_response_id'] == 'resp_1'
+    assert [item.get('type') for item in second_call['input']] == ['tool_search_output']
+    tool_search_output = second_call['input'][0]
+    assert tool_search_output['execution'] == 'client'
+    assert tool_search_output['call_id'] == 'call_search'
+    assert [t['name'] for t in tool_search_output['tools']] == ['get_weather']
+

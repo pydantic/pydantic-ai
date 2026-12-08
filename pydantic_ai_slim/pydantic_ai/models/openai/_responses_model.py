@@ -3118,10 +3118,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             context.openai_messages.extend(
                 map_computer_result(part, call_id, computer_call, changed_after_storing=changed)
             )
-        elif call_id in context.client_replay_call_ids and isinstance(part, ToolSearchReturnPart):
-            # Replay the local `search_tools` result as a
-            # `tool_search_output` so the provider rehydrates the
-            # discovered-tool state tied to the `tool_search_call`.
+        elif context.client_tool_search_active and isinstance(part, ToolSearchReturnPart):
+            # Send the local `search_tools` result as a `tool_search_output` so the provider
+            # rehydrates the discovered-tool state tied to the `tool_search_call` (even when
+            # the call itself was trimmed by `previous_response_id` / `conversation_id`).
             context.openai_messages.append(
                 build_tool_search_output_param(
                     part,
@@ -3380,7 +3380,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # from a prior local-fallback turn) and other-provider names
             # (Google, etc.) — `execution='client'` is OpenAI's accepted
             # historical-replay shape regardless of the call's origin.
-            context.client_replay_call_ids.add(call_id)
             tool_search_call: ToolSearchCallParam = {
                 'type': 'tool_search_call',
                 'execution': 'client',
@@ -3925,7 +3924,6 @@ class _ResponsesMapMessagesContext:
     send_item_ids: bool
     store_disabled: bool
     client_tool_search_active: bool
-    client_replay_call_ids: set[str] = field(default_factory=set[str])
     computer_calls_by_id: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     """The `computer_call`s stored by the server or sent in this request, by tool call ID."""
     sends_native_computer: bool = False
