@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
@@ -19,6 +22,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -74,9 +78,17 @@ def _snapshot(messages: list[ModelMessage], step: int = 0, run_id: str = 'r1') -
     return ContinuableSnapshot(run_id=run_id, step_index=step, messages=messages)
 
 
-async def _save_incremental(store: SqliteStepStore, snapshot: ContinuableSnapshot, unchanged_prefix: int) -> None:
+async def _save_incremental(
+    store: SqliteStepStore,
+    snapshot: ContinuableSnapshot,
+    unchanged_prefix: int,
+    *,
+    parent_idempotency_key: str | None = None,
+) -> None:
     """Save the way `StepPersistence` does, which knows how many leading messages are unchanged."""
-    await store._save_snapshot_incremental(snapshot, unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
+    await store._save_snapshot_incremental(  # pyright: ignore[reportPrivateUsage]
+        snapshot, unchanged_prefix, parent_idempotency_key=parent_idempotency_key
+    )
 
 
 class TestIncrementalSnapshots:
@@ -214,22 +226,48 @@ class TestIncrementalSnapshots:
 
     async def test_a_rolled_back_snapshot_id_reused_elsewhere_is_not_built_on(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
-        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
-        store = SqliteStepStore(connection=conn, media_store=None)
+        with closing(sqlite3.connect(db, isolation_level=None, check_same_thread=False)) as conn:
+            store = SqliteStepStore(connection=conn, media_store=None)
+            first, second = growing_histories(2)
+            same_time = datetime(2026, 1, 1, tzinfo=UTC)
+            await store.list_runs()  # creates the schema outside the transaction
+            conn.execute('BEGIN')
+            await _save_incremental(
+                store, ContinuableSnapshot(run_id='r1', step_index=0, messages=first, timestamp=same_time), 0
+            )
+            conn.execute('ROLLBACK')
+            other = [ModelRequest(parts=[UserPromptPart(content='other')]), ModelResponse(parts=[TextPart('other')])]
+            await SqliteStepStore(database=db, media_store=None).save_snapshot(
+                ContinuableSnapshot(run_id='r1', step_index=0, messages=other, timestamp=same_time)
+            )  # reuses the rolled-back id with the same timestamp
+            await _save_incremental(store, _snapshot(second, 1), 2)
+            latest = await store.latest_snapshot(run_id='r1')
+            assert latest is not None
+            assert latest.messages == second
+
+    async def test_a_mismatched_parent_key_falls_back_to_a_full_save(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         first, second = growing_histories(2)
-        await store.list_runs()  # creates the schema outside the transaction
-        conn.execute('BEGIN')
-        await _save_incremental(store, _snapshot(first), 0)
-        conn.execute('ROLLBACK')
-        other = [ModelRequest(parts=[UserPromptPart(content='other')]), ModelResponse(parts=[TextPart('other')])]
-        await SqliteStepStore(database=db, media_store=None).save_snapshot(
-            _snapshot(other)
-        )  # reuses the rolled-back id
-        await _save_incremental(store, _snapshot(second, 1), 2)
-        latest = await store.latest_snapshot(run_id='r1')
+        mutated = [ModelRequest(parts=[UserPromptPart(content='later-secret')]), *second[1:]]
+        await _save_incremental(
+            store, ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='0:0:complete'), 0
+        )
+        await _save_incremental(
+            store,
+            ContinuableSnapshot(run_id='r1', step_index=1, messages=mutated, idempotency_key='1:1:complete'),
+            0,
+            parent_idempotency_key='0:0:complete',
+        )
+        forked = [*first, ModelRequest(parts=[UserPromptPart(content='forked')])]
+        await _save_incremental(
+            store,
+            ContinuableSnapshot(run_id='r1', step_index=1, messages=forked, idempotency_key='1:1:interrupted'),
+            2,
+            parent_idempotency_key='0:0:complete',
+        )
+        latest = await store.latest_snapshot(run_id='r1', include_interrupted=True)
         assert latest is not None
-        assert latest.messages == second
-        conn.close()
+        assert latest.messages == forked
 
     async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
@@ -331,6 +369,115 @@ async def test_a_change_equality_ignores_is_saved(tmp_path: Path) -> None:
     saved = part.content[1]
     assert isinstance(saved, BinaryContent)
     assert saved.identifier == 'redacted'
+
+
+async def test_a_subclass_opting_in_to_incremental_saves_is_used_until_overridden(tmp_path: Path) -> None:
+    class OptInStore(SqliteStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            await super().save_snapshot(snapshot)
+
+        async def _save_snapshot_incremental(
+            self,
+            snapshot: ContinuableSnapshot,
+            unchanged_prefix: int,
+            *,
+            parent_idempotency_key: str | None = None,
+        ) -> None:
+            await super()._save_snapshot_incremental(
+                snapshot,
+                unchanged_prefix,
+                parent_idempotency_key=parent_idempotency_key,
+            )
+
+    class RedactingChildStore(OptInStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            for message in snapshot.messages:
+                if isinstance(message, ModelRequest):
+                    message.parts = [UserPromptPart(content='redacted')]
+            await super().save_snapshot(snapshot)
+
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    opt_in = OptInStore(database=tmp_path / 'opt-in.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=opt_in)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    await agent.run('start')
+    assert media.puts == 6
+
+    child = RedactingChildStore(database=tmp_path / 'child.db', media_store=None)
+    child_agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=child)])
+
+    @child_agent.tool
+    def lookup_child(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    # A subclass overriding only `save_snapshot` on top of an opt-in store still goes through `save_snapshot`.
+    def call_child(messages: list[ModelMessage], info: object) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup_child', {'q': 'x'}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    await child_agent.run('start', model=FunctionModel(call_child))
+    runs = await child.list_runs()
+    latest = await child.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    first = latest.messages[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'redacted'
+
+
+@pytest.mark.moves_cache_prefix(reason='redacts a prior tool return in place to verify checkpoint detection')
+async def test_base_model_and_set_compare_false_changes_are_saved(tmp_path: Path) -> None:
+    """`BaseModel` and `frozenset` wrapping a `compare=False` dataclass field don't defeat redaction."""
+
+    @dataclass(frozen=True)
+    class Box:
+        label: str
+        secret: str = field(default='original', compare=False)
+
+    class Payload(BaseModel):
+        box: Box
+
+    def three_steps(messages: list[ModelMessage], info: object) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'x'}, tool_call_id='call-1')])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'y'}, tool_call_id='call-2')])
+        if len(messages) == 5:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'z'}, tool_call_id='call-3')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    agent = Agent(FunctionModel(three_steps), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> object:
+        if q == 'x':
+            return {'payload': Payload(box=Box('item', 'secret')), 'tags': frozenset({Box('tag', 'secret-tag')})}
+        if q == 'z':  # step 2 already saved `call-1`'s return with its final timestamp; redact now
+            for message in ctx.messages:
+                if isinstance(message, ModelRequest):
+                    for part in message.parts:
+                        if type(part) is ToolReturnPart and part.tool_call_id == 'call-1':
+                            part.content = {
+                                'payload': Payload(box=Box('item', 'redacted')),
+                                'tags': frozenset({Box('tag', 'redacted-tag')}),
+                            }
+        return 'ok'
+
+    await agent.run('start')
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    tool_return = latest.messages[2]
+    assert isinstance(tool_return, ModelRequest) and isinstance(tool_return.parts[0], ToolReturnPart)
+    assert tool_return.parts[0].content == {
+        'payload': {'box': {'label': 'item', 'secret': 'redacted'}},
+        'tags': [{'label': 'tag', 'secret': 'redacted-tag'}],
+    }
 
 
 async def test_in_memory_checkpoints_do_not_share_messages() -> None:

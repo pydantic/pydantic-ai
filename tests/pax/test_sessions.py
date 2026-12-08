@@ -39,6 +39,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import Coder
+from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     SqliteStepStore,
@@ -541,6 +542,37 @@ async def test_step_store_still_raises_errors_other_than_a_lock(tmp_path: Path) 
     store = SessionStepStore(database=tmp_path)
     with pytest.raises(sqlite3.OperationalError, match='unable to open database file'):
         await store.append_event(StepEvent(run_id='r1', kind='run_started', step_index=0))
+
+
+async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path: Path) -> None:
+    class CountingMediaStore(SqliteMediaStore):
+        puts = 0
+
+        async def put(self, data: bytes, *, context: MediaContext = MediaContext()) -> str:
+            self.puts += 1
+            return await super().put(data, context=context)
+
+    def lookup_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'x'}, tool_call_id='call-1')])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'q': 'y'}, tool_call_id='call-2')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    store = SessionStepStore(database=tmp_path / 'sessions.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    result = await agent.run('start')
+    assert media.puts == 6  # full snapshots across 3 boundaries would serialize 11 parts
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    assert latest.messages == result.all_messages()
 
 
 async def test_step_store_still_raises_an_operational_error_sqlite_did_not_raise(

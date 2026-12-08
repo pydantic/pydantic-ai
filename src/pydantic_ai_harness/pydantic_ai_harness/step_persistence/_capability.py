@@ -6,12 +6,13 @@ import base64
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Any, Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -56,21 +57,44 @@ def _has_model_response(messages: list[ModelMessage]) -> bool:
     return any(isinstance(message, ModelResponse) for message in messages)
 
 
+_EXACT_VALUE_TYPES = (str, bytes, int, float, bool, datetime, timedelta, date, time, Decimal, UUID)
+_MISSING = object()
+
+
+def _snapshot_key(snapshot_index: int, step_index: int, state: SnapshotState) -> str:
+    return f'{snapshot_index}:{step_index}:{state}'
+
+
 def _identical(a: object, b: object) -> bool:
-    """Whether `a` equals `b`, including dataclass fields equality ignores, like `BinaryContent.identifier`."""
+    """Whether `a` and `b` have the same serialized state, including fields equality skips."""
     if a is b:
         return True
     if type(a) is not type(b):
         return False
+    if type(a) in _EXACT_VALUE_TYPES:
+        return a == b
     if is_dataclass(a) and not isinstance(a, type):
-        return all(_identical(getattr(a, f.name), getattr(b, f.name)) for f in fields(a))
-    if isinstance(a, list | tuple):
-        a_items, b_items = cast(Sequence[object], a), cast(Sequence[object], b)
-        return len(a_items) == len(b_items) and all(map(_identical, a_items, b_items))
-    if isinstance(a, dict):
-        a_dict, b_dict = cast(Mapping[object, object], a), cast(Mapping[object, object], b)
-        return a_dict.keys() == b_dict.keys() and all(_identical(v, b_dict[k]) for k, v in a_dict.items())
-    return a == b
+        return all(_identical(getattr(a, f.name, _MISSING), getattr(b, f.name, _MISSING)) for f in fields(a))
+    match a:
+        case BaseModel():
+            other = cast(BaseModel, b)
+            return (
+                _identical(a.__dict__, other.__dict__)
+                and _identical(a.__pydantic_extra__, other.__pydantic_extra__)
+                and _identical(a.__pydantic_private__, other.__pydantic_private__)
+            )
+        case list() | tuple():
+            a_items, b_items = cast(Sequence[object], a), cast(Sequence[object], b)
+            return len(a_items) == len(b_items) and all(map(_identical, a_items, b_items))
+        case dict():
+            a_dict, b_dict = cast(Mapping[object, object], a), cast(Mapping[object, object], b)
+            return (
+                len(a_dict) == len(b_dict)
+                and all(map(_identical, a_dict, b_dict))
+                and all(map(_identical, a_dict.values(), b_dict.values()))
+            )
+        case _:
+            return False
 
 
 @positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
@@ -176,7 +200,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     _event_sequence: int = field(default=0, init=False, repr=False)
     _snapshot_sequence: int = field(default=0, init=False, repr=False)
     _last_snapshot_messages: list[ModelMessage] | None = field(default=None, init=False, repr=False)
-    _unchanged_prefix: int = field(default=0, init=False, repr=False)
+    _last_snapshot_key: str | None = field(default=None, init=False, repr=False)
     _last_snapshot_step: int | None = field(default=None, init=False, repr=False)
     _open_tool_calls: set[int] = field(default_factory=set[int], init=False, repr=False)
     """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
@@ -368,14 +392,17 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         agent_name: str | None,
         state: SnapshotState = 'complete',
         snapshot_index: int,
+        unchanged_prefix: int = 0,
+        parent_idempotency_key: str | None = None,
     ) -> None:
         store = self.store
-        # A subclass overriding `save_snapshot` may redact or keep what it is given, so it gets a full copy.
-        incremental = (
-            store
-            if isinstance(store, SqliteStepStore) and type(store).save_snapshot is SqliteStepStore.save_snapshot
-            else None
-        )
+        # A subclass overriding `save_snapshot` keeps its public override unless it also overrides
+        # `_save_snapshot_incremental` to opt in.
+        incremental: SqliteStepStore | None = None
+        if isinstance(store, SqliteStepStore):
+            owner = [cls for cls in type(store).__mro__ if 'save_snapshot' in cls.__dict__][0]
+            if '_save_snapshot_incremental' in owner.__dict__:
+                incremental = store
         snapshot = ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
@@ -393,14 +420,16 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             # instance that owns this zero-based counter, so each run starts at zero. Replay
             # executes the same saves in order and regenerates the claimed key; a new save
             # advances to a key no earlier write has used.
-            idempotency_key=f'{snapshot_index}:{step_index}:{state}',
+            idempotency_key=_snapshot_key(snapshot_index, step_index, state),
         )
         if incremental is not None:
-            await incremental._save_snapshot_incremental(snapshot, self._unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
+            await incremental._save_snapshot_incremental(  # pyright: ignore[reportPrivateUsage]
+                snapshot, unchanged_prefix, parent_idempotency_key=parent_idempotency_key
+            )
         else:
             await store.save_snapshot(snapshot)
 
-    def _freeze(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+    def _freeze(self, messages: list[ModelMessage]) -> tuple[list[ModelMessage], int]:
         """Copy `messages` so later changes to the live history can't reach the saved one.
 
         Messages identical to the previous snapshot's copy reuse that copy, so a step copies only
@@ -413,8 +442,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             if not _identical(old, new):
                 break
             shared += 1
-        self._unchanged_prefix = shared
-        return [*previous[:shared], *deepcopy(messages[shared:])]
+        return [*previous[:shared], *deepcopy(messages[shared:])], shared
 
     async def _save_snapshot(
         self,
@@ -429,7 +457,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> None:
         snapshot_index = self._snapshot_sequence
         self._snapshot_sequence += 1
-        frozen = self._freeze(messages)
+        frozen, unchanged_prefix = self._freeze(messages)
         await self._persist_snapshot(
             run_id=run_id,
             step_index=step_index,
@@ -439,10 +467,13 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             agent_name=agent_name,
             state=state,
             snapshot_index=snapshot_index,
+            unchanged_prefix=unchanged_prefix,
+            parent_idempotency_key=self._last_snapshot_key,
         )
         # Rebuilt on durable replay even when the operation body is journaled. Reading
         # the external store here would make replay take different save branches.
         self._last_snapshot_messages = frozen
+        self._last_snapshot_key = _snapshot_key(snapshot_index, step_index, state)
         self._last_snapshot_step = step_index
 
     @durable_operation('record_tool_effect')

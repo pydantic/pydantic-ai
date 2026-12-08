@@ -141,8 +141,15 @@ class SessionStepStore(SqliteStepStore):
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         await _unless_locked('step checkpoint', super().save_snapshot(snapshot))
 
-    async def _save_snapshot_incremental(self, snapshot: ContinuableSnapshot, unchanged_prefix: int) -> None:
-        await _unless_locked('step checkpoint', super()._save_snapshot_incremental(snapshot, unchanged_prefix))
+    async def _save_snapshot_incremental(
+        self, snapshot: ContinuableSnapshot, unchanged_prefix: int, *, parent_idempotency_key: str | None = None
+    ) -> None:
+        await _unless_locked(
+            'step checkpoint',
+            super()._save_snapshot_incremental(
+                snapshot, unchanged_prefix, parent_idempotency_key=parent_idempotency_key
+            ),
+        )
 
     async def record_tool_effect(self, record: ToolEffectRecord) -> None:
         await _unless_locked('tool effect', super().record_tool_effect(record))
