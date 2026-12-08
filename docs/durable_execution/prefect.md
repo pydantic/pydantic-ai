@@ -76,7 +76,7 @@ Or if you're using the slim package, you can install it with the `prefect` optio
 pip/uv-add pydantic-ai-slim[prefect]
 ```
 
-```python {title="prefect_durability.py" test="skip"}
+```python {title="prefect_durability.py" test="skip - starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
@@ -123,7 +123,7 @@ For more information on how to use Prefect in Python applications, see their [Py
 
 Any agent can be wrapped in a [`PrefectAgent`][pydantic_ai.durable_exec.prefect.PrefectAgent] to get a durable agent variant that routes model requests, tool calls, and MCP communication through Prefect tasks:
 
-```python {title="prefect_agent.py" test="skip"}
+```python {title="prefect_agent.py" test="skip - shows the deprecated PrefectAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.prefect import PrefectAgent
 
@@ -246,7 +246,7 @@ A tool with an [`args_validator`](../tools-advanced.md#args-validator) gets a `V
 
 A default [`TaskConfig`][pydantic_ai.durable_exec.prefect.TaskConfig] for all tools can be passed as `tool_task_config` to the [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] constructor. Per-tool config lives on the tool's [`metadata`][pydantic_ai.toolsets.FunctionToolset.tool] field — `PrefectDurability` looks for a `'prefect'` key. You can set the metadata directly on the tool definition, or apply it across a selection of tools via the [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata] capability. See the [capabilities documentation][pydantic_ai.capabilities.SetToolMetadata] for the full selector vocabulary.
 
-```python {title="prefect_per_tool_config.py" test="skip"}
+```python {title="prefect_per_tool_config.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
@@ -355,7 +355,7 @@ Available `TaskConfig` options:
 
 Example:
 
-```python {title="prefect_durability_task_config.py" test="skip"}
+```python {title="prefect_durability_task_config.py" test="skip - runs a Prefect flow, which starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
@@ -497,7 +497,7 @@ For more information about Prefect monitoring, see the [Prefect documentation](h
 
 To deploy and schedule a Prefect-durable agent, wrap it in a Prefect flow and use the flow's [`serve()`](https://docs.prefect.io/v3/how-to-guides/deployments/create-deployments#create-a-deployment-with-serve) or [`deploy()`](https://docs.prefect.io/v3/how-to-guides/deployments/deploy-via-python) methods:
 
-```python {title="serve_agent.py" test="skip"}
+```python {title="serve_agent.py" test="skip - serves a Prefect deployment, which runs until stopped"}
 from prefect import flow
 
 from pydantic_ai import Agent

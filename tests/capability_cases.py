@@ -983,6 +983,18 @@ SUITE_ENGINES: tuple[Engine, ...] = ('dbos', 'temporal')
 there, and `untested` under the others."""
 
 ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
+    'BrowserUse': {
+        'dbos': Support(
+            'broken',
+            "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
+            issue=14885,
+        ),
+        'temporal': Support(
+            'refused',
+            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model",
+            raises=r'`BrowserUse` does not support durable execution with',
+        ),
+    },
     'CompactOnRequest': {
         'temporal': Support(
             'broken',
