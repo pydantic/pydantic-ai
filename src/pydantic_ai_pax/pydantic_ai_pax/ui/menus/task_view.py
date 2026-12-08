@@ -33,7 +33,15 @@ from termflow.live.console import default_console_io
 from termflow.tui.keys import Key
 from termflow.tui.terminal import terminal_size
 
-from pydantic_ai.messages import ModelMessage, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequestPart,
+    ModelResponsePart,
+    NativeToolCallPart,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.plugins import TaskInfo
 from pydantic_ai_pax.runtime.tasks import Tasks, task_tree
@@ -41,6 +49,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import prompt_text
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -120,17 +129,22 @@ def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | N
     blocks = [f'*Directory: {task.working_directory}*'] if task.working_directory is not None else []
     if not any(isinstance(part, UserPromptPart) for part in parts):
         blocks.append(_quote(task.prompt))
-    for part in parts:
-        if isinstance(part, UserPromptPart):
-            blocks.append(_quote(prompt_text(part)))
-        elif isinstance(part, TextPart):
-            blocks.append(part.content)
-        elif isinstance(part, ToolCallPart):
-            call = _clip(f'{part.tool_name} {part.args_as_json_str()}', 96).replace('`', "'")
-            blocks.append(f'- `{call}`')
+    blocks.extend(_part_block(part) for part in parts)
     if task.status == 'finished' and task.outcome != 'ok' and task.output:
         blocks.append(f'**{task.outcome}:** {task.output}')
     return [terminal_text(block) for block in blocks if block.strip()]
+
+
+def _part_block(part: ModelRequestPart | ModelResponsePart) -> str:
+    if isinstance(part, UserPromptPart):
+        return _quote(prompt_text(part))
+    if isinstance(part, TextPart):
+        return part.content
+    if isinstance(part, ToolCallPart | NativeToolCallPart):
+        tool = part if isinstance(part, ToolCallPart) else native_call(part)
+        call = _clip(f'{tool.tool_name} {tool.args_as_json_str()}', 96).replace('&', '&amp;').replace('`', "'")
+        return f'- `{call}`'
+    return ''
 
 
 def _quote(text: str) -> str:

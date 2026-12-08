@@ -27,6 +27,7 @@ from douwebot_opencode_run import (
     MISTRAL,
     MODEL_DECLARATIONS,
     OPENCODE_GO,
+    OPENCODE_GO_2,
     OPENCODE_ZEN_FREE,
     ZAI,
     Provider,
@@ -331,6 +332,7 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     assert launch.config.providers == (declared if provider.declares_model else {})
     secrets = {
         'OPENCODE_API_KEY': 'go-key',
+        'OPENCODE_API_KEY_2': 'go-key-2',
         'ZAI_API_KEY': 'zai-key',
         'SECOND_ZAI_KEY': 'second-zai-key',
         'MISTRAL_API_KEY': 'mistral-key',
@@ -862,6 +864,45 @@ def test_zen_free_tier_refusal_hands_the_run_on(review_env: Path, monkeypatch: p
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
 
 
+def test_zen_free_auth_refusal_hands_the_run_on(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Zen answers 403 `RegionError` for a model it does not serve here, which OpenCode types `provider.auth`.
+
+    The free link sends no key of its own, so the refusal is about the model, not a key, and the next link serves.
+    """
+    region = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'status': 403}}]
+    invoked = fake_opencode(monkeypatch, (region, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': 'opencode/hy4-flash-free', 'secret': None}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    assert review_on(review_env, json.dumps(chain)) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], ZEN_HY4)
+    assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
+    assert 'opencode/hy4-flash-free refused the run before its first step; retrying' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ('model', 'secret', 'events'),
+    [
+        pytest.param(GO_DEEPSEEK.model, 'OPENCODE_API_KEY', [REFUSED[0]], id='keyed-link'),
+        pytest.param('opencode/hy4-flash-free', None, FINISHED, id='zen-after-a-step'),
+    ],
+)
+def test_auth_error_stays_on_its_link(
+    review_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    secret: str | None,
+    events: list[dict[str, object]],
+) -> None:
+    """A keyed link's auth error means a wrong or missing key, and a Zen auth error after a step is not a refusal."""
+    failed = [*events, {'type': 'error', 'error': {'type': 'provider.auth', 'status': 401}}]
+    invoked = fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': model, 'secret': secret}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
 def test_retired_model_hands_the_run_on(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1103,6 +1144,18 @@ def test_configured_chain_alternates_consecutive_links_on_one_model(
     invoked = fake_opencode(monkeypatch, (FINISHED, None))
     assert review_on(review_env, json.dumps(accounts), matrix_index) == replace(first, declares_model=True)
     assert_runs_on(invoked[0], replace(first, declares_model=True))
+
+
+def test_configured_chain_runs_a_second_go_subscription_with_its_own_key(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenCode reads the second subscription's key as `OPENCODE_API_KEY`, in place of the first's."""
+    monkeypatch.setenv('OPENCODE_API_KEY_2', 'go-key-2')
+    invoked = fake_opencode(monkeypatch, (FINISHED, None))
+    second = replace(OPENCODE_GO_2, declares_model=True)
+    chain = json.dumps([{'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY_2'}])
+    assert review_on(review_env, chain) == second
+    assert_runs_on(invoked[0], second)
 
 
 INVALID_CHAIN_WARNING = (

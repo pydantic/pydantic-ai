@@ -703,7 +703,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     # --- Output tool helpers ------------------------------------------------
 
-    def _status_part(self, call: _messages.ToolCallPart, content: str) -> _messages.ToolReturnPart:
+    def _status_part(
+        self, call: _messages.ToolCallPart, content: str, *, outcome: Literal['success', 'skipped'] = 'success'
+    ) -> _messages.ToolReturnPart:
         """Build a status `ToolReturnPart` for an output tool call (success or skip). No side effects."""
         return _messages.ToolReturnPart(
             tool_name=call.tool_name,
@@ -711,6 +713,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             tool_call_id=call.tool_call_id,
             tool_kind=call.tool_kind,
             ui_visibility=call.ui_visibility,
+            outcome=outcome,
         )
 
     def _record_output_part(
@@ -792,11 +795,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             for event in self._emit_winning_output(call):
                 yield event
         elif self.final_result is not None:
-            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED)
+            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED, outcome='skipped')
             for event in self._record_output_part(call, part, args_valid=None):
                 yield event
         else:
-            r = await self._run_output_tool_call(call)
+            async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+                r = await self._run_output_tool_call(call)
             if r.raise_exc is not None:
                 self.ctx.state.output_retries_used += self.output_retries_increment
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
@@ -857,6 +861,29 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Tracked like an output tool's status part, so retry-wins can replace it.
             self.winning_output_part = part
 
+    def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
+        """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
+
+        Re-prompting the model with the same token limit would only cut the arguments off again, so the call isn't
+        retried, as an output tool call isn't. When the response also has a final result, or an output tool call whose
+        arguments are valid, the call is retried as before instead, so a response with a valid output doesn't fail the
+        run. (`'exhaustive'` validates function tool calls before it runs any output tool, so the final result isn't
+        known yet then.) The output tool calls are only validated once the call is known to be cut off, so a response
+        that isn't doesn't run the output type's validators an extra time. Their validity is an approximation: the
+        capabilities' output validate hooks don't run, so an output tool call a hook would have repaired counts as
+        invalid here, and the run raises instead of retrying the cut-off call.
+        """
+        if (
+            not validated.args_valid
+            and self.final_result is None
+            and self.ctx.state.is_incomplete_tool_call(validated.call)
+            and not any(
+                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
+                for i in self.output_indices
+            )
+        ):
+            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
+
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
 
@@ -869,6 +896,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
             tool_call_id=call.tool_call_id,
             ui_visibility=call.ui_visibility,
+            outcome='skipped',
         )
         self.output_parts.append(part)
         yield _messages.FunctionToolCallEvent(call)
@@ -906,6 +934,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+            self._raise_if_cut_off(validated)
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -1196,13 +1225,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         for index in segment:
             call = tool_calls[index]
             tasks_by_index[index] = asyncio.create_task(
-                self._call_tool(
+                self._call_tool_with_capacity(
+                    call.tool_name,
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=tool_call_results.get(call.tool_call_id),
                 ),
                 name=call.tool_name,
             )
         return tasks_by_index
+
+    async def _call_tool_with_capacity(
+        self,
+        tool_name: str,
+        call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Call a tool once the run's tool-concurrency limit has room for it."""
+        async with self.tool_manager.acquire_tool_call_capacity(tool_name):
+            return await self._call_tool(call, tool_call_result=tool_call_result)
 
     def _settle_call(
         self,
@@ -1359,6 +1400,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
                 tool_call_id=call.tool_call_id,
                 ui_visibility=call.ui_visibility,
+                outcome='skipped',
             )
             self.output_parts.append(part)
             yield _messages.FunctionToolResultEvent(part)
@@ -1383,6 +1425,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+            self._raise_if_cut_off(validated)
 
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -1751,15 +1794,16 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
     ) -> tuple[int, _ToolCallPayload[NodeRunEndT]]:
         """Run one output or function call, returning its deferral instead of raising it."""
         call = self.tool_calls[index]
-        if self.call_kinds[index] == 'output':
-            return index, await self._run_output_tool_call(call)
-        try:
-            return index, await self._call_tool(
-                validated_calls.get(call.tool_call_id, call),
-                tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
-            )
-        except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
-            return index, e
+        async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+            if self.call_kinds[index] == 'output':
+                return index, await self._run_output_tool_call(call)
+            try:
+                return index, await self._call_tool(
+                    validated_calls.get(call.tool_call_id, call),
+                    tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
+                )
+            except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
+                return index, e
 
     def _settle_payload(
         self,

@@ -2,6 +2,7 @@
 
 Web research and browser capabilities: `Researcher` (a ready-made research stack), `ExaSearch` /
 `ExaAgent` (Exa API), `YouSearch` / `YouResearch` (You.com API), `KeenableSearch` (Keenable API, keyless),
+`FirecrawlSearch` (Firecrawl API, key optional),
 `BrowserUse` (hand a goal to an autonomous browser agent), `PlaywrightBrowser` (the model drives Chromium itself),
 `CDPBrowser` (the model's code drives Chrome with raw DevTools Protocol commands), and `ComputerUse` (the model clicks
 and types on the workspace's desktop from screenshots). All are
@@ -13,7 +14,7 @@ capabilities passed in `Agent(capabilities=[...])`.
 | --- | --- |
 | Search and read public pages; follow whatever the model's provider offers | Core `WebSearch(local=True)` + `WebFetch(local=True)` from `pydantic_ai.capabilities` |
 | A research agent with cited answers, sub-question delegation, and bounded tool output, no API keys beyond the model | `Researcher` |
-| Same search behaviour on every model, excerpts per hit, domain filters, one vendor | `ExaSearch` or `YouSearch` |
+| Same search behaviour on every model, excerpts per hit, domain filters, one vendor | `ExaSearch`, `YouSearch`, or `FirecrawlSearch` |
 | Same search behaviour on every model with no API key and no extra to install | `KeenableSearch` |
 | Synthesized, cited answer or multi-step research in one tool call | `ExaSearch(include_deep_search=True)`, `ExaAgent`, or `YouResearch` |
 | Fuzzy goal on unknown pages ("find the Pro plan price") | `BrowserUse` |
@@ -26,16 +27,16 @@ fetching is acceptable. `WebSearch()` and `WebFetch()` with no arguments are nat
 models without native support; pass `local=True` for the fallback (needs `pydantic-ai-slim[duckduckgo]`
 and `pydantic-ai-slim[web-fetch]`).
 
-Tool-name collisions: core `WebSearch` (its native tool on Anthropic models), `ExaSearch`, `YouSearch`, and
-`KeenableSearch` all expose a tool named `web_search`; `ExaSearch`, `YouSearch`, and `KeenableSearch` all expose
+Tool-name collisions: core `WebSearch` (its native tool on Anthropic models), `ExaSearch`, `YouSearch`,
+`KeenableSearch`, and `FirecrawlSearch` all expose a tool named `web_search`; the four harness ones all expose
 `get_page`. Use one search capability
 per agent, wrap extras in core `PrefixTools(wrapped=..., prefix='cb')` (a second instance of the same
 class also needs its own `id=`, since each carries a default one), or use `WebSearch(native=False, local=True)`
 (needs the `pydantic-ai-slim[duckduckgo]` extra) whose DuckDuckGo tool is `duckduckgo_search`. `Researcher` includes core `WebSearch`, so do not add
-`ExaSearch`/`YouSearch`/`KeenableSearch` next to it on Anthropic models without `PrefixTools`.
+`ExaSearch`/`YouSearch`/`KeenableSearch`/`FirecrawlSearch` next to it on Anthropic models without `PrefixTools`.
 
-To use the provider's native search where the model has one and Exa or You.com elsewhere, set
-`ExaSearch(native=True)` / `YouSearch(native=True)` (their `web_search` is then only sent to models without
+To use the provider's native search where the model has one and Exa, You.com, or Firecrawl elsewhere, set
+`ExaSearch(native=True)` / `YouSearch(native=True)` / `FirecrawlSearch(native=True)` (their `web_search` is then only sent to models without
 native search, or whose native search can't apply the `include_domains`/`exclude_domains` filters, like Gemini's;
 `get_page` stays), or pass `WebSearch(local=ExaSearch().web_search_tool())` to keep core
 `WebSearch`'s native options. `KeenableSearch().web_search_tool()` works as that keyless fallback too, with `web_search` only (no
@@ -77,11 +78,11 @@ Gotchas:
   capability, or pass `store=LocalFileOverflowStore()` (`from pydantic_ai_harness.tool_output_limits import
   LocalFileOverflowStore`) to spill on the agent's host. Custom delegates need their own store.
 - `Researcher` has no search-backend parameter. For Exa or You.com, compose the parts yourself:
-  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...], agent_folders=None)`,
+  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...])`,
   `ToolOutputLimits()`. The search capability goes on the delegate that searches (see the Exa
   example below).
 - `researcher_agent` (`pydantic_ai_harness.researcher`) is a model-less `Agent` for CLIs:
-  `uvx --with 'pydantic-ai-harness[researcher]' clai -a pydantic_ai_harness.researcher:researcher_agent -m <model>`.
+  `uvx --with 'pydantic-ai-harness[researcher]' pydantic-ai-pax --agent pydantic_ai_harness.researcher:researcher_agent -m <model>`.
 - For typed findings, give the agent an `output_type`; for parallel fan-out, add `DynamicWorkflow`.
 
 ## ExaSearch and ExaAgent
@@ -162,7 +163,7 @@ orchestrator = Agent(
     instructions='Split the question, delegate each part, then write a cited answer.',
     capabilities=[
         LocalWorkspace('.'),  # ToolOutputLimits spills oversized results here
-        SubAgents(agents=[SubAgent(researcher)], agent_folders=None),
+        SubAgents(agents=[SubAgent(researcher)]),
     ],
 )
 ```
@@ -224,10 +225,10 @@ from pydantic_ai import Agent
 
 from pydantic_ai_harness import KeenableSearch
 
-agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(num_results=5)])
+agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(max_results=5)])
 ```
 
-Fields: `num_results=5` (1 to 50, sent as Keenable's `max_results`), `max_snippet_chars=500`
+Fields: `max_results=5` (1 to 50; `num_results` is its deprecated name), `max_snippet_chars=500`
 (per-hit excerpt cap), `max_page_chars=10_000` (`get_page` cap; the truncation marker counts
 against it, and a budget too small to hold the marker ends the page with `…` instead),
 `guidance=None`, `client=None`.
@@ -236,7 +237,7 @@ Gotchas:
 
 - Keenable's snippets run to thousands of characters, so `max_snippet_chars` is what keeps
   `web_search` small; `get_page` is how the model opts into a full page.
-- Budgets must be positive integers, and `num_results` at most 50; anything else raises `ValueError`
+- Budgets must be positive integers, and `max_results` at most 50; anything else raises `ValueError`
   when the capability is built.
 - `KEENABLE_API_KEY` switches to the keyed endpoints; `KEENABLE_API_URL` overrides the base URL and must
   be `https://` (plain `http` only on loopback), or `UserError` is raised.
@@ -249,6 +250,46 @@ Gotchas:
 - A non-empty `guidance` replaces the default instructions, untrusted-content rule included, like
   `ExaSearch` and `YouSearch`.
 - Citations under `metadata['sources']` as `KeenableSource`, like Exa.
+
+## FirecrawlSearch
+
+`FirecrawlSearch` adds `web_search` (query-relevant highlights per hit, or each hit's full markdown)
+and `get_page` (one URL scraped as markdown). It needs no extra: the client uses `httpx2`, and
+Firecrawl's search and scrape endpoints accept keyless requests.
+
+```bash
+uv add pydantic-ai-harness   # FIRECRAWL_API_KEY is optional and lifts rate limits
+```
+
+```python {test="skip"}
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import FirecrawlSearch
+
+agent = Agent('anthropic:claude-sonnet-5', capabilities=[FirecrawlSearch(max_results=5)])
+```
+
+Fields: `max_results=5` (1 to 100, sent as Firecrawl's `limit`), `extraction_mode='highlights'`
+(or `'full_page'`, which scrapes and bills every result), `max_text_chars=10_000` (cap on each
+result body and on `get_page`), `include_domains=[]` / `exclude_domains=[]` (mutually exclusive,
+`web_search` only), `guidance=None`, `native=False`, `client=None`.
+
+Gotchas:
+
+- Bad budgets, an unknown `extraction_mode`, or both domain lists raise `ValueError` when the
+  capability is built.
+- `FIRECRAWL_API_URL` points at a self-hosted Firecrawl and must be `https://` (plain `http` only on
+  loopback), or `UserError` is raised.
+- Rate limits, 5xx, unsupported-site 403 (`UNSUPPORTED_SITE`), a non-JSON or `success: false` body, a
+  page whose site answered 4xx/5xx, and an empty page become `ModelRetry`; 401/402 and other 403s stop
+  the run. For tests, pass `client=` a fake satisfying the exported `FirecrawlClient` protocol.
+- Results outside `include_domains`/`exclude_domains` are dropped client-side too. `get_page` refuses
+  overlong (>2048 chars) or non-`http(s)` URLs, `localhost`, and private, loopback, link-local, and cloud metadata IP literals (shorthand IPv4 forms included) but resolves no hostnames, so a self-hosted
+  scraper still needs its own egress rules.
+- `HttpFirecrawlClient(http_client=...)` sends every request through your `httpx2.AsyncClient`; you
+  close it. Each request has a 90-second deadline.
+- Citations under `metadata['sources']` as `FirecrawlSource`; durable execution records each request
+  under the default `id` (`firecrawl_search`).
 
 ## BrowserUse
 
@@ -307,8 +348,10 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Under `TemporalDurability`, `Agent(...)` raises
-  `UserError` with either scope (its toolset has no stable id).
+  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+- Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
+  Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
+  Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
 - Default `'call'` scope launches one Chromium per concurrent call.
 - `file://` navigation is always prohibited. Without an allowlist, a `browser_profile.prohibited_domains`
   that reaches 100 entries once the harness's `file://` rules (and, with `block_ip_addresses`, its
@@ -361,10 +404,13 @@ non-web frame other than an inline `srcdoc`/`data:`/`blob:` one, such as an exte
 `chrome-extension://` UI (use a profile whose extensions do not inject frames); for a tracked tab that
 moves to one or gets such a frame, the call that finds it returns an error naming the page by its scheme and host only, and
 the agent stops using that tab, which stays open in the browser. A frame that appears during a call can still be
-captured by that call's `snapshot` or `screenshot_on_navigate` image, but in the default CDP context is left out of the page
-text a tool returns; the next call drops the tab. Loaded tabs and frames must pass the egress policy
-(each document once, at most five seconds per call; a call that runs out asks the model to retry), and new service-worker
-registrations are refused; downloads follow the browser's settings.
+captured by that call's `snapshot` or `screenshot_on_navigate` image, but in the default CDP context is left out of what
+tools report and act on: page text, `wait_for` and `network_requests` leave it out, a tab holding it has its console
+messages, page errors and dialogs left out of `console_messages` and its `alert`, `confirm` and `prompt` dialogs
+dismissed, selectors that switch frames (`internal:control`) are refused, and a selector that uses an `aria-ref` must be
+the handle alone, as `snapshot` issues it; the next call drops the tab. Loaded tabs
+and frames must pass the egress policy (each document once, at most five seconds per call; a call that runs out asks
+the model to retry), and new service-worker registrations are refused; downloads follow the browser's settings.
 Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
@@ -432,8 +478,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
-- Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
-  its own. A missing Chrome fails the run with `FileNotFoundError`.
+- By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
+  run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
+  launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
@@ -515,6 +562,7 @@ Gotchas:
 - https://pydantic.dev/docs/ai/harness/exa-search/
 - https://pydantic.dev/docs/ai/harness/youdotcom/
 - https://pydantic.dev/docs/ai/harness/keenable-search/
+- https://pydantic.dev/docs/ai/harness/firecrawl-search/
 - https://pydantic.dev/docs/ai/harness/browser-use/
 - https://pydantic.dev/docs/ai/harness/playwright/
 - https://pydantic.dev/docs/ai/harness/cdp-browser/

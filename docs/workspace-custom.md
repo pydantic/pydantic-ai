@@ -199,7 +199,7 @@ and `working_dir`, plus [`SupportsCommands`][pydantic_ai.workspaces.SupportsComm
 
 A backend for a cloud sandbox has this shape (`sandbox_sdk` stands in for the provider's SDK):
 
-```python {title="my_sandbox.py" test="skip" lint="skip"}
+```python {title="my_sandbox.py" test="skip - fragment: sandbox_sdk stands for your sandbox provider SDK" lint="skip"}
 from collections.abc import Mapping
 
 import anyio
@@ -292,7 +292,7 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 Subclass [`WorkspaceBackendSuite`][pydantic_ai.workspaces.conformance.WorkspaceBackendSuite] in your pytest
 suite and provide its `backend` fixture. Each test checks one rule of the contract above:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 import pytest
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite

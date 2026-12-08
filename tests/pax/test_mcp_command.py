@@ -193,6 +193,17 @@ async def test_json_fallback_when_no_editor_runs(tmp_path: Path) -> None:
     assert script.opened == ['choice', 'text', 'choice', 'text', 'choice', 'text', 'choice']
 
 
+async def test_json_dialog_refuses_json_with_an_oversized_integer(tmp_path: Path) -> None:
+    """JSON `json.loads` rejects for an integer past the digit limit opens as it is, and the dialog refuses it."""
+    oversized = '{"command": ' + '1' * 5_000 + '}'
+    form = ServerForm(MCPStore(tmp_path / 'config'))
+    form.config = oversized
+    dialogs = ScriptedDialogs([Pick(value='json'), Type(text=oversized)])
+    with pytest.raises(AssertionError, match='Invalid JSON'):
+        await run_form(form, dialogs, editor=lambda _: None)
+    assert dialogs.asked[1].initial == oversized
+
+
 async def test_without_an_editor_the_dialog_edits_the_indented_json(tmp_path: Path) -> None:
     """As the web UI asks: the JSON as it is, which its dialog edits over several lines."""
     form = ServerForm(MCPStore(tmp_path / 'config'))
