@@ -236,9 +236,11 @@ prediction gap matters.
 
 Two more guards are not flags. Downloads are denied as soon as the connection is up:
 `Browser.setDownloadBehavior` is sent with `behavior: 'deny'`, so a download never writes to the host
-(`cdp_browser/_client.py:121`). Service workers cannot be registered: pages get an injected script that replaces
-`ServiceWorkerContainer.prototype.register` (`cdp_browser/_toolset.py:100`), the same script Playwright installs for
-`service_workers='block'`, because a worker's requests would come from a target of its own.
+(`cdp_browser/_client.py:121`). To suppress service worker registration, an injected script replaces the main
+world's `ServiceWorkerContainer.prototype.register` (`cdp_browser/_toolset.py:100`), the same script Playwright
+installs for `service_workers='block'`, because a worker's requests would come from a target of its own. The
+isolated world that `browser_drive` opens for `_driver.js` (`cdp_browser/_driver.py:229`) is not patched, so a
+`Runtime.evaluate` aimed at that world can still register a worker.
 
 The launcher adds `--user-data-dir` (a throwaway profile), `--remote-debugging-port=0`, `--no-first-run` and
 `--no-default-browser-check`, plus `--headless=new` when `headless` and `--no-sandbox` when `chrome_sandbox=False`
