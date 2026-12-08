@@ -277,6 +277,7 @@ class SqliteSessionStore:
         self.media = SqliteMediaStore(database=database)
         self._summary = TypeAdapter(ConversationSummary)
         self._written: OrderedDict[str, _Written] = OrderedDict()
+        self._written_size = 0
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
@@ -324,7 +325,7 @@ class SqliteSessionStore:
             total_tokens=sum(m.usage.total_tokens for m in messages if isinstance(m, ModelResponse)),
         )
         await run_sync(self._initialize)
-        written = self._written.pop(summary.id, None)
+        written = self._forget(summary.id)
         if written is not None and written.revision != summary.revision:
             written = None
         result = await self._write(summary.revision, updated, messages, written)
@@ -332,10 +333,19 @@ class SqliteSessionStore:
             # The row changed since this store wrote it, so its stored prefix can't be kept.
             result = await self._write(summary.revision, updated, messages, None)
             assert result is not None
-        saved, self._written[summary.id] = result
-        while sum(len(w.digests) + 1 for w in self._written.values()) > _WRITTEN_MESSAGES:
-            self._written.popitem(last=False)
+        saved, written = result
+        if len(written.digests) < _WRITTEN_MESSAGES:
+            self._written[summary.id] = written
+            self._written_size += len(written.digests) + 1
+            while self._written_size > _WRITTEN_MESSAGES:
+                self._forget(next(iter(self._written)))
         return saved
+
+    def _forget(self, conversation_id: str) -> _Written | None:
+        written = self._written.pop(conversation_id, None)
+        if written is not None:
+            self._written_size -= len(written.digests) + 1
+        return written
 
     async def _write(
         self, expected: int, summary: ConversationSummary, messages: Sequence[ModelMessage], written: _Written | None
@@ -596,7 +606,7 @@ class SqliteSessionStore:
     async def delete(self, *, source: ConversationSummary) -> None:
         """Delete the expected content revision; concurrent writers cannot be silently erased."""
         await run_sync(self._delete, source)
-        self._written.pop(source.id, None)
+        self._forget(source.id)
 
     def _delete(self, source: ConversationSummary) -> None:
         ensure_inactive(source)

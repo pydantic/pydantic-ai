@@ -399,9 +399,23 @@ async def test_saving_more_messages_keeps_the_saved_ones_out_of_memory(tmp_path:
     assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
 
 
-@pytest.mark.parametrize('encoding', ['UTF-8', 'UTF-16le'])
-async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str) -> None:
+async def test_remembered_writes_stay_within_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 4)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    one: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
+    a = await store.save(summary=ConversationSummary(workspace='/w'), messages=one)
+    b = await store.save(summary=ConversationSummary(workspace='/w'), messages=one)
+    await store.save(summary=ConversationSummary(workspace='/w'), messages=one * 4)
+    assert list(store._written) == [a.id, b.id]  # pyright: ignore[reportPrivateUsage]
+    c = await store.save(summary=ConversationSummary(workspace='/w'), messages=one)
+    assert list(store._written) == [b.id, c.id]  # pyright: ignore[reportPrivateUsage]
+    await store.delete(source=c)
+    assert list(store._written) == [b.id]  # pyright: ignore[reportPrivateUsage]
+    assert store._written_size == 2  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize('encoding', ['UTF-8', 'UTF-16le'])
+async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -> None:
     with closing(sqlite3.connect(tmp_path / 'sessions.db')) as conn:
         conn.execute(f"PRAGMA encoding='{encoding}'")
         conn.execute('CREATE TABLE created (x)')
