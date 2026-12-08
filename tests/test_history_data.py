@@ -450,3 +450,12 @@ def test_instructions_sent_at_the_users_authority_by_a_capability_are_not_the_us
     lines = render_history_as_data(messages, tag=ENTRY, include_system=True).split('\n')
 
     assert 'authority="none"' in lines[0] and 'authority="user"' in lines[1]
+
+
+def test_a_lowered_instruction_delta_is_data_and_nobodys_words() -> None:
+    delta = InstructionDeltaPart(id=None, content='Server note.', authority='user')
+    messages: list[ModelMessage] = [ModelRequest(parts=[delta])]
+
+    rendered = render_history_as_data(messages, tag=ENTRY, include_system=True)
+
+    assert rendered.startswith('<history_entry role="data" step="0" authority="none">')

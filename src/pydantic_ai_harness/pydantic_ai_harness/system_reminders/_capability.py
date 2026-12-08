@@ -40,6 +40,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored, warn_default_changed
+from pydantic_ai_harness.compaction._shared import describe_harness_data
 from pydantic_ai_harness.system_reminders._events import ReminderFiredEvent
 
 if TYPE_CHECKING:
@@ -859,7 +860,10 @@ def _recent_texts(messages: Sequence[ModelMessage], max_messages: int) -> str:
             elif isinstance(part, TextPart) and part.content:
                 parts.append(part)
     recent = parts[-max_messages:]
-    return render_history_as_data(messages, tag=_MESSAGE, include=lambda part: any(part is kept for kept in recent))
+    kept_ids = {id(part) for part in recent}
+    return render_history_as_data(
+        messages, tag=_MESSAGE, include=lambda part: id(part) in kept_ids, describe=describe_harness_data
+    )
 
 
 _GOAL = register_tag('reminder_goal')

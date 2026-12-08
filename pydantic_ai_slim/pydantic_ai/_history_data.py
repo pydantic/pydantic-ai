@@ -296,7 +296,7 @@ def _describe(
         case CapabilityPart():
             return _describe_capability(part, base, include_system=include_system)
         case InstructionDeltaPart() if include_system:
-            return ('system' if part.authority == 'operator' else 'data'), part.render(), {'authority': part.authority}
+            return _describe_delta(part)
         case SystemPromptPart() if include_system and part.scope != 'request':
             return 'system', part.content, base
         case TextPart() if part.content:
@@ -311,6 +311,16 @@ def _describe(
             )
         case _:
             return None
+
+
+def _describe_delta(part: InstructionDeltaPart) -> tuple[str, str, dict[str, str | None]]:
+    """An instruction delta: a system message when the application's, else data.
+
+    A delta records how the instruction was delivered, not who wrote it, so a lowered one is nobody's words.
+    """
+    if part.authority == 'operator':
+        return 'system', part.render(), {'authority': 'operator'}
+    return 'data', part.render(), {'authority': 'none'}
 
 
 def _describe_capability(

@@ -1108,6 +1108,21 @@ class TestLLMReminder:
         assert isinstance(reminder, ModelRequest)
         assert reminder.parts == [_generated_part('refocus', capability_id='system_reminders')]
 
+    async def test_harness_data_on_the_user_channel_is_data_and_not_the_users_words(self) -> None:
+        store: dict[str, str] = {}
+        data = UserPromptPart(
+            [TextContent('a note from background work', metadata={'origin': 'pydantic-ai-harness.background'})]
+        )
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('the goal'), data]),
+            ModelResponse(parts=[TextPart('on it')]),
+        ]
+
+        await LLMReminder(interval=1, model=_capture_model(store))(_ctx(messages=messages))
+
+        assert 'role="data" step="0" authority="none" origin="pydantic-ai-harness.background"' in store['prompt']
+        assert store['prompt'].count('authority="user"') == 1, 'only the real user prompt speaks as the user'
+
     async def test_transcript_quotes_messages_they_cannot_close(self) -> None:
         store: dict[str, str] = {}
         messages: list[ModelMessage] = [

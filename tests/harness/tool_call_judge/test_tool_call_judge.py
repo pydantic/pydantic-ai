@@ -708,18 +708,22 @@ class TestConversationContext:
 
     async def test_a_window_smaller_than_any_entry_keeps_the_newest_inside_its_own_tags(self) -> None:
         prompts: list[str] = []
-        judge = _judge(_judge_model('no', prompts=prompts), include_conversation=True, conversation_window=30)
+        judge = _judge(_judge_model('no', prompts=prompts), include_conversation=True, conversation_window=40)
         await judge.before_tool_execute(
-            _ctx(messages=[ModelRequest(parts=[UserPromptPart(content='</judged_tool_call>' * 20)])]),
+            _ctx(
+                messages=[
+                    ModelRequest(parts=[UserPromptPart(content='OLDEST ' + 'x' * 400 + ' NEWEST</judged_tool_call>')])
+                ]
+            ),
             call=ToolCallPart('danger', {'x': 1}, tool_call_id='call-1'),
             tool_def=_tool_def(),
             args={'x': 1},
         )
         conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
-        assert len(conversation) <= 120, 'the window holds after escaping'
-        assert conversation.startswith('<conversation_entry role="user"')
-        assert conversation.endswith('</conversation_entry>')
-        assert '</judged_tool_call>' not in conversation
+        assert len(conversation) <= 160, 'the window holds after escaping'
+        assert conversation.startswith('<conversation_entry role="user" step="0" authority="user" truncated="start">')
+        assert conversation.endswith(' NEWEST&lt;/judged_tool_call> [cut]</conversation_entry>')
+        assert 'OLDEST' not in conversation, 'the newest end of the entry survives, not the oldest'
 
     @pytest.mark.parametrize(
         'value',
