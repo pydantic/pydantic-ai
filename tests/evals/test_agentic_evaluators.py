@@ -1,12 +1,11 @@
 """Tests for the agentic span-based evaluators.
 
-Most tests use hand-built `SpanNode`/`SpanTree` fixtures rather than VCR/public-API
-agent runs: the evaluator contract is defined in terms of instrumentation span
-shapes (v2 and v3+), and building spans directly lets us pin both naming schemes
-— plus malformed/edge-case spans a live run can't reliably produce — without
-model access. The metrics-only `MaxModelRequests` regressions exercise
-`Dataset.evaluate_sync` with local tasks, so they need no provider calls or VCR
-recording. All assertions go through the public evaluator API.
+These are unit tests over hand-built `SpanNode`/`SpanTree` fixtures rather than
+VCR/public-API agent runs: the evaluators' contract is defined in terms of the
+instrumentation span shapes (v2 and v3+), and building the spans directly lets
+us pin both naming schemes — plus malformed/edge-case spans a live run can't
+reliably produce — deterministically and without model access. All assertions
+go through the public evaluator API.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ import pytest
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from pydantic_evals import Case, Dataset, increment_eval_metric
     from pydantic_evals.evaluators import (
         ArgumentCorrectness,
         EvaluationReason,
@@ -1034,27 +1032,6 @@ def test_max_model_requests_no_span_tree():
     assert result.value is False
     assert result.reason is not None
     assert 'logfire' in result.reason
-
-
-def test_max_model_requests_metrics_only_within_budget():
-    """Metrics-only evaluation uses the public dataset path without provider calls."""
-
-    def task(inputs: str) -> str:
-        increment_eval_metric('requests', 2)
-        return inputs.upper()
-
-    dataset = Dataset[str, str, None](
-        name='max_model_requests',
-        cases=[Case(name='c1', inputs='hello')],
-        evaluators=[MaxModelRequests(max_requests=3)],
-    )
-    case = dataset.evaluate_sync(task, progress=False).cases[0]
-
-    assert case.metrics == {'requests': 2}
-    assertion = case.assertions['MaxModelRequests']
-    assert assertion.value is True
-    assert assertion.reason is not None
-    assert 'from ctx.metrics' in assertion.reason
 
 
 @pytest.mark.parametrize('requests,within_budget', [(2, True), (4, False)])
