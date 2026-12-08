@@ -10,6 +10,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RetryFeedbackPart,
     TextPart,
     ThinkingPart,
@@ -97,10 +99,10 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
 
 
 async def _render_response(response: ModelResponse, *, renderer: StreamRenderer) -> None:
-    """Show `response`'s text, thinking, and tool calls as their parts streamed."""
+    """Show `response`'s text, thinking, and tool calls, native ones included, as their parts streamed."""
     for index, part in enumerate(response.parts):
         match part:
-            case TextPart() | ThinkingPart():
+            case TextPart() | ThinkingPart() | NativeToolCallPart() | NativeToolReturnPart():
                 await renderer.on_stream_event(PartStartEvent(index=index, part=part))
                 await renderer.on_stream_event(PartEndEvent(index=index, part=part))
             case ToolCallPart():
