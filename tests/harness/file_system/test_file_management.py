@@ -277,6 +277,7 @@ class TestMoveFile:
             ('a.txt', 'locked/a.txt', 'protected'),
             ('a.txt', 'secret/a.txt', 'denied'),
             ('a.txt', 'a.txt', 'is the file being moved or copied'),
+            ('public/a.txt', 'link/a.txt', 'is the file being moved or copied'),
             ('a.txt', 'dir', "Path 'dir' exists and is not a regular file"),
             ('a.txt', 'new/a.txt', "Parent directory 'new' does not exist"),
             ('a.txt', 'b.txt/a.txt', 'has a parent that is not a directory'),
@@ -285,9 +286,13 @@ class TestMoveFile:
     async def test_refuses(
         self, root: Path, ws: LocalWorkspaceBackend, source: str, destination: str, message: str
     ) -> None:
+        (root / 'public').mkdir()
+        (root / 'public' / 'a.txt').write_text('public\n')
+        (root / 'link').symlink_to('public')
         with pytest.raises(ModelRetry, match=message):
             await _toolset(root).move_file(source, destination, workspace=ws)
         assert (root / 'a.txt').read_text() == 'alpha\n'
+        assert (root / 'public' / 'a.txt').read_text() == 'public\n'
 
     async def test_a_stale_hash_refuses_the_move(self, root: Path, ws: LocalWorkspaceBackend) -> None:
         with pytest.raises(ModelRetry, match='Conflict'):
@@ -344,13 +349,18 @@ class TestCopyFile:
             ('a.txt', 'locked.txt', 'protected'),
             ('a.txt', 'secret/a.txt', 'denied'),
             ('a.txt', 'a.txt', 'is the file being moved or copied'),
+            ('public/a.txt', 'link/a.txt', 'is the file being moved or copied'),
         ],
     )
     async def test_refuses(
         self, root: Path, ws: LocalWorkspaceBackend, source: str, destination: str, message: str
     ) -> None:
+        (root / 'public').mkdir()
+        (root / 'public' / 'a.txt').write_text('public\n')
+        (root / 'link').symlink_to('public')
         with pytest.raises(ModelRetry, match=message):
             await _toolset(root).copy_file(source, destination, workspace=ws)
+        assert (root / 'public' / 'a.txt').read_text() == 'public\n'
         assert (root / 'locked.txt').read_text() == 'locked\n'
         assert not (root / 'x.txt').exists()
 
