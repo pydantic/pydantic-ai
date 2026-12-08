@@ -2508,6 +2508,47 @@ async def test_a_tree_copy_into_a_directory_someone_else_made_keeps_it(failing: 
     assert '/workspace/dst/sub' in inner.directories
 
 
+class _ListsAnOddEntryBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend whose listing of `/workspace/src` has one more entry, as a broken parser might."""
+
+    def __init__(self, inner: FakeWorkspace, entry: FileEntry) -> None:
+        super().__init__(inner)
+        self.entry = entry
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        entries = await super().list_dir(path)
+        return [*entries, self.entry] if path == '/workspace/src' else entries
+
+
+@pytest.mark.parametrize(
+    ('name', 'path'),
+    [
+        ('', '/workspace/src'),
+        ('.', '/workspace/src'),
+        ('..', '/workspace'),
+        ('sub/secret.txt', '/workspace/src/sub/secret.txt'),
+        ('note\nsecret.txt', '/workspace/src/note\nsecret.txt'),
+        ('note\rsecret.txt', '/workspace/src/note\rsecret.txt'),
+        ('note\u2028secret.txt', '/workspace/src/note\u2028secret.txt'),
+        ('note\u2029secret.txt', '/workspace/src/note\u2029secret.txt'),
+        # A link name split at a line break leaves its second half as a path relative to the working directory.
+        ('secret.txt', 'secret.txt'),
+        ('secret.txt', '/workspace/secret.txt'),
+    ],
+)
+async def test_a_tree_copy_refuses_a_listed_entry_outside_the_directory(name: str, path: str) -> None:
+    """An entry that isn't a direct child of the listed directory fails the copy before anything is written."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/secret.txt': b's'}
+    inner = FakeWorkspace('odd-entry', files.copy())
+    workspace = Workspace(_ListsAnOddEntryBackend(inner, FileEntry(name=name, path=path, is_dir=False, size=None)))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(WorkspaceError, match=r"^cannot copy '/workspace/src': its listing has an entry "):
+            await operation('src', 'dst')
+        assert inner.files == files
+        assert not await workspace.exists('dst')
+
+
 class _MovingBackend(FilesystemOnlyWorkspaceBackend):
     """A filesystem-only backend that can move files but not copy them."""
 

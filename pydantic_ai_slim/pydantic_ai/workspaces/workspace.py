@@ -79,6 +79,9 @@ _SHELL_MAX_SYMLINKS = 40
 _SHELL_CLEANUP_TIMEOUT = 10
 """Maximum time spent removing an interrupted fallback write's temporary files."""
 
+_LINE_BREAKS = ('\n', '\r', '\u2028', '\u2029')
+"""Line breaks a listing parsed line by line, including with `str.splitlines`, could split one name at."""
+
 # Exit codes the shell filesystem's own path checks use to report a path-level failure: 100 plus
 # the matching Linux errno, outside the small codes `sh`, `base64` and `find` return themselves
 # (dash exits 2 on a failed redirection), so a utility failure is never mistaken for a missing path.
@@ -756,7 +759,9 @@ class Workspace(WorkspaceBackend):
         of what it leads to, and a symlink to a directory inside a copied tree raises `OSError` before anything is
         written. A wrapper that overrides the file methods copies through them, and a symlink at `dst` then raises
         `FileExistsError` before anything changes, as removing the link and writing the file aren't one step it
-        checks. If a tree copy fails partway, the part of `dst` it wrote is removed.
+        checks. A listed entry that isn't a direct child of its directory, such as a name with a line break that a
+        backend's listing split in two, raises [`WorkspaceError`][pydantic_ai.workspaces.WorkspaceError] before
+        anything is written. If a tree copy fails partway, the part of `dst` it wrote is removed.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
         backend = self._backend
@@ -924,17 +929,36 @@ class Workspace(WorkspaceBackend):
         while pending:
             directory, real_directory, new_directory = pending.pop()
             for entry in await self.list_dir(directory):
+                child = self._listed_child(directory, entry)
                 new_path = paths.join(new_directory, entry.name)
-                plan.append((entry.path, new_path, entry.is_dir))
+                plan.append((child, new_path, entry.is_dir))
                 if not entry.is_dir:
                     continue
                 real_entry = paths.join(real_directory, entry.name)
-                if await self.realpath(entry.path) != real_entry:
+                if await self.realpath(child) != real_entry:
                     raise OSError(
-                        f'cannot copy {entry.path!r}, a symlink to a directory, without a backend that copies itself'
+                        f'cannot copy {child!r}, a symlink to a directory, without a backend that copies itself'
                     )
-                pending.append((entry.path, real_entry, new_path))
+                pending.append((child, real_entry, new_path))
         return plan
+
+    def _listed_child(self, directory: str, entry: FileEntry) -> str:
+        """The path of `entry` from `directory`'s listing, refusing one that isn't a direct child of it.
+
+        A backend that parses its listing from text can split one odd name into entries that lead elsewhere, such as
+        a relative path that resolves against the working directory, so a tree copy never plans from one.
+        """
+        paths = self.paths
+        name = entry.name
+        child = paths.normpath(paths.join(directory, name))
+        odd_name = name in ('', '.', '..') or any(char in name for char in ('/', paths.sep, *_LINE_BREAKS))
+        elsewhere = paths.dirname(child) != paths.normpath(directory) or paths.normpath(entry.path) != child
+        if odd_name or elsewhere:
+            raise WorkspaceError(
+                f'cannot copy {directory!r}: its listing has an entry {name!r} at {entry.path!r}, '
+                'which is not a direct child of it'
+            )
+        return child
 
     async def _copy_file_through_file_methods(
         self, source: str, destination: str, *, mover: SupportsMove | None
