@@ -50,10 +50,14 @@ def test_an_invalid_session_timeout_fails_at_construction(session_timeout: objec
         BedrockAgentCoreSandboxBackend(session_timeout=session_timeout)  # pyright: ignore[reportArgumentType]
 
 
-def test_an_arn_ref_keeps_the_whole_code_interpreter() -> None:
+async def test_an_arn_ref_keeps_the_whole_code_interpreter(fake_agentcore: FakeAgentCore) -> None:
     arn = 'arn:aws:bedrock-agentcore:us-east-1:123456789012:code-interpreter/my-interpreter-abc'
-    ref = WorkspaceRef(provider='bedrock-agentcore', id=f'{arn}/session1')
-    assert BedrockAgentCoreSandboxBackend(ref=ref).ref == ref
+    fake_agentcore.code_interpreters.add(arn)
+    session = BedrockAgentCoreSandboxBackend(code_interpreter=arn)
+    await session.write_bytes(str(fake_agentcore.home / 'note'), b'kept')
+    assert session.ref is not None and session.ref.id.startswith(f'{arn}/')
+    attached = BedrockAgentCoreSandboxBackend(ref=session.ref)
+    assert await attached.read_bytes(str(fake_agentcore.home / 'note')) == b'kept'
 
 
 async def test_calls_a_second_attempt_would_change_make_only_one(fake_agentcore: FakeAgentCore) -> None:
