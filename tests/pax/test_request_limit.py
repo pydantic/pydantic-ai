@@ -105,6 +105,7 @@ async def test_headless_run_at_the_request_limit_ends_with_an_answer(
         == 0
     )
     assert capsys.readouterr().out == 'what I found so far\n'
+    assert (('tool-return', 'more to look at in notes.txt') in sent[1].parts) is supplied
     assert [(request.notes, request.tool_choice) for request in sent] == [
         ([], None),
         ([], None),
