@@ -620,6 +620,18 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     ),
     'pydantic_ai.models.fallback._rewind_messages': _RUN_LEVEL.format('model_fallback_switch'),
     'pydantic_ai.capabilities.process_history._run_history_processor': _RUN_LEVEL.format('history_processor'),
+    # The `process_history` hook chain that runs a `history_processors=[...]` processor: `ProcessHistory` calls the
+    # processor, and the others pass the history on to the capabilities they hold, or return it as it is.
+    **dict.fromkeys(
+        [
+            'pydantic_ai.capabilities.abstract.AbstractCapability.process_history',
+            'pydantic_ai.capabilities.combined.CombinedCapability.process_history',
+            'pydantic_ai.capabilities.hooks.Hooks.process_history',
+            'pydantic_ai.capabilities.process_history.ProcessHistory.process_history',
+            'pydantic_ai.capabilities.wrapper.WrapperCapability.process_history',
+        ],
+        _RUN_LEVEL.format('history_processor'),
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai_harness.compaction._summarizing_compaction.without_legacy_summaries',
