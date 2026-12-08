@@ -62,4 +62,4 @@ def wrap_in_bubblewrap(local: AbstractCapability[None]) -> AbstractCapability[No
     """Wrap the capability supplying Pax's folder, as `ConversationWorkspace.local_wrapper` does."""
     # The network stays on: a coding agent installs packages, fetches, and starts local servers for tests, and
     # `/permissions auto` asks before the commands that reach it.
-    return PaxBubblewrap(local, network=True)
+    return PaxBubblewrap(local, allow_internet_access=True)

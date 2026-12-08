@@ -65,7 +65,7 @@ result = agent.run_sync('Run the test suite and fix the first failure.')
 
 - Commands can write only to the working directory. They see the host's other files read-only, a private `/tmp` and an empty `/run`.
 - The file tools of [`FileSystem`](filesystem.md) and [`Coder`](coder.md) run in the wrapper too, so they can't write outside the working directory either, even through a swapped-in symlink.
-- There is no network, not even loopback or Unix sockets. A test suite that starts a local server needs `network=True`. See [Network](#network).
+- There is no network, not even loopback or Unix sockets. A test suite that starts a local server needs `allow_internet_access=True`. See [Network](#network).
 - Background jobs keep running after the call and the run that started them, until something stops them. Commands share the host's process list.
 - The run's ref and `backend` are the wrapped workspace's, so continuing a run works as it does for that workspace.
 
@@ -94,9 +94,9 @@ By default, a seccomp filter, a kernel-level list of blocked system calls, stops
 
 Stream socket pairs still work, which language runtimes use between their own processes.
 
-Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `network=True`.
+Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `allow_internet_access=True`.
 
-`network=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
+`allow_internet_access=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
 
 ### What it doesn't stop
 

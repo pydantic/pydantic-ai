@@ -172,7 +172,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     1. Instruction autoload (`autoload_instructions`, on by default): load the
        working directory's instruction file, one per directory: the first of
        `filenames` (`AGENTS.md`, then `CLAUDE.md`) that exists. `walk_up` adds the
-       ancestors up to the repository root (`'repo_root'`) or the filesystem root
+       ancestors up to the repository root (`'repo_root'`, the default) or the filesystem root
        (`'all'`); files are deduped by content, broadest first. These are read once at run start
        and injected as system instructions via `get_instructions`, so they stay in
        the cached prefix, stable within a run; a change between runs of a
@@ -209,7 +209,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     agent = Agent(
         'anthropic:claude-sonnet-4-6',
-        capabilities=[LocalWorkspace('.'), RepoContext(walk_up='repo_root')],
+        capabilities=[LocalWorkspace('.'), RepoContext()],
     )
     ```
     """
@@ -225,9 +225,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     """The shallowest workspace directory to stop the walk-up at, inclusive, as a workspace path.
 
     A relative path resolves against the working directory. Symlinks in it are followed, as they are in the
-    working directory, so a linked spelling stops the walk-up at the directory it leads to. Setting it walks
-    up to it even with `walk_up=None`, and with `walk_up='all'` it stops the walk there. It cannot be
-    combined with `walk_up='repo_root'`.
+    working directory, so a linked spelling stops the walk-up at the directory it leads to. When set, it
+    replaces `walk_up`'s stopping point: the walk-up goes to it whatever `walk_up` says.
     """
 
     filenames: Sequence[str] = ('AGENTS.md', 'CLAUDE.md')
@@ -279,12 +278,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     asset_roots: Sequence[str] = ('.claude', '.agents', '.codex', '.grok')
     """Root directories the inventory tool scans, relative to the working directory."""
 
-    walk_up: Literal['repo_root', 'all'] | None = None
+    walk_up: Literal['repo_root', 'all'] | None = 'repo_root'
     """How far above the working directory Strategy 1 looks for instruction files.
 
-    `None` (the default) scans only the working directory, unless `home_dir` is set. `'repo_root'`
-    walks up to the nearest directory holding one of `root_markers`, as Codex does, and scans only the
-    working directory when there is none. `'all'` walks every ancestor up to the filesystem root (or
+    `'repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`, as Codex
+    does, and scans only the working directory when there is none. `None` scans only the working directory,
+    unless `home_dir` is set. `'all'` walks every ancestor up to the filesystem root (or
     `home_dir`), as Claude Code does.
     """
 
@@ -379,10 +378,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         self.extra_sources = tuple(coerce_context_source(source) for source in self.extra_sources)
         if self.nested_max_chars is not None and self.nested_max_chars < 0:
             raise UserError('`RepoContext.nested_max_chars` must not be negative.')
-        if self.home_dir is not None and self.walk_up == 'repo_root':
-            raise UserError(
-                "`RepoContext` takes either `home_dir` or `walk_up='repo_root'` to stop the walk-up, not both."
-            )
         if self.workspace_dir is not None:
             warn_argument_ignored('RepoContext', 'workspace_dir', SET_WORKING_DIR_ON_THE_WORKSPACE)
         self._sniff_traversal_tools = (

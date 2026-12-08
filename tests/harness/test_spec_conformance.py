@@ -69,7 +69,7 @@ _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
 KNOWN: dict[str, dict[str, str]] = {
     'CDPBrowser': {'policy': _DISAGREEMENT},
     'CodeMode': dict.fromkeys(('os_policy', 'monty_sandbox_url'), _DISAGREEMENT),
-    'E2BSandbox': {'network': _DISAGREEMENT},
+    'E2BSandbox': dict.fromkeys(('network_options', 'network'), _DISAGREEMENT),
     'Memory': {'write_metadata': _DISAGREEMENT},
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
     'Planning': {'descriptions': _DISAGREEMENT},

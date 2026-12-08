@@ -675,7 +675,9 @@ async def test_capability_wraps_the_ssh_workspace(tools: FakeRemoteTools, tmp_pa
     assert BubblewrappedWorkspace is SubmoduleBubblewrappedWorkspace
     agent = Agent(
         TestModel(call_tools=['probe']),
-        capabilities=[BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), network=True)],
+        capabilities=[
+            BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), allow_internet_access=True)
+        ],
     )
 
     @agent.tool
@@ -716,9 +718,13 @@ async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Pat
         _ = bubblewrap_sandbox.DoesNotExist
 
     wrapped = LocalWorkspace(tmp_path)
-    assert from_root(wrapped, network=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
-        wrapped, network=True, bwrap_args=('--tmpfs', '/opt')
+    assert from_root(wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
+        wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')
     )
+    with pytest.warns(HarnessDeprecationWarning, match=r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed'):
+        assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
+    with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
+        BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
     agent = Agent(TestModel(), capabilities=[from_root(wrapped)])
     result = await agent.run('go')
     assert workspace_layers(result.workspace) == [BubblewrapWorkspace, LocalWorkspaceBackend]
