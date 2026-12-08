@@ -19,6 +19,7 @@ from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import (
     AgentInfo,
+    BuiltinToolCallsReturns,
     DeltaThinkingCalls,
     DeltaThinkingPart,
     DeltaToolCall,
@@ -149,7 +150,7 @@ CELL = "await lookup(query='y')\nawait shell(command='echo sub')\n"
 
 async def turns(
     messages: list[ModelMessage], info: AgentInfo
-) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls | BuiltinToolCallsReturns]:
     last = messages[-1].parts[-1]
     if isinstance(last, UserPromptPart) and last.content == TOOLS:
         yield {0: DeltaThinkingPart(content='Planning')}
