@@ -296,9 +296,10 @@ class _MessagesRequest(BaseModel):
     """The parts of a Messages API request body that a Claude Code session can honor.
 
     Any other field is refused rather than ignored, so a setting Claude Code can't apply is never dropped silently.
+    The refusal names the fields but not their values, which can hold the conversation.
     """
 
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
 
     model: str
     max_tokens: int

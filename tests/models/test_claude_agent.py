@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -1122,18 +1123,21 @@ async def test_tool_arguments_reach_the_agent_unvalidated_by_the_agent_sdk():
 
 async def test_anthropic_settings_claude_code_doesnt_send_are_reported():
     model, _ = claude_agent(FakeResponse([text('Hi.')]))
-    settings = AnthropicModelSettings(anthropic_effort='low', anthropic_metadata={'user_id': 'u'})
+    settings = AnthropicModelSettings(
+        anthropic_effort='low', anthropic_metadata={'user_id': 'u'}, anthropic_service_tier='standard_only'
+    )
 
-    with pytest.warns(UnsupportedSettingWarning, match='`anthropic_metadata` setting is not supported'):
+    with pytest.warns(UnsupportedSettingWarning) as caught:
         await Agent(model, model_settings=settings).run('Hello')
+    assert [str(w.message).split(' setting')[0] for w in caught] == snapshot(
+        ['The `anthropic_metadata`', 'The `anthropic_service_tier`']
+    )
 
 
 async def test_tuning_settings_are_ignored_silently():
     """Claude Code always caches, and drops tuning knobs like `anthropic_cache_messages` without changing a guarantee."""
     model, _ = claude_agent(FakeResponse([text('Hi.')]))
-    settings = AnthropicModelSettings(
-        cache=True, anthropic_cache_messages=True, anthropic_service_tier='auto', anthropic_cache_diagnostics=True
-    )
+    settings = AnthropicModelSettings(cache=True, anthropic_cache_messages=True, anthropic_cache_diagnostics=True)
 
     with warnings.catch_warnings():
         warnings.simplefilter('error', UnsupportedSettingWarning)
@@ -1172,6 +1176,9 @@ async def test_a_strict_tool_is_refused():
 
     assert exc_info.value.status_code == 400
     assert 'strict' in str(exc_info.value.body)
+    # The refusal names the field, not the request's values, which can hold the conversation.
+    assert 'Double 2.' not in str(exc_info.value.body)
+    assert 'input_value' not in str(exc_info.value.body)
     assert fake.sessions == []
 
 
@@ -1387,8 +1394,14 @@ async def test_a_force_download_image_url_tool_result_is_downloaded_and_continue
     )
 
 
-async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.MonkeyPatch):
-    """A tool result's URL is the tool's (or a client's) to choose, so without `force_download` it isn't fetched."""
+@pytest.mark.parametrize('sequence', [list, tuple])
+async def test_an_image_url_tool_result_is_not_fetched(
+    monkeypatch: pytest.MonkeyPatch, sequence: Callable[[list[object]], Sequence[object]]
+):
+    """A tool result's URL is the tool's (or a client's) to choose, so without `force_download` it isn't fetched.
+
+    A tuple that holds a file is a sequence of items like a list, so it's noted the same way.
+    """
 
     async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
         raise AssertionError('not downloaded')  # pragma: no cover
@@ -1401,8 +1414,8 @@ async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.Monke
     agent = Agent(model)
 
     @agent.tool_plain(name='snapshot')
-    def take_snapshot() -> list[object]:
-        return ['Here it is:', ImageUrl(url='https://example.com/kiwi.png')]
+    def take_snapshot() -> Sequence[object]:
+        return sequence(['Here it is:', ImageUrl(url='https://example.com/kiwi.png')])
 
     result = await agent.run('Take a snapshot.')
 
@@ -1411,7 +1424,7 @@ async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.Monke
     assert [item['text'] for item in session.tool_results[0]['content']] == snapshot(
         [
             'Here it is:',
-            'File 854570 (https://example.com/kiwi.png) was not sent: this model reads an image a tool returns only as data, not by URL.',
+            'File 854570 was not sent: this model reads an image a tool returns only as data, not by URL.',
         ]
     )
 
