@@ -17,7 +17,7 @@ from types import ModuleType
 import pytest
 
 from pydantic_ai.capabilities.conformance import CALLS as CORE_CALLS, SCENARIO_RUNS
-from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
+from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
 
 from .. import capability_cases as core
@@ -38,7 +38,7 @@ from ..capability_cases import (
     engine_table,
 )
 from ._contracts import CASES, PUBLIC
-from ._durable_cases import suite_cases
+from ._durable_cases import BuiltInEngineSuite, suite_cases
 from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -135,6 +135,8 @@ def test_every_durability_capability_is_an_engine() -> None:
 def test_every_durability_capability_has_a_suite() -> None:
     """Every engine runs `DurableEngineSuite` against a support table of its own, or is still pending.
 
+    An engine's suite is a class of its own that subclasses `BuiltInEngineSuite`, so it inherits every suite test.
+
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
@@ -145,7 +147,13 @@ def test_every_durability_capability_has_a_suite() -> None:
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
-        assert any(isinstance(node, ast.ClassDef) and node.name == class_name for node in tree.body), path
+        bases = [
+            [ast.unparse(base) for base in node.bases]
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        ]
+        assert bases == [['BuiltInEngineSuite']], path
+    assert issubclass(BuiltInEngineSuite, DurableEngineSuite)
 
 
 def test_measured_cells_only_go_up() -> None:
@@ -221,6 +229,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
     assert DURABLE_TEMPORAL.exempt['CompactOnRequest'].reason.endswith(
         'https://github.com/pydantic/pydantic-ai/issues/14403'
     )
+    assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731
