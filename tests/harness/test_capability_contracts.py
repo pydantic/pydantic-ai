@@ -578,6 +578,27 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
         REQUESTS.clear()
 
 
+async def test_each_nested_run_request_of_a_durable_case_is_counted_under_its_own_key() -> None:
+    """A second request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
+
+    The two nested requests are identical, as `BrowserUse`'s browser agent's are, so only their order tells them apart.
+    """
+    REQUESTS.clear()
+
+    model = one_call_per_response((('ask', {}),))
+
+    async def ask() -> str:
+        first = await Agent(one_call_per_response(())).run('nested')
+        second = await Agent(one_call_per_response(())).run('nested')
+        return f'{first.output} {second.output}'
+
+    try:
+        result = await Agent(model, tools=[ask]).run(PROMPT)
+        assert (result.output, REQUESTS) == ('done', {'model.unprompted_request': 1, 'model.unprompted_request.2': 1})
+    finally:
+        REQUESTS.clear()
+
+
 def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
     """A unit renamed, added or dropped breaks them, and so does a model request too many or too few."""
     expected = ('capability__memory.write_memory',)
@@ -669,3 +690,39 @@ def test_pending_calls_backfill() -> None:
     """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
     assert len(pending) == 11, pending
+
+
+KEYWORD_ONLY_AFTER_THE_SUBJECT = (
+    'ClampOversizedMessages',
+    'ClearToolResults',
+    'CodeMode',
+    'DeduplicateFileReads',
+    'ExaSearch',
+    'FileSystem',
+    'InputGuardrail',
+    'Macroscope',
+    'Memory',
+    'OutputGuardrail',
+    'Planning',
+    'RepoContext',
+    'ReportContextUsage',
+    'Shell',
+    'SlidingWindowCompaction',
+    'SpendLimits',
+    'StepPersistence',
+    'SubAgents',
+    'SummarizingCompaction',
+    'TieredCompaction',
+    'ToolGuardrail',
+    'ToolOutputLimits',
+    'WarnNearLimits',
+)
+"""The most-used capabilities whose constructors #12986 made keyword-only except for their subject."""
+
+
+@pytest.mark.parametrize('name', KEYWORD_ONLY_AFTER_THE_SUBJECT)
+def test_a_capability_takes_at_most_its_subject_positionally(name: str) -> None:
+    """Any more positional parameters would freeze the field order at 1.0, and a later field could shift onto them."""
+    parameters = inspect.signature(_shipped()[name]).parameters.values()
+    positional = [p.name for p in parameters if p.kind is not p.KEYWORD_ONLY]
+    assert len(positional) <= 1, positional

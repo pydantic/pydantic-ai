@@ -9,9 +9,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx2
+from pydantic import SecretStr
 from typing_extensions import TypeVar
 
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import create_async_http_client
 
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.anthropic import AsyncAnthropicClient
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 _gateway_providers: weakref.WeakSet[Provider[Any]] = weakref.WeakSet()
@@ -38,7 +41,7 @@ def gateway_provider(
     /,
     *,
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
     http_client: AsyncHTTPClient | None = None,
 ) -> Provider[AsyncOpenAI]: ...
@@ -50,7 +53,7 @@ def gateway_provider(
     /,
     *,
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> Provider[AsyncGroq]: ...
@@ -62,7 +65,7 @@ def gateway_provider(
     /,
     *,
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
     http_client: httpx2.AsyncClient | None = None,
 ) -> Provider[AsyncAnthropicClient]: ...
@@ -74,7 +77,7 @@ def gateway_provider(
     /,
     *,
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
 ) -> Provider[BaseClient]: ...
 
@@ -85,7 +88,7 @@ def gateway_provider(
     /,
     *,
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
     http_client: AsyncHTTPClient | None = None,
 ) -> Provider[GoogleClient]: ...
@@ -97,7 +100,7 @@ def gateway_provider(
     /,
     *,
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
 ) -> Provider[Any]: ...
 
@@ -130,7 +133,7 @@ def gateway_provider(
     *,
     # Every provider
     route: str | None = None,
-    api_key: str | None = None,
+    api_key: str | SecretStr | None = None,
     base_url: str | None = None,
     # OpenAI, Groq, Anthropic & Gemini - Only Bedrock doesn't have an HTTPX client.
     http_client: AsyncHTTPClient | None = None,
@@ -151,6 +154,7 @@ def gateway_provider(
         http_client: The HTTP client to use for the Gateway.
     """
     base_url = base_url or os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', os.getenv('PAIG_BASE_URL'))
+    api_key = secret_value(api_key)
     api_key = (
         api_key or os.getenv('PYDANTIC_AI_GATEWAY_API_KEY', os.getenv('PAIG_API_KEY')) or _logfire_api_key(base_url)
     )
@@ -184,15 +188,7 @@ def gateway_provider(
         return provider
 
     if canonical in ('openai', 'openai-chat', 'openai-responses'):
-        from .openai import OpenAIProvider
-
-        return _build_gateway_provider(
-            lambda client: OpenAIProvider(api_key=api_key, base_url=base_url, http_client=client),
-            api_key=api_key,
-            base_url=base_url,
-            http_client=http_client,
-            create_http_client=create_async_httpx2_client,
-        )
+        return _openai_gateway_provider(upstream_provider, api_key=api_key, base_url=base_url, http_client=http_client)
 
     if canonical == 'google-cloud':
         # `gateway/google` is a convenience alias for `gateway/google-cloud` — the Gateway
@@ -251,6 +247,25 @@ def gateway_provider(
         )
     else:
         raise UserError(f'Unknown upstream provider: {upstream_provider}')
+
+
+def _openai_gateway_provider(
+    upstream_provider: str, *, api_key: str, base_url: str, http_client: AsyncHTTPClient | None
+) -> OpenAIProvider:
+    from .openai import OpenAIProvider
+
+    provider = _build_gateway_provider(
+        lambda client: OpenAIProvider(api_key=api_key, base_url=base_url, http_client=client),
+        api_key=api_key,
+        base_url=base_url,
+        http_client=http_client,
+        create_http_client=create_async_httpx2_client,
+    )
+    if (route_api := upstream_provider.removeprefix('gateway/')) in _GATEWAY_ROUTE_APIS:
+        # A route that serves another provider's models over the OpenAI API, like `doubleword`, is priced as that
+        # provider, while its responses keep the `openai` provider name that history replay keys on.
+        provider._pricing_provider = route_api  # pyright: ignore[reportPrivateUsage]
+    return provider
 
 
 def _build_gateway_provider(
