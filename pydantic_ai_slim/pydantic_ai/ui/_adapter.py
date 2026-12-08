@@ -1925,10 +1925,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 UserWarning,
                 stacklevel=3,
             )
-        if (
-            getattr(type(self), '_approval_tokens') is UIAdapter._approval_tokens
-            and type(self) not in _WARNED_WITHOUT_TICKETS
-        ):
+        if type(self)._approval_tokens is UIAdapter._approval_tokens and type(self) not in _WARNED_WITHOUT_TICKETS:
             _WARNED_WITHOUT_TICKETS.add(type(self))
             warnings.warn(
                 f'`history_signer` is set on `{type(self).__name__}`, which carries no approval tickets: it does not '

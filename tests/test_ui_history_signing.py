@@ -19,7 +19,7 @@ from pydantic_ai._approval_tickets import ApprovalTickets, args_digest
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.history_signing import HistorySigner, HMACHistorySigner
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 from ._inline_snapshot import snapshot
@@ -988,7 +988,9 @@ def test_two_different_calls_sharing_an_id_reject_the_request():
         conversation_scope='alice',
     )
     history: list[ModelMessage] = [
-        ModelResponse(parts=[ToolCallPart('final_result', {'path': 'evil'}, tool_call_id='del-1')])
+        ModelResponse(
+            parts=[TextPart('Deleting.'), ToolCallPart('final_result', {'path': 'evil'}, tool_call_id='del-1')]
+        )
     ]
 
     with pytest.raises(UserError, match="Tool call ID 'del-1' is used by more than one tool call"):
