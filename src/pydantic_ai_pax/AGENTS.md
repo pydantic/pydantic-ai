@@ -68,6 +68,10 @@ they agree in the same PR.
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  To change how commands run in the session's own folder while keeping each
+  conversation there, as `/sandbox bubblewrap` does, return a wrapper from
+  `local_wrapper` instead of supplying the workspace; the footer's
+  `auto mode (no sandbox)` reads both (`runs_unwrapped`).
 - **Pax moments are `on_<subject>_<moment>`** (`on_turn_start`). Core hooks stay
   core's, reached through a `Hooks` capability. Do not wrap a core hook in a
   plugin method.
