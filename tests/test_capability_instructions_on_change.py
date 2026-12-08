@@ -6,15 +6,12 @@ literal form, which a capability can return or be built with, appends its change
 
 from __future__ import annotations
 
-import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import InstructionDeltaPart, InstructionPart, ModelMessage, ModelRequest
 from pydantic_ai.models.test import TestModel
-
-pytestmark = pytest.mark.anyio
 
 
 def instruction_deltas(messages: list[ModelMessage]) -> list[tuple[str, str | None]]:
