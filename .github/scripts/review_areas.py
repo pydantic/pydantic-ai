@@ -15,6 +15,11 @@ from dataclasses import dataclass
 
 LABEL_PREFIX = 'area-review:'
 _SLIM = r'pydantic_ai_slim/pydantic_ai/'
+
+
+def _floor(pattern: str) -> re.Pattern[str]:
+    """A path floor; `.` also matches a line feed, so a filename containing one can't step out of its area."""
+    return re.compile(pattern, re.DOTALL)
 _HARNESS = r'src/pydantic_ai_harness/pydantic_ai_harness/'
 
 
@@ -44,7 +49,7 @@ AREAS: tuple[Area, ...] = (
             'model settings, and the known model names.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/models/AGENTS.md, agent_docs/provider-adapters.md',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*|docs/models/.*|tests/(models|providers|profiles)/.*'
         ),
     ),
@@ -56,7 +61,7 @@ AREAS: tuple[Area, ...] = (
             'history processors, capability state shown to the model, and how history is rendered or replayed.'
         ),
         doc='agent_docs/message-history-and-caching.md',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(messages|framing|_framing|_canonical_system|_parts_manager|_instructions|_system_prompt'
             rf'|_history_processor|_history_mirroring|_cache_health|_appended_messages)\.py'
             rf'|{_SLIM}_compaction_[^/]*\.py'
@@ -71,7 +76,7 @@ AREAS: tuple[Area, ...] = (
             'and the public Agent API.'
         ),
         doc='none yet (pydantic_ai_slim/AGENTS.md covers it in part)',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(_agent_graph|run|result|_run_context|retries|output|_output|exceptions|settings|__init__)\.py'
             rf'|{_SLIM}agent/.*'
         ),
@@ -83,7 +88,7 @@ AREAS: tuple[Area, ...] = (
             'toolset wrappers, MCP clients and servers, native (builtin) tools and the common tools.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
             rf'|_tool_search|_json_schema[^/]*)\.py'
             rf'|{_SLIM}(toolsets|native_tools|common_tools)/.*'
@@ -97,7 +102,7 @@ AREAS: tuple[Area, ...] = (
             'deferred capabilities, and the built-in capabilities that ship with the framework.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md, agent_docs/capability-conformance.md',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(capabilities/.*|_capability_[^/]*\.py|_deferred_capabilities\.py)|docs/capabilities/.*'
         ),
     ),
@@ -108,7 +113,7 @@ AREAS: tuple[Area, ...] = (
             'durable human-in-the-loop, and anything whose behavior must survive a restart or a replay.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)|docs/durable_execution/.*|tests/durable_exec/.*'
             rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*)'
             r'|scripts/durable_exec_contract\.(json|py)'
@@ -118,7 +123,7 @@ AREAS: tuple[Area, ...] = (
         id='realtime',
         scope='Realtime and voice sessions: the realtime API, its transports, events and session handling.',
         doc='pydantic_ai_slim/pydantic_ai/realtime/AGENTS.md',
-        floor=re.compile(rf'{_SLIM}realtime/.*|docs/realtime/.*|tests/realtime/.*'),
+        floor=_floor(rf'{_SLIM}realtime/.*|docs/realtime/.*|tests/realtime/.*'),
     ),
     Area(
         id='ui-adapters',
@@ -127,7 +132,7 @@ AREAS: tuple[Area, ...] = (
             'boundary, and their round trips.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/ui/AGENTS.md',
-        floor=re.compile(rf'{_SLIM}ui/.*|docs/ui/.*|tests/ui_roundtrip/.*'),
+        floor=_floor(rf'{_SLIM}ui/.*|docs/ui/.*|tests/ui_roundtrip/.*'),
     ),
     Area(
         id='instrumentation',
@@ -136,7 +141,7 @@ AREAS: tuple[Area, ...] = (
             'accounting, cost and price calculation, and Logfire integration.'
         ),
         doc='none yet',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(_instrumentation|_otel_messages|usage|_usage_attribution|_gateway_cost|_genai_prices|prices)\.py'
             rf'|{_SLIM}capabilities/instrumentation\.py'
             rf'|{_HARNESS}logfire/.*'
@@ -149,7 +154,7 @@ AREAS: tuple[Area, ...] = (
             'persisted step state, media stores, memory and conversation search.'
         ),
         doc='none yet',
-        floor=re.compile(
+        floor=_floor(
             rf'{_SLIM}(conversation|conversation_store|_run_conversation|_conversation_marks)\.py'
             rf'|{_HARNESS}(memory|conversation_store|conversation_search|step_persistence|media)/.*'
         ),
@@ -162,7 +167,7 @@ AREAS: tuple[Area, ...] = (
             'shell. Compaction, memory, step persistence and the durable engines belong to other areas.'
         ),
         doc='src/pydantic_ai_harness/AGENTS.md, docs/harness/AGENTS.md',
-        floor=re.compile(
+        floor=_floor(
             rf'src/pydantic_ai_harness/.*|{_SLIM}(workspaces/.*|computer_use\.py)'
             r'|docs/harness/.*|tests/harness/.*'
         ),
@@ -171,13 +176,13 @@ AREAS: tuple[Area, ...] = (
         id='pax',
         scope='Pax, the coding agent product: its CLI, runtime, plugins, web control UI and ACP server.',
         doc='src/pydantic_ai_pax/AGENTS.md',
-        floor=re.compile(r'src/(pydantic_ai_pax|pydantic_clai2)/.*|tests/pax/.*'),
+        floor=_floor(r'src/(pydantic_ai_pax|pydantic_clai2)/.*|tests/pax/.*'),
     ),
     Area(
         id='evals-graph',
         scope='pydantic_evals and pydantic_graph: evaluators, datasets, reporting, graph nodes and persistence.',
         doc='none yet',
-        floor=re.compile(r'(pydantic_evals|pydantic_graph)/.*|docs/(evals|graph)/.*|tests/(evals|graph)/.*'),
+        floor=_floor(r'(pydantic_evals|pydantic_graph)/.*|docs/(evals|graph)/.*|tests/(evals|graph)/.*'),
     ),
     Area(
         id='ci-meta',
@@ -186,7 +191,7 @@ AREAS: tuple[Area, ...] = (
             'packaging and release machinery, and repository configuration.'
         ),
         doc='.github/workflows/AGENTS.md',
-        floor=re.compile(
+        floor=_floor(
             r'\.github/.*|scripts/.*|THREAT_MODEL\.md|AGENTS\.md|CLAUDE\.md|Makefile|\.pre-commit-config\.yaml'
         ),
     ),

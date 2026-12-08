@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from pr_gates import Commit, GateError, Label
 from publish_pr_review_checks import (
+    EVIDENCE_LIMIT,
     ACCEPTED_LABEL,
     FINDING_KEY,
     MARKER,
@@ -71,6 +72,7 @@ class FakeGitHub:
     labeled_by: Actor | None = None
     permissions: dict[str, str] = field(default_factory=lambda: {'maintainer': 'write', 'contributor': 'read'})
     reject_inline: bool = False
+    reject_all: bool = False
     files: list[PullFile] = field(
         default_factory=lambda: [PullFile(filename='a.py', patch='@@ -3 +3 @@\n-old = 1\n+fixed = 1')]
     )
@@ -80,6 +82,7 @@ class FakeGitHub:
     added: list[str] = field(default_factory=list[str])
     removals: list[tuple[Actor, str]] = field(default_factory=list[tuple[Actor, str]])
     label_error: bool = False
+    removal_reads: int = 0
 
     def add_labels(self, labels: list[str]) -> None:
         if self.label_error:
@@ -87,6 +90,7 @@ class FakeGitHub:
         self.added.extend(labels)
 
     def label_removals(self) -> list[tuple[Actor, str]]:
+        self.removal_reads += 1
         return self.removals
 
     def pull_files(self) -> list[PullFile]:
@@ -115,7 +119,7 @@ class FakeGitHub:
 
     def post_review(self, payload: str) -> str | None:
         review = PostedReview.model_validate_json(payload)
-        if self.reject_inline and review.comments:
+        if self.reject_all or (self.reject_inline and review.comments):
             return None
         self.reviews.append(review)
         return 'https://github.com/o/r/pull/1#pullrequestreview-1'
@@ -624,14 +628,33 @@ def test_an_incomplete_labeler_keeps_its_claims(tmp_path: Path) -> None:
     assert _states(github) == [(HEAD, 'success')]
 
 
-def test_malformed_labeler_output_is_rejected_when_loaded(tmp_path: Path) -> None:
-    """An evidence line over its limit never reaches a label or a comment."""
+def test_an_over_long_evidence_line_is_truncated_not_rejected(tmp_path: Path) -> None:
+    """One over-long evidence line keeps the answer valid; the review shows it cut to its limit."""
     result = _labeler(('pax', 'x'))
     payload = json.loads(result.model_dump_json())
     payload['areas'][0]['evidence'] = 'x' * 1000
     (tmp_path / 'area-labeler.json').write_text(json.dumps(payload))
-    with pytest.raises(ValueError):
-        publish(FakeGitHub(), {**_publish_env(tmp_path), 'REVIEW_CHECKS': json.dumps(['area-labeler'])})
+    github = FakeGitHub()
+    publish(github, {**_publish_env(tmp_path), 'REVIEW_CHECKS': json.dumps(['area-labeler'])})
+    assert github.added == ['area-review:pax']
+    assert 'x' * EVIDENCE_LIMIT in github.reviews[0].body
+    assert 'x' * (EVIDENCE_LIMIT + 1) not in github.reviews[0].body
+
+
+def test_labels_already_present_skip_the_event_history(tmp_path: Path) -> None:
+    """When every wanted label is on the pull request, no removal history or permission is read."""
+    github = FakeGitHub(labels=['area-review:pax'])
+    publish(github, _publish_env(tmp_path, _labeler(('pax', 'x'))))
+    assert github.removal_reads == 0
+    assert github.added == []
+
+
+def test_a_rejected_label_only_review_keeps_the_verdict(tmp_path: Path) -> None:
+    """A review that only lists added labels is advisory: GitHub rejecting it leaves the computed status."""
+    github = FakeGitHub(reject_all=True)
+    publish(github, _publish_env(tmp_path, _labeler(('pax', 'x'))))
+    assert github.added == ['area-review:pax']
+    assert _states(github) == [(HEAD, 'success')]
 
 
 def test_a_label_failure_does_not_fail_the_publish(tmp_path: Path) -> None:

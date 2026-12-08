@@ -50,7 +50,8 @@ class AreaClaim(BaseModel):
     """One review area the labeler says the pull request touches. The id is model output, so the publisher validates it."""
 
     area: str = Field(max_length=100)
-    evidence: str = Field(max_length=EVIDENCE_LIMIT)
+    # Not length-checked: one over-long line must not invalidate the answer. `_one_line` truncates it when rendered.
+    evidence: str
 
 
 class CheckResult(BaseModel):
@@ -318,6 +319,9 @@ def area_labels(
         wanted = {f'{LABEL_PREFIX}{area}': ('claim', evidence) for area, evidence in accepted.items()}
     floor = floor_areas(path for file in files for path in (file.filename, file.previous_filename))
     wanted |= {f'{LABEL_PREFIX}{area}': ('floor', path) for area, path in floor.items()}
+    wanted = {label: evidence for label, evidence in wanted.items() if label not in existing}
+    if not wanted:
+        return {}
     try:
         # A removal is a waiver only from a person who may waive: a `User` with write access.
         writers: dict[str, bool] = {}
@@ -329,7 +333,7 @@ def area_labels(
                 writers[actor.login] = github.permission(actor.login) in WRITE_PERMISSIONS
             if writers[actor.login]:
                 declined.add(label)
-        new = {label: evidence for label, evidence in wanted.items() if label not in existing and label not in declined}
+        new = {label: evidence for label, evidence in wanted.items() if label not in declined}
         if new:
             github.add_labels(sorted(new))
     except GateError as error:
@@ -373,7 +377,8 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
     added = area_labels(github, files, results.get(LABELER), {label.name for label in pull.labels})
     # A finding an earlier run already posted still counts toward the verdict, but is not posted again.
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
-    if added or any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings):
+    new_findings = any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings)
+    if added or new_findings:
         run_id = int(env['GITHUB_RUN_ID'])
         review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted, areas=added)
         review_url = github.post_review(review)
@@ -381,9 +386,13 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
             print('GitHub rejected the inline review; retrying with findings in the review body.')
             review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted, areas=added)
             review_url = github.post_review(review)
-        if review_url is None:
+        if review_url is not None:
+            url = review_url
+        elif new_findings:
             raise GateError('GitHub rejected the review with its findings in the body.')
-        url = review_url
+        else:
+            # A review that only lists added labels is advisory: losing it must not replace the computed verdict.
+            print('GitHub rejected the review that lists the added area labels; the labels stay.')
     github.status(head, state, description, url)
     summary = f'## {CONTEXT}: {state}\n\n{description}\n\n{usage_table(ordered)}'
     print(summary)

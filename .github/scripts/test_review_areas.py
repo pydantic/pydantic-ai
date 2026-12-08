@@ -73,6 +73,11 @@ def test_floor_areas_by_path(path: str, area: str) -> None:
     assert area in floor_areas([path])
 
 
+def test_floor_matches_a_path_containing_a_line_feed() -> None:
+    """A filename with a line feed stays in its area."""
+    assert 'models-providers' in floor_areas(['pydantic_ai_slim/pydantic_ai/providers/a\nb.py'])
+
+
 def test_floor_ignores_unrelated_and_empty_paths() -> None:
     """Docs and root files put a pull request in no area."""
     assert floor_areas(['README.md', 'docs/index.md', '']) == {}
