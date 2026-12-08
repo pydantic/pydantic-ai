@@ -561,16 +561,20 @@ enforced policy (which `block_private_addresses=True` makes the default), the
 session disables these APIs in every page it uses. Under an enforced policy, pages
 lose `SharedWorker` and speculation rules, both `<script type="speculationrules">`
 elements and the `Speculation-Rules` response header. Dedicated workers also lose
-`WebSocket`, `WebSocketStream` and `WebTransport`, though not always (see
-**Workers** below), so a WebSocket that a worker opens can fail even to a permitted
+`WebSocket`, `WebSocketStream` and `WebTransport`, except in the cases listed under
+**Workers** below, so a WebSocket that a worker opens can fail even to a permitted
 host. Open it from the page instead, where the policy's guard checks it. A session
 with nothing to enforce keeps them all.
 
 These paths stay outside the policy:
 
-- **Workers.** This removal does not always reach dedicated and nested workers, so
-  a worker can still open a WebSocket or a WebTransport connection, and in a
-  browser reached over `cdp_url`, a `WebSocketStream`.
+- **Workers.** The removal can miss a dedicated or nested worker in these cases:
+  the worker's own script runs before the removal; the worker is nested more than
+  ten levels deep, counting any cross-site frames above it; a setup message to the
+  worker fails; or, with `cdp_context='default'`, the worker started before the
+  session attached. Such a worker can open a WebSocket or a WebTransport
+  connection to a refused host, and in a browser reached over `cdp_url`, a
+  `WebSocketStream` too. To block that, enforce egress at the network level.
 - **Tabs a page opens.** Setup in such a tab can finish after its first scripts
   run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
@@ -635,8 +639,8 @@ browser = PlaywrightBrowser(policy=locked_down)
 ```
 
 For a decision the fields do not describe, subclass and override `refuse`. It is
-given the URL, the kind, Playwright's own `resource_type`, the method, and whether
-the request is the main frame's own document:
+given the URL, the kind, the `resource_type`, the method, and whether the request
+is the main frame's own document:
 
 ```python
 from pydantic_ai_harness.playwright import EgressPolicy, EgressRequest
@@ -654,6 +658,13 @@ that string as the reason, which the model can read through `network_requests`.
 An override that narrows what `refuse` allows should override `describe` too:
 `describe` is what the model is told about its reach, and it reads only the
 fields.
+
+Under an enforced policy, `refuse` can be asked about one request more than once:
+by the route guard with Playwright's `resource_type`, and by the browser-level
+layer with the browser's own type. A `refuse` with side effects therefore runs
+more than once. The browser-level layer does not distinguish `xhr` from `fetch`:
+it asks about either as `xhr` and then, if allowed, as `fetch`, so a rule that
+refuses one of the two there refuses both.
 
 The built-in policy does not look up a host its domain lists refuse, but an
 override of `refuse` may permit such a host, so a policy that overrides `refuse`
