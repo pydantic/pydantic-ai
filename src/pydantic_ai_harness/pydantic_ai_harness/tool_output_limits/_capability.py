@@ -211,7 +211,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tool_filter: ToolSelector[AgentDepsT] | None = None
     """Deprecated: renamed to `tools`."""
 
     over_tokens: bool = False
@@ -262,7 +262,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         self.tools, self.tool_filter = (
             renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
-            'all',
+            None,
         )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)

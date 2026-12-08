@@ -196,7 +196,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tool_filter: ToolSelector[AgentDepsT] | None = None
     """Deprecated: renamed to `tools`."""
 
     _defense: PromptDefense = field(init=False, repr=False)
@@ -216,7 +216,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
-        tool_filter: SerializableToolSelector = 'all',
+        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -239,7 +239,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         self.tools, self.tool_filter = (
             renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
-            'all',
+            None,
         )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')

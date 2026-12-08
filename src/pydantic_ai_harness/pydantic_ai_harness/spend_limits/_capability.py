@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from pydantic import TypeAdapter
 
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
@@ -63,6 +64,10 @@ PriceFunc = Callable[[ModelResponse], Decimal | None]
 _RUN_SCOPED_WINDOWS = ('run', 'conversation')
 _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
+
+
+_NO_TOOLS: tuple[str, ...] = ()
+"""`SpendLimits.tools` when not passed."""
 
 
 @positional_args_deprecated('budgets', 'store', 'price', 'on_spend', 'on_unpriced', 'expose_tools', 'clock')
@@ -148,14 +153,14 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     incomplete, they are lower bounds.
     """
 
-    tools: Sequence[str] = ()
+    tools: Sequence[str] = _NO_TOOLS
     """Optional tools to offer the agent: `'get_spend'`.
 
-    None by default: a tool costs schema tokens on every request, and most
+    Off by default: a tool costs schema tokens on every request, and most
     applications want the number on a screen rather than in the model's context.
     """
 
-    expose_tools: bool = False
+    expose_tools: bool | None = None
     """Deprecated: name `'get_spend'` in `tools` instead."""
 
     clock: Callable[[], datetime] = utc_now
@@ -189,11 +194,15 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 stacklevel=2,
             )
         self.tools = tools_from_flag(
-            'SpendLimits', 'expose_tools', self.expose_tools, self.tools, default=(), tool='get_spend'
+            'SpendLimits',
+            'expose_tools',
+            self.expose_tools,
+            self.tools,
+            default=_NO_TOOLS,
+            tool='get_spend',
+            available=('get_spend',),
         )
-        self.expose_tools = False
-        if unknown := set(self.tools) - {'get_spend'}:
-            raise UserError(f"Unknown `SpendLimits` tools: {sorted(unknown)}. Available: ['get_spend'].")
+        self.expose_tools = None
 
         if self.defer_loading is True:
             raise UserError(
@@ -264,6 +273,13 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                         'Give them different `name`s.'
                     )
                 seen.add(slot)
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Merge field by field, except that the last stated `tools` replaces the others, so a later opt-out holds."""
+        merged = super().combine(capabilities)
+        stated = [c.tools for c in capabilities if isinstance(c, SpendLimits) and c.tools is not _NO_TOOLS]
+        return replace_no_init(merged, tools=stated[-1]) if stated else merged
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -663,8 +679,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         *,
         budgets: Sequence[BudgetSpec] = (),
         on_unpriced: Literal['zero', 'raise'] = 'zero',
-        tools: Sequence[str] = (),
-        expose_tools: bool = False,
+        tools: Sequence[str] = _NO_TOOLS,
+        expose_tools: bool | None = None,
         id: str | None = 'spend_limits',
         description: str | None = None,
         defer_loading: bool = False,

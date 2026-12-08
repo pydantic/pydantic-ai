@@ -13,7 +13,7 @@ from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
-from pydantic_ai_harness._warn import positional_args_deprecated, tools_from_flag, warn_argument_renamed
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness._web_search import native_web_search
 from pydantic_ai_harness.exa._toolset import (
     EXA_DEFAULT_MAX_RESULTS,
@@ -23,8 +23,8 @@ from pydantic_ai_harness.exa._toolset import (
     ExaClient,
     ExaSearchOperations,
     ExaSearchToolset,
-    check_exa_tools,
     default_client,
+    exa_tools,
 )
 
 if TYPE_CHECKING:
@@ -104,7 +104,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     """
 
     tools: Sequence[str] = EXA_DEFAULT_TOOLS
-    """The tools to register: any of `'web_search'`, `'get_page'` and `'deep_search'`.
+    """The tools to register: `'web_search'` and `'get_page'`, and optionally `'deep_search'`.
 
     Deep search (Exa search `type='deep'`) runs a multi-step agentic search
     and synthesizes a cited answer in one call. Each call invests more time
@@ -113,7 +113,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     than the default.
     """
 
-    include_deep_search: bool = False
+    include_deep_search: bool | None = None
     """Deprecated: name `'deep_search'` in `tools` instead."""
 
     include_domains: Sequence[str] = field(default_factory=list[str])
@@ -172,17 +172,8 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
                 raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
             warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=4)
             self.max_results, self.num_results = self.num_results, None
-        self.tools = check_exa_tools(
-            tools_from_flag(
-                'ExaSearch',
-                'include_deep_search',
-                self.include_deep_search,
-                self.tools,
-                default=EXA_DEFAULT_TOOLS,
-                tool='deep_search',
-            )
-        )
-        self.include_deep_search = False
+        self.tools = exa_tools('ExaSearch', self.include_deep_search, self.tools, stacklevel=4)
+        self.include_deep_search = None
         if not 1 <= self.max_results <= EXA_MAX_NUM_RESULTS:
             raise ValueError(f'max_results must be between 1 and {EXA_MAX_NUM_RESULTS}, got {self.max_results}')
         if not 1 <= self.max_text_chars <= EXA_MAX_PAGE_TEXT_CHARS:
@@ -281,7 +272,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
         num_results: int | None = None,
-        include_deep_search: bool = False,
+        include_deep_search: bool | None = None,
     ) -> ExaSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
 
@@ -292,7 +283,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
             max_results=max_results,
             max_text_chars=max_text_chars,
             text_summary=text_summary,
-            tools=list(tools),
+            tools=tools,
             include_domains=list(include_domains),
             exclude_domains=list(exclude_domains),
             guidance=guidance,

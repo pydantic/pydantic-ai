@@ -22,7 +22,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from copy import copy
 from types import CodeType, FunctionType
-from typing import Literal, TypeVar, cast
+from typing import Literal, TypeVar
 
 from typing_extensions import TypedDict
 
@@ -158,44 +158,50 @@ def warn_argument_ignored(owner: str, argument: str, fix: str, *, stacklevel: in
 _SelectorT = TypeVar('_SelectorT')
 
 
-def renamed_selector(owner: str, old: str, value: object, tools: _SelectorT, *, stacklevel: int = 5) -> _SelectorT:
-    """Return `tools`, or a deprecated `<old>` tool selector that isn't `'all'` in its place, warning when it is.
+def renamed_selector(
+    owner: str, old: str, value: _SelectorT | None, tools: _SelectorT, *, stacklevel: int = 5
+) -> _SelectorT:
+    """Return `tools`, or a deprecated `<old>` tool selector in its place when one was passed, warning when it was.
 
     `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
     """
-    if value == 'all':
+    if value is None:
         return tools
     if tools != 'all':
         raise TypeError(f'Pass `tools` only: `{old}` is its deprecated name.')
     warn_argument_renamed(owner, old, 'tools', stacklevel=stacklevel)
-    return cast(_SelectorT, value)
+    return value
 
 
 def tools_from_flag(
     owner: str,
     flag: str,
-    value: bool,
+    value: bool | None,
     tools: Sequence[str],
     *,
     default: Sequence[str],
     tool: str,
+    available: Sequence[str],
     stacklevel: int = 4,
 ) -> Sequence[str]:
-    """Return `tools` with `tool` added when a deprecated `<flag>` bool turned it on, warning when it did.
+    """Return `tools`, checked against `available`, with a deprecated `<flag>` bool that turned `tool` on folded in.
 
-    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
+    `tools` is taken as passed when it isn't the `default` object. `stacklevel` defaults to reporting the caller of a
+    dataclass `__post_init__`.
     """
-    if not value:
-        return tools
-    if tuple(tools) != tuple(default):
-        raise TypeError(f'Pass `tools` only: `{flag}` is its deprecated form.')
-    warnings.warn(
-        f'`{owner}({flag}=...)` is deprecated: name `{tool!r}` in `{owner}(tools=...)` instead. '
-        'Update the call; this deprecated argument will be removed in 1.0.',
-        category=HarnessDeprecationWarning,
-        stacklevel=stacklevel_past_positional_shim(stacklevel),
-    )
-    return (*default, tool)
+    if value is not None:
+        if tools is not default:
+            raise TypeError(f'Pass `tools` only: `{flag}` is its deprecated form.')
+        warnings.warn(
+            f'`{owner}({flag}=...)` is deprecated: name `{tool!r}` in `{owner}(tools=...)` instead. '
+            'Update the call; this deprecated argument will be removed in 1.0.',
+            category=HarnessDeprecationWarning,
+            stacklevel=stacklevel_past_positional_shim(stacklevel),
+        )
+        tools = (*default, tool) if value else tuple(default)
+    if unknown := sorted(set(tools) - set(available)):
+        raise ValueError(f'Unknown {owner} tools: {", ".join(unknown)}. Available: {", ".join(available)}.')
+    return tools
 
 
 class _DurationLimit(TypedDict, total=False):

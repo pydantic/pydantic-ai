@@ -1137,7 +1137,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     monty_sandbox_url: str | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: pass `monty_sandbox=url` instead."""
 
-    tool_selector: ToolSelector[AgentDepsT] = field(default='all', kw_only=True, repr=False)
+    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: renamed to `tools`."""
 
     dynamic_catalog: bool = False
@@ -1206,7 +1206,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # Converted once here, so the copies `for_run` and `for_run_step` make do not warn again.
         self.tools, self.tool_selector = (
             renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
-            'all',
+            None,
         )
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')

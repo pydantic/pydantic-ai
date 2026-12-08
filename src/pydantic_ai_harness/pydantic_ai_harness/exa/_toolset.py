@@ -271,10 +271,20 @@ EXA_DEFAULT_TOOLS: tuple[str, ...] = ('web_search', 'get_page')
 """The tools `ExaSearch` registers by default; `'deep_search'` is the optional one."""
 
 
-def check_exa_tools(tools: Sequence[str]) -> Sequence[str]:
-    """Return `tools`, raising `ValueError` on a name that isn't an Exa tool."""
-    if unknown := set(tools) - {'web_search', 'get_page', 'deep_search'}:
-        raise ValueError(f"Unknown Exa tools: {sorted(unknown)}. Available: ['deep_search', 'get_page', 'web_search'].")
+def exa_tools(owner: str, include_deep_search: bool | None, tools: Sequence[str], *, stacklevel: int) -> Sequence[str]:
+    """`tools`, checked, with the deprecated `include_deep_search` folded in: only `'deep_search'` is optional."""
+    tools = tools_from_flag(
+        owner,
+        'include_deep_search',
+        include_deep_search,
+        tools,
+        default=EXA_DEFAULT_TOOLS,
+        tool='deep_search',
+        available=(*EXA_DEFAULT_TOOLS, 'deep_search'),
+        stacklevel=stacklevel + 1,
+    )
+    if missing := [name for name in EXA_DEFAULT_TOOLS if name not in tools]:
+        raise ValueError(f'{owner} always registers `web_search` and `get_page`; `tools` leaves out {missing}.')
     return tools
 
 
@@ -310,7 +320,7 @@ class ExaSearchToolset(FunctionToolset[AgentDepsT]):
         max_results: int = EXA_DEFAULT_MAX_RESULTS,
         max_text_chars: int,
         tools: Sequence[str] = EXA_DEFAULT_TOOLS,
-        include_deep_search: bool = False,
+        include_deep_search: bool | None = None,
         include_domains: Sequence[str] = (),
         exclude_domains: Sequence[str] = (),
         text_summary: bool | str = False,
@@ -332,23 +342,11 @@ class ExaSearchToolset(FunctionToolset[AgentDepsT]):
         self._include_domains = list(include_domains) if include_domains else None
         self._exclude_domains = list(exclude_domains) if exclude_domains else None
         self._text_summary = text_summary
-        tools = check_exa_tools(
-            tools_from_flag(
-                'ExaSearchToolset',
-                'include_deep_search',
-                include_deep_search,
-                tools,
-                default=EXA_DEFAULT_TOOLS,
-                tool='deep_search',
-                stacklevel=3,
-            )
+        tools = exa_tools('ExaSearchToolset', include_deep_search, tools, stacklevel=3)
+        self.add_function(
+            self.web_search, name='web_search', prepare=defer_to_native_web_search if defer_to_native else None
         )
-        if 'web_search' in tools:
-            self.add_function(
-                self.web_search, name='web_search', prepare=defer_to_native_web_search if defer_to_native else None
-            )
-        if 'get_page' in tools:
-            self.add_function(self.get_page, name='get_page')
+        self.add_function(self.get_page, name='get_page')
         if 'deep_search' in tools:
             self.add_function(self.deep_search, name='deep_search')
 
