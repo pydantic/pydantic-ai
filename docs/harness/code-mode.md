@@ -639,7 +639,7 @@ Any other configuration fails the run with a `UserError` on its first `run_code`
 Two things to know about what Azure keeps and allows here:
 
 - **Orchestration history.** A host module's return value is an input to the next `monty_turn` activity, so Azure stores it in the orchestration's history even when the snippet returns only an aggregate. This is separate from the agent's [message history](../message-history.md), which holds only what the snippet returns. Keep sensitive data out of host module results where you can, and restrict who can read orchestration history.
-- **Writable mounts.** A `'read-write'` mount has no Monty byte quota on this path, since `write_bytes_limit` isn't available. Prefer `'read-only'`, and for `'read-write'` point the mount at a dedicated directory that has its own quota.
+- **Writable mounts.** A `'read-write'` mount has no Monty byte quota on this path, since `write_bytes_limit` isn't available. Prefer `'read-only'`, and for `'read-write'` use a dedicated, quota-limited scratch directory that can tolerate repeated writes: an activity can retry after a write succeeds but before its result is recorded. Put integrity-sensitive writes behind tools that deduplicate retries.
 
 ## Observability
 
