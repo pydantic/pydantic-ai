@@ -41,6 +41,7 @@ from pydantic_ai import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CompactionPart,
+    Conversation,
     CustomEvent,
     ExternalToolset,
     FinalResultEvent,
@@ -2704,6 +2705,79 @@ async def test_cache_policy_per_run_ids_excluded_but_dict_keys_kept():
         task_ctx=mock_task_ctx, inputs={'tool_args': {'conversation_id': 'conv-b'}}, flow_parameters={}
     )
     assert tool_args_hash1 != tool_args_hash2
+
+
+def _conversation(conversation_id: str, *, run_id: str = 'run', timestamp: datetime | None = None) -> Conversation:
+    timestamp = timestamp or datetime(2026, 1, 1, tzinfo=UTC)
+    return Conversation(
+        messages=[
+            ModelRequest(
+                parts=[UserPromptPart('What is 2+2?', timestamp=timestamp)],
+                timestamp=timestamp,
+                run_id=run_id,
+                conversation_id=conversation_id,
+            ),
+            ModelResponse(
+                parts=[TextPart('4')],
+                usage=RequestUsage(input_tokens=10, output_tokens=10),
+                model_name='test-model',
+                timestamp=timestamp,
+                run_id=run_id,
+                conversation_id=conversation_id,
+            ),
+        ],
+        conversation_id=conversation_id,
+    )
+
+
+def test_cache_policy_keys_a_conversation_by_its_conversation_id():
+    """A `Conversation` is input data: its id separates two conversations whose other inputs match."""
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(conversation_id: str) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx,
+            inputs={'conversation': _conversation(conversation_id)},
+            flow_parameters={},
+        )
+
+    assert key_for('first') != key_for('second')
+    assert (
+        projected_cache_inputs({'conversation': _conversation('first')})['conversation']['conversation_id'] == 'first'
+    )
+
+
+def test_cache_policy_keys_a_conversation_in_deps_by_its_conversation_id():
+    """A `Conversation` passed as `deps` keeps its id too, where a tool reads it by `ctx.deps`."""
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(conversation_id: str) -> str | None:
+        ctx = RunContext(deps=_conversation(conversation_id), model=TestModel(), usage=RunUsage())
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'ctx': ctx}, flow_parameters={})
+
+    assert key_for('first') != key_for('second')
+
+
+def test_cache_policy_still_excludes_per_run_fields_inside_a_conversation():
+    """A conversation's id is input data, while the per-run fields on its messages still vary every run."""
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    first = datetime(2026, 1, 1, tzinfo=UTC)
+    second = datetime(2026, 1, 2, tzinfo=UTC)
+
+    def key_for(run_id: str, timestamp: datetime) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx,
+            inputs={'conversation': _conversation('same', run_id=run_id, timestamp=timestamp)},
+            flow_parameters={},
+        )
+
+    assert key_for('run-1', first) == key_for('run-2', second)
+    [request, response] = projected_cache_inputs({'conversation': _conversation('same')})['conversation']['messages']
+    for message in (request, response):
+        assert {'timestamp', 'run_id', 'conversation_id'}.isdisjoint(message)
 
 
 def test_cache_policy_keeps_user_dataclass_fields():

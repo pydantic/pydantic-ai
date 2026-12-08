@@ -193,7 +193,19 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
 
 
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
-"""Framework dataclass fields excluded from cache key computation as they vary per-run."""
+"""Message fields excluded from cache key computation as they vary per-run."""
+
+_MESSAGES_MODULE = 'pydantic_ai.messages'
+"""The module whose classes, and subclasses of theirs defined elsewhere, vary those fields per run."""
+
+
+def _is_message_class(obj: object) -> bool:
+    """Whether `obj` is a message or part, including a kind defined outside `pydantic_ai.messages`."""
+    return any(
+        cls.__module__ == _MESSAGES_MODULE or cls.__module__.startswith(f'{_MESSAGES_MODULE}.')
+        for cls in type(obj).__mro__
+    )
+
 
 _CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
 """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s per-record fields, which never reach the model.
@@ -238,9 +250,9 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
-def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
+def _excluded_fields(obj: object, *, is_message: bool) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
-    excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_framework else frozenset()
+    excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_message else frozenset()
     if isinstance(obj, CapabilityPart):
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
     elif isinstance(obj, ModelResponse):
@@ -268,9 +280,9 @@ def _strip_cache_excluded_fields(
 ) -> Any:
     """Recursively convert dataclasses to dicts, excluding cache-irrelevant fields.
 
-    Only framework (`pydantic_ai.*`) dataclass fields are excluded. Fields on user-provided
-    dataclasses and plain dict keys are meaningful input data and must fork the key even when
-    they share a name with a per-run framework field.
+    Only fields a message class varies per run are excluded. Fields on user-provided dataclasses,
+    other framework dataclasses and plain dict keys are meaningful input data and must fork the key
+    even when they share a name with a per-run message field.
     """
     if is_dataclass(obj) and not isinstance(obj, type):
         return _strip_dataclass_fields(obj)
@@ -284,11 +296,11 @@ def _strip_cache_excluded_fields(
 
 
 def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
-    """A dataclass instance's fields, each stripped, without those a framework class varies per run."""
+    """A dataclass instance's fields, each stripped, without those a message class varies per run."""
     result: dict[str, Any] = {}
     module = type(obj).__module__
     is_framework = module == 'pydantic_ai' or module.startswith('pydantic_ai.')
-    excluded_fields = _excluded_fields(obj, is_framework=is_framework)
+    excluded_fields = _excluded_fields(obj, is_message=_is_message_class(obj))
     for f in fields(obj):
         if f.name not in excluded_fields:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
