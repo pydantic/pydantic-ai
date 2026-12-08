@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import anyio
 import pytest
@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._fallback_compaction import MAX_BACKGROUND_COMPACTIONS
@@ -622,3 +623,53 @@ async def test_overhead_in_the_first_usage_is_not_credited_as_reclaimed(prompt: 
     [compacted] = named(spans, 'compact_messages')
     assert compacted.attributes is not None and compacted.attributes['compaction.background'] == outcome
     assert summarizer.calls == (1 if outcome == 'used' else 2)
+
+
+@dataclass
+class Routed:
+    """The model an earlier capability routes every request to: it answers the conversation and writes summaries."""
+
+    main: Main
+    summary_settings: list[ModelSettings | None] = field(default_factory=list[ModelSettings | None])
+
+    async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.instructions is not None and 'summarization assistant' in info.instructions:
+            self.summary_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart('routed summary')])
+        return await self.main(messages, info)
+
+
+@dataclass
+class RouteTo(AbstractCapability[None]):
+    """Sends every request to `model` with `settings`, as a routing capability ahead of the compaction would."""
+
+    model: FunctionModel
+    settings: ModelSettings
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return replace(request_context, model=self.model, model_settings=self.settings)
+
+
+async def test_a_background_summary_goes_to_the_model_and_settings_the_request_was_routed_to() -> None:
+    """A summarizer without a `model` writes it with the request's model and settings, not the run's."""
+    routed = Routed(Main([1_150]))
+    compaction = FallbackCompaction(
+        fallback_chain=[SummarizingCompaction(keep_messages=1), SlidingWindowCompaction(keep_messages=1)],
+        max_tokens=TRIGGER,
+        background_start=0.5,
+    )
+    route = RouteTo(FunctionModel(routed, model_name='routed'), {'extra_headers': {'x-route': 'eu'}})
+
+    first = await agent(Main([]), compaction, before=(route,)).run(
+        'next', message_history=opening(1_100), conversation_id='c'
+    )
+    (task,) = [task for task in asyncio.all_tasks() if task.get_name() == 'background_compaction']
+    await asyncio.wait((task,))
+
+    # The run's data-handling settings, which a summary on its model inherits.
+    assert [settings and settings.get('extra_headers') for settings in routed.summary_settings] == [{'x-route': 'eu'}]
+    history = [*first.all_messages(), ModelRequest.user_text_prompt('later')]
+    compacted = await compaction.take_background_compaction(history, model=route.model, conversation_id='c')
+    assert compacted is not None and summaries(compacted) == ['routed summary'], 'held for the routed model'
