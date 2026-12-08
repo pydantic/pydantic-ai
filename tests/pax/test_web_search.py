@@ -3,7 +3,7 @@
 import functools
 import io
 import json
-from collections.abc import AsyncIterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx2
@@ -14,7 +14,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.keenable import HttpKeenableClient, KeenableSearch
+from pydantic_ai_harness.keenable import KeenableSearch
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.web_search import DESCRIPTION
 from pydantic_ai_pax.commands import Commands
@@ -46,22 +46,17 @@ def keyless(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-async def sent(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list[httpx2.Request]]:
-    """Answer every Keenable request from `SEARCH_RESPONSE` in process, recording what was sent.
-
-    The default client the plugin builds gets an `http_client` on a mock transport, so nothing leaves the process.
-    """
+def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx2.Request]]:
+    """Answer every Keenable request from `SEARCH_RESPONSE` in process, recording what was sent."""
     requests: list[httpx2.Request] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         return httpx2.Response(200, json=SEARCH_RESPONSE)
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
-        monkeypatch.setattr(
-            HttpKeenableClient,
-            '__init__',
-            functools.partialmethod(HttpKeenableClient.__init__, http_client=http_client),
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            httpx2, 'AsyncClient', functools.partial(httpx2.AsyncClient, transport=httpx2.MockTransport(respond))
         )
         yield requests
 
@@ -72,7 +67,7 @@ def loader(tmp_path: Path) -> PluginLoader[None]:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(BUILTIN,),
     )
 
