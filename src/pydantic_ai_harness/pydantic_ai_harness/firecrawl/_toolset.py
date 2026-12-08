@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -84,6 +85,8 @@ class HttpFirecrawlClient(JsonApiClient):
     # scrapes every result fails there first, with a status the model sees.
     _TIMEOUT_SECONDS = 90.0
     _DIRECT_ON_LOOPBACK = True
+    _INSPECT_ERROR_STATUSES = frozenset({403})
+    _UNSUPPORTED_SITE_CODES = frozenset({'UNSUPPORTED_SITE', 'SCRAPE_SITE_ERROR'})
 
     def __init__(
         self,
@@ -116,6 +119,17 @@ class HttpFirecrawlClient(JsonApiClient):
         super().__init__(
             base_url=base_url, http_client=http_client, headers={'Authorization': f'Bearer {key}'} if key else {}
         )
+
+    def _on_error_status(self, response: httpx2.Response, body: bytes) -> None:
+        """Map Firecrawl's site-blocklist 403 to `ModelRetry`, keeping account-level 403 fatal."""
+        try:
+            decoded = self._string_keyed(json.loads(body))
+        except (ValueError, RecursionError):
+            return
+        code = _text(decoded.get('code')).upper()
+        message = _text(decoded.get('error')).lower()
+        if code in self._UNSUPPORTED_SITE_CODES or 'not support' in message or 'no longer supported' in message:
+            raise ModelRetry('Firecrawl does not support scraping this site. Try another source.')
 
     async def _data(self, path: str, payload: Mapping[str, object]) -> dict[str, object]:
         """Post `payload` and return the response's `data` object."""
@@ -193,6 +207,14 @@ def _title(value: object) -> str | None:
     return one_line(_text(value))[:_MAX_TITLE_CHARS].rstrip() or None
 
 
+def _error_status(metadata: object) -> int | None:
+    """The HTTP error status a scraped page reported in `metadata.statusCode`, or `None`."""
+    if not is_mapping(metadata):
+        return None
+    status = metadata.get('statusCode')
+    return status if isinstance(status, int) and not isinstance(status, bool) and status >= 400 else None
+
+
 def _format_result(title: str | None, url: str, body: str) -> str:
     """Render one result as labelled metadata lines followed by its body text."""
     lines = [f'Title: {title or "(untitled)"}', f'URL: {url}']
@@ -256,7 +278,7 @@ def _check_page_url(url: str) -> None:
 def _ip_address(host: str) -> str | None:
     """The IP address `host` spells, including the shorthand IPv4 forms (`127.1`, `0x7f000001`) URL parsers accept."""
     try:
-        return str(ipaddress.ip_address(host.split('%', 1)[0]))
+        return str(ipaddress.ip_address(host))
     except ValueError:
         pass
     if not _IPV4_SHORTHAND.fullmatch(host):
@@ -366,8 +388,10 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
         URL (`metadata.url`) is present and passes the same domain policy.
         """
         markdown = _text(result.get('markdown')) if self._full_page else ''
+        metadata = result.get('metadata')
+        if markdown and _error_status(metadata) is not None:
+            markdown = ''
         if markdown and (self._include_domains or self._exclude_domains):
-            metadata = result.get('metadata')
             final_url = _text(metadata.get('url')).strip() if is_mapping(metadata) else ''
             if not self._is_usable_result_url(final_url):
                 markdown = ''
@@ -450,8 +474,7 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
         metadata = page.get('metadata')
         details: Mapping[object, object] = metadata if is_mapping(metadata) else {}
         # Firecrawl scrapes an error page successfully and reports the site's status in the metadata.
-        status = details.get('statusCode')
-        if isinstance(status, int) and status >= 400:
+        if (status := _error_status(metadata)) is not None:
             raise ModelRetry(f'{url!r} returned HTTP {status}. Check the URL or try another page.')
         markdown = _text(page.get('markdown'))
         if not markdown:

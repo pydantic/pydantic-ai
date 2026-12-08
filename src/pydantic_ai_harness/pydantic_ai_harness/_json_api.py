@@ -38,6 +38,7 @@ class JsonApiClient:
     _TIMEOUT_SECONDS: ClassVar[float] = 30.0
     _MAX_RESPONSE_BYTES: ClassVar[int] = 10 * 1024 * 1024
     _DIRECT_ON_LOOPBACK: ClassVar[bool] = False
+    _INSPECT_ERROR_STATUSES: ClassVar[frozenset[int]] = frozenset()
 
     def __init__(
         self, *, base_url: str | None, http_client: httpx2.AsyncClient | None, headers: Mapping[str, str]
@@ -71,6 +72,19 @@ class JsonApiClient:
         if not is_object_dict(payload):
             return {}
         return {str(key): value for key, value in payload.items()}
+
+    async def _read_body(self, response: httpx2.Response) -> bytearray:
+        content = bytearray()
+        async for chunk in response.aiter_bytes():
+            content += chunk
+            if len(content) > self._MAX_RESPONSE_BYTES:
+                raise httpx2.ReadError(
+                    f'response body exceeds {self._MAX_RESPONSE_BYTES} bytes', request=response.request
+                )
+        return content
+
+    def _on_error_status(self, response: httpx2.Response, body: bytes) -> None:
+        """Inspect a non-2xx body for statuses in `_INSPECT_ERROR_STATUSES`; raise to override `raise_for_status`."""
 
     async def _request(
         self,
@@ -121,14 +135,12 @@ class JsonApiClient:
                         follow_redirects=False,
                     )
                 )
+                if response.status_code in self._INSPECT_ERROR_STATUSES:
+                    error_body = await self._read_body(response)
+                    body_complete = True
+                    self._on_error_status(response, bytes(error_body))
                 response.raise_for_status()
-                content = bytearray()
-                async for chunk in response.aiter_bytes():
-                    content += chunk
-                    if len(content) > self._MAX_RESPONSE_BYTES:
-                        raise httpx2.ReadError(
-                            f'response body exceeds {self._MAX_RESPONSE_BYTES} bytes', request=response.request
-                        )
+                content = await self._read_body(response)
                 body_complete = True
         finally:
             with anyio.CancelScope(shield=True):

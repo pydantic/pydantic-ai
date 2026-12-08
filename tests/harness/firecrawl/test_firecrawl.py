@@ -321,8 +321,15 @@ class TestFirecrawlSearchToolset:
         client = FakeClient(
             results=[
                 {'url': 'https://a.dev/one', 'title': 'One', 'description': 'Highlight.', 'markdown': '# Full page'},
-                # A result whose scrape failed has no markdown; its highlight stands in.
+                # A result whose scrape failed or landed on an error page falls back to its highlight.
                 {'url': 'https://a.dev/two', 'title': None, 'description': 'Fallback.'},
+                {
+                    'url': 'https://a.dev/three',
+                    'title': 'Three',
+                    'description': 'Error fallback.',
+                    'markdown': '# 404 Not Found',
+                    'metadata': {'statusCode': 404},
+                },
             ]
         )
         toolset = FirecrawlSearch[None](client=client, extraction_mode=extraction_mode).get_toolset()  # pyright: ignore[reportArgumentType]
@@ -331,9 +338,10 @@ class TestFirecrawlSearchToolset:
 
         assert client.searches[0]['full_page'] == (extraction_mode == 'full_page')
         assert _text(returned) == (
-            "Found 2 results for 'cats':\n\n"
+            "Found 3 results for 'cats':\n\n"
             f'Title: One\nURL: https://a.dev/one\n\n{body}\n\n---\n\n'
-            'Title: (untitled)\nURL: https://a.dev/two\n\nFallback.'
+            'Title: (untitled)\nURL: https://a.dev/two\n\nFallback.\n\n---\n\n'
+            'Title: Three\nURL: https://a.dev/three\n\nError fallback.'
         )
 
     async def test_web_search_truncates_bodies_and_keeps_titles_on_one_line(self):
@@ -725,3 +733,29 @@ class TestHttpFirecrawlClient:
 
         with pytest.raises(ModelRetry, match=r'^Firecrawl returned a malformed response: '):
             await toolset.web_search('cats')
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            b'{"success": false, "code": "UNSUPPORTED_SITE", "error": "Blocked"}',
+            b'{"success": false, "error": "This website is no longer supported"}',
+        ],
+    )
+    async def test_unsupported_site_403_becomes_a_retry(self, monkeypatch: pytest.MonkeyPatch, body: bytes):
+        class _Stream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield body
+
+        _capture_requests(monkeypatch, lambda _request: httpx2.Response(403, stream=_Stream()))
+        toolset = FirecrawlSearch[None]().get_toolset()
+
+        with pytest.raises(ModelRetry, match='does not support scraping this site'):
+            await toolset.get_page('https://a.dev/')
+
+    @pytest.mark.parametrize('body', [b'{"success": false, "error": "Invalid API key"}', b'Forbidden'])
+    async def test_account_403_propagates(self, monkeypatch: pytest.MonkeyPatch, body: bytes):
+        _capture_requests(monkeypatch, lambda _request: httpx2.Response(403, content=body))
+        toolset = FirecrawlSearch[None]().get_toolset()
+
+        with pytest.raises(httpx2.HTTPStatusError):
+            await toolset.get_page('https://a.dev/')
