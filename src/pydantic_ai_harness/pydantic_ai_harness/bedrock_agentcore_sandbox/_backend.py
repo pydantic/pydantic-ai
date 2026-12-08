@@ -625,10 +625,10 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         check_env(env)
         cwd = await self.working_dir()
         # `env` sets the environment, then `exec` runs `argv[0]` as an executable, never a shell builtin.
-        # The fixed `sh` keeps `env` from reading an `argv[0]` containing `=` as an assignment.
+        # A fixed `/bin/sh`, not looked up on `PATH`, keeps `env` from reading an `argv[0]` containing `=` as an assignment.
         merged_env = {**self._env, **(env or {})}
         assignments = [f'{name}={value}' for name, value in merged_env.items()]
-        argv = ['env', '--', *assignments, 'sh', '-c', 'exec "$@"', 'sh', *argv]
+        argv = ['env', '--', *assignments, '/bin/sh', '-c', 'exec "$@"', 'sh', *argv]
         directory = f'/tmp/pydantic-ai-{uuid.uuid4().hex}'
         # The exit code file is written last, under a temporary name, so it is complete once it exists.
         script = (
@@ -648,9 +648,11 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                     # The task may have ended on its own meanwhile, which AgentCore reports as an
                     # error; read what it wrote and clean up whatever the outcome.
                     logger.debug('Could not stop AgentCore task %s', task_id, exc_info=True)
-            out, err = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
-            partial = (_decode(out, _PARTIAL_OUTPUT_BYTES), _decode(err, _PARTIAL_OUTPUT_BYTES))
-            await self._code(_NONE, 'clean_up', directory=directory)
+            try:
+                out, err = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
+                partial = (_decode(out, _PARTIAL_OUTPUT_BYTES), _decode(err, _PARTIAL_OUTPUT_BYTES))
+            finally:
+                await self._code(_NONE, 'clean_up', directory=directory)
 
         # The deadline covers the command only; `stop` makes three calls, so it gets more than the default grace.
         async with command_deadline(timeout, stop=stop, output=lambda: partial, grace=_CLEAN_UP_GRACE):
