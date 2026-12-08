@@ -128,6 +128,11 @@ without running it again.
 An async function tool with [`durable=False`](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#running-a-tool-outside-the-durable-unit) gets no step:
 it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
 
+A `DynamicToolset` built with `per_run_step=False` is resolved once per run and held for its steps.
+Its factory, and the `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or
+`headers` function), run in the task handler outside any step on every attempt, so keep them
+deterministic and leave their I/O to the steps.
+
 A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
 `UsageLimitExceeded` (any of `pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`), has
 that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
@@ -147,7 +152,9 @@ Upgrading Pydantic AI Harness to a version that checkpoints the tools of a `Dyna
 a run that uses them. Before, they ran in the task handler and ran again on every attempt. A task
 already in flight still finds its other steps by name, but has no checkpoint for a dynamic tool it
 called before the upgrade, so its next attempt calls that tool again, as the previous version did,
-and checkpoints it from then on. Let tasks in flight whose dynamic tools have side effects that
+and checkpoints it from then on. A dynamic tool that runs its own steps, such as a durable
+sub-agent, now runs them inside its step, so the results they saved before the upgrade aren't used.
+Let tasks in flight whose dynamic tools have side effects that
 aren't idempotent finish on the previous version before upgrading. A dynamic tool's return value
 is now stored as JSON, so it must be JSON-serializable, and a dynamic tool that sets `durable=False`
 raises a `UserError`.
