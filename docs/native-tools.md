@@ -16,13 +16,14 @@ Pydantic AI supports the following native tools:
 - **[`ImageGenerationTool`][pydantic_ai.native_tools.ImageGenerationTool]**: Enables agents to generate images
 - **[`WebFetchTool`][pydantic_ai.native_tools.WebFetchTool]**: Enables agents to fetch web pages
 - **[`MemoryTool`][pydantic_ai.native_tools.MemoryTool]**: Enables agents to use memory
+- **[`ComputerTool`][pydantic_ai.native_tools.ComputerTool]**: Sends the agent's [`computer`][pydantic_ai.computer_use.COMPUTER_KIND] tool to the model as the provider's own computer use tool
 - **[`MCPServerTool`][pydantic_ai.native_tools.MCPServerTool]**: Enables agents to use remote MCP servers with communication handled by the model provider
 - **[`FileSearchTool`][pydantic_ai.native_tools.FileSearchTool]**: Enables agents to search through uploaded files using vector search (RAG)
 - **[`AdvisorTool`][pydantic_ai.native_tools.AdvisorTool]**: Lets a faster executor model consult a stronger advisor model mid-generation (Anthropic, OpenRouter)
 
 These tools are passed to the agent's `capabilities` list, wrapped in [`NativeTool`][pydantic_ai.capabilities.NativeTool], and are executed by the model provider's infrastructure.
 
-The calls and results show up in the model's response as [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]. Text the model writes before a native tool call is treated as commentary rather than output, unless no text follows the last native tool call: some providers, like Google with Gemini 2.5, report the searches that grounded a response after its text.
+The calls and results show up in the model's response as [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]. Text the model writes before a native tool call is treated as commentary rather than output, unless no text follows the last native tool call: some providers, like Google GenerateContent with Gemini 2.5, report the searches that grounded a response after its text.
 
 !!! warning "Provider Support"
     Not all model providers support native tools. If you use a native tool with an unsupported provider, Pydantic AI will raise a [`UserError`][pydantic_ai.exceptions.UserError] when you try to run the agent.
@@ -120,9 +121,11 @@ making it ideal for queries that require up-to-date data.
 
 | Provider | Supported | Notes |
 |----------|-----------|-------|
-| OpenAI Responses | ✅ | Full feature support. To include search results on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that's available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls], enable the [`OpenAIResponsesModelSettings.openai_include_web_search_sources`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_sources] [model setting](agent.md#model-run-settings). |
+| OpenAI Responses | ✅ | Full feature support. To include the sources of each search on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that's available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls], enable the [`OpenAIResponsesModelSettings.openai_include_web_search_sources`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_sources] [model setting](agent.md#model-run-settings). To include the text the model read and send it back on later requests, which otherwise can't see it, enable [`OpenAIResponsesModelSettings.openai_include_web_search_results`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_results]: one search and one opened page add about 24,000 characters to the input of each later request. |
 | Anthropic | ✅ | Full feature support |
-| Google | ✅ | No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. The search sources are the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]'s content, except on Gemini 3 with the Gemini API, where they're under the `sources` key of the last web search return's content, as Gemini doesn't say which search found which source. Gemini 2.5 and Google Cloud report their searches after the text they ground, so the call and return come after the text. See [Google tool combinations](#google-tool-combinations). |
+| DeepSeek | ✅ | With [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] and `deepseek-flash`. No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. See [DeepSeek native web tools](models/deepseek.md#native-web-tools). |
+| Google GenerateContent | ✅ | No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. The search sources are the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]'s content, except on Gemini 3 with the Gemini API, where they're under the `sources` key of the last web search return's content, as Gemini doesn't say which search found which source. Gemini 2.5 and Google Cloud report their searches after the text they ground, so the call and return come after the text. See [Google tool combinations](#google-tool-combinations). |
+| Google Interactions | ✅ | No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. Each search is its own call and return, in the order the model ran it: the call's `args` hold its `queries`, the return's content holds Google's `search_suggestions`, and the sources are [citations](citations.md) on the text. |
 | xAI | ✅ | Supports `blocked_domains`, `allowed_domains`, and `user_location` parameters. |
 | Groq | ✅ | Limited parameter support. To use web search capabilities with Groq, you need to use the [compound models](https://console.groq.com/docs/compound). |
 | OpenRouter | ✅ | Uses OpenRouter's [Beta web-search server tool](https://openrouter.ai/docs/guides/features/server-tools/web-search). The model can make 0–N searches. Recorded requests verify only that OpenRouter accepts the parameter names; the per-engine effects below are per OpenRouter's docs: native search ignores `search_context_size`; `user_location` is native-only; native OpenAI ignores `blocked_domains`; and `max_uses` works with non-native or Anthropic native search. Search sources surface in `provider_details['annotations']`, but only when a non-native engine ran the search. |
@@ -149,7 +152,11 @@ _(This example is complete, it can be run "as is")_
 
 With Anthropic, the number of searches is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] and included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost].
 
-With Google, the number of Google Search grounding queries is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details], and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: one per unique query on Gemini 3, and one per grounded request that returned a web source on Gemini 2.5 and older. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost], without deducting Google's free grounding allowance.
+With DeepSeek, `RequestUsage.details` holds the non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek doesn't bill these calls, so `web_searches` stays unset.
+
+With Google GenerateContent, the number of Google Search grounding queries is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details], and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: one per unique query on Gemini 3, and one per grounded request that returned a web source on Gemini 2.5 and older. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost], without deducting Google's free grounding allowance.
+
+With Google Interactions, Google's grounding tool counts are reported in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] as `<tool>_count`, such as `google_search_count`, and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: the `google_search_count` on Gemini 3, and one per grounded request on Gemini 2.5 and older, whether or not a web source came back. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost].
 
 With OpenAI, you must use their Responses API to access the web search tool. The number of searches is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] and included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]. Pages the model opens or searches within don't count as searches.
 
@@ -216,7 +223,7 @@ _(This example is complete, it can be run "as is")_
 
 * Per OpenRouter's documentation, native provider search forwards `max_uses` only to Anthropic; other native providers ignore it.
 
-Google supports none of these parameters.
+Google GenerateContent and Google Interactions support none of these parameters.
 
 #### Restricting parameters {#restricting-parameters}
 
@@ -323,7 +330,8 @@ in a secure environment, making it perfect for computational tasks, data analysi
 | Provider | Supported | Notes |
 |----------|-----------|-------|
 | OpenAI Responses | ✅ | To include code execution output on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that's available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls], enable the [`OpenAIResponsesModelSettings.openai_include_code_execution_outputs`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_code_execution_outputs] [model setting](agent.md#model-run-settings). If the code execution generated images, like charts, they will be available on [`ModelResponse.images`][pydantic_ai.messages.ModelResponse.images] as [`BinaryImage`][pydantic_ai.messages.BinaryImage] objects. The generated image can also be used as [image output](output.md#image-output) for the agent run. |
-| Google | ✅ | See [Google tool combinations](#google-tool-combinations). |
+| Google GenerateContent | ✅ | See [Google tool combinations](#google-tool-combinations). |
+| Google Interactions | ✅ | The call's `args` hold the `code` and its `language`, and the return's content is the code's output. |
 | Anthropic | ✅ | Available on compatible Anthropic models. Pydantic AI selects a compatible code execution tool version automatically; see [Anthropic code execution tool version](models/anthropic.md#code-execution-tool-version) to override it. Not available on the [Amazon Bedrock](models/anthropic.md#aws-bedrock) clients (`AsyncAnthropicBedrock` and `AsyncAnthropicBedrockMantle`), where using it raises a [`UserError`][pydantic_ai.exceptions.UserError]. |
 | xAI | ✅ | Full feature support. |
 | Groq | ❌ | |
@@ -403,7 +411,7 @@ Files whose [`UploadedFile.provider_name`][pydantic_ai.messages.UploadedFile.pro
 
 #### Anthropic
 
-```py {title="code_execution_with_files_anthropic.py" test="skip" line_length="120"}
+```py {title="code_execution_with_files_anthropic.py" test="skip - uploads a local data.csv to the Anthropic Files API" line_length="120"}
 import asyncio
 
 import anthropic
@@ -436,7 +444,7 @@ For details on file management, persistence, and container behavior, see the [An
 
 #### OpenAI
 
-```py {title="code_execution_with_files_openai.py" test="skip" line_length="120"}
+```py {title="code_execution_with_files_openai.py" test="skip - uploads a local data.csv to the OpenAI Files API" line_length="120"}
 import asyncio
 
 from openai import AsyncOpenAI
@@ -469,9 +477,9 @@ For details on file management, container lifecycle, and persistence behavior, s
 
 #### Provider Support
 
-| Parameter | Anthropic | OpenAI | Google | xAI |
-|-----------|-----------|--------|--------|-----|
-| `files` | ✅ | ✅ | ❌ | ❌ |
+| Parameter | Anthropic | OpenAI | Google GenerateContent | Google Interactions | xAI |
+|-----------|-----------|--------|------------------------|---------------------|-----|
+| `files` | ✅ | ✅ | ❌ | ❌ | ❌ |
 
 ## Image Generation Tool
 
@@ -488,7 +496,8 @@ The [`ImageGenerationTool`][pydantic_ai.native_tools.ImageGenerationTool] enable
 | Provider | Supported | Notes |
 |----------|-----------|-------|
 | OpenAI Responses | ✅ | Full feature support. Only supported by models newer than GPT-5.2. Metadata about the generated image, like the [`revised_prompt`](https://platform.openai.com/docs/guides/tools-image-generation#revised-prompt) sent to the underlying image model, is available on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that's available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls]. |
-| Google | ✅ | Limited parameter support. Only supported by [image generation models](https://ai.google.dev/gemini-api/docs/image-generation) like `{{ google:image.name }}`. These models do not support [function tools](tools.md) and will always have the option of generating images, even if this native tool is not explicitly specified. |
+| Google GenerateContent | ✅ | Limited parameter support. Only supported by [image generation models](https://ai.google.dev/gemini-api/docs/image-generation) like `{{ google:image.name }}`. These models do not support [function tools](tools.md) and will always have the option of generating images, even if this native tool is not explicitly specified. |
+| Google Interactions | ✅ | Limited parameter support. Only supported by models with image output. |
 | Anthropic | ❌ | |
 | xAI | ❌ | |
 | Groq | ❌ | |
@@ -637,23 +646,23 @@ For more details, check the [API documentation][pydantic_ai.native_tools.ImageGe
 
 #### Provider Support
 
-| Parameter | OpenAI | Google |
-|-----------|--------|--------|
-| `provider_settings.openai.action` | ✅ (auto (default), generate, edit) | ❌ |
-| `provider_settings.openai.background` | ✅ | ❌ |
-| `provider_settings.openai.input_fidelity` | ✅ | ❌ |
-| `provider_settings.openai.moderation` | ✅ | ❌ |
-| `provider_settings.openai.model` | ✅ (an OpenAI image model ID, such as `{{ openai:image.name }}`) | ❌ |
-| `output_compression` | ✅ (100 (default), jpeg or webp only) | ✅ (75 (default), jpeg only, Google Cloud only) |
-| `output_format` | ✅ | ✅ (Google Cloud only) |
-| `provider_settings.openai.partial_images` | ✅ | ❌ |
-| `provider_settings.openai.quality` | ✅ (`gpt-image-2` and earlier models reject `xhigh` and `max`) | ❌ |
-| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K) |
-| `aspect_ratio` | ✅ (1:1, 2:3, 3:2) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) |
+| Parameter | OpenAI | Google GenerateContent | Google Interactions |
+|-----------|--------|------------------------|---------------------|
+| `provider_settings.openai.action` | ✅ (auto (default), generate, edit) | ❌ | ❌ |
+| `provider_settings.openai.background` | ✅ | ❌ | ❌ |
+| `provider_settings.openai.input_fidelity` | ✅ | ❌ | ❌ |
+| `provider_settings.openai.moderation` | ✅ | ❌ | ❌ |
+| `provider_settings.openai.model` | ✅ (an OpenAI image model ID, such as `{{ openai:image.name }}`) | ❌ | ❌ |
+| `output_compression` | ✅ (100 (default), jpeg or webp only) | ✅ (75 (default), jpeg only, Google Cloud only) | ❌ |
+| `output_format` | ✅ | ✅ (Google Cloud only) | ✅ (png (default), jpeg) |
+| `provider_settings.openai.partial_images` | ✅ | ❌ | ❌ |
+| `provider_settings.openai.quality` | ✅ (`gpt-image-2` and earlier models reject `xhigh` and `max`) | ❌ | ❌ |
+| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K) | ✅ (512, 1K, 2K, 4K) |
+| `aspect_ratio` | ✅ (1:1, 2:3, 3:2) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) |
 
 !!! note "Notes"
     - **OpenAI**: `auto` lets the model select the value.
-    - **Google Cloud**: Setting `output_compression` will default `output_format` to `jpeg` if not specified.
+    - **Google GenerateContent on Google Cloud**: Setting `output_compression` will default `output_format` to `jpeg` if not specified.
 
 ## Web Fetch Tool
 
@@ -668,7 +677,9 @@ allowing it to pull up-to-date information from the web.
 | Provider | Supported | Notes |
 |----------|-----------|-------|
 | Anthropic | ✅ | Full feature support. Uses Anthropic's [Web Fetch Tool](https://docs.claude.com/en/docs/agents-and-tools/tool-use/web-fetch-tool) internally to retrieve URL contents. |
-| Google | ✅ | No parameter support. The limits are fixed at 20 URLs per request with a maximum of 34MB per URL. See [Google tool combinations](#google-tool-combinations). |
+| DeepSeek | ✅ | With [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] and `deepseek-flash`. No parameter support. Reads only the links in the last user message. See [DeepSeek native web tools](models/deepseek.md#native-web-tools). |
+| Google GenerateContent | ✅ | No parameter support. The limits are fixed at 20 URLs per request with a maximum of 34MB per URL. See [Google tool combinations](#google-tool-combinations). |
+| Google Interactions | ✅ | No parameter support. The call's `args` hold the `urls`, and the return's content lists each URL with its fetch `status`. |
 | xAI | ❌ | Web browsing is implemented as part of [`WebSearchTool`](#web-search-tool) with xAI. |
 | OpenAI | ❌ | |
 | Groq | ❌ | |
@@ -728,15 +739,15 @@ _(This example is complete, it can be run "as is")_
 
 #### Provider Support
 
-| Parameter | Anthropic | Google |
-|-----------|-----------|--------|
-| `max_uses` | ✅ | ❌ |
-| `allowed_domains` | ✅ | ❌ |
-| `blocked_domains` | ✅ | ❌ |
-| `provider_settings.anthropic.enable_citations` | ✅ | ❌ |
-| `provider_settings.anthropic.max_content_tokens` | ✅ | ❌ |
-| `provider_settings.anthropic.use_cache` | ✅ | ❌ |
-| `provider_settings.anthropic.response_inclusion` | ✅ | ❌ |
+| Parameter | Anthropic | Google GenerateContent | Google Interactions |
+|-----------|-----------|------------------------|---------------------|
+| `max_uses` | ✅ | ❌ | ❌ |
+| `allowed_domains` | ✅ | ❌ | ❌ |
+| `blocked_domains` | ✅ | ❌ | ❌ |
+| `provider_settings.anthropic.enable_citations` | ✅ | ❌ | ❌ |
+| `provider_settings.anthropic.max_content_tokens` | ✅ | ❌ | ❌ |
+| `provider_settings.anthropic.use_cache` | ✅ | ❌ | ❌ |
+| `provider_settings.anthropic.response_inclusion` | ✅ | ❌ | ❌ |
 
 As with [web search](#restricting-parameters), `max_uses`, `allowed_domains`, and `blocked_domains` restrict what the
 tool may do: on a model that can't apply one that is set, the tool is treated as unsupported, so a local fallback runs
@@ -851,6 +862,28 @@ print(result.output)
 
 _(This example is complete, it can be run "as is")_
 
+## Computer Tool
+
+The [`ComputerTool`][pydantic_ai.native_tools.ComputerTool] sends the agent's [`computer`][pydantic_ai.computer_use.COMPUTER_KIND] tool to the model as the provider's own computer use tool. Pydantic AI Harness's [`ComputerUse`](harness/computer-use.md) capability adds the `computer` tool and the `ComputerTool` for you.
+
+A request needs exactly one `computer` tool the model can call. With none, an `optional` `ComputerTool` is left out and a required one raises [`UserError`][pydantic_ai.exceptions.UserError]; with more than one, the request raises `UserError`.
+
+### Provider Support
+
+| Provider | Supported | Notes |
+|----------|-----------|-------|
+| OpenAI Responses | ✅ | On the models listed under [OpenAI](models/openai.md#computer-use). |
+| Anthropic | ✅ | On the models and clients listed under [Anthropic](models/anthropic.md#computer-use). |
+| OpenAI Chat Completions | ❌ | `OpenAIChatModel` never sends it. |
+| OpenRouter | ❌ | The model gets the function tool. |
+| Google | ✅ | On the models listed under [Google](models/google.md#computer-use). Actions Gemini flags pause a non-streamed run for approval. |
+| xAI | ❌ | |
+| Groq | ❌ | |
+| Bedrock | ❌ | Claude on Amazon Bedrock gets it through `AnthropicModel`. |
+| Mistral | ❌ | |
+| Cohere | ❌ | |
+| HuggingFace | ❌ | |
+
 ## Advisor Tool
 
 The [`AdvisorTool`][pydantic_ai.native_tools.AdvisorTool] lets an executor model consult another model mid-generation. See the [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool) and [OpenRouter](https://openrouter.ai/docs/guides/features/server-tools/advisor) documentation for current model compatibility.
@@ -872,7 +905,7 @@ The [`AdvisorTool`][pydantic_ai.native_tools.AdvisorTool] lets an executor model
 
 ### Usage
 
-```py {title="advisor_anthropic.py" test="skip"}
+```py {title="advisor_anthropic.py"}
 from pydantic_ai import AdvisorTool, Agent
 from pydantic_ai.capabilities import NativeTool
 
@@ -883,6 +916,7 @@ agent = Agent(
 
 result = agent.run_sync('Design a caching strategy for our API. Consult your advisor first.')
 print(result.output)
+#> Cache reads at the edge and invalidate on write.
 ```
 
 For OpenRouter, use any `openrouter:` executor and pass an OpenRouter model slug to `model`, for example `anthropic/claude-opus-4.8`. By default, the advisor sees only the prompt from the tool call; use the [OpenRouter advisor settings](models/openrouter.md#advisor) to forward the full conversation. `max_uses` and the Anthropic caching setting are ignored. Pydantic AI surfaces aggregate consultation counts under [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] `['server_tool_use']`.
@@ -916,7 +950,8 @@ but can result in optimized context use and caching, and faster performance due 
 | OpenAI Responses | ✅ | Full feature support. [Connectors](https://platform.openai.com/docs/guides/tools-connectors-mcp#connectors) can be used by specifying a special `x-openai-connector:<connector_id>` URL.  |
 | Anthropic | ✅ | Full feature support |
 | xAI | ✅ | Full feature support |
-| Google  | ❌ | Not supported |
+| Google Interactions | ✅ | Limited parameter support: headers, authorization and allowed tools. Server descriptions are ignored. |
+| Google GenerateContent | ❌ | Not supported |
 | Groq  | ❌ | Not supported |
 | OpenAI Chat Completions | ❌ | Not supported |
 | Bedrock | ❌ | Not supported |
@@ -1051,12 +1086,12 @@ _(This example is complete, it can be run "as is")_
 
 #### Provider Support
 
-| Parameter             | OpenAI | Anthropic | xAI |
-|-----------------------|--------|-----------|-----|
-| `authorization_token` | ✅ | ✅ | ✅ |
-| `allowed_tools`       | ✅ | ✅ | ✅ |
-| `description`         | ✅ | ❌ | ✅ |
-| `headers`             | ✅ | ❌ | ✅ |
+| Parameter             | OpenAI | Anthropic | xAI | Google Interactions |
+|-----------------------|--------|-----------|-----|---------------------|
+| `authorization_token` | ✅ | ✅ | ✅ | ✅ |
+| `allowed_tools`       | ✅ | ✅ | ✅ | ✅ |
+| `description`         | ✅ | ❌ | ✅ | ❌ |
+| `headers`             | ✅ | ❌ | ✅ | ✅ |
 
 ## File Search Tool
 
@@ -1067,9 +1102,10 @@ The [`FileSearchTool`][pydantic_ai.native_tools.FileSearchTool] enables your age
 | Provider | Supported | Notes |
 |----------|-----------|-------|
 | OpenAI Responses | ✅ | Full feature support. Requires files to be uploaded to vector stores via the [OpenAI Files API](https://platform.openai.com/docs/api-reference/files). To include search results on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls], enable the [`OpenAIResponsesModelSettings.openai_include_file_search_results`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_file_search_results] [model setting](agent.md#model-run-settings). |
-| Google (Gemini) | ✅ | Requires files to be uploaded via the [Gemini Files API](https://ai.google.dev/gemini-api/docs/files). Files are automatically deleted after 48 hours. Supports up to 2 GB per file and 20 GB per project. See [Google tool combinations](#google-tool-combinations). |
+| Google GenerateContent (Gemini API) | ✅ | Requires files to be uploaded via the [Gemini Files API](https://ai.google.dev/gemini-api/docs/files). Files are automatically deleted after 48 hours. Supports up to 2 GB per file and 20 GB per project. See [Google tool combinations](#google-tool-combinations). |
+| Google Interactions | ✅ | Limited parameter support. Takes the same file search store names as Google GenerateContent. `max_num_results` maps to Google's `top_k`; `instructions` and `retrieval_mode` are ignored. |
 | xAI | ✅ | Mapped to xAI collections search. Requires collection IDs. To include search results on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart], enable the [`XaiModelSettings.xai_include_collections_search_output`][pydantic_ai.models.xai.XaiModelSettings.xai_include_collections_search_output] [model setting](agent.md#model-run-settings). |
-| Google Cloud | ❌ | Not supported; the same limitation applies to Google routes through the [Pydantic AI Gateway](gateway.md). |
+| Google GenerateContent (Google Cloud) | ❌ | Not supported; the same limitation applies to Google routes through the [Pydantic AI Gateway](gateway.md). |
 | Anthropic | ❌ | Not supported |
 | Groq | ❌ | Not supported |
 | OpenAI Chat Completions | ❌ | Not supported |
@@ -1086,7 +1122,7 @@ Set [`max_num_results`][pydantic_ai.native_tools.FileSearchTool.max_num_results]
 
 With OpenAI, you need to first [upload files to a vector store](https://developers.openai.com/api/docs/guides/tools-file-search), then reference the vector store IDs when using the `FileSearchTool`.
 
-```py {title="file_search_openai_upload.py" test="skip"}
+```py {title="file_search_openai_upload.py" test="skip - uploads a local file to an OpenAI vector store"}
 import asyncio
 
 from pydantic_ai import Agent, FileSearchTool
@@ -1122,7 +1158,7 @@ asyncio.run(main())
 
 With Gemini, you need to first [create a file search store via the Files API](https://ai.google.dev/gemini-api/docs/files), then reference the file search store names.
 
-```py {title="file_search_google_upload.py" test="skip" gateway_toggle="skip"}
+```py {title="file_search_google_upload.py" test="skip - uploads a file to a Gemini file search store" gateway_toggle="skip"}
 import asyncio
 
 from pydantic_ai import Agent, FileSearchTool
@@ -1161,9 +1197,7 @@ asyncio.run(main())
 
 With xAI, `FileSearchTool` maps to the [collections search](https://docs.x.ai/developers/tools/collections-search) tool. Pass collection IDs as `file_store_ids`.
 
-```py {title="file_search_xai.py" test="skip"}
-import asyncio
-
+```py {title="file_search_xai.py"}
 from pydantic_ai import Agent, FileSearchTool
 from pydantic_ai.capabilities import NativeTool
 
@@ -1177,15 +1211,13 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
-asyncio.run(main())
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 xAI's collections search also accepts options to control result count, ranking guidance, and retrieval strategy. Result count is configured with `max_num_results`; the xAI-specific `instructions` and `retrieval_mode` options belong under `provider_settings.xai`. When omitted, the server applies its own defaults (10 results, hybrid retrieval).
 
-```py {title="file_search_xai_options.py" test="skip"}
-import asyncio
-
+```py {title="file_search_xai_options.py"}
 from pydantic_ai import Agent, FileSearchTool
 from pydantic_ai.capabilities import NativeTool
 
@@ -1212,10 +1244,9 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
-
-asyncio.run(main())
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 ## Citations
 

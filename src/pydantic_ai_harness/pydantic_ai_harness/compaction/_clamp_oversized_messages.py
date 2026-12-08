@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -15,6 +15,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
 
 if TYPE_CHECKING:
@@ -31,6 +32,9 @@ Args stay a JSON object (not a bare marker string) so `args_as_json_str()` emits
 arguments for the provider."""
 
 
+@positional_args_deprecated(
+    'max_part_tokens', 'max_part_chars', 'keep_head_chars', 'keep_tail_chars', 'clamp_tool_call_args', 'tokenizer'
+)
 @dataclass
 class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     """Zero-cost head/tail truncation of any single oversized message part.
@@ -84,6 +88,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'clamp_oversized_messages'
+
+    _: KW_ONLY
     max_part_tokens: int | None = None
     """Clamp a part whose estimated token count exceeds this value. `None` disables this trigger."""
 
@@ -103,7 +110,8 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     """Optional tokenizer for accurate token counting.
 
     A callable that returns the token count for a given string.
-    When `None`, uses a ~4 characters-per-token heuristic.
+    When `None`, uses the built-in text estimate, which counts dense text such as non-ASCII
+    scripts, base64 and compact JSON higher than prose.
     """
 
     def __post_init__(self) -> None:
@@ -189,7 +197,7 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         request_ctx = context_for_request(ctx, request_context)
         compacted = await compact_with_span(
             request_ctx,
-            strategy='ClampOversizedMessages',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,

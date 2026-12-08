@@ -2,7 +2,8 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from textwrap import dedent
 from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
@@ -20,9 +21,11 @@ if TYPE_CHECKING:
     from ..messages import ModelMessage
 
 __all__ = [
+    'ModelDeprecation',
     'ModelProfile',
     'ModelProfileSpec',
     'ToolAdditionMode',
+    'CompactionInstructionsMode',
     'ToolDeferralMode',
     'DEFAULT_PROFILE',
     'DEFAULT_PROMPTED_OUTPUT_TEMPLATE',
@@ -36,6 +39,8 @@ __all__ = [
 
 ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
 ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
+CompactionInstructionsMode: TypeAlias = Literal['replaces_prompt', 'system_prompt']
+"""How a model's on-demand compaction takes instructions; see [`ModelProfile.compaction_instructions`][pydantic_ai.profiles.ModelProfile.compaction_instructions]."""
 
 
 DEFAULT_PROMPTED_OUTPUT_TEMPLATE = dedent(
@@ -51,6 +56,27 @@ DEFAULT_PROMPTED_OUTPUT_TEMPLATE = dedent(
 
 DEFAULT_THINKING_TAGS: tuple[str, str] = ('<think>', '</think>')
 """Default `(start_tag, end_tag)` pair for parsing thinking content out of text responses."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelDeprecation:
+    """A provider's announced deprecation of a model on its API.
+
+    Set as a model's [`deprecation`][pydantic_ai.profiles.ModelProfile.deprecation], it makes each request to the
+    model emit a [`DeprecatedModelWarning`][pydantic_ai.exceptions.DeprecatedModelWarning].
+    """
+
+    source_url: str
+    """The provider's announcement of the deprecation."""
+
+    retirement_date: date | None = None
+    """The date the provider stops serving the model, or `None` if it hasn't announced one."""
+
+    replacement: str | None = None
+    """The model the provider recommends instead, or `None` if it names none."""
+
+    rerouted_to: str | None = None
+    """The model the provider answers this model's requests with from `retirement_date`, or `None` if they fail then."""
 
 
 class ModelProfile(TypedDict, total=False):
@@ -106,9 +132,10 @@ class ModelProfile(TypedDict, total=False):
     supports_image_input: bool
     """Whether the model accepts images. Default: `True`.
 
-    The file-input flags (this one, `supports_document_input`, `supported_document_media_types`,
-    `supports_audio_file_input` and `supports_video_input`) say which files can be sent to the model.
-    A model adapter turns off what its message mapping cannot send, whatever the profile says.
+    The file-input flags (this one, `supports_document_input`, `supports_audio_file_input`,
+    `supports_video_input`, and the `supported_*_media_types` sets that narrow each kind to media types)
+    say which files can be sent to the model. A model adapter turns off what its message mapping cannot
+    send, whatever the profile says.
 
     A file a tool returns that the model cannot take is replaced, in the request only, by a note naming
     it: see [Where a returned file is sent](../tools-advanced.md#tool-return-file-provenance). A file in a
@@ -119,6 +146,16 @@ class ModelProfile(TypedDict, total=False):
     Shipped profiles turn these off where an adapter or a model family is known not to take the file; `True`
     means nothing says otherwise, not that the model was checked. A text-only model served through an adapter
     that sends images (a text-only Llama on vLLM, say) needs `profile=ModelProfile(supports_image_input=False)`.
+    """
+
+    supported_image_media_types: frozenset[str]
+    """The image media types the model accepts, when it accepts images at all. Default: unset, so images are
+    judged by `supports_image_input` alone.
+
+    When set, an image of any other media type, such as `image/heic`, counts as one the model can't read.
+    Profiles set it where a provider was seen to reject other types: Anthropic and OpenAI read JPEG, PNG, GIF
+    and WebP, for example, while Gemini also reads HEIC. See `supports_image_input` for how the file-input
+    flags are used.
     """
 
     supports_document_input: bool
@@ -145,10 +182,26 @@ class ModelProfile(TypedDict, total=False):
     `supports_image_input` for how the file-input flags are used.
     """
 
+    supported_audio_media_types: frozenset[str]
+    """The audio media types the model accepts, when it accepts audio files at all. Default: unset, so audio
+    is judged by `supports_audio_file_input` alone.
+
+    When set, audio of any other media type, such as `audio/flac` on OpenAI Chat Completions, counts as audio
+    the model can't read. See `supports_image_input` for how the file-input flags are used.
+    """
+
     supports_video_input: bool
     """Whether the model accepts video. Default: `True`.
 
     See `supports_image_input` for how the file-input flags are used.
+    """
+
+    supported_video_media_types: frozenset[str]
+    """The video media types the model accepts, when it accepts video at all. Default: unset, so video is
+    judged by `supports_video_input` alone.
+
+    When set, video of any other media type counts as video the model can't read. See `supports_image_input`
+    for how the file-input flags are used.
     """
 
     supports_inline_system_prompts: bool
@@ -170,9 +223,15 @@ class ModelProfile(TypedDict, total=False):
     the entry past intervening user turns and gives it a minimal user turn to follow when nothing
     legal precedes it.
 
+    Whether the API accepts the role is a fact about the provider, and whether the model gives it system authority
+    is a fact about the model, so a model profile can set this to `False` for a host that accepts the role. gpt-oss's
+    profile does, on every host: it gives a native mid-conversation `system` message little more weight than the
+    user's own words, so a user message written to look like an application frame can override the application's
+    rule, while `<system>` blocks in a user turn hold on every host measured.
+
     `Provider.model_profile` is resolved from the model name alone, so when support also turns on
     something it can't see — which SDK client the provider was built with, say — the adapter narrows
-    this in its own `Model.profile` override, as Anthropic does for Microsoft Foundry. Narrowing the
+    this in its own `Model.profile` override. Narrowing the
     flag rather than special-casing the adapter's own rendering keeps `Model.prepare_messages` the
     only place that knows the `<system>...</system>` fallback.
     """
@@ -187,16 +246,18 @@ class ModelProfile(TypedDict, total=False):
     in a request with such a block names it. A `<system>` tag in text from a user, a tool or a file still gets a note
     when it copies the attribute.
 
-    Set for Claude Sonnet 4.6, Claude Sonnet 5.5, Claude Haiku 5.5, and Grok 4.3 through 4.7 (not Grok 4.20, which
-    measured worse sealed). Sonnet 4.6, with plain `<system>` blocks, ignored two mid-conversation instruction
-    changes, and followed both with a marker and the sentence together (not with either alone). With the blocks
-    after the user's words it also followed steering after a tool result and a change next to a user lookalike,
+    Set for Claude Sonnet 4.6, Claude Sonnet 5.5, Claude Haiku 5.5, GPT-6.1 Sol, and Grok 4.3 through 4.7 (not Grok
+    4.20, which measured worse sealed). Sonnet 4.6, with plain `<system>` blocks, ignored two mid-conversation
+    instruction changes, and followed both with a marker and the sentence together (not with either alone). With the
+    blocks after the user's words it also followed steering after a tool result and a change next to a user lookalike,
     where ahead of them it didn't. Haiku 5.5 honors a native mid-conversation system message but did as well or
     better on every cell measured with this rendering, and worse with plain `<system>` blocks, so its Anthropic
     profile doesn't use the native role. Sonnet 5.5 credited the native role's messages to the user when asked who
     said what, and with this rendering it attributed them correctly and followed steering after a tool result more
     reliably, so its profile doesn't use the native role either. Those Grok models followed a genuine change next to
-    a user lookalike and steering after a tool result more reliably sealed than with plain blocks.
+    a user lookalike and steering after a tool result more reliably sealed than with plain blocks. GPT-6.1 Sol, with
+    its native role, lost a request-scoped reminder once it had called a tool, and sealed it kept it and did as well on
+    every other cell measured, so its OpenAI profile doesn't use the native role either.
     """
 
     default_framing_announcement: FramingAnnouncement
@@ -213,6 +274,19 @@ class ModelProfile(TypedDict, total=False):
     system prompt's task in 44 of 48 with it and 69 of 96 without. Other models measured did as well or better
     without it on those requests. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
+    """
+
+    needs_json_string_tool_returns: bool
+    """Whether a tool's text output is sent as an escaped JSON string field. Default: `False`.
+
+    When `True`, `Model.prepare_messages` sends the content of each successful `ToolReturnPart` whose content is a
+    string as `{"tool_output": "..."}`, with the text JSON-escaped, so its newlines and quotes don't read as plain
+    lines in the tool message. A string that holds JSON is wrapped the same way, so it's escaped a second time, which
+    measured no worse on Qwen3 Next than the JSON as is. Only the outgoing copy changes: the history keeps the tool's
+    output as returned. Lookalike notes are still decided on the output as returned.
+
+    Set for Qwen3 Next, which treated a tool's output as information more reliably in this form than as plain text,
+    on every route measured, at a few tokens per tool result and with the cached prefix unchanged.
     """
 
     supports_request_scoped_system_prompts: bool
@@ -348,7 +422,8 @@ class ModelProfile(TypedDict, total=False):
 
     DeepSeek's V4 models, for example, only accept forcing while thinking is off. When False and the request
     thinks, a forced tool choice is handled as if `supports_forced_tool_choice` were False. Whether the request
-    thinks accounts for `thinking_enabled_by_default`.
+    thinks accounts for `thinking_enabled_by_default`. On OpenRouter routes other than Anthropic's, which return a
+    400 for it, an explicit forcing raises a `ModelRequestRejectedError` instead of a `UserError`.
     """
 
     forced_tool_choice_disables_thinking: bool
@@ -402,6 +477,60 @@ class ModelProfile(TypedDict, total=False):
     Anthropic `system` entry, for one — which has no message-level existence to insert before.
     """
 
+    delegates_unprompted: bool
+    """Whether the model hands work to sub-agents the user didn't ask for. Default: `False`.
+
+    A sub-agent starts from a fresh context and explores the task again, so unrequested delegation multiplies tool
+    calls and cost. Instructions that tell a model not to delegate unasked can be sent only to the models with this
+    key, by reading it from the profile of the model handling the request: see
+    [Instructions for specific models](../agent.md#model-specific-instructions). Pydantic AI Harness `Coder` does.
+
+    Set by `openai_model_profile` for OpenAI's GPT models, not gpt-oss or the o-series. Evidence: in a Terminal-Bench
+    ablation of `Coder`'s instructions (24 tasks, one trial each, November 2026), GPT-6.1 Terra without its instruction
+    against unrequested delegation delegated in all 24 tasks (524 `delegate_task` calls, against none with it), making
+    about 9 times as many tool calls at about 5.5 times the cost. Claude Sonnet 5.5 didn't delegate with or without it.
+    """
+
+    reinterprets_malformed_inputs: bool
+    """Whether the model explains away inputs that look inconsistent instead of checking whether the task classifies
+    them (for example as malformed or rejected). Default: `False`.
+
+    Instructions that tell a model to look for such a rule before assuming it misread can be sent only to the models
+    with this key: see [Instructions for specific models](../agent.md#model-specific-instructions). Pydantic AI
+    Harness `Coder` does, at `'max'` autonomy.
+
+    Set by `openai_model_profile` for OpenAI's GPT models, not gpt-oss or the o-series, together with
+    `omits_handoff_evidence` and `ignores_stated_runtime_constraints`: the three were measured only together. Evidence:
+    on Harness-Bench SWE81 with GPT-6.2 Sol at `'max'` autonomy, one run each (November 2026), `Coder` with the three
+    instructions scored 53.2 against 51.0 without them (measured with the classify sentence in place of the shared
+    misread check; both are sent here), within that benchmark's single-run noise of about 5.6 points. So the evidence is
+    weak, and the instructions are sent only at `'max'`, where nobody reviews the result before it's used.
+    """
+
+    omits_handoff_evidence: bool
+    """Whether the model's notes or handoffs leave out the evidence a reviewer needs, such as the verification
+    commands it ran and their results. Default: `False`.
+
+    Instructions that ask a model for a structured handoff can be sent only to the models with this key: see
+    [Instructions for specific models](../agent.md#model-specific-instructions). Pydantic AI Harness `Coder` does, at
+    `'max'` autonomy.
+
+    Set by `openai_model_profile` for OpenAI's GPT models, not gpt-oss or the o-series, together with
+    `reinterprets_malformed_inputs`: see its docstring for the evidence.
+    """
+
+    ignores_stated_runtime_constraints: bool
+    """Whether the model ignores constraints a task states on where or how its code will run, such as a restricted
+    interpreter or a specific Python version, when choosing language features. Default: `False`.
+
+    Instructions that tell a model to find out what's allowed before writing code can be sent only to the models with
+    this key: see [Instructions for specific models](../agent.md#model-specific-instructions). Pydantic AI Harness
+    `Coder` does, at `'max'` autonomy.
+
+    Set by `openai_model_profile` for OpenAI's GPT models, not gpt-oss or the o-series, together with
+    `reinterprets_malformed_inputs`: see its docstring for the evidence.
+    """
+
     ignore_streamed_leading_whitespace: bool
     """Whether to ignore leading whitespace when streaming a response. Default: `False`.
 
@@ -420,6 +549,39 @@ class ModelProfile(TypedDict, total=False):
     When no profile layer sets this, `Model.profile` fills it in from
     [genai-prices](https://github.com/pydantic/genai-prices) data if the model is known there.
     Set it explicitly for custom or local models, e.g. `profile={'context_window': 128_000}`.
+    """
+
+    supports_compaction_on_demand: bool
+    """Whether the model can compact a conversation when asked, with [`Model.compact_messages`][pydantic_ai.models.Model.compact_messages]. Default: `False`.
+
+    [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] compacts only for a model with it. It's set for the
+    OpenAI Responses API on OpenAI and Azure OpenAI, and for the Claude models Anthropic's Messages API compacts
+    on demand: see Anthropic's [on-demand compaction docs](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand)
+    for the models.
+    """
+
+    compaction_instructions: CompactionInstructionsMode | None
+    """How the model's on-demand compaction takes instructions, such as a focus for the summary. Default: `None` (it takes none).
+
+    - `'replaces_prompt'`: the instructions replace the provider's summarization prompt, so a focus is sent inside
+      a full summarization prompt. Anthropic works this way.
+    - `'system_prompt'`: the instructions are the system prompt of the compaction request, in place of the agent's,
+      so the request no longer starts with the prefix the provider cached for the conversation. OpenAI works this way.
+    """
+
+    deprecation: ModelDeprecation | None
+    """The provider's deprecation of this model on the API the model class sends requests to. Default: `None`.
+
+    When set, each request to the model emits a [`DeprecatedModelWarning`][pydantic_ai.exceptions.DeprecatedModelWarning].
+    Set by [`AnthropicProvider`][pydantic_ai.providers.anthropic.AnthropicProvider] and
+    [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] from the providers' deprecation pages, except
+    where the model is served by another platform with a schedule of its own: the Amazon Bedrock and Google Cloud
+    Vertex AI clients of `AnthropicModel`, the Azure client of the OpenAI models, and the Codex backend. Set by
+    [`GoogleModel`][pydantic_ai.models.google.GoogleModel] and
+    [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] from the Gemini API's or
+    Google Cloud's deprecation page, whichever its client reaches. Set it to `None` to stop the warning for one model, or to a `ModelDeprecation` of
+    your own for a model you serve elsewhere.
+    See [Deprecated models](../models/overview.md#deprecated-models).
     """
 
     tool_call_id_length: int | None
@@ -509,6 +671,7 @@ _LEGACY_PROVIDER_PROFILE_KEYS: dict[str, str] = {
     'openai_supports_forced_tool_choice_with_thinking': 'supports_forced_tool_choice_with_thinking',
     'openrouter_supports_forced_tool_choice_with_thinking': 'supports_forced_tool_choice_with_thinking',
     'openai_reasoning_enabled_by_default': 'thinking_enabled_by_default',
+    'anthropic_supports_on_demand_compaction': 'supports_compaction_on_demand',
     'openai_responses_tool_call_ids_are_response_scoped': 'tool_call_ids_are_response_scoped',
 }
 """Provider-prefixed profile keys that moved to `ModelProfile`, mapped to their current spelling."""
@@ -596,12 +759,15 @@ DEFAULT_PROFILE: ModelProfile = {
     'ignore_streamed_leading_whitespace': False,
     'supported_native_tools': SUPPORTED_NATIVE_TOOLS,
     'context_window': None,
+    'supports_compaction_on_demand': False,
+    'compaction_instructions': None,
     'tool_call_id_length': None,
     'tool_call_ids_are_response_scoped': False,
     'tool_deferral_mode': None,
     'tool_addition_mode': None,
 }
-"""Fully populated default `ModelProfile`. Used as the base layer when resolving a model's effective profile."""
+"""Default `ModelProfile`, with a value for every key except the image, audio and video media-type sets, which are
+unset unless a profile knows them. Used as the base layer when resolving a model's effective profile."""
 
 
 ModelProfileSpec: TypeAlias = ModelProfile | Callable[['ModelProfile'], 'ModelProfile']

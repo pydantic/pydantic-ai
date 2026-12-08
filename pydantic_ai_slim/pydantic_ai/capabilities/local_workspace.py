@@ -25,8 +25,13 @@ from .abstract import AbstractCapability
 class LocalWorkspace(AbstractCapability[AgentDepsT]):
     """Gives runs a [workspace](../workspace.md) on this machine: host subprocesses and the host filesystem.
 
-    This isolates nothing: tools reach anywhere on the host this process can. Use it for trusted local
-    work, and a container- or VM-based workspace for untrusted code.
+    This isolates nothing: `working_dir` sets where commands start and where relative paths resolve, not a
+    boundary, so commands reach anywhere on the host this process can. With Pydantic AI Harness's
+    [`Coder`](../harness/coder.md), only the file tools stay inside `working_dir` (unless
+    `unrestricted_filesystem=True`); `shell` commands do not. When you need confinement, use a
+    [sandbox workspace](../workspace.md#supported-workspaces) for isolation,
+    [`Permissions`](../harness/permissions.md) to gate `shell` calls, or
+    [`FileSystem`](../harness/filesystem.md) without [`Shell`](../harness/shell.md).
 
     ```python
     from pydantic_ai import Agent
@@ -49,7 +54,8 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
     authority: Authority = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the directory's files: `'user'` for the user's own files,
     `'none'` for files nobody on the application's side wrote. Anything below `'operator'` wraps the workspace in an
-    [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]. As for any capability, it's also the most
+    what `LocalWorkspace` itself enqueues can carry."""
 
     path_authority: Mapping[str, Authority] | None = None
     """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching

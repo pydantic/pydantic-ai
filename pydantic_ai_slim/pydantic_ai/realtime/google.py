@@ -53,6 +53,7 @@ from ..messages import (
     BinaryImage,
     CachePoint,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     DocumentUrl,
     FilePart,
@@ -93,8 +94,10 @@ from ..messages import (
 from ..models import (
     ModelRequestParameters,
     _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
-    download_item,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
+    _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
+from ..models._google_common import snap_thinking_level, thinking_effort_to_level
 from ..models._speech import assistant_speech_text
 
 # Reuse the classic `GoogleModel`'s native tool mappers so a realtime turn's grounding / code-execution
@@ -107,8 +110,6 @@ from ..models.google import (
     _map_executable_code,  # pyright: ignore[reportPrivateUsage]
     _map_grounding_metadata,  # pyright: ignore[reportPrivateUsage]
     _map_url_context_metadata,  # pyright: ignore[reportPrivateUsage]
-    _snap_thinking_level,  # pyright: ignore[reportPrivateUsage]
-    _thinking_effort_to_level,  # pyright: ignore[reportPrivateUsage]
     _usage_metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
 )
 from ..native_tools import AbstractNativeTool, CodeExecutionTool, WebFetchTool, WebSearchTool
@@ -165,6 +166,7 @@ LatestGoogleRealtimeModelNames = Literal[
     'gemini-3.1-flash-live-preview',
     'gemini-3.8-live',
     'gemini-3.8-live-extended-thinking',
+    'gemini-4-live',
 ]
 GoogleRealtimeModelName = str | LatestGoogleRealtimeModelNames
 
@@ -354,7 +356,8 @@ class GoogleRealtimeModelProfile(RealtimeModelProfile, total=False):
     A session that sets no [`thinking`][pydantic_ai.realtime.RealtimeModelSettings.thinking] still sends
     the cheapest level the model accepts, and `thinking=False` means "as little as possible" rather than a
     `thinking_budget=0` the model would reject. `gemini-3.8-live-extended-thinking` closes the handshake
-    with `1007 Thinking level must be specified for this model` without a level.
+    with `1007 Thinking level must be specified for this model` without a level. `gemini-4-live` doesn't
+    need one, but it rejects every `thinking_budget`, so it takes the same treatment.
     """
 
     google_async_tool_calls_by_default: bool
@@ -572,7 +575,7 @@ def _thinking_to_config(thinking: ThinkingLevel, profile: GoogleRealtimeModelPro
     effort: ThinkingEffort = (
         _IMPLIED_THINKING_EFFORT if thinking is False else 'medium' if thinking is True else thinking
     )
-    level = _snap_thinking_level(_thinking_effort_to_level(effort), profile.get('google_thinking_levels'))
+    level = snap_thinking_level(thinking_effort_to_level(effort), profile.get('google_thinking_levels'))
     return genai_types.ThinkingConfig(thinking_level=genai_types.ThinkingLevel(level))
 
 
@@ -605,6 +608,7 @@ def _automatic_vad_from_turn_detection(turn_detection: TurnDetection) -> Automat
     return result
 
 
+@_within_request_download_budget
 async def _seed_turns(
     messages: Sequence[ModelMessage], *, profile: RealtimeModelProfile, provider_name: str, function_parts: bool
 ) -> list[genai_types.Content]:
@@ -667,7 +671,7 @@ async def _open_live_session(
             # so the SDK's `async with ws_connect(...)` still gets to close the socket it opened,
             # where a level-triggered scope would cancel that close too and leak the socket.
             try:
-                return await asyncio.wait_for(opening.__aenter__(), timeout=handshake_timeout)
+                return await asyncio.wait_for(opening.__aenter__(), timeout=handshake_timeout)  # noqa: TID251  (not converted to anyio yet)
             except TimeoutError as e:
                 raise TimeoutError(f'no setup_complete within {handshake_timeout} seconds') from e
 
@@ -715,6 +719,8 @@ async def _seed_request_parts(
                 | ToolAvailabilityDeltaPart()
                 | CapabilityLoadDeltaPart()
                 | ModelSettingsDeltaPart()
+                # Rendered into the parts below by `wrap_seeded_system_prompts` before seeding.
+                | CapabilityPart()
             ):
                 # System prompts are seeded through session instructions, and tool-availability news
                 # from a prior standard run is stale here: the session advertises its own tools.
@@ -1955,6 +1961,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
             await self._session.send_tool_response(function_responses=function_response)
         self._tool_calls.pop(content.tool_call_id, None)
 
+    @_within_request_download_budget
     async def _tool_result_content(
         self, items: Sequence[UserContent], *, tool_call_id: str, name: str
     ) -> tuple[list[str], list[genai_types.FunctionResponsePart]]:
@@ -1995,7 +2002,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
         if isinstance(item, BinaryContent):
             data, media_type = item.data, item.media_type
         elif isinstance(item, ImageUrl) and any(mime_type.startswith('image/') for mime_type in supported):
-            downloaded = await download_item(item, data_format='bytes')
+            downloaded = await _download_item(item, data_format='bytes')
             data, media_type = downloaded['data'], downloaded['data_type']
         if data is None or media_type not in supported:
             carries = f'{", ".join(supported)} content, inline or from an `ImageUrl`' if supported else 'only text'

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import sys
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
@@ -24,7 +26,8 @@ from pydantic_ai import (
     Tool,
     ToolsetTool,
 )
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai._model_request_attempts import AttemptTiming
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
@@ -87,10 +90,12 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.durable_exec._utils import (
     CountTokensResult,
     DurableModel,
+    ResolvedOutputModeResult,
     StreamedActivityResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
 )
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     DocumentUrl,
     FileUrl,
@@ -110,6 +115,7 @@ from pydantic_ai.messages import (
     _file_digest,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -119,7 +125,9 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
 
 JOURNAL_OPERATION_NAMES = {
@@ -255,6 +263,213 @@ async def test_durability_forces_sequential_tools_inside_durable_context() -> No
     await bound.wrap_run(ctx, handler=handler)
 
 
+async def test_cancelled_model_stream_unit_fails_unless_the_engine_returns_its_output() -> None:
+    """A model stream unit cancelled after it produced output still fails by default, rather than returning it.
+
+    Only an engine that waits for the unit's result on a cancellation, like Temporal, returns the output.
+    """
+    streamed = asyncio.Event()
+
+    async def stream_then_block(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial'
+        streamed.set()
+        await asyncio.Event().wait()
+
+    async def drain(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_then_block),
+        name='cancelled_stream',
+        # The durability's handler has the run stream its model request through the unit.
+        capabilities=[JournalDurability(event_stream_handler=drain)],
+    )
+    # Cancelled from outside, as the engine cancels a durable container: a `CancellationToken` can't be used inside one.
+    run = asyncio.create_task(agent.run('Hello'))
+    # Also stop waiting if the run ends first, so a run that never streams fails below rather than hanging here.
+    streaming = asyncio.create_task(streamed.wait())
+    await asyncio.wait({run, streaming}, return_when=asyncio.FIRST_COMPLETED)
+    streaming.cancel()
+    run.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await run
+    run_cancelled = RunCancelled.from_cancellation(exc_info.value)
+    assert run_cancelled is not None
+    # The unit failed, so the run didn't get what it streamed: only a Temporal model activity hands that over.
+    response = run_cancelled.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+    assert response.parts == []
+
+
+class _Suspended(Exception):
+    """Stands in for the error an engine's durable sleep ends the container's attempt with until its timer fires."""
+
+
+class _DelayedContinuationModel(ScriptedContinuationModel):
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 0.01
+
+
+def _delayed_continuation_model() -> _DelayedContinuationModel:
+    return _DelayedContinuationModel(
+        responses=[
+            scripted_response(
+                texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+            ),
+            scripted_response(texts=['is 42.'], provider_response_id='cont2', input_tokens=3, output_tokens=4),
+        ],
+        segments=[
+            StreamSegment(
+                texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+            ),
+            StreamSegment(
+                texts=['is 42.'], state='complete', provider_response_id='cont2', input_tokens=3, output_tokens=4
+            ),
+        ],
+    )
+
+
+class SleepingJournalDurability(JournalDurability):
+    engine_spec = replace(JournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        super().__init__()
+        self.sleeps: list[float] = []
+        self._error = error
+
+    async def durable_sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self._error is not None:
+            raise self._error
+
+
+async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+def _sleeping_agent(
+    model: _DelayedContinuationModel, durability: SleepingJournalDurability, *, stream: bool
+) -> Agent[None, str]:
+    """An agent whose model requests stream when `stream` is set, as an event stream handler makes them."""
+    capabilities: list[AbstractCapability[None]] = [ProcessEventStream(_ignore_events)] if stream else []
+    capabilities.append(durability)
+    return Agent(model, name='sleeping', deps_type=type(None), capabilities=capabilities)
+
+
+_RESUMED_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='go')]),
+    scripted_response(
+        texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+    ),
+]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_waits_between_polls(stream: bool) -> None:
+    """In the durable context, the wait before polling a suspended response again is the capability's `durable_sleep`."""
+    durability = SleepingJournalDurability()
+    agent = _sleeping_agent(_delayed_continuation_model(), durability, stream=stream)
+
+    assert (await agent.run('go')).output == 'The answer is 42.'
+    assert durability.sleeps == [0.01]
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_suspension_leaves_job_running(stream: bool, resumed: bool) -> None:
+    """A suspension error from `durable_sleep` ends the run but leaves the job for the replayed run to continue.
+
+    An engine like AWS Lambda waits by ending the attempt and running the container again once its timer fires, so
+    cancelling the job would leave the replayed run nothing to continue. That holds for the wait before continuing a
+    suspended response the run was resumed with, too.
+    """
+    model = _delayed_continuation_model()
+    durability = SleepingJournalDurability(error=_Suspended())
+    agent = _sleeping_agent(model, durability, stream=stream)
+
+    with pytest.raises(_Suspended):
+        if resumed:
+            await agent.run(message_history=_RESUMED_HISTORY)
+        else:
+            await agent.run('go')
+    assert durability.sleeps == [0.01]
+    assert model.cancelled == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_failure_cancels_job(stream: bool) -> None:
+    """Any other error from `durable_sleep` gives up on the job, so it's cancelled rather than left running."""
+    model = _delayed_continuation_model()
+    durability = SleepingJournalDurability(error=RuntimeError('timer failed'))
+    agent = _sleeping_agent(model, durability, stream=stream)
+
+    with pytest.raises(RuntimeError, match='timer failed'):
+        await agent.run('go')
+    assert [response.provider_response_id for response in model.cancelled] == ['cont1']
+
+
+async def test_engine_without_durable_timer_keeps_registered_sleep() -> None:
+    """An engine that doesn't override `durable_sleep` leaves the waits as they are, so `Agent.using_sleep` still applies."""
+    delays: list[float] = []
+
+    async def record(seconds: float) -> None:
+        delays.append(seconds)
+
+    agent = Agent(_delayed_continuation_model(), name='plain', capabilities=[JournalDurability()])
+    with Agent.using_sleep(record):
+        assert (await agent.run('go')).output == 'The answer is 42.'
+    assert delays == [0.01]
+
+    # The default an override can fall back on is a plain sleep.
+    await JournalDurability().durable_sleep(0)
+
+
+class _UnrecordedToolsDurability(SleepingJournalDurability):
+    engine_spec = replace(SleepingJournalDurability.engine_spec, wrapped_toolset_kinds=frozenset())
+
+
+@pytest.mark.parametrize('recorded', [True, False])
+async def test_nested_run_in_tool_waits_with_plain_sleep(recorded: bool) -> None:
+    """A nested run in a tool waits with a plain sleep rather than a timer that suspends the container.
+
+    Inside the tool's durable unit, the unit is what's recorded. A tool that runs in the container without one, like
+    a tool opted out of its unit, isn't recorded either, and neither are the nested run's requests: a container woken
+    from the suspension would make them again.
+    """
+    durability = SleepingJournalDurability() if recorded else _UnrecordedToolsDurability()
+    outer = Agent(TestModel(call_tools=['delegate']), name='sleeping_outer', capabilities=[durability])
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await Agent(_delayed_continuation_model()).run('go')).output
+
+    assert (await outer.run('go')).output == snapshot('{"delegate":"The answer is 42."}')
+    assert durability.sleeps == []
+
+
+async def test_nested_run_with_own_durability_uses_its_own_sleep() -> None:
+    """A nested run with a durability capability of its own waits with that capability's `durable_sleep`.
+
+    Its own registration shadows the one it inherited from the outer run, whose sleep isn't used.
+    """
+    outer_durability = _UnrecordedToolsDurability()
+    inner_durability = SleepingJournalDurability()
+    outer = Agent(TestModel(call_tools=['delegate']), name='sleeping_outer', capabilities=[outer_durability])
+    inner = Agent(_delayed_continuation_model(), name='sleeping_inner', capabilities=[inner_durability])
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await inner.run('go')).output
+
+    assert (await outer.run('go')).output == snapshot('{"delegate":"The answer is 42."}')
+    assert outer_durability.sleeps == []
+    assert inner_durability.sleeps == [0.01]
+
+
 def test_prepare_run_context_without_agent() -> None:
     durability = JournalDurability()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -323,6 +538,227 @@ def test_durability_without_tool_config_key_ignores_tool_metadata() -> None:
     assert resolve(tool, 'configured') == {'base': 1}
 
 
+def test_durable_flows_from_each_tool_setter_into_the_tool_definition() -> None:
+    """A unit test: `ToolDefinition.durable` never reaches the provider, so a recorded request can't observe it."""
+
+    def plain() -> str:
+        return 'never called'  # pragma: no cover
+
+    def with_ctx(ctx: RunContext[None]) -> str:
+        return 'never called'  # pragma: no cover
+
+    toolset = FunctionToolset[None](durable=False)
+    toolset.tool_plain(plain)
+    toolset.tool(durable=True)(with_ctx)
+    toolset.add_tool(Tool(plain, name='as_tool'))
+    toolset.add_tool(Tool(plain, name='kept', durable=True))
+    toolset.add_function(plain, name='as_function', durable=True)
+    toolset.add_function(plain, name='function_default')
+    assert {name: tool.tool_def.durable for name, tool in toolset.tools.items()} == {
+        'plain': False,
+        'with_ctx': True,
+        'as_tool': False,
+        'kept': True,
+        'as_function': True,
+        'function_default': False,
+    }
+    assert FunctionToolset[None]([plain]).tools['plain'].tool_def.durable is None
+
+    agent = Agent[None, str](TestModel(), deps_type=type(None))
+    agent.tool_plain(durable=False)(plain)
+    agent.tool(durable=False)(with_ctx)
+    capability = Capability[None]()
+    capability.tool_plain(durable=False)(plain)
+    capability.tool(durable=False)(with_ctx)
+    for tools in (agent._function_toolset.tools, capability._function_toolset.tools):  # pyright: ignore[reportPrivateUsage]
+        assert {name: tool.tool_def.durable for name, tool in tools.items()} == {'plain': False, 'with_ctx': False}
+
+
+async def test_durable_false_runs_a_function_tool_outside_the_durable_unit() -> None:
+    class KeyedJournalDurability(JournalDurability):
+        engine_spec = replace(JournalDurability.engine_spec, tool_config_key='journal')
+
+    ran: list[str] = []
+
+    def validate(ctx: RunContext[None], value: int) -> None:
+        pass
+
+    def validate_inline(ctx: RunContext[None], value: int) -> None:
+        ran.append('validate_inline')
+
+    async def inline(value: int) -> str:
+        ran.append('inline')
+        return 'inline'
+
+    async def journaled(value: int) -> str:
+        ran.append('journaled')
+        return 'journaled'
+
+    async def engine_key_wins(value: int) -> str:
+        ran.append('engine_key_wins')
+        return 'engine'
+
+    async def prepared(value: int) -> str:
+        ran.append('prepared')
+        return 'prepared'
+
+    async def reset(value: int) -> str:
+        ran.append('reset')
+        return 'reset'
+
+    async def set_durable(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        placements = {'prepared': False, 'reset': True}
+        return [replace(td, durable=placements[td.name]) if td.name in placements else td for td in tool_defs]
+
+    toolset = FunctionToolset(
+        tools=[
+            Tool(inline, args_validator=validate_inline, durable=False),
+            Tool(journaled, args_validator=validate),
+            Tool(engine_key_wins, durable=False, metadata={'journal': {}}),
+            Tool(prepared),
+            Tool(reset, durable=False),
+        ],
+        id='functions',
+    )
+    durability = KeyedJournalDurability()
+    agent = Agent[None, str](
+        TestModel(),
+        name='agent',
+        deps_type=type(None),
+        toolsets=[toolset],
+        capabilities=[PrepareTools(set_durable), durability],
+    )
+
+    await agent.run('Go.')
+
+    assert sorted(name for name, _, _ in durability.calls if name.startswith('agent__function_toolset')) == [
+        'agent__function_toolset__functions.call_tool:engine_key_wins',
+        'agent__function_toolset__functions.call_tool:journaled',
+        'agent__function_toolset__functions.call_tool:reset',
+        'agent__function_toolset__functions.validate_args',
+    ]
+    # The opted-out tools and the opted-out validator ran too, outside the journal.
+    assert sorted(set(ran)) == ['engine_key_wins', 'inline', 'journaled', 'prepared', 'reset', 'validate_inline']
+
+
+async def _async_tool() -> str:
+    return 'never called'  # pragma: no cover
+
+
+def _sync_tool() -> str:
+    return 'never called'  # pragma: no cover
+
+
+def _no_validation(ctx: RunContext[None]) -> None:
+    pass  # pragma: no cover
+
+
+def _dynamic(tool: Tool[None]) -> DynamicToolset[None]:
+    return DynamicToolset(lambda _: FunctionToolset(tools=[tool]), id='dynamic')
+
+
+@pytest.mark.parametrize(
+    ('toolset', 'match'),
+    [
+        pytest.param(
+            FunctionToolset(tools=[Tool(_sync_tool, durable=False)], id='functions'),
+            'only async tools can run outside a durable unit',
+            id='sync',
+        ),
+        pytest.param(
+            _dynamic(Tool(_async_tool, durable=False)),
+            'only function tools can run outside a durable unit',
+            id='dynamic',
+        ),
+        pytest.param(
+            _dynamic(Tool(_async_tool, args_validator=_no_validation, durable=False)),
+            'only function tools can run outside a durable unit',
+            id='dynamic-validated',
+        ),
+    ],
+)
+async def test_durable_false_refuses_tools_that_cannot_leave_the_durable_unit(
+    toolset: FunctionToolset[None] | DynamicToolset[None], match: str
+) -> None:
+    agent = Agent[None, str](
+        TestModel(), name='agent', deps_type=type(None), toolsets=[toolset], capabilities=[JournalDurability()]
+    )
+
+    with pytest.raises(UserError, match=match):
+        await agent.run('Go.')
+
+
+async def test_durable_false_refuses_an_mcp_tool_unless_the_engine_key_is_set() -> None:
+    pytest.importorskip('mcp')
+    pytest.importorskip('fastmcp.server')
+    from fastmcp import FastMCP
+
+    from pydantic_ai.mcp import MCPToolset
+
+    class KeyedJournalDurability(JournalDurability):
+        engine_spec = replace(JournalDurability.engine_spec, tool_config_key='journal')
+
+    mcp_toolset = MCPToolset(FastMCP(name='in_process'), id='mcp')
+    durable = KeyedJournalDurability(name='agent')._build_mcp_toolset_after_discovery(  # pyright: ignore[reportPrivateUsage]
+        mcp_toolset,
+        base_config={},
+        get_tools_operation=AsyncMock(return_value={}),
+        get_instructions_operation=AsyncMock(return_value=None),
+        discovery_registrations=[],
+    )
+
+    def tool(metadata: dict[str, Any] | None = None) -> ToolsetTool[None]:
+        return ToolsetTool(
+            toolset=mcp_toolset,
+            tool_def=ToolDefinition(name='search', durable=False, metadata=metadata),
+            max_retries=0,
+            args_validator=TOOL_SCHEMA_VALIDATOR,
+        )
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    with pytest.raises(UserError, match="Tool 'search' has `durable=False`, but only function tools"):
+        await durable.call_tool('search', {}, ctx, tool())
+    # The engine's own key wins, so the call stays in its durable unit.
+    resolve = durable._resolve_tool_config  # pyright: ignore[reportPrivateUsage]
+    assert resolve(tool({'journal': {}}), 'search') == {}
+
+
+async def test_runtime_function_toolset_opted_out_with_durable_false_is_allowed() -> None:
+    class KeyedJournalDurability(JournalDurability):
+        engine_spec = replace(
+            JournalDurability.engine_spec,
+            tool_config_key='journal',
+            unsupported_runtime_toolset_kinds=frozenset({'function'}),
+        )
+
+    async def async_tool() -> str:
+        return 'ran'
+
+    def sync_tool() -> str:
+        return 'ran'
+
+    agent = Agent[None, str](TestModel(), name='agent', deps_type=type(None), capabilities=[KeyedJournalDurability()])
+
+    async def run(
+        durable: bool | None,
+        metadata: dict[str, Any] | None = None,
+        function: Callable[[], str | Awaitable[str]] = async_tool,
+    ) -> None:
+        tool = Tool(function, durable=durable, metadata=metadata)
+        await agent.run('Go.', toolsets=[FunctionToolset(tools=[tool])])
+
+    await run(False)
+    await run(True, {'journal': False})
+    await run(None, {'journal': False}, sync_tool)
+    rejected = r'cannot be added at runtime with Journal.*opt out with durable=False'
+    with pytest.raises(UserError, match=rejected):
+        await run(False, {'journal': {}})
+    with pytest.raises(UserError, match=rejected):
+        await run(True)
+    with pytest.raises(UserError, match=rejected):
+        await run(False, None, sync_tool)
+
+
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip('mcp')
@@ -330,7 +766,9 @@ async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: 
 
     from pydantic_ai.mcp import MCPToolset
 
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT
+    )
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='configured'),
@@ -567,7 +1005,8 @@ def test_temporal_name_parity_with_live_registered_activities_and_table() -> Non
     ]
     namer = TemporalOperationNamer('compat')
     actual = {namer.invocation_name(operation_id, label=_label(operation_id)).operation_name for operation_id in ids}
-    assert actual == live
+    # The local activity that calls an external-event wait's `ask` is registered alongside the operations.
+    assert actual | {'agent__compat__external_event_ask'} == live
     assert actual == TEMPORAL_ACTIVITY_NAMES
 
 
@@ -611,8 +1050,9 @@ def test_temporal_backend_preserves_sdk_visible_activity_definitions() -> None:
         legacy_registrations.extend(toolset_temporal_activities(wrapped))
 
     # Child workflow definitions now share the backend registration stream, while this
-    # compatibility assertion remains specifically about SDK-visible activities.
-    registrations = durability.temporal_activities
+    # compatibility assertion remains specifically about SDK-visible activities. The last one, the
+    # local activity that calls an external-event wait's `ask`, came later and no operation owns it.
+    registrations = durability.temporal_activities[:-1]
     assert registrations == legacy_registrations
 
     def sdk_definition(item: Callable[..., object]) -> tuple[str | None, inspect.Signature]:
@@ -1064,6 +1504,72 @@ async def test_durable_model_replays_streamed_segment_results() -> None:
             (recorded.events, response),
         ]
     )
+
+
+def test_streamed_model_request_results_round_trip_through_the_json_codec() -> None:
+    """Each shape a streamed model request's unit returns decodes as itself, a `TimedStreamResult` included.
+
+    A `TimedStreamResult` with an output mode also validates as a `ResolvedOutputModeResult`, which would drop its
+    timing; the union picks the shape that sets the most fields.
+    """
+    response = ModelResponse(parts=[TextPart('Hello world')])
+    timing = AttemptTiming(datetime(2026, 1, 1, tzinfo=UTC), timedelta(seconds=1.5))
+    results: list[StreamedModelRequestResult] = [
+        response,
+        ResolvedOutputModeResult(response=response, output_mode='tool'),
+        TimedStreamResult(response=response, timing=timing),
+        TimedStreamResult(response=response, timing=timing, output_mode='native'),
+    ]
+    for result in results:
+        assert (
+            JSON_CODEC.load(StreamedModelRequestResult, JSON_CODEC.dump(StreamedModelRequestResult, result)) == result
+        )
+
+
+async def test_durable_model_replays_a_resolved_output_mode_as_the_answering_model_sent_it() -> None:
+    """A recorded `ResolvedOutputModeResult` replays against parameters prepared with its mode.
+
+    A `FallbackModel` prepares them as they are, so the replay applies what its candidate's `prepare_request` did on
+    resolving `'auto'`: Tool Output doesn't allow text, and Native and Prompted Output don't offer the output tools.
+    """
+    response = ModelResponse(parts=[TextPart('{"response": "Paris"}')])
+    results: list[StreamedModelRequestResult] = [
+        ResolvedOutputModeResult(response=response, output_mode='tool'),
+        ResolvedOutputModeResult(response=response, output_mode='prompted'),
+    ]
+
+    async def stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
+        return results.pop(0)
+
+    async def unused_request(request: ModelRequestContext) -> ModelResponse: ...  # pragma: no branch
+
+    async def unused_compact(  # pragma: no branch
+        request: ModelRequestContext, instructions: str | None
+    ) -> ModelResponse: ...
+
+    async def unused_cancel(response: ModelResponse) -> None: ...  # pragma: no branch
+
+    async def unused_count(request: ModelRequestContext) -> RequestUsage: ...  # pragma: no branch
+
+    model = DurableModel(
+        FallbackModel(TestModel()),
+        request_segment=unused_request,
+        request_stream_segment=stream_segment,
+        compact_messages_segment=unused_compact,
+        cancel_suspended_response_segment=unused_cancel,
+        count_tokens_segment=unused_count,
+    )
+    parameters = ModelRequestParameters(
+        output_mode='auto', output_tools=[ToolDefinition(name='final_result', kind='output')], allow_text_output=True
+    )
+
+    replayed: list[tuple[str, bool, list[str]]] = []
+    for _ in range(2):
+        async with model.request_stream([], None, parameters) as stream:
+            prepared = stream.model_request_parameters
+            replayed.append((prepared.output_mode, prepared.allow_text_output, [t.name for t in prepared.output_tools]))
+
+    assert replayed == snapshot([('tool', False, ['final_result']), ('prompted', True, [])])
 
 
 async def test_base_durable_model_compact_messages_dispatches_bound_operation() -> None:
@@ -1634,6 +2140,7 @@ async def test_legacy_dynamic_execution_unit_preserves_argument_validation_retry
         call_tool_operation=call_tool,
         resolve_tool_config=lambda tool, name: {},
         lifecycle='enter-never',
+        units_share_run_context=True,
     )
 
     def model(messages: list[Any], info: AgentInfo) -> ModelResponse:
@@ -1688,6 +2195,7 @@ async def test_dynamic_validator_without_durable_unit_is_a_hard_error() -> None:
         call_tool_operation=never_called,
         resolve_tool_config=lambda tool, name: {},
         lifecycle='enter-never',
+        units_share_run_context=True,
     )
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     with pytest.raises(UserError, match=r"Tool 'guarded'.*has an `args_validator`"):
@@ -1767,6 +2275,7 @@ async def test_legacy_validation_fallbacks_remain_inline() -> None:
         call_tool_operation=unused_operation,
         resolve_tool_config=lambda tool, name: False,
         lifecycle='enter-never',
+        units_share_run_context=True,
     )
     dynamic_tools = await dynamic.get_tools(ctx)
     dynamic_validator = dynamic_tools['tool'].args_validator_func
@@ -1835,7 +2344,7 @@ async def test_run_resolved_dynamic_toolset_is_entered_once_per_run() -> None:
     """
     counts, resolutions = await _run_dynamic_mcp_agent(per_run_step=False)
 
-    assert counts == snapshot({'initialize': 1, 'tools/list': 1, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     assert resolutions == snapshot(1)
 
 
@@ -1848,7 +2357,7 @@ async def test_per_run_step_dynamic_toolset_still_resolves_per_unit() -> None:
     """
     counts, resolutions = await _run_dynamic_mcp_agent(per_run_step=True)
 
-    assert counts == snapshot({'initialize': 5, 'tools/list': 5, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 5, 'tools/list': 5, 'tools/call': 2})
     assert resolutions == snapshot(5)
 
 
@@ -1879,7 +2388,7 @@ async def test_dynamic_unit_resolves_its_own_toolset_when_the_run_context_cannot
 
     # Each call stands on its own: it built, entered and tore down its own toolset.
     assert resolutions == snapshot(2)
-    assert counts == snapshot({'initialize': 2, 'tools/list': 2, 'tools/call': 1})
+    assert counts == snapshot({'handshake': 2, 'tools/list': 2, 'tools/call': 1})
 
 
 async def test_run_held_toolset_closes_only_what_a_unit_entered() -> None:
@@ -1947,7 +2456,7 @@ async def test_parallel_tool_call_units_share_one_session() -> None:
 
     assert result.output == 'done'
     assert resolutions == snapshot(1)
-    assert counts == snapshot({'initialize': 1, 'tools/list': 1, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
 
 
 async def test_closing_the_wrapper_passes_on_how_it_was_exited() -> None:
@@ -2032,7 +2541,7 @@ async def test_static_mcp_toolset_holds_one_session_for_the_durable_run() -> Non
     """
     counts, _ = await _run_static_mcp_agent(lifecycle='enter-in-durable-unit')
 
-    assert counts == snapshot({'initialize': 1, 'tools/list': 1, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
 
 
 async def test_static_mcp_toolset_is_entered_per_unit_when_the_run_cannot_hold_a_session() -> None:
@@ -2045,7 +2554,7 @@ async def test_static_mcp_toolset_is_entered_per_unit_when_the_run_cannot_hold_a
     """
     counts, _ = await _run_static_mcp_agent(lifecycle='enter-outside-durable')
 
-    assert counts == snapshot({'initialize': 3, 'tools/list': 3, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 3, 'tools/list': 3, 'tools/call': 2})
 
 
 async def test_each_durable_run_holds_its_own_session() -> None:
@@ -2057,7 +2566,7 @@ async def test_each_durable_run_holds_its_own_session() -> None:
     """
     counts, _ = await _run_static_mcp_agent(lifecycle='enter-in-durable-unit', runs=2)
 
-    assert counts == snapshot({'initialize': 2, 'tools/list': 2, 'tools/call': 4})
+    assert counts == snapshot({'handshake': 2, 'tools/list': 2, 'tools/call': 4})
 
 
 async def test_static_mcp_toolset_is_entered_by_the_wrapper_outside_the_durable_context() -> None:
@@ -2072,7 +2581,7 @@ async def test_static_mcp_toolset_is_entered_by_the_wrapper_outside_the_durable_
         lifecycle='enter-in-durable-unit', in_durable_context=False, include_instructions=True
     )
 
-    assert counts == snapshot({'initialize': 1, 'tools/list': 1, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     assert instructions == snapshot(['Be a helpful assistant.'] * 3)
 
 
@@ -2100,7 +2609,7 @@ async def test_mcp_toolset_with_auth_function_connects_each_run_as_its_own_user(
     from fastmcp import FastMCP
     from fastmcp.server.dependencies import get_http_request
 
-    from pydantic_ai._mcp_compat import is_mcp_sdk_v2
+    from pydantic_ai._mcp_compat import MCP_SDK_V2
     from pydantic_ai.mcp import MCPToolset
 
     server: FastMCP[None] = FastMCP('auth_echo')
@@ -2122,7 +2631,7 @@ async def test_mcp_toolset_with_auth_function_connects_each_run_as_its_own_user(
     app = server.http_app(stateless_http=True, json_response=True)
     # Each run of the CI matrix installs one FastMCP generation, so it covers only one of the branches.
     client: httpx.AsyncClient | httpx2.AsyncClient
-    if is_mcp_sdk_v2():
+    if MCP_SDK_V2:
         client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))  # pragma: lax no cover
     else:
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app))  # pragma: lax no cover
@@ -2152,7 +2661,7 @@ async def test_instruction_units_ride_the_session_the_run_holds() -> None:
     """
     counts, instructions = await _run_static_mcp_agent(lifecycle='enter-in-durable-unit', include_instructions=True)
 
-    assert counts == snapshot({'initialize': 1, 'tools/list': 1, 'tools/call': 2})
+    assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     assert instructions == snapshot(['Be a helpful assistant.'] * 3)
 
 
