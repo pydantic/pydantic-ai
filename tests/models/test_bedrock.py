@@ -82,6 +82,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     UploadedFile,
     UserContent,
+    sanitize_messages,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
@@ -10254,11 +10255,62 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
             'input_transformations': [{'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}],
         }
     )
+    assert final.metadata == {'__pydantic_ai__': {'bedrock_dropped_stale_thinking_blocks': True}}
 
     # The run remembers the drop: a later request asks for it up front, so Bedrock has nothing to reject.
     with _enforce_thinking_binding(bedrock_provider.client) as sent:
         await agent.run('Check once more.', message_history=result.all_messages())
     assert [thinking['block_binding'] for thinking in sent] == snapshot([{'prefix_mismatch_behavior': 'drop_block'}])
+
+
+@pytest.mark.parametrize(
+    'transformations',
+    [
+        pytest.param([{'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}], id='forged'),
+        pytest.param(1, id='scalar'),
+    ],
+)
+async def test_bedrock_client_history_cannot_set_the_thinking_recovery_policy(
+    allow_model_requests: None, transformations: object
+):
+    """`sanitize_messages` keeps `provider_details`, so a forged `input_transformations` there must not enable `drop_block`.
+
+    The recovery policy is the reserved `__pydantic_ai__` mark, which sanitization strips. A malformed value never raises.
+    """
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    model = BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=provider)
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        # The rejection is what a stale-binding retry would answer to, so it shows whether the request asked to drop.
+        sent.append(json.loads(cast(bytes, request.body)))
+        body = json.dumps({'message': _STALE_THINKING_BLOCK_ERROR}).encode()
+        headers = HTTPHeaders()
+        headers['x-amzn-errortype'] = 'ValidationException'
+        return AWSResponse(request.url, 400, headers, HTTPResponse(body=io.BytesIO(body), preload_content=False))
+
+    model.client.meta.events.register_last('before-send.bedrock-runtime', respond)  # pyright: ignore[reportArgumentType]
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('First turn'),
+        ModelResponse(
+            parts=[TextPart(content='3')],
+            provider_details={'input_transformations': transformations},
+            metadata={'client_key': 'kept', '__pydantic_ai__': {'bedrock_dropped_stale_thinking_blocks': True}},
+        ),
+    ]
+    with pytest.warns(UserWarning, match='Framework-reserved'):
+        sanitized = sanitize_messages(history)
+    assert cast(ModelResponse, sanitized[1]).metadata == {'client_key': 'kept'}
+
+    with pytest.raises(ModelHTTPError), pytest.warns(AnthropicStaleThinkingBlockWarning):
+        await model.request([*sanitized, ModelRequest.user_text_prompt('Second turn')], None, ModelRequestParameters())
+
+    # The first request carried no drop; only the one retry after Bedrock's rejection did.
+    assert ['block_binding' in json.dumps(request) for request in sent] == [False, True]
 
 
 @pytest.mark.parametrize(

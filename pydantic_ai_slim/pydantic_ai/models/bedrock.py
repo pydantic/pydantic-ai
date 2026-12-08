@@ -92,6 +92,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     ERROR_OUTCOMES,
     InstructionPart,
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
@@ -395,9 +396,11 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
 # `additionalModelRequestFields` Converse forwards to the model; see `anthropic/_thinking_binding.py`.
 _THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 _STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
-# What a response records in `provider_details['input_transformations']` once its request had to drop a thinking
-# block, in the shape `AnthropicModel` records, so later requests of the run ask for the drop up front.
+# What a response reports in `provider_details['input_transformations']` once its request had to drop a thinking
+# block, in the shape `AnthropicModel` reports. This is only the report: `sanitize_messages` keeps it on client history,
+# so it is never read back. Later requests read the mark below, which sanitization strips.
 _THINKING_DROPPED: dict[str, str] = {'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}
+_BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY = 'bedrock_dropped_stale_thinking_blocks'
 
 
 def _is_stale_thinking_block_error(profile: ModelProfile, error: ModelHTTPError) -> bool:
@@ -446,13 +449,24 @@ def _warn_stale_thinking_block_recovery(model_name: str) -> None:
 
 
 def _history_dropped_stale_thinking_blocks(messages: Sequence[ModelMessage]) -> bool:
-    """Whether Bedrock already told us this conversation needs the drop on later requests."""
+    """Whether Bedrock already told us this conversation needs the drop on later requests.
+
+    Reads the mark Pydantic AI set in the response's reserved metadata, never `provider_details`, which
+    `sanitize_messages` keeps on client history that must not choose to drop blocks on a first request.
+    """
     return any(
         isinstance(message, ModelResponse)
-        and message.provider_details is not None
-        and _THINKING_DROPPED in (message.provider_details.get('input_transformations') or [])
+        and _utils.is_str_dict(namespace := (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY))
+        and namespace.get(_BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
         for message in messages
     )
+
+
+def _mark_dropped_stale_thinking_blocks(response: ModelResponse | StreamedResponse) -> None:
+    """Record in the response's reserved metadata that Bedrock dropped a stale thinking block from its request."""
+    metadata = response.metadata or {}
+    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY] = True
+    response.metadata = metadata
 
 
 async def _call_bedrock(
@@ -1534,7 +1548,9 @@ class BedrockConverseModel(Model[BaseClient]):
             _provider_url=self.base_url,
             _provider_response_id=response.get('ResponseMetadata', {}).get('RequestId', None),
         )
-        streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED]} if dropped else None
+        if dropped:
+            streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED]}
+            _mark_dropped_stale_thinking_blocks(streamed_response)
         streamed_response.canonical_system = self._canonical_system_stamp
         try:
             yield streamed_response
@@ -1594,6 +1610,8 @@ class BedrockConverseModel(Model[BaseClient]):
         )
         # boto3 drops the Pydantic AI Gateway's cost from `usage`, but keeps its response header.
         fill_gateway_header_cost(model_response, response.get('ResponseMetadata', {}).get('HTTPHeaders'))
+        if dropped_thinking:
+            _mark_dropped_stale_thinking_blocks(model_response)
         return model_response
 
     def _map_reasoning_block(self, reasoning_content: ReasoningContentBlockOutputTypeDef) -> Iterator[ThinkingPart]:
