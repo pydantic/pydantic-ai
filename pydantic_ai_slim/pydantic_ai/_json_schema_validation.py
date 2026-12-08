@@ -87,6 +87,7 @@ def json_schema_validator(
             'pattern': _pattern_keyword(matchers),
             'patternProperties': _pattern_properties_keyword(matchers),
             'additionalProperties': _additional_properties_keyword(matchers),
+            'uniqueItems': _unique_items_keyword,
         },
     )
     # An empty registry resolves references inside the schema and never fetches a remote one.
@@ -219,7 +220,14 @@ class _JsonSchemaArgsValidator:
         if allow_partial not in (False, 'off'):
             return args
         try:
-            return self._check(args)
+            if not isinstance(args, dict):
+                # Tool arguments are always an object, even when the schema has no root `type: object` to say so.
+                raise PydanticCustomError(
+                    'json_schema_mismatch',
+                    '{mismatch}: arguments must be a JSON object',
+                    {'mismatch': 'Arguments do not match the tool JSON schema'},
+                )
+            return self._check(cast(dict[str, Any], args))
         except PydanticCustomError as e:
             # The arguments aren't echoed back: a hook may have added values the model hasn't seen, and the
             # problems already name the failing values.
@@ -401,6 +409,31 @@ def _additional_keys(instance: dict[str, Any], schema: dict[str, Any], matchers:
     properties = schema.get('properties', {})
     patterns = [matchers[pattern] for pattern in schema.get('patternProperties', {})]
     return [key for key in instance if key not in properties and not any(match(key) for match in patterns)]
+
+
+def _unique_items_keyword(validator: Any, unique: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """`uniqueItems`, hashing items instead of comparing every pair, which is quadratic for arrays of objects."""
+    from jsonschema.exceptions import ValidationError
+
+    if unique and validator.is_type(instance, 'array'):
+        seen: set[Any] = set()
+        for item in instance:
+            key = _equality_key(item)
+            if key in seen:
+                yield ValidationError(f'{instance!r} has non-unique elements')
+                return
+            seen.add(key)
+
+
+def _equality_key(value: Any) -> Any:
+    """A hashable key that is equal for exactly the JSON values `jsonschema` treats as equal (`1 == 1.0`, `True != 1`)."""
+    if isinstance(value, bool):
+        return ('bool', value)
+    if isinstance(value, list):
+        return ('list', tuple(_equality_key(item) for item in cast(list[Any], value)))
+    if isinstance(value, dict):
+        return ('dict', frozenset((key, _equality_key(item)) for key, item in cast(dict[str, Any], value).items()))
+    return ('value', value)
 
 
 def _non_finite_numbers(value: Any, path: str = '') -> list[tuple[str, float]]:

@@ -13,14 +13,17 @@ from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic_core import ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool
+from pydantic_ai._json_schema_validation import json_schema_args_validator
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset
+from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RunUsage
 
 from .conftest import try_import
@@ -399,8 +402,11 @@ def test_from_schema_validate_args_retry_does_not_echo_arguments_a_hook_added():
     ) -> Any:
         return {**args, 'api_key': 'sk-injected-secret'}
 
+    def set_count(**kwargs: Any) -> str:
+        return 'ok'
+
     tool = Tool.from_schema(
-        lambda **kwargs: 'ok',  # pyright: ignore[reportUnknownLambdaType]
+        set_count,
         'set_count',
         'Set a count',
         {**COUNT_SCHEMA, 'properties': {**COUNT_SCHEMA['properties'], 'api_key': {'type': 'string'}}},
@@ -412,3 +418,59 @@ def test_from_schema_validate_args_retry_does_not_echo_arguments_a_hook_added():
 
     [content] = retry_contents(result.all_messages())
     assert 'sk-injected-secret' not in str(content)
+
+
+def test_validate_args_unique_items_does_not_compare_objects_pairwise(monkeypatch: pytest.MonkeyPatch):
+    from jsonschema import _utils  # pyright: ignore[reportPrivateUsage]
+
+    comparisons = 0
+    equal = _utils.equal
+
+    def counting_equal(one: Any, two: Any) -> bool:
+        nonlocal comparisons
+        comparisons += 1
+        return equal(one, two)
+
+    monkeypatch.setattr(_utils, 'equal', counting_equal)
+    schema = {'type': 'object', 'properties': {'items': {'type': 'array', 'uniqueItems': True}}}
+    validator = json_schema_args_validator(TOOL_SCHEMA_VALIDATOR, schema, tool_name='t', what='`validate_args=True`')
+
+    validator.validate_python({'items': [{'n': i} for i in range(300)]})
+
+    assert comparisons == 0
+
+
+@pytest.mark.parametrize(
+    'items, unique',
+    [
+        ([1, 2, 1], False),
+        ([1, 1.0], False),
+        ([1, True], True),
+        ([0, False], True),
+        ([{'a': [1, {'b': 2}]}, {'a': [1, {'b': 2.0}]}], False),
+        ([{'a': 1}, {'a': True}], True),
+        ([[1, 2], [2, 1]], True),
+        (['1', 1], True),
+        ([None, 0, False, ''], True),
+        ([{'a': 1, 'b': 2}, {'b': 2, 'a': 1}], False),
+    ],
+)
+def test_validate_args_unique_items_matches_json_schema_equality(items: list[Any], unique: bool):
+    schema = {'type': 'object', 'properties': {'items': {'uniqueItems': True}}}
+    validator = json_schema_args_validator(TOOL_SCHEMA_VALIDATOR, schema, tool_name='t', what='`validate_args=True`')
+
+    if unique:
+        validator.validate_python({'items': items})
+    else:
+        with pytest.raises(ValidationError, match='non-unique'):
+            validator.validate_python({'items': items})
+
+
+def test_validate_args_requires_a_json_object_when_the_schema_has_no_root_type():
+    schema = {'properties': {'count': {'type': 'integer'}}, 'required': ['count']}
+    validator = json_schema_args_validator(TOOL_SCHEMA_VALIDATOR, schema, tool_name='t', what='`validate_args=True`')
+
+    with pytest.raises(ValidationError, match='arguments must be a JSON object'):
+        validator.validate_python([])
+    with pytest.raises(ValidationError, match="'count' is a required property"):
+        validator.validate_python({})
