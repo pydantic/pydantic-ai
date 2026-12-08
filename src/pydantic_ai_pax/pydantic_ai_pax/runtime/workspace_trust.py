@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Self
+from typing import Generic, Self, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
@@ -49,6 +49,8 @@ When `prompt label` is `None`, the matched candidate's POSIX path is shown.
 """
 _PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
 
+DepsT = TypeVar('DepsT')
+
 
 def folder_pax_picked(session_folder: Path, agent_folder: Path | None = None) -> Path:
     """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
@@ -60,9 +62,9 @@ def folder_pax_picked(session_folder: Path, agent_folder: Path | None = None) ->
     return session_folder if agent_folder is None else agent_folder
 
 
-def _registered(capabilities: Sequence[AgentCapability[Any]]) -> list[AbstractCapability[Any]]:
+def _registered(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
     """The capabilities `capabilities` register, in order."""
-    registered: list[AbstractCapability[Any]] = []
+    registered: list[AbstractCapability[DepsT]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
@@ -70,10 +72,10 @@ def _registered(capabilities: Sequence[AgentCapability[Any]]) -> list[AbstractCa
 
 
 def _local_workspaces(
-    capabilities: Sequence[AgentCapability[Any]],
-) -> list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]]:
+    capabilities: Sequence[AgentCapability[DepsT]],
+) -> list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]]:
     """Each `LocalWorkspace` in `capabilities`, with the capability that registers it: itself, or its plain wrapper."""
-    found: list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]] = []
+    found: list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]] = []
     for capability in _registered(capabilities):
         inner = capability
         while isinstance(inner, WrapperCapability):
@@ -83,7 +85,7 @@ def _local_workspaces(
     return found
 
 
-def _is_pax_pick(workspace: LocalWorkspace[Any], launch_directory: Path) -> bool:
+def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
     """Whether `workspace` is the launch directory, or a link to something inside it, which "No" must still cover.
 
     A root that is a link is looked at where it leads now: one that led to the launch directory and was retargeted to
@@ -99,7 +101,7 @@ def _is_pax_pick(workspace: LocalWorkspace[Any], launch_directory: Path) -> bool
     return target == launch or (through_link and target.is_relative_to(launch))
 
 
-def needs_folder_trust(capabilities: Sequence[AgentCapability[Any]], launch_directory: Path) -> bool:
+def needs_folder_trust(capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path) -> bool:
     """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
 
     Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
@@ -115,23 +117,23 @@ def needs_folder_trust(capabilities: Sequence[AgentCapability[Any]], launch_dire
 
 
 @dataclass
-class _YieldsToEarlier(WrapperCapability[Any]):
+class _YieldsToEarlier(WrapperCapability[DepsT], Generic[DepsT]):
     """A lowered copy of the agent's own `LocalWorkspace`, which doesn't take the run from a workspace listed before it.
 
     Core asks the capabilities a run adds before the agent's, so a copy added to the run would otherwise win over a
     sandbox the agent lists ahead of its `LocalWorkspace`, moving the run out of it.
     """
 
-    earlier: tuple[AbstractCapability[Any], ...] = ()
+    earlier: tuple[AbstractCapability[DepsT], ...] = ()
 
-    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+    def get_workspace(self, ctx: RunContext[DepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         if any(capability.get_workspace(ctx, ref=ref) is not None for capability in self.earlier):
             return None
         return super().get_workspace(ctx, ref=ref)
 
 
 def trust_folder(
-    capabilities: Sequence[AgentCapability[Any]], session_folder: Path, agent_folder: Path | None = None
+    capabilities: Sequence[AgentCapability[DepsT]], session_folder: Path, agent_folder: Path | None = None
 ) -> Path:
     """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
 
@@ -145,13 +147,13 @@ def trust_folder(
 
 
 def lowered_folder_workspaces(
-    capabilities: Sequence[AgentCapability[Any]],
+    capabilities: Sequence[AgentCapability[DepsT]],
     launch_directory: Path,
     authority: Authority,
-    supplies_workspace: Callable[[AbstractCapability[Any]], bool],
+    supplies_workspace: Callable[[AbstractCapability[DepsT]], bool],
     *,
-    run: Sequence[AgentCapability[Any]] = (),
-) -> list[tuple[AbstractCapability[Any], AbstractCapability[Any]]]:
+    run: Sequence[AgentCapability[DepsT]] = (),
+) -> list[tuple[AbstractCapability[DepsT], AbstractCapability[DepsT]]]:
     """`(registered, copy)` for each `LocalWorkspace` Pax picked (see `needs_folder_trust`), at `authority`.
 
     The copies keep their `id`, so adding them to a run replaces the agent's own: answering "No" reaches a workspace
@@ -165,34 +167,49 @@ def lowered_folder_workspaces(
     registered = _registered(capabilities)
     # Of the workspaces sharing an `id`, the last wins when the run combines them, so that is the one that is lowered:
     # lowering another would be replaced by it, and one a caller passed keeps the access settings it declared. A
-    # workspace without an `id` replaces nothing, so each one is lowered on its own.
-    found = _local_workspaces([*capabilities, *run])
-    winners = {original.id: original for original, _ in found if original.id is not None}
+    # workspace without an `id` replaces nothing, so each one is lowered on its own. Only an agent's occurrence gives
+    # way to earlier workspaces: the same instance passed by the caller wins where the caller put it.
+    agent = _local_workspaces(capabilities)
+    found = [*agent, *_local_workspaces(run)]
+    winners = {original.id: i for i, (original, _) in enumerate(found) if original.id is not None}
     return [
-        (original, _lowered_copy(original, workspace, registered, authority, launch_directory, supplies_workspace))
-        for original, workspace in found
-        if (original.id is None or winners[original.id] is original) and _is_pax_pick(workspace, launch_directory)
+        (
+            original,
+            _lowered_copy(
+                original,
+                workspace,
+                registered if i < len(agent) else (),
+                authority,
+                launch_directory,
+                supplies_workspace,
+            ),
+        )
+        for i, (original, workspace) in enumerate(found)
+        if (original.id is None or winners[original.id] == i) and _is_pax_pick(workspace, launch_directory)
     ]
 
 
 def _lowered_copy(
-    original: AbstractCapability[Any],
-    workspace: LocalWorkspace[Any],
-    registered: Sequence[AbstractCapability[Any]],
+    original: AbstractCapability[DepsT],
+    workspace: LocalWorkspace[DepsT],
+    registered: Sequence[AbstractCapability[DepsT]],
     authority: Authority,
     launch_directory: Path,
-    supplies_workspace: Callable[[AbstractCapability[Any]], bool],
-) -> AbstractCapability[Any]:
+    supplies_workspace: Callable[[AbstractCapability[DepsT]], bool],
+) -> AbstractCapability[DepsT]:
     """`original` with `workspace` at `authority`, giving way to a workspace the agent lists before it."""
     before = next((registered[:i] for i, capability in enumerate(registered) if capability is original), ())
+    # A wrapper around `original` resolves to it, so it is no earlier workspace; its other children are listed alone.
     earlier = tuple(
         capability
         for capability in before
-        if supplies_workspace(capability) and (original.id is None or capability.id != original.id)
+        if supplies_workspace(capability)
+        and (original.id is None or capability.id != original.id)
+        and not any(inner is original for inner in _registered([capability]))
     )
     grants = _grants_outside(workspace.path_authority, launch_directory, Path(workspace.working_dir))
     copy = _rebuilt(original, workspace, replace(workspace, authority=authority, path_authority=grants))
-    return _YieldsToEarlier(copy, earlier=earlier) if earlier else copy
+    return _YieldsToEarlier[DepsT](copy, earlier=earlier) if earlier else copy
 
 
 def _grants_outside(
@@ -221,8 +238,8 @@ def _grants_outside(
 
 
 def _rebuilt(
-    registered: AbstractCapability[Any], workspace: LocalWorkspace[Any], lowered: LocalWorkspace[Any]
-) -> AbstractCapability[Any]:
+    registered: AbstractCapability[DepsT], workspace: LocalWorkspace[DepsT], lowered: LocalWorkspace[DepsT]
+) -> AbstractCapability[DepsT]:
     """`registered` with `lowered` in place of the `workspace` its plain wrappers wrap."""
     if isinstance(registered, WrapperCapability):
         return replace(registered, wrapped=_rebuilt(registered.wrapped, workspace, lowered))

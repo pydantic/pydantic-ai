@@ -30,7 +30,7 @@ from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
-from pydantic_ai_pax.runtime.session import StockAgent, agent_capabilities
+from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
@@ -388,7 +388,7 @@ async def _decide_trust(
             prompt_detail(
                 trust,
                 trust_folder(
-                    agent_capabilities(shell.session.agent) or (),
+                    shell.session.configured_capabilities,
                     Path(shell.session.workspace),
                     shell.session.agent_folder,
                 ),

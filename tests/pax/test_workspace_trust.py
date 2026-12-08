@@ -385,6 +385,38 @@ def test_a_none_rule_in_the_untrusted_folder_is_kept(tmp_path: Path) -> None:
     assert isinstance(lowered, LocalWorkspace) and lowered.path_authority == {'vendor': 'none'}
 
 
+def test_the_callers_occurrence_of_an_agent_workspace_wins_where_the_caller_put_it(tmp_path: Path) -> None:
+    """The same instance on the agent and in `plugins` is lowered once, as the caller's, which yields to nothing.
+
+    Not a VCR test: pure decision logic, with no model request.
+    """
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    earlier = LocalWorkspace(tmp_path)
+    workspace = LocalWorkspace(launch, read_only=True, id='w')
+
+    [(_, lowered)] = lowered_folder_workspaces(
+        [earlier, workspace], launch, 'none', lambda capability: capability is earlier, run=[workspace]
+    )
+
+    assert isinstance(lowered, LocalWorkspace) and lowered.read_only and lowered.authority == 'none'
+
+
+def test_a_wrapper_around_the_workspace_is_not_an_earlier_one(tmp_path: Path) -> None:
+    """A wrapper resolves to the workspace it holds, so the lowered copy doesn't stand aside for it.
+
+    Not a VCR test: pure decision logic, with no model request.
+    """
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+
+    [(_, lowered)] = lowered_folder_workspaces(
+        [WrapperCapability[None](CombinedCapability([LocalWorkspace(launch)]))], launch, 'none', lambda capability: True
+    )
+
+    assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
+
+
 async def test_a_caller_workspace_passed_twice_is_lowered_everywhere(tmp_path: Path) -> None:
     """The run keeps the last of the same workspace in two bundles, so each occurrence takes the answer."""
     launch = tmp_path / 'launch'
