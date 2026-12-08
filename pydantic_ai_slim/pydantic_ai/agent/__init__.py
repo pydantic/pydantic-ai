@@ -83,6 +83,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
+from .._capability_state import CapabilityStateStore
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
@@ -2257,6 +2258,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instead of silently running the operation inline.
         durable_operations: dict[tuple[str, str], Callable[..., Awaitable[Any]]] = {}
         run_capabilities_by_id: dict[str, AbstractCapability[AgentDepsT]] = {}
+        run_state = CapabilityStateStore()
 
         # Build initial RunContext for for_run lifecycle hooks. Includes every
         # field that's already known here — `tool_manager` and `validation_context`
@@ -2266,6 +2268,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent=self,
             _durable_operations=durable_operations,
             _run_capabilities_by_id=run_capabilities_by_id,
+            _run_state=run_state,
             model=model_used,
             _model_id=model_id,
             usage=usage,
@@ -2505,6 +2508,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
             run_capabilities_by_id=run_capabilities_by_id,
+            run_state=run_state,
             native_tools=cap_native_tools,
             tool_manager=tool_manager,
             display_banner=display_banner,
@@ -4662,6 +4666,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             max_retries=max_tool_retries,
             # Only a session is a run that `emit` can deliver into; signaling just resolves configuration.
             _event_stream_buffer=RealtimeEventBuffer() if run_lifecycle else None,
+            _run_state=CapabilityStateStore(),
         )
         # Both need the context that only exists once it's built, so they're assigned rather than passed —
         # the graph does the same via `replace`. Without them a tool validated in a session sees a
@@ -5498,6 +5503,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
+            # Registered early, so it runs last: `after_run` and the end of `wrap_run` still read the run's state.
+            stack.callback(graph_deps.run_state.close)
             # However the run ends, cancel the in-flight work that doesn't outlive it. A run that entered its toolset
             # already did, below, before deactivating its capabilities; this covers a run that fails before that.
             stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]

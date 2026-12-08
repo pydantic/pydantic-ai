@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Literal, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -61,6 +61,20 @@ class WrapUpPart(InstructionCapabilityPart, namespace='wrap_up_at_limits', name=
 
 
 @dataclass
+class _Timing:
+    """How long a run's steps and responses took, to project its final response by."""
+
+    last_remaining: float | None = None
+    """The seconds left before the deadline at this run's previous request."""
+
+    longest_step: float = 0.0
+    """The seconds the run's longest step took, from one request to the next."""
+
+    longest_response: float = 0.0
+    """The seconds the run's slowest model response took, counted from its request."""
+
+
+@dataclass
 class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     """End the run with a final answer instead of raising when a usage limit or the run's timeout would stop it.
 
@@ -95,14 +109,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     Pass a distinct `id` to keep them apart.
     """
 
-    _last_remaining: float | None = field(default=None, init=False, repr=False, compare=False)
-    """The seconds left before the deadline at this run's previous request."""
-
-    _longest_step: float = field(default=0.0, init=False, repr=False, compare=False)
-    """The seconds the run's longest step took, from one request to the next."""
-
-    _longest_response: float = field(default=0.0, init=False, repr=False, compare=False)
-    """The seconds the run's slowest model response took, counted from its request."""
+    _timing: ClassVar[CapabilityState[_Timing]] = CapabilityState(_Timing)
 
     def __post_init__(self) -> None:
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
@@ -136,17 +143,14 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             timeout_margin=max(margins) if margins else None,
         )
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
-        """Return a fresh capability, so each run measures its own steps."""
-        return replace(self)
-
     async def after_model_request(
         self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         """Measure how long the model took to respond, to project the final response by."""
         remaining = ctx.remaining_time()
-        if remaining is not None and self._last_remaining is not None:
-            self._longest_response = max(self._longest_response, self._last_remaining - remaining)
+        timing = self._timing(ctx)
+        if remaining is not None and timing.last_remaining is not None:
+            timing.longest_response = max(timing.longest_response, timing.last_remaining - remaining)
         return response
 
     async def before_model_request(
@@ -194,10 +198,11 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         remaining = ctx.remaining_time()
         if self.timeout_margin is None or remaining is None:
             return False
-        if self._last_remaining is not None:
-            self._longest_step = max(self._longest_step, self._last_remaining - remaining)
-        self._last_remaining = remaining
-        return remaining < self._longest_step + self._longest_response + self.timeout_margin
+        timing = self._timing(ctx)
+        if timing.last_remaining is not None:
+            timing.longest_step = max(timing.longest_step, timing.last_remaining - remaining)
+        timing.last_remaining = remaining
+        return remaining < timing.longest_step + timing.longest_response + self.timeout_margin
 
 
 def wrapped_up_by(messages: Sequence[ModelMessage]) -> LimitName | None:
