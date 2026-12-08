@@ -1446,6 +1446,13 @@ it is on, a separate harness `WarnOnCacheBusts` plugin stays off (`included in c
 the transcript note. The setting is tagged `coder-cache-notices`, so older builds ignore it without
 deleting it. See [Prompt cache notices](docs/reference.md#prompt-cache-notices).
 
+`report_stale_files=true` adds harness `ReportStaleFiles` beside `Coder`, so the model is told
+before a request when a file it read or wrote since changed or was deleted, such as by your own
+edits. It is off by default, and with it off the requests are unchanged. The setting is tagged
+`coder-report-stale-files`, so older builds ignore it without deleting it. The
+[reference](docs/reference.md#files-you-edit-alongside-the-agent) covers what is recorded and the
+notice the model gets.
+
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
 `.claude/<name>`, and `.codex/<name>` in the project, then your home directory;
