@@ -12,6 +12,7 @@ only the normalized event, message, part, usage, and profile contracts users can
 
 from __future__ import annotations as _annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,19 +22,32 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    InstructionDeltaPart,
     ModelRequest,
     ModelResponse,
     RealtimeSessionErrorEvent,
     SpeechPart,
+    SystemPromptPart,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.realtime import RealtimeModel, RealtimeModelSettings, RealtimeSession, RealtimeTurnCompleteEvent
+from pydantic_ai.realtime import (
+    RealtimeEvent,
+    RealtimeModel,
+    RealtimeModelSettings,
+    RealtimeSession,
+    RealtimeTurnCompleteEvent,
+)
+from pydantic_ai.toolsets import FunctionToolset
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import try_import
 from .conversation import Utterance, assert_conversation_invariants, load_utterance, speak_continuously
@@ -42,8 +56,14 @@ from .ws_cassettes import RealtimeCassette
 with try_import() as imports_successful:
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.azure import AzureProvider
+    from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
     from pydantic_ai.providers.xai import XaiProvider
     from pydantic_ai.realtime.azure import AzureRealtimeModel
+    from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeModel
+    from pydantic_ai.realtime.elevenlabs_agents import (
+        ElevenLabsAgentsRealtimeModel,
+        ElevenLabsAgentsRealtimeModelSettings,
+    )
     from pydantic_ai.realtime.google import GoogleRealtimeModel
     from pydantic_ai.realtime.openai import OpenAIRealtimeModel, OpenAIRealtimeModelSettings
     from pydantic_ai.realtime.openai_live import OpenAILiveModel, OpenAILiveModelSettings
@@ -53,8 +73,23 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='realtime provider dependencies not installed'),
 ]
 
-_Route = Literal['openai', 'openai-live', 'azure', 'xai', 'google', 'gateway-openai', 'gateway-google']
-_ModelKind = Literal['openai', 'openai-live', 'azure', 'xai', 'google']
+_Route = Literal[
+    'openai',
+    'openai-live',
+    'azure',
+    'xai',
+    'elevenlabs',
+    'google',
+    'gateway-openai',
+    'gateway-google',
+    'elevenlabs-agents',
+]
+_ModelKind = Literal['openai', 'openai-live', 'azure', 'xai', 'elevenlabs', 'google', 'elevenlabs-agents']
+
+# ElevenLabs Agents wraps a hosted agent, so its "model name" is the id of the agent the cassettes were recorded
+# against (the id is not a secret and pins the recorded REST paths). To re-record, create the agents with
+# `scripts/setup_elevenlabs_agents_test_workspace.py` and pass the environment it prints.
+_ELEVENLABS_AGENT_ID = os.environ.get('ELEVENLABS_TEST_AGENT_ID', 'agent_7901m52mec0veknvz7vfnm56aaym')
 
 
 @dataclass(frozen=True)
@@ -84,8 +119,19 @@ class RealtimeParityCase:
     Where it does, the spoken scenario keeps a silent microphone running so the clock can run out,
     the way a real call would.
     """
+    supports_session_seeding: bool = True
+    """Whether prior history can be seeded into the session before its first turn.
+
+    A hosted-agent platform whose conversation always starts fresh (ElevenLabs Agents: `contextual_update`
+    injects context, not history) has nothing for the seeded-history scenario to run against.
+    """
+    audio_output_sample_rate: int = 24000
+    """The PCM rate the model speaks at. Every model here speaks 24 kHz except an ElevenLabs agent on
+    its default formats, which is 16 kHz both ways."""
     labels_phase: bool = False
     """Whether the model labels each assistant message `commentary` or `final_answer` (its `phase`)."""
+    supports_tool_updates: bool = False
+    """Whether the model takes new tools mid-session, so loading a deferred capability can give it the capability's tools."""
 
 
 # Adding a supported model generation is one row. Gateway routes intentionally have their own rows:
@@ -102,6 +148,7 @@ REALTIME_PARITY_CASES = [
         supports_interruption=True,
         supports_native_tools=False,
         labels_phase=True,
+        supports_tool_updates=True,
     ),
     RealtimeParityCase(
         id='openai-previous',
@@ -112,6 +159,7 @@ REALTIME_PARITY_CASES = [
         supports_manual_turn_control=True,
         supports_interruption=True,
         supports_native_tools=False,
+        supports_tool_updates=True,
     ),
     RealtimeParityCase(
         id='openai-live',
@@ -126,6 +174,7 @@ REALTIME_PARITY_CASES = [
         supports_text_output=False,
         drives_turns_with_text=False,
         synthesizes_turn_boundary=True,
+        supports_tool_updates=True,
     ),
     RealtimeParityCase(
         id='azure-current',
@@ -136,6 +185,7 @@ REALTIME_PARITY_CASES = [
         supports_manual_turn_control=True,
         supports_interruption=True,
         supports_native_tools=False,
+        supports_tool_updates=True,
     ),
     RealtimeParityCase(
         id='xai-current',
@@ -147,6 +197,7 @@ REALTIME_PARITY_CASES = [
         supports_interruption=True,
         supports_native_tools=False,
         supports_text_output=False,  # Grok Voice always speaks
+        supports_tool_updates=True,
     ),
     RealtimeParityCase(
         id='xai-pinned',
@@ -158,6 +209,18 @@ REALTIME_PARITY_CASES = [
         supports_interruption=True,
         supports_native_tools=False,
         supports_text_output=False,  # Grok Voice always speaks
+        supports_tool_updates=True,
+    ),
+    RealtimeParityCase(
+        id='elevenlabs-current',
+        model_kind='elevenlabs',
+        model_name='eleven_realtime_v1_mini',
+        route='elevenlabs',
+        supports_image_input=False,  # `input_image` parts are dropped from the item
+        supports_manual_turn_control=True,
+        supports_interruption=True,
+        supports_native_tools=False,
+        supports_text_output=False,  # text output ignores audio input
     ),
     RealtimeParityCase(
         id='google-current',
@@ -192,6 +255,7 @@ REALTIME_PARITY_CASES = [
         supports_manual_turn_control=True,
         supports_interruption=True,
         supports_native_tools=False,
+        supports_tool_updates=True,
     ),
     RealtimeParityCase(
         id='gateway-google',
@@ -205,6 +269,20 @@ REALTIME_PARITY_CASES = [
         # The Vertex half-cascade model is the one Gemini Live model that answers in text.
         audio_input_sample_rate=16000,
     ),
+    RealtimeParityCase(
+        id='elevenlabs-agents',
+        model_kind='elevenlabs-agents',
+        model_name=_ELEVENLABS_AGENT_ID,
+        route='elevenlabs-agents',
+        supports_image_input=False,
+        supports_manual_turn_control=False,
+        supports_interruption=False,
+        supports_native_tools=False,
+        supports_text_output=True,  # the toggle-gated `text_only` override
+        audio_input_sample_rate=16000,
+        supports_session_seeding=False,
+        audio_output_sample_rate=16000,
+    ),
 ]
 
 # A real microphone never stops. Server VAD only needs a beat of silence to hear the end of speech,
@@ -213,25 +291,46 @@ REALTIME_PARITY_CASES = [
 _TRAILING_SILENCE_FRAMES = 10
 _INFERRED_BOUNDARY_SILENCE_FRAMES = 120
 
-_CASES = [pytest.param((case, case.route), id=case.id) for case in REALTIME_PARITY_CASES]
-_TEXT_CASES = [
-    pytest.param((case, case.route), id=case.id) for case in REALTIME_PARITY_CASES if case.drives_turns_with_text
-]
 
-# Our Azure realtime resource answers 401, so the spoken scenario could not be recorded for it. The
-# row is skipped rather than dropped, so the hole stays visible: record it (and delete this mark)
-# once the Azure key works again. Azure's text scenario still runs from its existing recording.
-_AUDIO_CASES = [
-    pytest.param(
-        (case, case.route),
-        id=case.id,
-        marks=(
-            pytest.mark.skip(reason='Azure realtime credentials return 401; cassette cannot be recorded')
-            if case.route == 'azure'
-            else ()
-        ),
-    )
+def _marks(case: RealtimeParityCase, *, unrecorded_on_azure: bool = False) -> tuple[pytest.MarkDecorator, ...]:
+    """The marks a row needs: ElevenLabs' REST preflight records through HTTP VCR next to the WebSocket cassette.
+
+    Our Azure realtime resource answers 401, so scenarios recorded after that (the spoken ones, and the raising-tool
+    one) have no Azure recording. Their row is skipped rather than dropped, so the hole stays visible: record it (and
+    delete this mark) once the Azure key works again. Azure's text scenario still runs from its existing recording.
+    """
+    marks: list[pytest.MarkDecorator] = []
+    if case.route == 'elevenlabs-agents':
+        marks.append(pytest.mark.vcr)
+    if unrecorded_on_azure and case.route == 'azure':
+        marks.append(pytest.mark.skip(reason='Azure realtime credentials return 401; cassette cannot be recorded'))
+    return tuple(marks)
+
+
+_CASES = [pytest.param((case, case.route), id=case.id, marks=_marks(case)) for case in REALTIME_PARITY_CASES]
+_TEXT_CASES = [
+    pytest.param((case, case.route), id=case.id, marks=_marks(case))
     for case in REALTIME_PARITY_CASES
+    if case.drives_turns_with_text
+]
+_SEEDING_CASES = [
+    pytest.param((case, case.route), id=case.id, marks=_marks(case))
+    for case in REALTIME_PARITY_CASES
+    if case.drives_turns_with_text and case.supports_session_seeding
+]
+_INSTRUCTION_CHANGE_CASES = [
+    pytest.param((case, case.route), id=case.id, marks=_marks(case, unrecorded_on_azure=True))
+    for case in REALTIME_PARITY_CASES
+    if case.drives_turns_with_text
+]
+_AUDIO_CASES = [
+    pytest.param((case, case.route), id=case.id, marks=_marks(case, unrecorded_on_azure=True))
+    for case in REALTIME_PARITY_CASES
+]
+_TOOL_UPDATE_CASES = [
+    pytest.param((case, case.route), id=case.id, marks=_marks(case, unrecorded_on_azure=True))
+    for case in REALTIME_PARITY_CASES
+    if case.drives_turns_with_text and case.supports_tool_updates
 ]
 
 
@@ -263,6 +362,17 @@ def _model(
     if case.model_kind == 'xai':
         assert isinstance(provider, XaiProvider)
         return XaiRealtimeModel(case.model_name, provider=provider, settings=settings)
+    if case.model_kind == 'elevenlabs':
+        assert isinstance(provider, ElevenLabsProvider)
+        return ElevenLabsRealtimeModel(case.model_name, provider=provider, settings=settings)
+    if case.model_kind == 'elevenlabs-agents':
+        # The hosted agent's tools are workspace state, so one dev agent (with `get_weather` attached)
+        # serves every scenario, the tool-free ones included, with the connect-time tool comparison
+        # off. That comparison is the provider's own contract, pinned by its cassette tests.
+        elevenlabs_settings = ElevenLabsAgentsRealtimeModelSettings(elevenlabs_agents_tool_sync='off')
+        if text_output and case.supports_text_output:
+            elevenlabs_settings['output_modality'] = 'text'
+        return ElevenLabsAgentsRealtimeModel(case.model_name, provider=provider, settings=elevenlabs_settings)
     return GoogleRealtimeModel(case.model_name, provider=provider, settings=settings)
 
 
@@ -301,9 +411,10 @@ async def test_text_tool_round_parity(
     assert profile.get('supports_interruption', False) is case.supports_interruption
     assert bool(profile.get('supported_native_tools', frozenset())) is case.supports_native_tools
     assert profile.get('supports_text_output', True) is case.supports_text_output
-    assert profile.get('supports_session_seeding', False)
+    assert profile.get('supports_session_seeding', False) is case.supports_session_seeding
     assert profile.get('audio_input_sample_rate', 24000) == case.audio_input_sample_rate
-    assert profile.get('audio_output_sample_rate', 24000) == 24000
+    assert profile.get('audio_output_sample_rate', 24000) == case.audio_output_sample_rate
+    assert profile.get('supports_tool_updates', False) is case.supports_tool_updates
 
     agent = Agent(instructions='Always call get_weather for a weather question, then answer in one short sentence.')
 
@@ -348,14 +459,92 @@ async def test_text_tool_round_parity(
     assert session.usage.output_tokens >= 0
 
 
-@pytest.mark.parametrize('parity_ws_cassette', _TEXT_CASES, indirect=True)
+@pytest.mark.parametrize(
+    'parity_ws_cassette',
+    [
+        pytest.param((case, case.route), id=case.id, marks=_marks(case, unrecorded_on_azure=True))
+        for case in REALTIME_PARITY_CASES
+        if case.drives_turns_with_text
+    ],
+    indirect=True,
+)
+async def test_raising_tool_parity(
+    parity_ws_cassette: tuple[RealtimeParityCase, Provider[Any], RealtimeCassette],
+) -> None:
+    """A tool that raises is answered with the generic failure, so the model speaks to it and the session goes on.
+
+    The exception still reaches the consumer, the turn ends once with the model's answer to the failure, and a
+    later turn is answered as usual.
+    """
+    case, provider, _ = parity_ws_cassette
+    model = _model(case, provider, text_output=True)
+    agent = Agent(instructions='Always call get_weather for a weather question, then answer in one short sentence.')
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        """Look up the weather for a city."""
+        raise RuntimeError(f'weather service unavailable for {city}')
+
+    turns: list[list[Any]] = [[]]
+    failing_turn = 0
+    errors: list[BaseException] = []
+    async with agent.realtime(model).session() as session:
+        await session.send('What is the weather in London?')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while True:
+                try:
+                    async for event in session:  # pragma: no branch
+                        turns[-1].append(event)
+                        last = session.all_messages()[-1]
+                        if not (
+                            isinstance(event, RealtimeTurnCompleteEvent)
+                            and errors
+                            and isinstance(last, ModelResponse)
+                            and last.parts
+                        ):
+                            continue
+                        if len(turns) == 2:
+                            break
+                        failing_turn = len(session.all_messages())
+                        turns.append([])
+                        await session.send('What is two plus two? Answer with just the number.')
+                    break
+                except RuntimeError as e:
+                    # Raised from `async for`; iterating again goes on receiving.
+                    errors.append(e)
+
+    # The model may try the tool again; every attempt fails the same way.
+    assert errors and all(str(error) == 'weather service unavailable for London' for error in errors)
+    assert not any(isinstance(event, RealtimeSessionErrorEvent) for turn in turns for event in turn)
+    assert [sum(isinstance(event, RealtimeTurnCompleteEvent) for event in turn) for turn in turns] == [1, 1]
+    messages = session.all_messages()
+    # Each call is answered with the generic failure, and the turn ended on the model's answer to it.
+    returned = [
+        part for message in messages[:failing_turn] for part in message.parts if isinstance(part, ToolReturnPart)
+    ]
+    assert [(part.content, part.outcome) for part in returned] == [
+        ('The tool raised an unhandled error.', 'failed')
+    ] * len(errors)
+    failure_answer = messages[failing_turn - 1]
+    assert isinstance(failure_answer, ModelResponse) and failure_answer.parts
+    assert not any(isinstance(part, ToolCallPart) for part in failure_answer.parts)
+    final = messages[-1]
+    assert isinstance(final, ModelResponse)
+    final_part = final.parts[-1]
+    assert isinstance(final_part, (SpeechPart, TextPart))
+    answer = final_part.transcript if isinstance(final_part, SpeechPart) else final_part.content
+    assert answer is not None and ('4' in answer or 'four' in answer.lower())
+
+
+@pytest.mark.parametrize('parity_ws_cassette', _SEEDING_CASES, indirect=True)
 async def test_history_seeding_parity(
     parity_ws_cassette: tuple[RealtimeParityCase, Provider[Any], RealtimeCassette],
 ) -> None:
     """Seeded user/assistant text precedes the live turn and affects every provider's answer.
 
-    Driven by a text turn, so it covers the same routes the text tool round does. GPT-Live seeds
-    history too, but has to be asked out loud; `test_openai_live_ws.py::test_history_seeding` covers it.
+    Driven by a text turn, so it covers the routes the text tool round does, less the ones whose
+    sessions cannot be seeded at all. GPT-Live seeds history too, but has to be asked out loud;
+    `test_openai_live_ws.py::test_history_seeding` covers it.
     """
     case, provider, _ = parity_ws_cassette
     model = _model(case, provider, text_output=True)
@@ -380,6 +569,149 @@ async def test_history_seeding_parity(
     answer = part.transcript if isinstance(part, SpeechPart) else part.content
     assert answer is not None
     assert 'alice' in answer.lower() and 'teal' in answer.lower()
+
+
+@pytest.mark.parametrize('parity_ws_cassette', _TEXT_CASES, indirect=True)
+async def test_system_prompt_note_parity(
+    parity_ws_cassette: tuple[RealtimeParityCase, Provider[Any], RealtimeCassette],
+) -> None:
+    """A system prompt sent mid-session with `respond=False` gets no reply of its own, but shapes the next one.
+
+    Each provider delivers it on its own channel for the operator's text (a `system` message, a contextual
+    update, or `<system>`-tagged user text), and history records it as the `SystemPromptPart` it is. GPT-Live,
+    which has to be asked out loud, delivers it as a note to the voice model; its cassette tests cover it.
+    """
+    case, provider, _ = parity_ws_cassette
+    model = _model(case, provider, text_output=True)
+    agent = Agent(instructions='You are Sam, a phone support agent for Acme Telecom. Answer in one short sentence.')
+    note = SystemPromptPart(content='The caller has been verified as the account holder, Jamie. Address them by name.')
+
+    async with agent.realtime(model).session() as session:
+        await session.send(note, respond=False)
+        await session.send('Hi, can you tell me whose account this is?')
+        events = await _collect_complete_turn(session)
+
+    assert not any(isinstance(event, RealtimeSessionErrorEvent) for event in events)
+    messages = session.all_messages()
+    assert [type(message) for message in messages] == [ModelRequest, ModelRequest, ModelResponse]
+    assert messages[0].parts == [note]
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    part = response.parts[-1]
+    assert isinstance(part, (SpeechPart, TextPart))
+    answer = part.transcript if isinstance(part, SpeechPart) else part.content
+    assert answer is not None
+    assert 'jamie' in answer.lower()
+
+
+@pytest.mark.parametrize('parity_ws_cassette', _INSTRUCTION_CHANGE_CASES, indirect=True)
+async def test_instruction_change_parity(
+    parity_ws_cassette: tuple[RealtimeParityCase, Provider[Any], RealtimeCassette],
+) -> None:
+    """A dynamic instruction that changes is re-resolved after the turn and delivered before the next one.
+
+    The change goes out on each provider's channel for the operator's text, as `send(SystemPromptPart(...))` does,
+    and history records it as the `InstructionDeltaPart` a standard run records. GPT-Live, whose agent instructions
+    are its backend's, updates the backend instead; its cassette tests cover it.
+    """
+    case, provider, _ = parity_ws_cassette
+    model = _model(case, provider, text_output=True)
+    code_word = {'value': 'BLUE'}
+    agent = Agent(instructions='You are a voice assistant. Answer in one short sentence.')
+
+    @agent.instructions(name='code_word')
+    def current_code_word() -> str:
+        return f'The code word is {code_word["value"]}. Tell the user when they ask for it.'
+
+    async with agent.realtime(model).session() as session:
+        await session.send('What is the code word?')
+        # Changed while the first reply is under way: the session re-resolves the instructions once it's over.
+        code_word['value'] = 'ORANGE'
+        await _collect_complete_turn(session)
+        await session.send('What is the code word now?')
+        events = await _collect_complete_turn(session)
+
+    assert not any(isinstance(event, RealtimeSessionErrorEvent) for event in events)
+    messages = session.all_messages()
+    changes = [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    assert [change.content for change in changes] == ['The code word is ORANGE. Tell the user when they ask for it.']
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    part = response.parts[-1]
+    assert isinstance(part, (SpeechPart, TextPart))
+    answer = part.transcript if isinstance(part, SpeechPart) else part.content
+    assert answer is not None
+    assert 'orange' in answer.lower()
+
+
+@pytest.mark.parametrize('parity_ws_cassette', _TOOL_UPDATE_CASES, indirect=True)
+async def test_capability_tool_reveal_parity(
+    parity_ws_cassette: tuple[RealtimeParityCase, Provider[Any], RealtimeCassette],
+) -> None:
+    """Loading a deferred capability mid-session gives the model the capability's tools, which it then calls.
+
+    The session sends the tools ahead of the load's result, and history records the reveal as a standard run does.
+    A model that keeps the tools it opened with refuses such an agent before connecting (see `test_capabilities.py`).
+    """
+    case, provider, _ = parity_ws_cassette
+    model = _model(case, provider, text_output=True)
+    forecasts = FunctionToolset[None]()
+
+    @forecasts.tool_plain
+    async def get_forecast(city: str) -> str:
+        """Look up tomorrow's weather forecast for a city."""
+        return f'It will be sunny and 24 degrees in {city} tomorrow.'
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        instructions=(
+            'You are a voice assistant. Answer in one short sentence. Look things up with your tools: when the tool '
+            'you need is in a capability, load that capability first.'
+        ),
+        capabilities=[
+            Capability(id='weather', description='Weather forecasts.', toolsets=[forecasts], defer_loading=True)
+        ],
+    )
+
+    async with agent.realtime(model).session() as session:
+        await session.send('What will the weather be in Paris tomorrow?')
+        events: list[RealtimeEvent] = []
+        answered = False
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                events.append(event)
+                if isinstance(event, FunctionToolResultEvent) and event.part.tool_name == 'get_forecast':
+                    answered = True
+                elif (
+                    isinstance(event, RealtimeTurnCompleteEvent)
+                    and answered
+                    and isinstance(session.all_messages()[-1], ModelResponse)
+                    and session.all_messages()[-1].parts
+                ):
+                    break
+
+    assert not any(isinstance(event, RealtimeSessionErrorEvent) for event in events)
+    results = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert [(part.tool_name, part.outcome) for part in results] == [
+        ('load_capability', 'success'),
+        ('get_forecast', 'success'),
+    ]
+    messages = session.all_messages()
+    assert any(isinstance(part, LoadCapabilityCallPart) for message in messages for part in message.parts)
+    reveals = [part for message in messages for part in message.parts if isinstance(part, ToolAvailabilityDeltaPart)]
+    assert [reveal.tools_added for reveal in reveals] == [['get_forecast']]
+    final = messages[-1]
+    assert isinstance(final, ModelResponse)
+    part = final.parts[-1]
+    assert isinstance(part, (SpeechPart, TextPart))
+    answer = part.transcript if isinstance(part, SpeechPart) else part.content
+    assert answer is not None and 'sunny' in answer.lower()
 
 
 @pytest.mark.parametrize('parity_ws_cassette', _AUDIO_CASES, indirect=True)
@@ -445,20 +777,9 @@ async def test_audio_tool_round_parity(
 
 
 def _conversation_cases(*, include: Callable[[RealtimeParityCase], bool]) -> list[Any]:
-    """The parity cases a spoken-conversation scenario runs on, as picked by `include`.
-
-    Our Azure realtime resource answers 401, so these scenarios could not be recorded for it. Its row is
-    skipped rather than dropped, so the hole stays visible: record it (and delete this mark) once the
-    Azure key works again.
-    """
+    """The parity cases a spoken-conversation scenario runs on, as picked by `include`."""
     return [
-        pytest.param(
-            (case, case.route),
-            id=case.id,
-            marks=pytest.mark.skip(reason='Azure realtime credentials return 401; cassette cannot be recorded')
-            if case.route == 'azure'
-            else (),
-        )
+        pytest.param((case, case.route), id=case.id, marks=_marks(case, unrecorded_on_azure=True))
         for case in REALTIME_PARITY_CASES
         if include(case)
     ]

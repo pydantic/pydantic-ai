@@ -89,15 +89,25 @@ def calculate_price_for_usage(
     model_name: str,
     provider_api_url: str | None = None,
     provider_name: str | None = None,
+    pricing_provider: str | None = None,
     genai_request_timestamp: datetime | None = None,
     price_context: PriceContext | None = None,
 ) -> PriceCalculation:
     """Price a usage object with [genai-prices](https://github.com/pydantic/genai-prices), propagating its errors.
 
-    Normally tries matching on `provider_api_url` first as it's more specific, then falls back to `provider_name`.
-    `openai-decisions` uses its provider name first because it shares OpenAI's URL with another endpoint. Only
-    `ModelResponse.cost()` wants this behaviour; everything internal goes through `best_effort_price`.
+    A `pricing_provider` names the provider to price as outright, like
+    [`ModelResponse.pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider]. Otherwise this tries
+    matching on `provider_api_url` first as it's more specific, then falls back to `provider_name`.
+    `openai-decisions` uses its provider name first because it shares OpenAI's URL with another endpoint.
     """
+    if pricing_provider:
+        return calc_price(
+            usage,
+            model_name,
+            provider_id=pricing_provider,
+            genai_request_timestamp=genai_request_timestamp,
+            price_context=price_context,
+        )
     if provider_api_url and provider_name != 'openai-decisions':
         try:
             return calc_price(
@@ -126,6 +136,7 @@ def best_effort_price(
     model_name: str | None,
     provider_api_url: str | None = None,
     provider_name: str | None = None,
+    pricing_provider: str | None = None,
     genai_request_timestamp: datetime | None = None,
     price_context: PriceContext | None = None,
 ) -> PriceCalculation | None:
@@ -134,20 +145,25 @@ def best_effort_price(
     A missing model name (e.g. a synthetic response from a capability) leaves nothing to look up.
     `genai-prices` raises `LookupError` for providers/models it doesn't know about (including `test` and
     `function` models) and `ValueError` for usage it can't price (e.g. cache token counts that imply a
-    negative uncached remainder); both are expected. Anything else is unexpected and surfaces as a
-    `CostCalculationFailedWarning` rather than being raised.
+    negative uncached remainder); both are expected. For usage that includes unmeasured requests, a positive
+    price remains a known subtotal, while a zero price is treated as unknown. Anything else is unexpected and
+    surfaces as a `CostCalculationFailedWarning` rather than being raised.
     """
     if not model_name:
         return None
     try:
-        return calculate_price_for_usage(
+        price = calculate_price_for_usage(
             usage,
             model_name=model_name,
             provider_api_url=provider_api_url,
             provider_name=provider_name,
+            pricing_provider=pricing_provider,
             genai_request_timestamp=genai_request_timestamp,
             price_context=price_context,
         )
+        if usage.unmeasured_requests and price.total_price == 0:
+            return None
+        return price
     except (LookupError, ValueError):
         # NOTE(Marcelo): We can allow some kind of hook on the provider level, which we could retrieve via
         # `ctx.deps.model.provider.calculate_cost`, but I'm not sure how would the API look like. Maybe a new parameter
@@ -161,9 +177,9 @@ def best_effort_price(
 def fill_response_cost(response: ModelResponse) -> None:
     """Fill `response.usage.cost` with a best-effort price if it's still unset.
 
-    An already-set cost is never overwritten, so a provider-reported cost could take precedence in future; no model
-    sets one today. If pricing data is unavailable the cost stays `None`, distinguishing "unknown" from a genuine
-    zero cost.
+    An already-set cost is never overwritten; this is how the Pydantic AI Gateway's reported cost, set at usage
+    extraction time, takes precedence over the estimate. If pricing data is unavailable the cost stays `None`,
+    distinguishing "unknown" from a genuine zero cost.
     """
     if (
         response.usage.cost is None
@@ -173,6 +189,7 @@ def fill_response_cost(response: ModelResponse) -> None:
                 model_name=response.model_name,
                 provider_api_url=response.provider_url,
                 provider_name=response.provider_name,
+                pricing_provider=response.pricing_provider,
                 genai_request_timestamp=response.timestamp,
                 price_context=response.provider_details,
             )

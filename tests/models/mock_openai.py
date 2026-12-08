@@ -18,12 +18,30 @@ with try_import() as imports_successful:
     from openai.types.responses.response import ResponseUsage
     from openai.types.responses.response_output_item import ResponseOutputItem
 
+    from pydantic_ai.messages import ModelMessage, ModelResponse
+    from pydantic_ai.models._history_digest import history_hasher
     from pydantic_ai.models.openai import NOT_GIVEN, OMIT
+    from pydantic_ai.models.openai._history_digest import with_history_digest
 
     MockChatCompletion = chat.ChatCompletion | Exception
     MockChatCompletionChunk = chat.ChatCompletionChunk | Exception
     MockResponse = responses.Response | Exception
     MockResponseStreamEvent = responses.ResponseStreamEvent | Exception
+
+
+def with_history_digests(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """A hand-built history with each response's digest recorded, as if it was created with `openai_previous_response_id`.
+
+    A response without one isn't continued from, so a test of a chain needs them.
+    """
+    history: list[ModelMessage] = []
+    for message in messages:
+        history.append(
+            with_history_digest(message, history_hasher(history, None))
+            if isinstance(message, ModelResponse)
+            else message
+        )
+    return history
 
 
 @dataclass
@@ -131,8 +149,13 @@ class MockOpenAIResponses:
         return SimpleNamespace(input_tokens=10)
 
     @classmethod
-    def create_mock(cls, responses: MockResponse | Sequence[MockResponse]) -> AsyncOpenAI:
-        return cast(AsyncOpenAI, cls(response=responses))
+    def create_mock(
+        cls,
+        responses: MockResponse | Sequence[MockResponse],
+        *,
+        retrieve_responses: Sequence[MockResponse] | None = None,
+    ) -> AsyncOpenAI:
+        return cast(AsyncOpenAI, cls(response=responses, retrieve_responses=retrieve_responses))
 
     @classmethod
     def create_mock_stream(
@@ -216,3 +239,17 @@ def response_message(
         tools=[],
         usage=usage,
     )
+
+
+def response_stream(events: Sequence[responses.ResponseStreamEvent]) -> list[responses.ResponseStreamEvent]:
+    """`events` between a `response.created` and a `response.completed` event, numbered in stream order."""
+    response = response_message([])
+    return [
+        responses.ResponseCreatedEvent(response=response, type='response.created', sequence_number=0),
+        *(event.model_copy(update={'sequence_number': index}) for index, event in enumerate(events, 1)),
+        responses.ResponseCompletedEvent(
+            response=response.model_copy(update={'status': 'completed'}),
+            type='response.completed',
+            sequence_number=len(events) + 1,
+        ),
+    ]

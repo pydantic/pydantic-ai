@@ -6,7 +6,7 @@ description: "Trace Pydantic AI agent runs, model requests and tool calls with O
 
 [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] is a [capability](overview.md) that instruments agent runs with OpenTelemetry tracing: it creates spans for the run itself, each model request, and each tool execution, following the [OpenTelemetry Semantic Conventions for Generative AI](https://opentelemetry.io/docs/specs/semconv/gen-ai/). Combined with [Pydantic Logfire](../logfire.md) (or any OTel backend), it gives you full visibility into what your agent is doing:
 
-```python {title="instrumentation_capability.py" test="skip"}
+```python {title="instrumentation_capability.py"}
 import logfire
 
 from pydantic_ai import Agent
@@ -23,4 +23,4 @@ Pass [`InstrumentationSettings`][pydantic_ai.models.instrumented.Instrumentation
 
 Other capabilities can attach attributes to the created spans through the OpenTelemetry API (`opentelemetry.trace.get_current_span().set_attribute(...)`).
 
-See [Debugging and Monitoring](../logfire.md) for the full guide: setup, what gets captured, semantic-conventions versions, and excluding sensitive or binary content.
+See [Debugging and Monitoring](../logfire.md#using-logfire) for the full guide: setup, what gets captured, semantic-conventions versions, and excluding sensitive or binary content.

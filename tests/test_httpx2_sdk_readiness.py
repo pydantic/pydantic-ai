@@ -4,12 +4,13 @@ import importlib
 import inspect
 import subprocess
 import sys
-from importlib.metadata import requires
+from importlib.metadata import requires, version
 from types import ModuleType
 
 import httpx2
 import pytest
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 import pydantic_ai
 from pydantic_ai._http import create_async_httpx2_client
@@ -23,7 +24,8 @@ with try_import() as groq_imports_successful:
     from groq import AsyncGroq
 
 with try_import() as cohere_imports_successful:
-    from cohere import AsyncClientV2, TextAssistantMessageResponseContentItem, UserChatMessageV2
+    from cohere import AsyncClientV2, ChatMessageV2, TextAssistantMessageResponseContentItem, UserChatMessageV2
+    from httpx import USE_CLIENT_DEFAULT
 
 with try_import() as huggingface_imports_successful:
     from huggingface_hub import AsyncInferenceClient
@@ -156,6 +158,27 @@ assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modu
 """
 
 
+_HTTPX_FREE_MISTRAL = """
+import asyncio
+
+import httpx2
+
+from pydantic_ai.models.mistral import MistralModel
+from pydantic_ai.providers.mistral import MistralProvider
+
+
+async def construct_provider():
+    async with httpx2.AsyncClient() as client:
+        provider = MistralProvider(api_key='test', http_client=client)
+        assert provider.client.sdk_configuration.async_client is client
+        MistralModel('mistral-large-latest', provider=provider)
+
+
+asyncio.run(construct_provider())
+
+assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Mistral provider imported httpx'
+"""
+
 # The public download boundary, with `_ssrf`'s resolver and client stood in for: it patches module
 # globals, so it runs last.
 _HTTPX_FREE_SAFE_DOWNLOAD = """
@@ -223,6 +246,8 @@ def httpx_free_run() -> subprocess.CompletedProcess[str]:
     stages = {'core': _HTTPX_FREE_CORE, 'openai': _HTTPX_FREE_OPENAI}
     if anthropic_imports_successful():
         stages['anthropic'] = _HTTPX_FREE_ANTHROPIC
+    if mistral_imports_successful():
+        stages['mistral'] = _HTTPX_FREE_MISTRAL
     stages['safe_download'] = _HTTPX_FREE_SAFE_DOWNLOAD
     script = _BLOCK_HTTPX + ''.join(f'{code}\nprint({name!r}, flush=True)\n' for name, code in stages.items())
     return subprocess.run([sys.executable, '-W', 'error', '-c', script], capture_output=True, text=True)
@@ -248,6 +273,12 @@ def test_openai_providers_run_without_httpx(httpx_free_run: subprocess.Completed
 @pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
 def test_anthropic_providers_run_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
     _assert_stage_passed(httpx_free_run, 'anthropic')
+
+
+@pytest.mark.xdist_group(name='httpx_free_run')
+@pytest.mark.skipif(not mistral_imports_successful(), reason='mistral not installed')
+def test_mistral_provider_runs_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
+    _assert_stage_passed(httpx_free_run, 'mistral')
 
 
 @pytest.mark.xdist_group(name='httpx_free_run')
@@ -320,7 +351,7 @@ async def test_google_accepts_httpx2_client() -> None:
 @pytest.mark.skipif(not mistral_imports_successful(), reason='mistral not installed')
 async def test_mistral_accepts_httpx2_client() -> None:
     async with httpx2.AsyncClient() as client:
-        mistral_client = Mistral(api_key='test', async_client=client)  # pyright: ignore[reportArgumentType]
+        mistral_client = Mistral(api_key='test', async_client=client)
 
         assert mistral_client.sdk_configuration.async_client is client
 
@@ -331,20 +362,28 @@ def _requirement_names(distribution: str) -> set[str]:
 
 @pytest.mark.skipif(not cohere_imports_successful(), reason='cohere not installed')
 async def test_cohere_drives_an_httpx2_client_but_declares_legacy_httpx() -> None:
-    """Cohere holds `CohereProvider` back for typing and packaging reasons, not runtime ones.
+    """Cohere holds `CohereProvider` back for typing and packaging reasons, and from cohere 7.0.6 for a runtime one.
 
     Unlike Groq, Cohere never checks the client's type: `httpx_client` is duck-typed all the way down
-    to `AsyncClient.request`, so an HTTPX2 client both constructs and completes a request. What blocks
-    the migration is the `pyright: ignore` below — `httpx_client` is still annotated
-    `httpx.AsyncClient` — plus Cohere pulling legacy HTTPX into the install unconditionally.
+    to `AsyncClient.request`. Before 7.0.6 an HTTPX2 client both constructs and completes a request.
+    From 7.0.6, a client passed without `timeout=` gets legacy HTTPX's `USE_CLIENT_DEFAULT` as each
+    request's timeout, which HTTPX2 can't read: 2.17 and later reject it when building the request,
+    and earlier versions build a request whose timeouts are that sentinel, which a real transport
+    fails on at connect. `CohereProvider` sets no timeout. The same request completes once
+    `timeout=` is set. Also blocking the migration: the `pyright: ignore` below — `httpx_client` is
+    still annotated `httpx.AsyncClient` — plus Cohere pulling legacy HTTPX into the install
+    unconditionally.
 
     Trips when Cohere widens that annotation, because `reportUnnecessaryTypeIgnoreComment` then fails
-    the unused ignore, or when it drops the legacy HTTPX requirement: migrate `CohereProvider` then.
-    Trips the other way if the request stops working, which means the duck-typing broke and the
-    migration is further off than this file records.
+    the unused ignore, when it drops the legacy HTTPX requirement, or when it stops handing over legacy
+    HTTPX's sentinel: once all three hold, migrate `CohereProvider`. Trips the other way if the request
+    stops working, which means the duck-typing broke further and the migration is further off than
+    this file records.
     """
+    request_timeouts: list[dict[str, object]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
+        request_timeouts.append(request.extensions['timeout'])
         return httpx2.Response(
             200,
             json={
@@ -354,10 +393,24 @@ async def test_cohere_drives_an_httpx2_client_but_declares_legacy_httpx() -> Non
             },
         )
 
+    messages: list[ChatMessageV2] = [UserChatMessageV2(content='hello')]
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         cohere_client = AsyncClientV2(api_key='test', httpx_client=client)  # pyright: ignore[reportArgumentType]
 
-        response = await cohere_client.chat(model='command-r', messages=[UserChatMessageV2(content='hello')])
+        if Version(version('cohere')) < Version('7.0.6'):
+            response = await cohere_client.chat(model='command-r', messages=messages)
+        # The lock and the lowest-versions job install a cohere below 7.0.6; the latest-versions canary runs this.
+        else:  # pragma: lax no cover
+            try:
+                await cohere_client.chat(model='command-r', messages=messages)
+            except TypeError as error:
+                assert 'Invalid timeout' in str(error)
+            else:
+                assert request_timeouts[-1] == dict.fromkeys(['connect', 'read', 'write', 'pool'], USE_CLIENT_DEFAULT)
+
+            timed_client = AsyncClientV2(api_key='test', httpx_client=client, timeout=60)  # pyright: ignore[reportArgumentType]
+            response = await timed_client.chat(model='command-r', messages=messages)
+            assert request_timeouts[-1] == dict.fromkeys(['connect', 'read', 'write', 'pool'], 60)
 
     assert response.message.content == [TextAssistantMessageResponseContentItem(text='hello')]
     assert 'httpx' in _requirement_names('cohere')

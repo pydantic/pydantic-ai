@@ -26,10 +26,17 @@ import pytest
 
 from pydantic_ai import Agent, Conversation, capture_run_messages
 from pydantic_ai._agent_graph import _interrupted_stream_response  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._context_size import context_input_tokens, mark_context_input_tokens
 from pydantic_ai._run_context import RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ModelFallback
 from pydantic_ai.capabilities.instrumentation import Instrumentation
-from pydantic_ai.exceptions import SkipModelRequest, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    SkipModelRequest,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ModelMessage,
@@ -42,8 +49,18 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models._continuation import usage_beyond
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    Model,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
+from pydantic_ai.models._continuation import (
+    _ContinuationStreamedResponse,
+    billed_beyond,
+    usage_beyond,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
@@ -72,6 +89,7 @@ class _StreamSegment:
     input_tokens: int
     output_tokens: int
     cost: Decimal | None = None
+    context_input_tokens: int | None = None
 
 
 @dataclass
@@ -89,6 +107,8 @@ class _ScriptedStreamedResponse(StreamedResponse):
         # reindexable event, mirroring a real provider stream that knows its id from the start.
         self.provider_response_id = segment.provider_response_id
         self.state = segment.state
+        if segment.context_input_tokens is not None:
+            mark_context_input_tokens(self, segment.context_input_tokens)
         self._usage = RequestUsage(
             input_tokens=segment.input_tokens, output_tokens=segment.output_tokens, cost=segment.cost
         )
@@ -457,12 +477,79 @@ async def test_cost_limit_mid_continuation_cancels_job(
         else:
             await agent.run('go', usage_limits=limits)
 
-    assert model.cancelled[-1].provider_response_id == f'r{expected_calls}'
-    assert model.cancelled[-1].state == 'suspended'
+    # Cancelled exactly once: the streamed composite's own cancel leaves nothing for the graph to cancel again.
+    assert [response.provider_response_id for response in model.cancelled] == [f'r{expected_calls}']
+    assert model.cancelled[0].state == 'suspended'
     if stream:
         assert model.request_stream_calls == expected_calls
     else:
         assert model.request_calls == expected_calls
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('output_tokens_limit', 'expected_texts'),
+    [
+        pytest.param(150, ['a', 'b'], id='mid-chain'),
+        pytest.param(250, ['a', 'b', 'c'], id='completed-merge'),
+    ],
+)
+async def test_usage_limit_on_a_continuation_keeps_the_merged_response(
+    stream: bool, output_tokens_limit: int, expected_texts: list[str]
+) -> None:
+    """A continued response that crosses a token or cost limit is kept in the captured history, as `'interrupted'`.
+
+    Its segments were billed, so a run resumed from the captured messages doesn't request them again. It's
+    `'interrupted'`, not `'suspended'`, as the run cancelled the job and stopped before acting on it. The scripted
+    stream reports a segment's usage before its text, so the streamed response keeps only the text before the trip.
+    """
+    model = _continuation_model(stream, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
+    agent = Agent(model)
+    limits = UsageLimits(output_tokens_limit=output_tokens_limit)
+    usage = RunUsage()
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        if stream:
+            async with agent.run_stream('go', usage_limits=limits, usage=usage) as result:
+                await result.get_output()
+        else:
+            await agent.run('go', usage_limits=limits, usage=usage)
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+    texts = [part.content for part in response.parts if isinstance(part, TextPart)]
+    assert texts == (expected_texts[:-1] + [''] if stream else expected_texts)
+    # The kept response is the merge through the segment the limit stopped on, with every segment's billed usage.
+    assert response.provider_response_id == f'r{len(expected_texts)}'
+    assert response.usage == RequestUsage(input_tokens=len(expected_texts), output_tokens=100 * len(expected_texts))
+    # Keeping the response in history doesn't bill it again: the run counts each segment once.
+    assert (usage.input_tokens, usage.output_tokens) == (len(expected_texts), 100 * len(expected_texts))
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_cost_limit_mid_continuation_prices_the_segment_before_checking(stream: bool) -> None:
+    """A segment that reports no cost of its own is priced before the check, so one over the limit alone stops the turn."""
+    model = _continuation_model(
+        stream,
+        [RequestUsage(input_tokens=100_000, output_tokens=n) for n in (3, 4, 5)],
+        model_name='claude-opus-4-6',
+        provider_name='anthropic',
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    agent = Agent(model)
+    limits = UsageLimits(cost_limit=Decimal('0.4'))
+    with pytest.raises(UsageLimitExceeded, match='cost_limit'):
+        if stream:
+            async with agent.run_stream('go', usage_limits=limits) as result:
+                await result.get_output()
+        else:
+            await agent.run('go', usage_limits=limits)
+
+    assert [response.provider_response_id for response in model.cancelled] == ['r1']
+    if stream:
+        assert model.request_stream_calls == 1
+    else:
+        assert model.request_calls == 1
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -533,6 +620,53 @@ async def test_resuming_suspended_history_does_not_count_its_cost_again(stream: 
         usage = (await Agent(model).run(message_history=history, usage_limits=limits)).usage
 
     assert (usage.input_tokens, usage.output_tokens, usage.cost) == (2, 1, Decimal('0.003'))
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_resuming_unpriced_suspended_history_counts_what_the_run_billed(stream: bool) -> None:
+    """A resumed response saved without its cost is priced before it's merged, so the run counts the new segment's cost."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    seed = ModelResponse(
+        parts=[TextPart('partial')],
+        model_name='claude-opus-4-6',
+        provider_name='anthropic',
+        provider_response_id='r1',
+        usage=RequestUsage(input_tokens=100_000, output_tokens=3),
+        state='suspended',
+        timestamp=timestamp,
+    )
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='go')]), seed]
+    # Anthropic `pause_turn`: the next segment is a separately billed request, under a new response id.
+    model = _ScriptedModel(
+        responses=[
+            replace(
+                seed,
+                parts=[TextPart('done')],
+                provider_response_id='r2',
+                usage=RequestUsage(input_tokens=100_000, output_tokens=4),
+                state='complete',
+            )
+        ],
+        segments=[_StreamSegment(['done'], 'complete', 'r2', input_tokens=100_000, output_tokens=4)],
+        model_name='claude-opus-4-6',
+        provider_name='anthropic',
+        timestamp=timestamp,
+    )
+
+    if stream:
+        async with Agent(model).run_stream(message_history=history) as result:
+            await result.get_output()
+        usage = result.usage
+        messages = result.all_messages()
+    else:
+        run_result = await Agent(model).run(message_history=history)
+        usage = run_result.usage
+        messages = run_result.all_messages()
+
+    assert usage.cost == snapshot(Decimal('0.500100'))
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.usage.cost == snapshot(Decimal('1.000175'))
 
 
 async def test_cancel_mid_continuation_cancels_job_and_stops() -> None:
@@ -824,6 +958,44 @@ async def test_nonstream_usage_limit_mid_continuation_cancels_job() -> None:
     assert model.cancelled[0].state == 'suspended'
 
 
+@pytest.mark.parametrize('resumed', [False, True])
+async def test_nonstream_usage_limit_mid_continuation_keeps_billed_usage(resumed: bool) -> None:
+    """A continuation that trips a limit leaves the usage billed so far on the run's usage.
+
+    A resumed run counts only what it billed itself, not the suspended response it resumed from history. The
+    response is kept in history, so it counts as the run's one request step, and on a resumed run it replaces the
+    suspended response it continued.
+    """
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('paused')], state='suspended', usage=RequestUsage(input_tokens=100, output_tokens=1)
+        )
+
+    history: list[ModelMessage] | None = None
+    if resumed:
+        seed = ModelResponse(
+            parts=[TextPart('earlier')], state='suspended', usage=RequestUsage(input_tokens=1000, output_tokens=10)
+        )
+        history = [ModelRequest(parts=[UserPromptPart(content='go')]), seed]
+    usage = RunUsage()
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded):
+        await Agent(FunctionModel(fn)).run(
+            None if resumed else 'go',
+            message_history=history,
+            usage=usage,
+            usage_limits=UsageLimits(input_tokens_limit=5),
+        )
+
+    assert usage == RunUsage(requests=1, input_tokens=100, output_tokens=1)
+    responses = [message for message in messages if isinstance(message, ModelResponse)]
+    assert [
+        (response.state, [part.content for part in response.parts if isinstance(part, TextPart)])
+        for response in responses
+    ] == [('interrupted', ['earlier', 'paused'] if resumed else ['paused'])]
+    assert messages[-1] is responses[0]
+
+
 async def test_nonstream_usage_limit_on_completed_merge_does_not_cancel() -> None:
     """A token-limit trip on an already-`'complete'` final merge raises without cancelling anything.
 
@@ -849,13 +1021,18 @@ async def test_nonstream_usage_limit_on_completed_merge_does_not_cancel() -> Non
 
 
 async def test_error_on_first_streamed_segment_propagates_from_consumer_and_cancels_wrap() -> None:
-    """A streamed model error surfaces in the consumer task and cancels the model-request wrapper."""
+    """A streamed model error after the first event surfaces in the consumer task and cancels the model-request wrapper.
+
+    An error before the first event is raised while the stream is primed instead, where an
+    `on_model_request_error` hook can still handle it: see `test_model_request_attempts.py`.
+    """
 
     @dataclass
     class _ExplodingStream(StreamedResponse):
         async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+            for event in self._parts_manager.handle_text_delta(vendor_part_id=0, content='partial'):
+                yield event
             raise RuntimeError('stream exploded')
-            yield  # pragma: no cover
 
         async def close_stream(self) -> None:
             pass
@@ -909,8 +1086,8 @@ async def test_error_on_first_streamed_segment_propagates_from_consumer_and_canc
     agent = Agent(_ExplodingModel(), capabilities=[hooks])
 
     with pytest.raises(RuntimeError, match='stream exploded'):
-        async with agent.run_stream('go'):
-            pass
+        async with agent.run_stream('go') as result:
+            await result.get_output()
 
     assert calls == ['wrap:before', 'wrap:cancelled']
 
@@ -1163,8 +1340,14 @@ async def test_streamed_background_detach_records_suspended_and_resumes() -> Non
     assert new_messages[-1].state == 'complete'
 
 
-async def test_nonstream_model_change_chain_counts_against_strict_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('polled', [False, True], ids=['continued', 'polled'])
+async def test_nonstream_model_change_chain_counts_against_strict_ceiling(
+    polled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A model-change replace chain is bound by `MAX_GENERATION_CONTINUATIONS`, not the poll backstop.
+
+    Also when the model waits between segments: only a batch request, whose model bounds its own polls, is
+    counted as a poll under a new ID.
 
     Each suspended segment reports a different `model_name`, so the merge *replaces* — but as *fresh*
     generation, not a same-id re-poll of one background job. It must therefore count against the strict
@@ -1192,6 +1375,12 @@ async def test_nonstream_model_change_chain_counts_against_strict_ceiling(monkey
             _suspended_model_change('m3', 'r3'),
         ]
     )
+    if polled:
+
+        def poll_at_once(response: ModelResponse) -> float:
+            return 0.0
+
+        monkeypatch.setattr(model, 'continuation_delay', poll_at_once)
     agent = Agent(model)
 
     with pytest.raises(UnexpectedModelBehavior, match=r"Model response 'r3' was suspended more than the maximum"):
@@ -1538,6 +1727,74 @@ async def test_resumed_stream_usage_before_its_first_segment_is_zero() -> None:
     assert run.usage.total_tokens == 14
 
 
+class _ReplayedModel(_ScriptedModel):
+    """Serves each response already complete, as durable execution does."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        yield CompletedStreamedResponse(
+            self._responses.pop(0), model_request_parameters=model_request_parameters, replay_events=True
+        )
+
+
+async def _assert_token_reads_match_the_snapshot(model: Model, **kwargs: Any) -> list[int]:
+    """After every event, what token limits read equals what the full response snapshot holds.
+
+    This reads private state because the claim is that two internal ways of reading it agree.
+    """
+    context_sizes: list[int] = []
+    async with Agent(model).iter(**kwargs) as run:
+        node = run.next_node
+        while not isinstance(node, End):
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for _ in stream:
+                        raw = stream._raw_stream_response  # pyright: ignore[reportPrivateUsage]
+                        assert isinstance(raw, _ContinuationStreamedResponse)
+                        full = raw.get()
+                        assert raw.usage == billed_beyond(full, raw.initial_suspended_response).usage
+                        partless = raw._response_without_parts()  # pyright: ignore[reportPrivateUsage]
+                        assert context_input_tokens(partless) == context_input_tokens(full)
+                        context_sizes.append(context_input_tokens(partless))
+            node = await run.next(node)
+    return context_sizes
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('shape', list(_RESUMED_SHAPES))
+async def test_live_token_reads_match_the_response_snapshot(shape: str, resumed: bool) -> None:
+    first, *rest = _RESUMED_SHAPES[shape][0]
+    model = _ScriptedModel(segments=[replace(first, context_input_tokens=3), *rest])
+    kwargs: dict[str, Any] = {'user_prompt': 'go'}
+    if resumed:
+        kwargs = {'message_history': (await _walk_away())[0]}
+
+    context_sizes = await _assert_token_reads_match_the_snapshot(model, **kwargs)
+
+    # The first segment's mark, not its input tokens, is what was read.
+    assert context_sizes[0] == 3
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+async def test_live_token_reads_of_a_replayed_response_match_its_snapshot(resumed: bool) -> None:
+    response = ModelResponse(parts=[TextPart('a'), TextPart('b')], usage=RequestUsage(input_tokens=9, output_tokens=2))
+    mark_context_input_tokens(response, 4)
+
+    kwargs: dict[str, Any] = {'user_prompt': 'go'}
+    if resumed:
+        kwargs = {'message_history': (await _walk_away())[0]}
+
+    context_sizes = await _assert_token_reads_match_the_snapshot(_ReplayedModel(responses=[response]), **kwargs)
+
+    assert set(context_sizes) == {4}
+
+
 def test_usage_beyond_subtracts_every_counter() -> None:
     """`usage_beyond` is the field-by-field inverse of `RequestUsage.incr`, except for an unknown baseline cost.
 
@@ -1591,6 +1848,46 @@ async def test_run_stream_downstream_error_interrupts_and_cancels_job() -> None:
     # The still-live background job was cancelled best-effort so it doesn't leak.
     assert len(model.cancelled) == 1
     assert model.cancelled[0].provider_response_id == 'job1'
+
+
+class _FailingContinuationModel(_ScriptedModel):
+    """A `_ScriptedModel` whose continuation request (every `request_stream` after the first) fails."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        if self.request_stream_calls:
+            raise ModelAPIError('scripted', 'continuation failed')
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as response:
+            yield response
+
+
+async def test_run_stream_continuation_error_cancels_job_once() -> None:
+    """A continuation request that fails mid-`run_stream` cancels the suspended job exactly once.
+
+    The streamed composite cancels the job itself when a later segment fails, so the response it then
+    reports must not look like a resumable detach, or the graph's interrupted-stream path cancels it again.
+    """
+    model = _FailingContinuationModel(
+        segments=[
+            _StreamSegment(texts=[], state='suspended', provider_response_id='job1', input_tokens=5, output_tokens=2)
+        ]
+    )
+
+    with capture_run_messages() as messages:
+        with pytest.raises(ModelAPIError, match='continuation failed'):
+            # The suspended segment streams no output, so opening the stream already reaches the failing continuation.
+            async with Agent(model).run_stream('go'):
+                pass  # pragma: no cover
+
+    assert [response.provider_response_id for response in model.cancelled] == ['job1']
+    assert isinstance(messages[-1], ModelResponse)
+    assert messages[-1].state == 'interrupted'  # non-resumable: the job is gone
 
 
 async def test_iter_node_stream_early_break_records_suspended() -> None:
@@ -1667,3 +1964,27 @@ async def test_cancel_through_wrapper_model_delegates() -> None:
 
     assert len(inner.cancelled) == 1
     assert inner.cancelled[0].provider_response_id == 'r1'
+
+
+async def test_usage_limit_on_a_continuation_an_error_hook_replaced_stays_out_of_history() -> None:
+    """The continued response a limit stopped on isn't kept when an error hook replaced it and the step still ends on the limit.
+
+    Here `ModelFallback` rejects the hook's response, and the chain then raises the limit its attempts exceeded.
+    """
+
+    @dataclass
+    class RecoverWithNope(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('nope')])
+
+    def reject_nope(response: ModelResponse) -> bool:
+        return any(isinstance(part, TextPart) and part.content == 'nope' for part in response.parts)
+
+    model = _continuation_model(False, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
+    agent = Agent(model, capabilities=[RecoverWithNope(), ModelFallback(model, fallback_on=reject_nope)])
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=150))
+
+    assert [type(message) for message in messages] == [ModelRequest]

@@ -105,8 +105,8 @@ def _present_create_directory(args: Mapping[str, object]) -> ToolCallPresentatio
 
 
 def _present_list(args: Mapping[str, object]) -> ToolCallPresentation | None:
-    # `list_directory` takes only an optional `path`, so it has no required argument to validate
-    # against -- it is matched by name alone (a same-named custom tool would also render here).
+    # `list_directory` and `list_files` take only optional arguments (`path`, and `glob` for
+    # `list_files`), so they are matched by name alone (a same-named custom tool renders here too).
     path = _nonempty_str(args, 'path')
     locations = (_location(path),) if path is not None else ()
     return ToolCallPresentation(kind='search', locations=locations)
@@ -133,7 +133,7 @@ def _present_command_ref(args: Mapping[str, object]) -> ToolCallPresentation | N
 
 
 # Recognized `FileSystem`/`Shell` tool names mapped to their presenters. Coupling is by tool
-# name (a rename in those capabilities silently falls back to generic rendering).
+# name (a renamed tool falls back to generic rendering).
 _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | None]] = {
     'read_file': _present_read,
     'file_info': _present_read,
@@ -141,10 +141,13 @@ _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | Non
     'write_file': _present_write,
     'create_directory': _present_create_directory,
     'list_directory': _present_list,
+    'list_files': _present_list,
     'search_files': _present_grep,
     'find_files': _present_grep,
+    'grep': _present_grep,
     'run_command': _present_run,
     'start_command': _present_run,
+    'shell': _present_run,
     'check_command': _present_command_ref,
     'stop_command': _present_command_ref,
 }
@@ -154,8 +157,8 @@ def default_coding_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
     """Present a recognized `FileSystem`/`Shell` tool call, else `None`.
 
     Matches the tool by name and validates its argument shape; a mismatch returns `None` so the
-    call falls back to generic rendering. The exception is `list_directory`, whose only argument
-    is optional, so it is matched by name alone.
+    call falls back to generic rendering. The exceptions are `list_directory` and `list_files`,
+    whose arguments are all optional, so they are matched by name alone.
     """
     handler = _HANDLERS.get(call.tool_name)
     if handler is None:

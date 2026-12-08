@@ -3,11 +3,15 @@ from __future__ import annotations as _annotations
 import os
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.cohere import cohere_model_profile
-from pydantic_ai.profiles.deepseek import deepseek_model_profile
+from pydantic_ai.profiles.deepseek import _DEEPSEEK_V4_PATTERN, deepseek_model_profile  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.google import google_model_profile
 from pydantic_ai.profiles.harmony import harmony_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
@@ -26,11 +30,11 @@ except ImportError as _import_error:
 else:
     from ._openai_compatible import (
         AsyncHTTPClient as _OpenAIHTTPClient,
-        OpenAICompatibleProvider as _OpenAICompatibleProvider,
+        _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
 
 
-class VLLMProvider(_OpenAICompatibleProvider):
+class VLLMProvider(_OpenAISDKProvider):
     """Provider for local or remote vLLM API."""
 
     @property
@@ -83,7 +87,7 @@ class VLLMProvider(_OpenAICompatibleProvider):
             and not bare_name.startswith(('qwen3-coder', 'qwen3.8'))
             and '-instruct' not in bare_name
         )
-        supports_thinking = supports_qwen3_thinking or bare_name.startswith(('gemma-4', 'deepseek-v4-'))
+        supports_thinking = supports_qwen3_thinking or _DEEPSEEK_V4_PATTERN.match(bare_name) is not None
         thinking_profile = None
         if supports_thinking:
             thinking_profile = ModelProfile(
@@ -108,6 +112,8 @@ class VLLMProvider(_OpenAICompatibleProvider):
         # - File content parts and native tool return schemas are not supported.
         # - Some chat templates served by vLLM reject more than one leading system message.
         #   See https://github.com/pydantic/pydantic-ai/issues/5812.
+        # - The `include_reasoning` field of vLLM's chat completion request (default `true`) drops the parsed
+        #   reasoning from the response when `false`.
         # The gpt-oss family opt-out for `supports_forced_tool_choice` survives the merge because
         # vLLM ignores `tool_choice='required'` for gpt-oss.
         # See https://github.com/vllm-project/vllm/issues/44216.
@@ -123,7 +129,9 @@ class VLLMProvider(_OpenAICompatibleProvider):
                 supports_json_schema_output=True,
                 supports_json_object_output=True,
                 native_output_requires_schema_in_instructions=True,
+                openai_chat_thinking_summary_false_body={'include_reasoning': False},
             ),
+            special_token_route_profile('vllm', model_name),
         )
 
     @overload
@@ -134,7 +142,7 @@ class VLLMProvider(_OpenAICompatibleProvider):
         self,
         *,
         base_url: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         openai_client: None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -143,7 +151,7 @@ class VLLMProvider(_OpenAICompatibleProvider):
         self,
         *,
         base_url: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
@@ -159,6 +167,7 @@ class VLLMProvider(_OpenAICompatibleProvider):
                 client to use. If provided, `base_url`, `api_key`, and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         if openai_client is not None:
             if base_url is not None:
                 raise UserError('Cannot provide both `openai_client` and `base_url`')

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 import anyio
+import pytest
 
-from pydantic_graph import GraphBuilder, StepContext
+from pydantic_graph import GraphBuilder, StepContext, TypeExpression
+from pydantic_graph.graph_builder import EndMarker
 from pydantic_graph.join import reduce_list_append
+
+from ..._inline_snapshot import snapshot
 
 
 @dataclass
@@ -48,6 +53,49 @@ async def test_broadcast_to_multiple_steps():
     result = await graph.run(state=CounterState())
     # Results can be in any order due to parallel execution
     assert sorted(result) == [11, 12, 13]
+
+
+@pytest.mark.parametrize('separate_edges', [False, True])
+async def test_broadcast_starts_branches_in_edge_order(separate_edges: bool):
+    """Broadcast branch tasks are started in the order their destinations were added, not reversed.
+
+    This asserts the task list `graph.iter()` yields rather than the order the steps begin running, which is up to
+    the async backend's scheduler.
+    """
+    g = GraphBuilder(output_type=list[str])
+
+    @g.step
+    async def c(ctx: StepContext[None, None, None]) -> str:
+        return 'c'
+
+    @g.step
+    async def a(ctx: StepContext[None, None, None]) -> str:
+        return 'a'
+
+    @g.step
+    async def b(ctx: StepContext[None, None, None]) -> str:
+        return 'b'
+
+    collect = g.join(reduce_list_append, initial_factory=list[str])
+
+    if separate_edges:
+        g.add_edge(g.start_node, c)
+        g.add_edge(g.start_node, a)
+        g.add_edge(g.start_node, b)
+    else:
+        g.add(g.edge_from(g.start_node).to(c, a, b))
+    g.add(
+        g.edge_from(c, a, b).to(collect),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    task_batches: list[list[str]] = []
+    async with g.build().iter() as run:
+        async for event in run:
+            if not isinstance(event, EndMarker):
+                task_batches.append([task.node_id for task in event])
+    # The first batch is the broadcast fork itself; the second is its branches.
+    assert task_batches[1] == ['c', 'a', 'b']
 
 
 async def test_map_over_list():
@@ -246,6 +294,180 @@ async def test_parallel_maps_with_downstream_join_id():
     assert sorted(result) == [[1, 2], [3]]
 
 
+@pytest.mark.parametrize(
+    ('shape', 'inputs', 'message'),
+    [
+        pytest.param(
+            'nested-map',
+            'items',
+            snapshot(
+                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='outer'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
+            ),
+            id='nested-map-items',
+        ),
+        pytest.param(
+            'nested-map',
+            'empty',
+            snapshot(
+                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='outer'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
+            ),
+            id='nested-map-empty',
+        ),
+        pytest.param(
+            'sibling-map',
+            'items',
+            snapshot(
+                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='join_b'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
+            ),
+            id='sibling-map-items',
+        ),
+        pytest.param(
+            'sibling-map',
+            'empty',
+            snapshot(
+                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='join_b'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
+            ),
+            id='sibling-map-empty',
+        ),
+        pytest.param(
+            'explicit-parent-fork',
+            'items',
+            snapshot(
+                "Join 'join_b' has parent fork 'map_a', but no run of 'map_a' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_b']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='join_b'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
+            ),
+            id='explicit-parent-fork-items',
+        ),
+    ],
+)
+async def test_join_with_parent_fork_not_enclosing_raises(
+    shape: Literal['nested-map', 'sibling-map', 'explicit-parent-fork'],
+    inputs: Literal['items', 'empty'],
+    message: str,
+):
+    """A run raises when it reaches a join state that no run of the join's parent fork encloses.
+
+    A map with `downstream_join_id` creates the join's state under the run of the join's parent fork, before it
+    handles any item. When that parent fork is a map nested below it (`nested-map`) or a map on a parallel branch
+    (`sibling-map`), no run of it encloses the map, so the map raises whether or not the iterable is empty. A join
+    whose `parent_fork_id` names a map on a parallel branch (`explicit-parent-fork`) raises the same way when an item
+    reaches it; with an empty iterable no item does.
+    """
+    if shape == 'nested-map':
+        g = GraphBuilder(input_type=list[list[int]], output_type=list[list[int]])
+
+        @g.step
+        async def leaf(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs  # pragma: no cover
+
+        inner = g.join(reduce_list_append, initial_factory=list[int], node_id='inner', preferred_parent_fork='closest')
+        outer = g.join(
+            reduce_list_append, initial_factory=list[list[int]], node_id='outer', preferred_parent_fork='closest'
+        )
+        g.add(
+            g.edge_from(g.start_node)
+            .map(fork_id='outer_map', downstream_join_id=outer.id)
+            .map(fork_id='inner_map')
+            .to(leaf),
+            g.edge_from(leaf).to(inner),
+            g.edge_from(inner).to(outer),
+            g.edge_from(outer).to(g.end_node),
+        )
+        run = g.build().run(inputs=[[1]] if inputs == 'items' else [])
+    elif shape == 'sibling-map':
+        g = GraphBuilder(input_type=list[int], output_type=list[list[int]])
+
+        @g.step
+        async def leaf_a(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs  # pragma: no cover
+
+        @g.step
+        async def leaf_b(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs  # pragma: no cover
+
+        join_a = g.join(
+            reduce_list_append, initial_factory=list[int], node_id='join_a', preferred_parent_fork='closest'
+        )
+        join_b = g.join(
+            reduce_list_append, initial_factory=list[int], node_id='join_b', preferred_parent_fork='closest'
+        )
+        collect = g.join(reduce_list_append, initial_factory=list[list[int]])
+        g.add(
+            g.edge_from(g.start_node).broadcast(
+                lambda b: [
+                    b.map(fork_id='map_a', downstream_join_id=join_b.id).to(leaf_a),
+                    b.map(fork_id='map_b').to(leaf_b),
+                ],
+                fork_id='broadcast',
+            ),
+            g.edge_from(leaf_a).to(join_a),
+            g.edge_from(leaf_b).to(join_b),
+            g.edge_from(join_a, join_b).to(collect),
+            g.edge_from(collect).to(g.end_node),
+        )
+        run = g.build().run(inputs=[1] if inputs == 'items' else [])
+    else:
+        g = GraphBuilder(input_type=list[int], output_type=list[list[int]])
+        join_a = g.join(
+            reduce_list_append, initial_factory=list[int], node_id='join_a', preferred_parent_fork='closest'
+        )
+        join_b = g.join(reduce_list_append, initial_factory=list[int], node_id='join_b', parent_fork_id='map_a')
+        collect = g.join(reduce_list_append, initial_factory=list[list[int]])
+        g.add(
+            g.edge_from(g.start_node).broadcast(
+                lambda b: [b.map(fork_id='map_a').to(join_a), b.map(fork_id='map_b').to(join_b)],
+                fork_id='broadcast',
+            ),
+            g.edge_from(join_a, join_b).to(collect),
+            g.edge_from(collect).to(g.end_node),
+        )
+        run = g.build().run(inputs=[1, 2])
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await run
+    assert str(exc_info.value) == message
+
+
+async def test_join_with_parent_fork_not_enclosing_on_skipped_branch():
+    """A graph whose map's `downstream_join_id` join has a parent fork that does not enclose the map still builds.
+
+    Only a run that reaches the map raises, so a run that takes another decision branch returns its output.
+    """
+    g = GraphBuilder(input_type=int, output_type=str)
+
+    @g.step
+    async def produce(ctx: StepContext[None, None, int]) -> list[list[int]]:
+        return [[ctx.inputs]]  # pragma: no cover
+
+    @g.step
+    async def leaf(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    @g.step
+    async def summarize(ctx: StepContext[None, None, list[list[int]]]) -> str:
+        return str(ctx.inputs)  # pragma: no cover
+
+    @g.step
+    async def skip(ctx: StepContext[None, None, int]) -> str:
+        return f'skipped the map for {ctx.inputs}'
+
+    inner = g.join(reduce_list_append, initial_factory=list[int], preferred_parent_fork='closest')
+    outer = g.join(reduce_list_append, initial_factory=list[list[int]], preferred_parent_fork='closest')
+    g.add(
+        g.edge_from(g.start_node).to(
+            g.decision()
+            .branch(g.match(TypeExpression[int], matches=lambda x: x > 0).to(produce))
+            .branch(g.match(TypeExpression[int]).to(skip))
+        ),
+        g.edge_from(produce).map(downstream_join_id=outer.id).map().to(leaf),
+        g.edge_from(leaf).to(inner),
+        g.edge_from(inner).to(outer),
+        g.edge_from(outer).to(summarize),
+        g.edge_from(summarize, skip).to(g.end_node),
+    )
+
+    assert await g.build().run(inputs=0) == 'skipped the map for 0'
+
+
 async def test_nested_broadcasts():
     """Test nested broadcast operations."""
     g = GraphBuilder(state_type=CounterState, output_type=list[int])
@@ -288,9 +510,19 @@ async def test_nested_broadcasts():
     assert sorted(result) == [16, 30]
 
 
-async def test_map_then_broadcast():
-    """Test mapping followed by broadcasting from each map item."""
-    g = GraphBuilder(state_type=CounterState, output_type=list[int])
+@pytest.mark.parametrize(
+    ('preferred_parent_fork', 'expected_groups'),
+    [('farthest', [[11, 12, 21, 22]]), ('closest', [[11, 12], [21, 22]])],
+)
+async def test_map_then_broadcast(
+    preferred_parent_fork: Literal['farthest', 'closest'], expected_groups: list[list[int]]
+):
+    """Test mapping followed by broadcasting from each map item.
+
+    A join of the broadcast's branches that prefers its closest parent fork joins per map item: the broadcast under
+    the map counts as a parent fork.
+    """
+    g = GraphBuilder(state_type=CounterState, output_type=list[list[int]])
 
     @g.step
     async def generate_list(ctx: StepContext[CounterState, None, None]) -> list[int]:
@@ -304,20 +536,22 @@ async def test_map_then_broadcast():
     async def add_two(ctx: StepContext[CounterState, None, int]) -> int:
         return ctx.inputs + 2
 
-    collect = g.join(reduce_list_append, initial_factory=list[int])
+    collect = g.join(reduce_list_append, initial_factory=list[int], preferred_parent_fork=preferred_parent_fork)
+    regroup = g.join(reduce_list_append, initial_factory=list[list[int]])
 
     g.add(
         g.edge_from(g.start_node).to(generate_list),
         g.edge_from(generate_list).map().to(add_one, add_two),
         g.edge_from(add_one, add_two).to(collect),
-        g.edge_from(collect).to(g.end_node),
+        g.edge_from(collect).to(regroup),
+        g.edge_from(regroup).to(g.end_node),
     )
 
     graph = g.build()
     result = await graph.run(state=CounterState())
     # From 10: 11, 12
     # From 20: 21, 22
-    assert sorted(result) == [11, 12, 21, 22]
+    assert sorted(sorted(group) for group in result) == expected_groups
 
 
 async def test_multiple_sequential_maps():

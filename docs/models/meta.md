@@ -6,6 +6,8 @@ description: "Use Meta's Muse models with Pydantic AI through MetaProvider and t
 
 Use Meta's Muse models through [`MetaProvider`][pydantic_ai.providers.meta.MetaProvider] and the [Meta Model API](https://dev.meta.ai/docs). The provider prefix is `meta:`, and it uses the OpenAI-compatible Responses API.
 
+To choose between Meta's Muse models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=muse). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 Install Pydantic AI with the OpenAI SDK used by this integration:
@@ -52,7 +54,7 @@ Meta also serves the Chat Completions API, which you can use with [`OpenAIChatMo
 
 ## Reasoning
 
-Muse models always reason: Meta rejects `reasoning_effort='none'`, so `thinking=False` is ignored. Efforts from `'minimal'` to `'max'` are supported through the unified `thinking` setting or `openai_reasoning_effort`. Meta only streams reasoning summaries when you request them:
+Muse models always reason: Meta rejects `reasoning_effort='none'`, so `thinking=False` sends the lowest effort, `'minimal'`. Efforts from `'minimal'` to `'max'` are supported through `openai_reasoning_effort`. The unified `thinking` setting covers the same range, except that `'max'` is sent as `'xhigh'`. Meta only streams reasoning summaries when you request them:
 
 ```python
 from pydantic_ai import Agent

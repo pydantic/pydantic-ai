@@ -14,14 +14,32 @@ processes that keep running across the runs of a conversation.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Shell: run commands in the workspace, with guardrails
+    accDescr: The model calls Shell tools, such as run_command and start_command, and gets results. Before a command runs, the capability checks the executable, shell operators and interactive commands. A passing command runs as a process in the workspace, with its working directory and environment, and one in denied_commands, such as rm by default, is rejected and the model gets a retry.
+    model(["model"])
+    shell["Shell()<br/>run_command,<br/>start_command"]:::capability
+    checks["checks the executable,<br/>shell operators and<br/>interactive commands"]:::capability
+    process["workspace process<br/>its working directory<br/>and environment"]:::external
+    rejected["denied_commands,<br/>such as rm by default:<br/>the model gets a retry"]:::blocked
+    model <-->|"tool call, result"| shell
+    shell -->|"before it runs"| checks
+    checks -->|"runs"| process
+    checks -.-x|"rejects"| rejected
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## The problem
 
 Agents frequently need to run a build, a test suite, a linter, or a quick
-`grep`. Wiring up subprocess handling -- streaming output, timeouts, truncation,
-killing runaway processes, and tracking background jobs across runs --
-is fiddly boilerplate that every agent reinvents.
+`grep`. Doing that well takes subprocess handling: streaming output, timeouts,
+truncation, killing runaway process groups, and tracking background jobs across
+runs.
 
-`Shell` bundles that plumbing into a single [capability](../capabilities/overview.md):
+`Shell` handles all of this in one [capability](../capabilities/overview.md):
 configurable allow/deny lists, output truncation tuned to keep the useful tail,
 optional sticky working directory, environment control that can keep host
 secrets out of spawned commands, and background processes the model can check
@@ -81,8 +99,8 @@ commands, so `Shell` offers no tools for that run.
 
 Output is labelled with `[stdout]` / `[stderr]` markers and an `[exit code: N]`
 line on non-zero exit. When it exceeds `max_output_chars` the **tail** is kept
-(the head is dropped), so errors, stack traces, and the `[stderr]` section --
-which all land at the end -- survive truncation. Background command status and
+(the head is dropped), so errors, stack traces, and the `[stderr]` section,
+which all land at the end, survive truncation. Background command status and
 exit metadata follow the captured output so they remain in the retained tail.
 
 ## Command controls
@@ -97,31 +115,41 @@ shell operators and interactive commands:
 | `denied_operators` | Shell operators (e.g. `>`, `>>`, `\|`) that are rejected when present. |
 | `allow_interactive` | If `False` (default), commands that expect a TTY (`vi`, `sudo`, `ssh`, ...) are blocked. |
 
-`allowed_commands` and `denied_commands` are mutually exclusive -- set one, not
+`allowed_commands` and `denied_commands` are mutually exclusive: set one, not
 both. Setting non-empty values for both raises a `ValueError` when the toolset
 is constructed. `denied_commands` defaults to a list of destructive commands
 (`rm`, `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`, `halt`,
-`poweroff`, `init`); pass an empty list to disable it. The executable name is
-extracted with `shlex`, so arguments don't bypass the check.
+`poweroff`, `init`). The executable name is extracted with `shlex`, so arguments
+don't bypass the check.
 
-An empty `allowed_commands` collection does not select allowlist mode. The
-configured `denied_commands` remain active; when omitted, this is the built-in
-denylist. Pass `denied_commands=[]` to disable command-name filtering.
+An empty `allowed_commands` collection does not select allowlist mode: the
+configured `denied_commands` (by default the built-in denylist) remain active.
+Pass `denied_commands=[]` to disable command-name filtering.
 
-A denied command surfaces to the model as a
+A denied command is returned to the model as a
 [`ModelRetry`](../tools-advanced.md#tool-retries), not a hard error:
 the run continues and the model can pick an allowed command instead. So does
-every other failure the model can act on: a working directory an earlier command
-deleted or replaced with a file, and a command the operating system refuses to
-spawn because it holds a NUL byte or contains a character the operating system
-cannot encode. Failures
-the model can do nothing about still abort the run: a host that cannot allocate
-a process, an argument or environment that exceeds the platform's combined
-size limit, and an invalid character in an application-supplied `env`. A command that runs past its timeout returns its output so far, ending in
-`[Command timed out after Ns]`. A workspace that is gone ends the run.
+every other failure the model can act on:
+
+- a working directory an earlier command deleted or replaced with a file
+- a command the operating system refuses to spawn because it holds a NUL byte or
+  a character the operating system cannot encode
+- a command too long for the operating system to start (on a local workspace the
+  model is asked to write it to a file and run that instead; a remote one passes
+  on the shell's own error)
+
+Failures the model can do nothing about abort the run:
+
+- a host that cannot allocate a process
+- an application-supplied `env` too large to start even a short command
+- an invalid character in an application-supplied `env`
+- a workspace that is gone
+
+A command that runs past its timeout returns its output so far, ending in
+`[Command timed out after Ns]`.
 
 !!! warning "Best-effort, not a security boundary"
-    `allowed_commands` is a guardrail against accidents, not a security boundary.
+    `allowed_commands` is a guardrail against accidents.
     Validation checks only the first token, and allowlisted commands such as
     `python`, `git`, `uv`, and `make` can spawn arbitrary processes. A model that
     wants to work around the allowlist can. For untrusted work, give the run an
@@ -153,16 +181,39 @@ Use filesystem quotas or OS isolation for aggregate disk protection and
 untrusted commands. No additional telemetry spans are emitted; the existing
 tool-call result carries the failure and limit context.
 
+## Limit command logs
+
+The output logs of `start_command` and `shell` commands are bounded by
+`Shell(max_log_bytes=...)`, 100 MB by default. Each log is checked once a
+second while a command runs and once more when it ends; a log past the limit
+is emptied and gets the notice
+`[Log exceeded max_log_bytes=<n>; earlier output was cleared.]`. The command
+keeps running, so a dev server that logs a lot is not stopped, and later output
+is logged as usual. Pass `max_log_bytes=None` to turn it off.
+
+This also stops a command that reads its own log, such as
+`cat .pydantic-ai-harness/shell/*/output.log | grep failed`. Its output is
+appended to a log it is still reading, so without a limit it never reaches the
+end and the log grows until the disk is full. Once the log is emptied, the
+command reads to the end and exits.
+
+Unlike `max_file_bytes`, this works with `tools=['shell']` and only applies to
+the logs, not to files the command writes. A log can grow by up to one second
+of output past the limit before it is emptied. No telemetry spans are emitted
+for a clear: it shows as the notice in the log and, when it happens while a
+`shell` call waits, as `truncated=True` on its finished event.
+
 ## Environment control
 
 A command gets the workspace's environment plus `Shell(env=...)`.
 `LocalWorkspace` passes on your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`
-and nothing else; a sandbox has whatever its provider configures. Two fields shape what `Shell` adds:
+and nothing else; a sandbox has whatever its provider configures. Three fields shape what `Shell` adds:
 
 | Field | Effect |
 |---|---|
 | `env` | Variables added to every command's environment, on top of the workspace's own. |
 | `denied_env_patterns` | Glob patterns (`fnmatch`) for variable names dropped from `env`. Mirrors `denied_commands`. |
+| `secret_env` | Secrets added like `env`, with their values masked in what the tools return. |
 
 `denied_env_patterns` filters `Shell(env=)` only, not `LocalWorkspace(env=)`, so
 you can build `env` from a larger mapping and drop sensitive names on the way in.
@@ -181,13 +232,34 @@ Shell(env=app_env, denied_env_patterns=LLM_API_KEY_ENV_PATTERNS)
 
 `LLM_API_KEY_ENV_PATTERNS` covers common provider prefixes (`ANTHROPIC_*`,
 `GATEWAY_*`, `GEMINI_*`, `GOOGLE_*`, `OPENAI_*`, `OPENROUTER_*`) plus
-`PYDANTIC_AI_GATEWAY_API_KEY`. It targets LLM credentials only -- it does not
-cover other host secrets (a `LOGFIRE_TOKEN`, a GitHub token, cloud
-credentials), and its prefixes are coarse, so `GOOGLE_*` also strips
-non-credential vars like `GOOGLE_APPLICATION_CREDENTIALS`. Treat it as a
-starting point and add your own patterns.
+`PYDANTIC_AI_GATEWAY_API_KEY`. It targets LLM credentials only; it does not
+cover other host secrets (a `LOGFIRE_TOKEN`, a GitHub token, cloud credentials),
+and its prefixes are coarse, so `GOOGLE_*` also strips non-credential vars like
+`GOOGLE_APPLICATION_CREDENTIALS`. Treat it as a starting point and add your own
+patterns.
 
-Neither is a security boundary: with `LocalWorkspace`, a command can still read
+`secret_env` is for credentials the application injects for commands to use, such as a per-job
+token. Each value reaches commands like `env`, unfiltered by `denied_env_patterns`, and is
+replaced with `[REDACTED:<name>]` in tool results and retry or failure messages before the model
+sees them:
+
+```python
+from pydantic_ai_harness import Shell
+
+Shell(secret_env={'DEPLOY_TOKEN': 'tok-...'})
+```
+
+Masking replaces exact occurrences of each value in what the tools return. It guards against a
+secret printed by accident, not against a command that transforms it (`base64`, `rev`, `cut`, JSON
+escaping) or splits it between stdout and stderr. That includes a command the model writes on
+purpose to reveal it. A short or common value, such as `1` or `true`, is masked everywhere it
+appears. A command can also put a secret where the model reads it unmasked, such as a file or a
+`shell` log it opens with a file tool. The `shell` tool's output events are masked like its
+result, but the command in its start event is not. In three cases the events can leave out text
+at the end that may be the start of a secret: the command is still running at its timeout, its
+output passes the event limit, or its log is cleared. Empty values are not masked.
+
+None of these is a security boundary: with `LocalWorkspace`, a command can still read
 your process's environment and your files. Use a sandbox for untrusted commands.
 
 ## Background processes
@@ -223,6 +295,31 @@ result = agent.run_sync(
 print(result.output)
 ```
 
+`stop_command` signals the entire process group, including children left after
+the wrapper exits, then removes the job's output files. When the command took
+write permission away from `.pydantic-ai-harness/shell/` (as `chmod -R a-w .`
+does), the job's directory stays behind and the result ends with
+`[job directory not removed: permission denied]`. In a workspace without
+`setsid` where the job cannot get a process group of its own, only the wrapper
+process is signalled, which does not stop the command or its children.
+
+To have a command's output sent to the model when it ends, instead of the model polling, run
+`run_command` in the background with [`BackgroundTools`](background-tools.md):
+
+```python
+from pydantic_ai_harness import BackgroundTools, Shell
+
+capabilities = [Shell(), BackgroundTools(tools=['run_command'])]
+```
+
+The model gets a started message at once and the command's output as a follow-up
+message when it exits, within its `timeout_seconds`; the run waits for it. To hear
+when a process prints something, have the command wait for it, such as
+`until grep -m1 ERROR server.log; do sleep 1; done`. Commands read stdin at end of
+file: there is no tool to write to a running command's input.
+
+Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
+
 ## Persistent commands
 
 Name `shell` in `tools` to register the persistent tool instead of the four
@@ -238,26 +335,30 @@ Shell(tools=['shell'])
 small supervisor that writes its combined output to a log and its exit status to
 a JSON file (`{"pid": ..., "exit_code": ...}`, `exit_code` null while it runs).
 The tool returns the PID and both paths, so the model reads progress with its
-file tools and stops the command with the `kill` command the result names. Foreground waits up to
-`timeout` seconds (default `default_timeout`, at most `MAX_FOREGROUND_WAIT`,
-270) for the exit status and returns the last 16,000 bytes of the log followed
-by the handles, even if the command is still running. When the log is longer,
-the result starts at a line and says how many earlier bytes it leaves out; background returns the
-handles at once. The handles come last so that `max_output_chars`, which keeps
-the tail of an over-long result, cannot drop them. The 270-second cap keeps a tool call shorter than typical provider
-request timeouts, so a long build or test run does not stall the conversation:
-the model gets the handles back, does other work, and polls the status file.
+file tools and stops the command with the `kill` command the result names.
+
+- **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
+  most 270) for the command to exit, then returns the tail of the log followed
+  by the handles, even if the command is still running.
+- **Background** returns the handles at once.
+
+The handles come last so that `max_output_chars`, which keeps the tail of an
+over-long result, can't drop them. The 270-second cap keeps a tool call shorter
+than typical provider request timeouts, so a long build or test run doesn't
+stall the conversation: the model gets the handles back, does other work, and
+polls the status file.
 
 The command outlives the agent run and the event loop, so a server the model
 starts keeps serving for as long as the workspace does. Nothing wakes the agent
-when the command finishes; the model polls. Cancelling a foreground call kills the command. Logs that were handed back are
-never deleted: clean them up yourself, and keep verbose commands' output
-bounded.
+when the command finishes; the model polls, or uses `run_command` with
+`BackgroundTools` (above). Cancelling a foreground call kills the command. Logs
+that were handed back are never deleted: clean them up yourself, and keep
+verbose commands' output bounded.
 
 `allowed_commands`, `denied_commands`, `denied_operators`, `allow_interactive`,
-`env`, and `denied_env_patterns` apply to `shell` exactly as to `run_command`.
-`persist_cwd` does not: every `shell` command starts in the workspace's working
-directory, whatever `run_command` has tracked. Commands and logs live in the workspace; the
+`env`, `denied_env_patterns`, and `secret_env` apply to `shell` exactly as to
+`run_command`. `persist_cwd` does not: every `shell` command starts in the
+workspace's working directory, whatever `run_command` has tracked. Commands and logs live in the workspace; the
 workspace calls that start and poll them are not replay-safe.
 
 Each `shell` call emits progress events in the `shell` namespace, so a UI can
@@ -267,18 +368,18 @@ show output as it arrives without parsing the tool result:
 |---|---|---|
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
-| `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `total_lines` |
+| `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
 
-Output events are emitted while a foreground call waits: at most the first
-16,000 bytes of the log per call, in chunks of up to 4,096 bytes, polled every
-50 ms to 1 s. A background call emits only the started and finished events. `finished`
-means the tool stopped waiting, not that the command exited: `exit_code` is
-`None` while no status has been published, and `truncated` says the log held
-more than the events showed. `total_lines` counts logical lines in logs up to
-1 MiB and is `None` for larger logs, which are not scanned. A cancelled call may
-emit no finished event. Events carry command text and command output, so treat
-them as untrusted when rendering. They add no telemetry spans; core already
-traces the tool call.
+Output events are emitted only while a foreground call waits, and cover the
+start of the log; a background call emits only the started and finished events.
+`CommandFinishedEvent` means the tool stopped waiting, not that the command
+exited: `exit_code` is `None` until the command has exited, `truncated` says the
+log held more than the events showed, and `line_count` is `None` for very large
+or cleared logs. A cancelled call may emit no finished event. Events carry
+command text and output, so treat them as untrusted when rendering. They add no
+telemetry spans; core already traces the tool call. `total_lines` is the
+deprecated name of `line_count`; it still reads, with a warning, and a payload
+saved under it still loads.
 
 ## Working directory
 
@@ -287,8 +388,15 @@ no lasting effect. Set
 `persist_cwd=True` to make `cd` sticky across calls: each command is wrapped so
 that after it runs, its final working directory is recorded to a private file
 inside the workspace, and that directory is carried into subsequent calls. The path is only
-updated when the command exits `0`. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
-to stdout) so command output can never spoof the tracked directory.
+updated when the command finishes with status `0`, checked before any `EXIT` trap it set runs, and
+not for a path that contains a newline. The update happens in the workspace as the command finishes,
+in the same workspace call, so if the call fails after that (a dropped connection, a cancelled run),
+the directory may already have moved, like any file the command wrote. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
+to stdout) so command output can't change the tracked directory, and the paths it writes can't be reassigned. A command
+can still write the record itself, which only changes its own run's directory, as `cd` would.
+
+The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
+many capabilities bring it, and starts a sandbox that isn't running to ask for it.
 
 ```python
 from pydantic_ai import Agent
@@ -305,11 +413,17 @@ Each run gets a fresh toolset instance, so the tracked directory is isolated
 between concurrent runs and always starts back at the workspace's working
 directory.
 
-`stop_command` signals the entire process group, including children left after the wrapper exits, then removes the job's output files. In a workspace without `setsid` where the job cannot get a process group of its own, only the wrapper process is signalled, which does not stop the command or its children.
-
-Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
-
 The model sees a capped preview of command output. For large output, redirect it to a file in the workspace, then use `grep` or `tail` to inspect bounded portions rather than printing the whole file.
+
+## Windows workspaces
+
+On a Windows workspace (`WindowsWorkspace`), `shell` and the background-command
+tools run PowerShell, and the `shell` tool's description tells the model so.
+Stopping a job runs the `stop.ps1` script its `shell` result names, which ends
+the process tree with `taskkill` and records the exit code. `max_log_bytes`
+applies there too. `run_command` is not offered, since it wraps commands in
+`sh`, so `persist_cwd` has no effect, and `max_file_bytes` needs a POSIX
+workspace.
 
 ## Configuration
 
@@ -325,10 +439,12 @@ Shell(
     default_timeout=30.0,          # seconds, per run_command
     max_output_chars=50_000,       # output cap returned to the model
     max_file_bytes=None,           # per-file size limit for commands (None = no limit)
+    max_log_bytes=100_000_000,     # background and `shell` log size limit (None = no limit)
     persist_cwd=False,             # make cd sticky across calls
     allow_interactive=False,       # allow TTY-style commands
     env=None,                      # variables added to the workspace's environment
     denied_env_patterns=[],        # glob patterns dropped from env
+    secret_env=None,               # secrets added to env and masked in tool results
     tools=RUN_SCOPED_TOOL_NAMES,   # which tools to register ('shell' for persistent commands)
 )
 ```
@@ -363,7 +479,7 @@ workspace capability in Python).
 
 ## Durable execution
 
-`Shell` works under Temporal, DBOS, and Prefect, including background jobs and `persist_cwd`; the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal a command runs within its activity's timeout, 300 seconds for `run_command` and `shell`; see [command timeouts](../durable_execution/temporal.md#harness-command-timeouts) to raise it.
+`Shell` works under Temporal, DBOS, and Prefect, including background jobs and `persist_cwd`, and runs its `shell` tool under [Azure Durable Task](azure-durable-task.md) and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, so a new worker continues in the same directory. A retried `start_command` or `shell` call reattaches to its job instead of starting a second process. If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call with an error rather than asking the model to call the tool again (Temporal retries the activity under its retry policy); once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`. On Temporal a command runs within its activity's timeout, 300 seconds for `run_command` and `shell`; see [command timeouts](../durable_execution/temporal.md#harness-command-timeouts) to raise it. A foreground `shell` call returns the command's handles before that timeout, and when Temporal gives up on an attempt that timed out or whose worker shut down and its retry policy has an attempt left, the command keeps running and the retry reattaches to it. Cancelling the run stops the command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
 
 ## Further reading
 

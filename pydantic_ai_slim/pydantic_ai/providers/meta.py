@@ -3,7 +3,10 @@ from __future__ import annotations as _annotations
 import os
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.meta import muse_model_profile
@@ -19,13 +22,10 @@ except ImportError as _import_error:
 else:
     from ._openai_compatible import (
         AsyncHTTPClient as _OpenAIHTTPClient,
-        OpenAICompatibleProvider as _OpenAICompatibleProvider,
+        _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
 
 MetaModelName = Literal[
-    'muse-spark-1.1',
-    'muse-spark-1.2',
-    'muse-spark-1.2-contributor',
     'muse-spark-1.3',
     'muse-spark-1.3-contributor',
     'muse-wonder-1.0',
@@ -36,7 +36,7 @@ See <https://dev.meta.ai/docs/models> for an up to date list of models.
 """
 
 
-class MetaProvider(_OpenAICompatibleProvider):
+class MetaProvider(_OpenAISDKProvider):
     """Provider for Meta's Model API (Muse models)."""
 
     @property
@@ -45,7 +45,7 @@ class MetaProvider(_OpenAICompatibleProvider):
 
     @property
     def base_url(self) -> str:
-        return 'https://api.meta.ai/v1'
+        return self._base_url
 
     @property
     def client(self) -> AsyncOpenAI:
@@ -61,13 +61,15 @@ class MetaProvider(_OpenAICompatibleProvider):
         )
 
     @overload
-    def __init__(self) -> None: ...
+    def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, openai_client: AsyncOpenAI | None = None) -> None: ...
@@ -75,7 +77,8 @@ class MetaProvider(_OpenAICompatibleProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
+        base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
@@ -84,9 +87,11 @@ class MetaProvider(_OpenAICompatibleProvider):
         Args:
             api_key: The API key to use for authentication, if not provided, the `META_API_KEY` environment
                 variable will be used if available.
-            openai_client: An existing `AsyncOpenAI` client to use. If provided, `api_key` and `http_client` must be `None`.
+            base_url: The base URL to use for requests, if not provided, `https://api.meta.ai/v1` will be used.
+            openai_client: An existing `AsyncOpenAI` client to use. If provided, `api_key`, `base_url` and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('META_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(
@@ -94,6 +99,8 @@ class MetaProvider(_OpenAICompatibleProvider):
                 '`MetaProvider(api_key=...)` to use the Meta provider.'
             )
 
+        assert openai_client is None or base_url is None, 'Cannot provide both `openai_client` and `base_url`'
+        self._base_url = base_url or 'https://api.meta.ai/v1'
         if openai_client is not None:
             self._client = openai_client
         else:

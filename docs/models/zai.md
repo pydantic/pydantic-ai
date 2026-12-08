@@ -4,6 +4,8 @@ description: "Use Z.AI (Zhipu AI) GLM models with Pydantic AI: install the zai o
 
 # Z.AI
 
+To choose between Z.AI's GLM models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=zai). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use [`ZaiModel`][pydantic_ai.models.zai.ZaiModel], you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `zai` optional group:
@@ -61,7 +63,7 @@ agent = Agent(
 ...
 ```
 
-`thinking=True` enables thinking and `thinking=False` disables it (except on GLM-5.3, which always reasons and ignores `thinking=False`). On GLM-5.2 and GLM-5.3, an explicit effort level (`'minimal'`/`'low'`/`'medium'`/`'high'`/`'xhigh'`) is forwarded to Z.AI as `reasoning_effort`; GLM-5.3 only accepts `low`/`high`/`max`, so the other levels map to the nearest one (`minimal` to `low`, `medium` to `high`, and `xhigh` to `max`). On other GLM models, which don't expose effort granularity, the effort levels all collapse to enabled. Omit the field to use each model's default behavior.
+`thinking=True` enables thinking and `thinking=False` disables it (except on GLM-5.3, which always reasons, so `thinking=False` keeps thinking on at its lowest effort, `low`). On GLM-5.2 and GLM-5.3, an explicit effort level (`'minimal'`/`'low'`/`'medium'`/`'high'`/`'xhigh'`/`'max'`) is forwarded to Z.AI as `reasoning_effort`; GLM-5.3 only accepts `low`/`high`/`max`, so the other levels map to the nearest one (`minimal` to `low`, `medium` to `high`, and `xhigh` to `max`). On other GLM models, which don't expose effort granularity, the effort levels all collapse to enabled. Omit the field to use each model's default behavior.
 
 ### Preserved thinking
 
