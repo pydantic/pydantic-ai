@@ -3686,7 +3686,7 @@ or send.
 Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
 `k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,
 `/` (or **Ctrl+F**) searches the focused pane with **Ctrl+S**/**Ctrl+R** for next/previous match,
-**Ctrl+E** (or `e`) opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
+**Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
 and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
 ### Sandboxes: `/sandbox`

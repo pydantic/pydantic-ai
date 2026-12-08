@@ -824,7 +824,8 @@ class DiffBrowser:
                 self._jump_search_match(-1)
             case 'ctrl-g' | 'r':
                 self._refresh_action()
-            case 'ctrl-e' | 'e':
+            case 'ctrl-e':
+                # Ctrl only: a pasted `e` must not start an editor that reads the rest of the paste as commands.
                 return self._request_editor()
             case _:
                 pass
@@ -1192,6 +1193,10 @@ class DiffBrowser:
             return None
         if not full.exists():
             self.notice = f'{_safe(path)} does not exist on disk.'
+            return None
+        if full.is_dir() or full.suffix == '.code-workspace':
+            # An editor may open these as a workspace, which can run the repository's tasks.
+            self.notice = f'{_safe(path)} would open as a workspace, not a file.'
             return None
         return OpenInEditor(command=tuple(command), path=full, line=self._editor_line())
 

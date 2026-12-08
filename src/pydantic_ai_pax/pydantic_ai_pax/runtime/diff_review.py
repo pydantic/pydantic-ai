@@ -318,8 +318,6 @@ def editor_args(command: Sequence[str], path: Path, *, line: int | None = None) 
     if name in _COLON_LINE_EDITORS:
         return [*command, f'{target}:{line}']
     if name in _PLUS_LINE_EDITORS:
-        if target.startswith('-'):
-            return [*command, f'+{line}', '--', target]
         return [*command, f'+{line}', target]
     return [*command, target]
 

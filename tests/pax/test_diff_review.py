@@ -982,7 +982,6 @@ def test_editor_args_formats_line_numbers_by_editor() -> None:
     assert editor_args(['code', '--wait'], target, line=42) == ['code', '--wait', '--goto', '/tmp/example.py:42']
     assert editor_args(['hx'], target, line=42) == ['hx', '/tmp/example.py:42']
     assert editor_args(['nvim'], target, line=42) == ['nvim', '+42', '/tmp/example.py']
-    assert editor_args(['vim'], Path('-dash.py'), line=7) == ['vim', '+7', '--', '-dash.py']
     assert editor_args(['custom-ed'], target, line=42) == ['custom-ed', '/tmp/example.py']
     assert editor_args(['nvim'], target, line=None) == ['nvim', '/tmp/example.py']
     colon = Path('/tmp/app.py:2')

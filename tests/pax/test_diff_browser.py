@@ -877,6 +877,24 @@ def test_editor_refuses_paths_outside_the_checkout(tmp_path: Path) -> None:
     assert linked.handle_key('ctrl-e') is None
     assert 'outside the checkout' in linked.notice
 
+    # A directory (such as a submodule) or a `.code-workspace` file could open as an editor workspace.
+    (checkout / 'src' / 'weather' / 'cache.py').unlink()
+    (checkout / 'src' / 'weather' / 'cache.py').mkdir()
+    workspace, _ = make_browser(checkout, editor_cmd=['code'])
+    workspace.handle_key(']')
+    assert workspace.handle_key('ctrl-e') is None
+    assert 'would open as a workspace' in workspace.notice
+
+
+def test_pasted_text_never_opens_the_editor(tmp_path: Path) -> None:
+    """A multiline paste typed key by key leaves search on its newline; its letters must not start the editor."""
+    (tmp_path / 'src' / 'weather').mkdir(parents=True)
+    (tmp_path / 'src' / 'weather' / 'forecast.py').write_text('x = 1\n')
+    browser, _ = make_browser(tmp_path, editor_cmd=['vim'])
+    browser.handle_key('/')
+    for key in 'x\ne:!touch pwned\nvenqr':
+        assert not isinstance(browser.handle_key(Key.ENTER if key == '\n' else key), OpenInEditor)
+
 
 def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
     target = tmp_path / 'src' / 'weather' / 'forecast.py'
