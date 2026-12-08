@@ -1439,7 +1439,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.send_input('typed')
             host.submit_prompt('submitted')
             host.interrupt()
-            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks}')
+            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks} {host.idle}')
             assert await host.resolve_model('chosen') == f'{host.workspace.name}:chosen'
             assert host.model_settings('chosen') == {'temperature': 0.1 if host.workspace.name == 'a' else 0.2}
 
@@ -1466,6 +1466,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             setting=lambda key: f'{name}-{key}',
             workspace=lambda: tmp_path / name,
             running=lambda: name == 'b',
+            idle=lambda: name == 'a',
             live_id=name,
             resolve_model=resolve_model,
             model_settings=lambda model: ModelSettings(temperature=0.1 if name == 'a' else 0.2),
@@ -1475,7 +1476,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     await a.load_all()
     await b.load_all()
     await b.fire(TurnEnd(text='hi', outcome='completed'))
-    assert calls == ['b send typed', 'b submit submitted', 'b interrupt', 'b b-theme None']
+    assert calls == ['b send typed', 'b submit submitted', 'b interrupt', 'b b-theme None False']
     calls.clear()
     with handling(a.live_session):
         live = a.entries()[0].loaded

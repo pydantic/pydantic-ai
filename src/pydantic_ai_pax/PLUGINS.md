@@ -473,6 +473,15 @@ failed turn until the next prompt's agent run starts, and `idle` otherwise. Back
 Other approval prompts are not tracked. The file is removed when
 Pax exits; AoE removes the directory when it stops the session.
 
+**Idle check.** `idle` beside the status file holds `true` only while restarting the
+session loses nothing: no turn, command, queued prompt or command, background `/fork`,
+or delegated task (`host.idle`). It is `false` otherwise, rechecked every second, and
+removed when Pax exits. A supervisor restarts the session only when it reads `true`:
+
+```sh
+[ "$(cat /tmp/aoe-hooks-$(id -u)/<id>/idle 2>/dev/null)" = true ] && echo safe to restart
+```
+
 **Conversation.** The current conversation ID goes to `session_id` beside the status
 file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
 `~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600). When AoE restarts the session,
@@ -3259,7 +3268,7 @@ in a test, unless you pass `submit_prompt=` to `PluginHost`.
 `host.append_to_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
 `False` when no editor holds a draft, as in a headless run, or when the draft is a `!` or `/` line.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.idle`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3288,6 +3297,9 @@ prompt the keyboard does:
   a wake was signalled, and `False` when the host cannot wake an idle prompt: a headless `-p` run,
   a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
   before exposing tools or instructions that depend on waking an idle prompt.
+- `self.host.idle` is `True` only while nothing runs or waits in the session: no turn, command,
+  queued input, background `/fork`, or delegated task, so restarting it loses nothing. Nothing
+  notifies a change; read it when needed. A `PluginHost` built without `idle=` is always idle.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without
@@ -4562,7 +4574,7 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`,
-  `interrupt`, and `ask_in_composer` act on
+  `idle`, `interrupt`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin, or the
