@@ -2368,6 +2368,49 @@ async def test_a_backend_with_commands_moves_and_copies_without_running_one() ->
     assert backend.commands == []
 
 
+class _CaseFoldingWorkspace(FakeWorkspace):
+    """A filesystem that ignores case but keeps it, like macOS's: every spelling of a path names the same file."""
+
+    def _stored(self, path: str) -> str:
+        return next((stored for stored in self.files if stored.casefold() == path.casefold()), path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await super().read_bytes(self._stored(path))
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await super().write_bytes(self._stored(path), data)
+
+    async def stat(self, path: str) -> FileEntry:
+        return await super().stat(self._stored(path))
+
+    async def remove(self, path: str) -> None:
+        await super().remove(self._stored(path))
+
+    async def exists(self, path: str) -> bool:
+        return await super().exists(self._stored(path))
+
+
+class _OwnWritesWorkspace(WrapperWorkspace):
+    """A wrapper that overrides a file method, so `move` goes through its file methods."""
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await super().write_bytes(path, data)
+
+
+async def test_a_move_to_another_case_keeps_the_file() -> None:
+    """On a filesystem that ignores case, writing the file onto its new spelling and removing the old one loses it."""
+    for wrap in (Workspace, lambda backend: _OwnWritesWorkspace(Workspace(backend))):
+        backend = _CaseFoldingWorkspace('case-folding', {'/workspace/notes.txt': b'notes'})
+        await wrap(backend).move('notes.txt', 'Notes.txt')
+        assert backend.files == {'/workspace/Notes.txt': b'notes'}
+
+
+async def test_a_move_to_another_case_replaces_that_file_where_case_matters() -> None:
+    backend = FakeWorkspace('case-sensitive', {'/workspace/A.txt': b'A', '/workspace/a.txt': b'a'})
+    await Workspace(backend).move('A.txt', 'a.txt')
+    assert backend.files == {'/workspace/a.txt': b'A'}
+
+
 class _FailingWriteBackend(FilesystemOnlyWorkspaceBackend):
     """A filesystem-only backend whose writes to one path fail."""
 
