@@ -85,6 +85,10 @@ def test_main_channel_shim_pins_pax_sdist() -> None:  # pragma: lax no cover
         assert render(extra_template, {'PAX_SDIST_URL': url}) == f'pydantic-ai-pax[{extra}] @ {url}'
         assert render(extra_template, {}) == f'pydantic-ai-pax[{extra}]==0.75.1.dev3+ccccccccc'
     script = (SOURCES / 'pydantic_ai_pax' / 'scripts' / 'build_bleeding.sh').read_text()
+    assert (
+        'release=${PAX_BLEEDING_URL:-${CLAI_BLEEDING_URL:-https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding}}'
+        in script
+    )
     assert 'PAX_SDIST_URL=${release%/}/pydantic_ai_pax-$commit.tar.gz uv build' in script
     assert shim['tool']['hatch']['metadata']['allow-direct-references'] is True
 

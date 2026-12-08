@@ -80,7 +80,7 @@ jobs:
       - run: src/pydantic_ai_pax/scripts/build_bleeding.sh dist/bleeding
         env:
           # The `pydantic-clai2` sdist pins Pax's sdist in this repository's release.
-          CLAI_BLEEDING_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.TAG }}
+          PAX_BLEEDING_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.TAG }}
 
       - name: Smoke-test the sdists outside the workspace
         run: |

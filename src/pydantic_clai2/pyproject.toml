@@ -74,7 +74,7 @@ clai2 = "pydantic_clai2.__main__:main"
 pydantic-clai2 = "pydantic_clai2.__main__:main"
 
 [tool.hatch.metadata]
-# Only for the `main` channel's sdist, which is never uploaded to PyPI.
+# Lets the `main` channel's sdist pin Pax by URL; release builds leave `PAX_SDIST_URL` unset, so they keep the version pin.
 allow-direct-references = true
 
 # The deprecated `pydantic_clai2` import alias, owned by this distribution alone so upgrading it never removes it.
