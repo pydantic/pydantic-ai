@@ -44,8 +44,8 @@ provider = ClaudeAgentProvider(cli_path='/usr/local/bin/claude', cwd='/srv/my-ap
 agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider))
 ```
 
-!!! warning "Use Claude Code 2.1.248 or later"
-    Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, an `@path` mention in a prompt or tool result puts that local file's contents in the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
+!!! note "Claude Code 2.1.248 or later"
+    Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim: an `@path` mention in a prompt or tool result would put that local file's contents in the request, and a leading `/command` would run a slash command. So a `claude` other than the one bundled with `claude-agent-sdk`, such as a `cli_path`, is asked its version once, and a request fails with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] when it's older or doesn't say.
 
 ### Several accounts
 

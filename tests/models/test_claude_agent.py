@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import sys
 import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1186,6 +1188,99 @@ async def test_a_strict_tool_is_refused():
     assert exc_info.value.status_code == 400
     assert 'strict' in str(exc_info.value.body)
     assert fake.sessions == []
+
+
+def claude_agent_at(cli_path: str, version: str, *responses: FakeResponse) -> tuple[Agent[None, str], list[str]]:
+    """An agent whose provider runs the `claude` at `cli_path`, which says it's `version`, and the executables asked."""
+    fake = FakeClaudeCode(list(responses))
+    provider = ClaudeAgentProvider(cli_path=cli_path)
+    sessions = provider._sessions  # pyright: ignore[reportPrivateUsage]
+    sessions.transport_factory = fake
+    asked: list[str] = []
+
+    async def cli_version(cli: str) -> str:
+        asked.append(cli)
+        return f'{version} (Claude Code)\n'
+
+    sessions.cli_version = cli_version
+    return Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0})), asked
+
+
+async def test_a_claude_code_too_old_to_keep_text_verbatim_is_refused():
+    """Before 2.1.248, Claude Code expands `@path` mentions and runs `/commands` in the text it's sent."""
+    agent, asked = claude_agent_at('/opt/claude/bin/claude', '2.1.247')
+
+    with pytest.raises(
+        ModelHTTPError, match=re.escape('Claude Code 2.1.247 at /opt/claude/bin/claude is older than 2.1.248')
+    ):
+        await agent.run('Hi')
+
+    assert asked == ['/opt/claude/bin/claude']
+
+
+async def test_a_claude_code_whose_version_cant_be_read_is_refused():
+    agent, _ = claude_agent_at('/opt/claude/bin/claude', 'unknown')
+
+    with pytest.raises(ModelHTTPError, match='Claude Code of an unknown version at /opt/claude/bin/claude'):
+        await agent.run('Hi')
+
+
+async def test_a_recent_enough_claude_code_is_asked_its_version_once():
+    agent, asked = claude_agent_at(
+        '/opt/claude/bin/claude', '2.1.248', FakeResponse([text('A.')]), FakeResponse([text('B.')])
+    )
+
+    await agent.run('One.')
+    await agent.run('Two.')
+
+    assert asked == ['/opt/claude/bin/claude']
+
+
+@pytest.mark.parametrize('on_path', [True, False])
+async def test_without_a_bundled_claude_code_the_one_on_the_path_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: bool
+):
+    """A `claude-agent-sdk` without a bundled Claude Code, as from its sdist, runs the `claude` on the `PATH`."""
+    monkeypatch.setattr(_claude_agent_sessions, '_bundled_cli', lambda: tmp_path / 'no-bundled-claude')
+    if on_path:
+        (tmp_path / 'claude').write_text('')
+        (tmp_path / 'claude').chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    model, _ = claude_agent(FakeResponse([text('Hi.')]))
+    sessions = model._provider._sessions  # pyright: ignore[reportPrivateUsage,reportAttributeAccessIssue]
+    asked: list[str] = []
+
+    async def cli_version(cli: str) -> str:
+        asked.append(cli)
+        return '2.1.300 (Claude Code)'
+
+    sessions.cli_version = cli_version
+
+    await Agent(model).run('Hi')
+
+    assert asked == ([str(tmp_path / 'claude')] if on_path else [])
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='runs a shell script')
+async def test_claude_codes_version_is_what_it_prints(tmp_path: Path):
+    cli = tmp_path / 'claude'
+    cli.write_text('#!/bin/sh\necho "2.1.300 (Claude Code)"\n')
+    cli.chmod(0o755)
+
+    assert await _claude_agent_sessions._cli_version(str(cli)) == '2.1.300 (Claude Code)\n'  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_the_sdks_bundled_claude_code_isnt_asked_its_version():
+    model, fake = claude_agent(FakeResponse([text('Hi.')]))
+    sessions = model._provider._sessions  # pyright: ignore[reportPrivateUsage,reportAttributeAccessIssue]
+
+    async def cli_version(cli: str) -> str:
+        raise AssertionError(cli)  # pragma: no cover
+
+    sessions.cli_version = cli_version
+
+    assert (await Agent(model).run('Hi')).output == 'Hi.'
+    assert len(fake.sessions) == 1
 
 
 async def test_the_transport_refuses_a_body_field_it_doesnt_serve():

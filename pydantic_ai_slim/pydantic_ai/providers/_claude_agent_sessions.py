@@ -24,9 +24,12 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
+import sys
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -195,6 +198,29 @@ _ERROR_STATUS: Mapping[str, tuple[int, str]] = {
     'server_error': (500, 'api_error'),
     'unknown': (500, 'api_error'),
 }
+
+
+VERBATIM_MINIMUM_VERSION = (2, 1, 248)
+"""The first Claude Code that keeps the text it's sent verbatim, rather than expanding `@path` mentions and `/commands`."""
+
+
+class ClaudeCodeTooOld(Exception):
+    """The `claude` executable isn't the SDK's bundled one, and is older than `VERBATIM_MINIMUM_VERSION`."""
+
+    def __init__(self, cli: str, version: str | None) -> None:
+        self.cli, self.version = cli, version
+
+
+async def _cli_version(cli: str) -> str:
+    """What `claude --version` prints."""
+    result = await anyio.run_process([cli, '--version'], check=False)
+    return result.stdout.decode(errors='replace')
+
+
+def _bundled_cli() -> Path:
+    import claude_agent_sdk
+
+    return Path(claude_agent_sdk.__file__).parent / '_bundled' / ('claude.exe' if sys.platform == 'win32' else 'claude')
 
 
 class ClaudeCodeMcpServerNotFound(Exception):
@@ -805,6 +831,10 @@ class ClaudeCodeSessions:
     """The user's own MCP servers and claude.ai connectors, by their names in Claude Code's tool names, once found."""
     _discovery: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
     """Held while the user's servers are found, so concurrent first requests share one discovery."""
+    cli_version: Callable[[str], Awaitable[str]] = _cli_version
+    """Asks a `claude` executable its version; replaced in tests."""
+    _version_checked: bool = field(default=False, repr=False)
+    _version_check: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
     fork_points: dict[_ForkKey, _ForkPoint] = field(default_factory=dict[_ForkKey, _ForkPoint])
     """Where this provider's sessions ended an answer, oldest first, by the conversation, the session's config and the
     digest of the history up to it.
@@ -906,6 +936,21 @@ class ClaudeCodeSessions:
             resume_session_at=fork.message_uuid if fork is not None else None,
         )
 
+    async def _check_version(self) -> None:
+        """Refuse a `claude` older than `VERBATIM_MINIMUM_VERSION`, asked once; the SDK's bundled one is recent enough."""
+        async with self._version_check:
+            if self._version_checked:
+                return
+            cli = self.options.cli_path
+            if cli is None and not await anyio.Path(_bundled_cli()).is_file():
+                # Without a bundled one, the SDK runs the `claude` on the `PATH`.
+                cli = await anyio.to_thread.run_sync(shutil.which, 'claude')
+            if cli is not None:
+                found = re.search(r'\b(\d+)\.(\d+)\.(\d+)\b', await self.cli_version(str(cli)))
+                if found is None or tuple(map(int, found.groups())) < VERBATIM_MINIMUM_VERSION:
+                    raise ClaudeCodeTooOld(str(cli), found and found.group(0))
+            self._version_checked = True
+
     async def _find_user_mcp_servers(self) -> dict[str, str]:
         """The user's own MCP servers, found once from a Claude Code process that's asked for nothing else."""
         async with self._discovery:
@@ -966,6 +1011,7 @@ class ClaudeCodeSessions:
     async def _start_session(
         self, request: _MessagesRequest, messages: list[_Message], fork: _ForkPoint | None = None
     ) -> _Session:
+        await self._check_version()
         session = _Session(config=_SessionConfig.of(request), loop=asyncio.get_running_loop())
         disallowed_tools = await self._inherited_servers(session, request.inherited_servers)
         system_prompt = await session.write_system_prompt()
@@ -1259,6 +1305,13 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
             session, kept = await self.sessions.open(request.headers.get(CONVERSATION_HEADER), body)
         except ClaudeCodeExited:
             return _error_response(500, 'api_error', 'Claude Code exited while it was sent the history.')
+        except ClaudeCodeTooOld as e:
+            minimum = '.'.join(map(str, VERBATIM_MINIMUM_VERSION))
+            message = (
+                f'Claude Code {e.version or "of an unknown version"} at {e.cli} is older than {minimum}, the first that '
+                "keeps the text it's sent verbatim: update it, or leave `cli_path` unset to run the Claude Agent SDK's own."
+            )
+            return _error_response(400, 'invalid_request_error', message, retry=False)
         except ClaudeCodeMcpServerNotFound as e:
             message = f'Claude Code has no MCP server named {", ".join(map(repr, e.unknown))}; it has: {", ".join(map(repr, e.known)) or "none"}.'
             return _error_response(400, 'invalid_request_error', message, retry=False)
