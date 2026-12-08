@@ -578,7 +578,9 @@ These paths stay outside the policy:
   affects `headless=False` and `cdp_url` browsers, not the default headless
   launch.
 - **Documents loaded before attachment** under `cdp_context='default'` keep these
-  APIs until they navigate.
+  APIs until they navigate. A tab already open when the session attaches is checked
+  only for each request's first URL until it loads a new document, so the browser
+  follows a redirect from it to a refused host.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.
@@ -605,9 +607,10 @@ browser context so their traffic cannot slip past the route guard; [Reusing the
 default context](#reusing-the-default-context) covers what an inherited context
 leaves outside it.
 The third layer is the browser itself, which asks the policy about the HTTP
-requests Chromium is about to load, in every launch mode, including redirects and
-requests from workers that the route guard does not see, and it removes the
-`Speculation-Rules` header from document responses.
+requests Chromium is about to load for documents loaded after attachment, in every
+launch mode, including redirects and requests from workers that the route guard
+does not see, and it removes the `Speculation-Rules` header from document
+responses.
 With `cdp_url`, an enforced policy also pauses requests from other windows of the
 attached browser while the session checks whose they are. Requests that aren't the
 session's are continued, and a request whose check fails is failed.
