@@ -175,6 +175,10 @@ class ModelResolver:
             return await to_thread.run_sync(partial(build[ref.provider], name, **endpoint), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
             return self.codex_auth().model(name, **endpoint)
+        if ref.provider == 'claude-agent' and ref.profile is not None:
+            from pydantic_ai_pax.models import claude_agent
+
+            return await to_thread.run_sync(partial(claude_agent.model, ref.name, profile=ref.profile))
         if provider is not None:
             if ref.profile is None:
                 resolve = partial(provider.resolve, ref.name)

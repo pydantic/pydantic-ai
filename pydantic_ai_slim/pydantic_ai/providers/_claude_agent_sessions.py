@@ -24,9 +24,11 @@ import json
 import logging
 import math
 import os
+import re
+import sys
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -182,6 +184,11 @@ _RUN_ENDED: dict[str, JsonValue] = {
 }
 """What a tool call still waiting for its result gets when its session closes, such as the output tool's last call."""
 
+# Claude Code prefers a login token from the environment over the login saved in its configuration directory.
+_ACCOUNT_ENV_BLANKED = dict.fromkeys(
+    ('CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'), ''
+)
+
 _ERROR_STATUS: Mapping[str, tuple[int, str]] = {
     'authentication_failed': (401, 'authentication_error'),
     'billing_error': (402, 'billing_error'),
@@ -190,6 +197,44 @@ _ERROR_STATUS: Mapping[str, tuple[int, str]] = {
     'server_error': (500, 'api_error'),
     'unknown': (500, 'api_error'),
 }
+
+
+VERBATIM_MINIMUM_VERSION = (2, 1, 248)
+"""The first Claude Code that keeps the text it's sent verbatim, rather than expanding `@path` mentions and `/commands`."""
+
+
+class ClaudeCodeTooOld(Exception):
+    """The `claude` executable isn't the SDK's bundled one, and is older than `VERBATIM_MINIMUM_VERSION`."""
+
+    def __init__(self, cli: str, version: str | None) -> None:
+        self.cli, self.version = cli, version
+
+
+async def _cli_version(cli: str) -> str:
+    """What `claude --version` prints."""
+    result = await anyio.run_process([cli, '--version'], check=False)
+    return result.stdout.decode(errors='replace')
+
+
+def _cli_on_path() -> str | None:
+    """The `claude` in the `PATH`'s absolute directories, as the shell finds it, never one in the working directory.
+
+    `shutil.which` on Windows looks in the working directory first on Python 3.11, where a checkout could plant one.
+    """
+    names = ('claude.exe', 'claude.cmd') if sys.platform == 'win32' else ('claude',)
+    for directory in os.get_exec_path():
+        if os.path.isabs(directory):
+            for name in names:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    return candidate
+    return None
+
+
+def _bundled_cli() -> Path:
+    import claude_agent_sdk
+
+    return Path(claude_agent_sdk.__file__).parent / '_bundled' / ('claude.exe' if sys.platform == 'win32' else 'claude')
 
 
 class ClaudeCodeMcpServerNotFound(Exception):
@@ -409,6 +454,17 @@ class ClaudeCodeOptions:
 
     cli_path: str | Path | None = None
     cwd: str | Path | None = None
+    config_dir: str | Path | None = None
+
+    @property
+    def account_env(self) -> dict[str, str]:
+        """The environment that points Claude Code at `config_dir`, and its login, when one is set."""
+        if self.config_dir is None:
+            return {}
+        # A login token in the environment would win over the directory's own login.
+        directory = str(Path(self.config_dir).expanduser())
+        # Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set.
+        return {'CLAUDE_CONFIG_DIR': directory, 'CLAUDE_SECURESTORAGE_CONFIG_DIR': directory, **_ACCOUNT_ENV_BLANKED}
 
 
 _PROJECTED_FIELDS = frozenset(
@@ -720,8 +776,8 @@ class _Session:
             await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
 
 
-def _session_env(config: _SessionConfig) -> dict[str, str]:
-    env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
+def _session_env(config: _SessionConfig, options: ClaudeCodeOptions) -> dict[str, str]:
+    env = {**_ENV, **options.account_env, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
     if config.keep_transcripts:
         del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
     if config.betas:
@@ -790,6 +846,12 @@ class ClaudeCodeSessions:
     """The user's own MCP servers and claude.ai connectors, by their names in Claude Code's tool names, once found."""
     _discovery: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
     """Held while the user's servers are found, so concurrent first requests share one discovery."""
+    cli_version: Callable[[str], Awaitable[str]] = _cli_version
+    """Asks a `claude` executable its version; replaced in tests."""
+    _version_checked: bool = field(default=False, repr=False)
+    _cli: str | Path | None = field(default=None, repr=False)
+    """The `claude` the version check asked, which the SDK then runs; `None` runs the SDK's bundled one."""
+    _version_check: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
     fork_points: dict[_ForkKey, _ForkPoint] = field(default_factory=dict[_ForkKey, _ForkPoint])
     """Where this provider's sessions ended an answer, oldest first, by the conversation, the session's config and the
     digest of the history up to it.
@@ -881,15 +943,31 @@ class ClaudeCodeSessions:
             effort=config.effort,
             task_budget={'total': config.task_budget} if config.task_budget is not None else None,
             output_format={'type': 'json_schema', 'schema': request.output_schema} if request.output_schema else None,
-            cli_path=self.options.cli_path,
+            cli_path=self._cli,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_session_env(config),
+            env=_session_env(config, self.options),
             stderr=_log_stderr,
             resume=fork.session_id if fork is not None else None,
             fork_session=fork is not None,
             resume_session_at=fork.message_uuid if fork is not None else None,
         )
+
+    async def _check_version(self) -> None:
+        """Refuse a `claude` older than `VERBATIM_MINIMUM_VERSION`, asked once; the SDK's bundled one is recent enough."""
+        async with self._version_check:
+            if self._version_checked:
+                return
+            cli = self.options.cli_path
+            if cli is None and not await anyio.Path(_bundled_cli()).is_file():
+                # Without a bundled one, the SDK would run the `claude` on the `PATH`: this one, asked first.
+                cli = await anyio.to_thread.run_sync(_cli_on_path)
+            if cli is not None:
+                found = re.search(r'\b(\d+)\.(\d+)\.(\d+)\b', await self.cli_version(str(cli)))
+                if found is None or tuple(map(int, found.groups())) < VERBATIM_MINIMUM_VERSION:
+                    raise ClaudeCodeTooOld(str(cli), found and found.group(0))
+            self._cli = cli
+            self._version_checked = True
 
     async def _find_user_mcp_servers(self) -> dict[str, str]:
         """The user's own MCP servers, found once from a Claude Code process that's asked for nothing else."""
@@ -904,10 +982,10 @@ class ClaudeCodeSessions:
             strict_mcp_config=False,
             setting_sources=[],
             skills=[],
-            cli_path=self.options.cli_path,
+            cli_path=self._cli,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_ENV,
+            env={**_ENV, **self.options.account_env},
             stderr=_log_stderr,
         )
         transport = self.transport_factory(options) if self.transport_factory is not None else None
@@ -951,6 +1029,7 @@ class ClaudeCodeSessions:
     async def _start_session(
         self, request: _MessagesRequest, messages: list[_Message], fork: _ForkPoint | None = None
     ) -> _Session:
+        await self._check_version()
         session = _Session(config=_SessionConfig.of(request), loop=asyncio.get_running_loop())
         disallowed_tools = await self._inherited_servers(session, request.inherited_servers)
         system_prompt = await session.write_system_prompt()
@@ -1244,6 +1323,13 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
             session, kept = await self.sessions.open(request.headers.get(CONVERSATION_HEADER), body)
         except ClaudeCodeExited:
             return _error_response(500, 'api_error', 'Claude Code exited while it was sent the history.')
+        except ClaudeCodeTooOld as e:
+            minimum = '.'.join(map(str, VERBATIM_MINIMUM_VERSION))
+            message = (
+                f'Claude Code {e.version or "of an unknown version"} is older than {minimum}, the first that '
+                "keeps the text it's sent verbatim: update it, or leave `cli_path` unset to run the Claude Agent SDK's own."
+            )
+            return _error_response(400, 'invalid_request_error', message, retry=False)
         except ClaudeCodeMcpServerNotFound as e:
             message = f'Claude Code has no MCP server named {", ".join(map(repr, e.unknown))}; it has: {", ".join(map(repr, e.known)) or "none"}.'
             return _error_response(400, 'invalid_request_error', message, retry=False)

@@ -12,6 +12,7 @@ from types import TracebackType
 from typing import Self
 
 from pydantic_ai._genai_prices import lookup_context_window
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.claude_agent import claude_agent_model_profile
 
@@ -39,19 +40,31 @@ class ClaudeAgentProvider(AnthropicProvider):
     agent run using it is entered, so Claude Code's prompt cache carries over from one request to the next.
     """
 
-    def __init__(self, *, cli_path: str | Path | None = None, cwd: str | Path | None = None) -> None:
+    def __init__(
+        self, *, cli_path: str | Path | None = None, cwd: str | Path | None = None, config_dir: str | Path | None = None
+    ) -> None:
         """Create a new Claude Agent provider.
 
         Args:
             cli_path: The `claude` executable to run. Defaults to the one bundled with the `claude-agent-sdk` package.
-                Use Claude Code 2.1.248 or later. Older versions ignore the setting that keeps the text they're
-                sent verbatim, so an `@path` mention in a prompt or tool result puts that local file's contents in
-                the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
+                It's asked its version once, and a request fails if it's older than Claude Code 2.1.248, the first
+                that keeps the text it's sent verbatim rather than expanding `@path` mentions and `/commands`.
                 Every `claude` on the machine shares the login stored in Claude Code's configuration directory.
             cwd: The working directory Claude Code runs in, which it tells the model about. Defaults to the current
                 working directory.
+            config_dir: The Claude Code configuration directory to run with, which holds the login it signs requests
+                with, set as Claude Code's `CLAUDE_CONFIG_DIR`. Defaults to Claude Code's own, usually `~/.claude`. Sign
+                in to another account with `CLAUDE_CONFIG_DIR=<dir> claude auth login`, and give each account its own
+                provider to use several in one process. A login token in the environment, such as
+                `CLAUDE_CODE_OAUTH_TOKEN`, doesn't reach Claude Code when this is set, so the directory's login is used.
+                It must be absolute (or start with `~`): Claude Code would take a relative one from `cwd`, not from
+                where you signed in.
         """
-        self._sessions = ClaudeCodeSessions(ClaudeCodeOptions(cli_path=cli_path, cwd=cwd))
+        if config_dir is not None:
+            config_dir = Path(config_dir).expanduser()
+            if not config_dir.is_absolute():
+                raise UserError(f'`config_dir` must be an absolute path, not {str(config_dir)!r}.')
+        self._sessions = ClaudeCodeSessions(ClaudeCodeOptions(cli_path=cli_path, cwd=cwd, config_dir=config_dir))
         transport = ClaudeCodeTransport(self._sessions)
         client = AsyncAnthropic(
             api_key='claude-agent',

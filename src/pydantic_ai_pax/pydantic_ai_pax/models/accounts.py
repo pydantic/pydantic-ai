@@ -12,6 +12,7 @@ from functools import cache
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.models import claude_agent
 from pydantic_ai_pax.models.profiles import DEFAULT, account, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
 
@@ -94,6 +95,8 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
 def sign_out(store: SettingsStore, item: Account) -> str:
     """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens."""
     store.remove_account(provider=item.provider, profile=item.profile)
+    if item.provider == claude_agent.ACCOUNT and item.profile is not None:
+        return claude_agent.sign_out_message(item.profile)
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
     forget_connection(account=account(item.provider, item.profile))
@@ -109,14 +112,14 @@ class LoginChoice:
     provider: str
     """The model prefix the account runs."""
     kind: str
-    """`subscription`, `connection`, `plugin`, or `api key`; an API-key provider's default is the environment."""
+    """`subscription`, `connection`, `plugin`, `claude code`, or `api key`; an API-key provider's default is the environment."""
     profiles: bool
     """Whether it can have more than the default account."""
 
     @property
     def has_default(self) -> bool:
-        """Whether the account without a profile is one Pax signs in, rather than the environment's key."""
-        return self.kind != 'api key'
+        """Whether the account without a profile is one Pax signs in, rather than the environment's key or Claude Code's own."""
+        return self.kind not in ('api key', 'claude code')
 
 
 def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
@@ -127,6 +130,9 @@ def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
         choices.append(
             LoginChoice(login=name, provider=provider, kind='plugin', profiles=plugin.profile_handler is not None)
         )
+    choices.append(
+        LoginChoice(login=claude_agent.ACCOUNT, provider=claude_agent.ACCOUNT, kind='claude code', profiles=True)
+    )
     choices += [LoginChoice(login=name, provider=name, kind='connection', profiles=True) for name in CONNECTIONS]
     taken = {choice.provider for choice in choices}
     choices += [

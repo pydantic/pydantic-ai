@@ -5,7 +5,7 @@ from collections.abc import Iterable
 CLAI_PROVIDERS = frozenset({'chain', 'github-copilot', 'openai-codex', 'openrouter', 'vllm'})
 """Prefixes Pax's own model resolver handles before Pydantic AI sees the name."""
 
-LOGINS = ('openai-codex', 'github-copilot')
+LOGINS = ('openai-codex', 'github-copilot', 'claude-agent')
 """`/login NAME` sign-ins Pax ships, named after the model prefix each one unlocks."""
 
 LOGIN_ALIASES = {'codex': 'openai-codex', 'copilot': 'github-copilot'}

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
+import sys
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -622,6 +625,25 @@ async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Pat
     assert session.options.cwd == tmp_path
 
 
+async def test_config_dir_also_picks_the_store_claude_code_keeps_the_login_in(monkeypatch: pytest.MonkeyPatch):
+    """Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set."""
+    monkeypatch.setenv('CLAUDE_SECURESTORAGE_CONFIG_DIR', '/elsewhere')
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider(config_dir='~/.claude-work')
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+
+    await Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider)).run('Hi')
+
+    [session] = fake.sessions
+    assert session.options.env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == str(Path.home() / '.claude-work')
+
+
+def test_a_relative_config_dir_is_refused():
+    """Claude Code would take it from `cwd`, not from where the user signed in, and so maybe use another login."""
+    with pytest.raises(UserError, match="`config_dir` must be an absolute path, not 'work'"):
+        ClaudeAgentProvider(config_dir='work')
+
+
 async def test_a_failing_session_close_still_exits_the_provider():
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
     provider = ClaudeAgentProvider()
@@ -1180,6 +1202,98 @@ async def test_a_strict_tool_is_refused():
     assert 'Double 2.' not in str(exc_info.value.body)
     assert 'input_value' not in str(exc_info.value.body)
     assert fake.sessions == []
+
+
+def claude_agent_at(cli_path: str | None, version: str, *responses: FakeResponse) -> tuple[Agent[None, str], list[str]]:
+    """An agent whose provider runs the `claude` at `cli_path` (or its default), which says it's `version`, and the
+    executables asked."""
+    fake = FakeClaudeCode(list(responses))
+    provider = ClaudeAgentProvider(cli_path=cli_path)
+    sessions = provider._sessions  # pyright: ignore[reportPrivateUsage]
+    sessions.transport_factory = fake
+    asked: list[str] = []
+
+    async def cli_version(cli: str) -> str:
+        asked.append(cli)
+        return f'{version} (Claude Code)\n'
+
+    sessions.cli_version = cli_version
+    return Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0})), asked
+
+
+async def test_a_claude_code_too_old_to_keep_text_verbatim_is_refused():
+    """Before 2.1.248, Claude Code expands `@path` mentions and runs `/commands` in the text it's sent."""
+    agent, asked = claude_agent_at('/opt/claude/bin/claude', '2.1.247')
+
+    with pytest.raises(ModelHTTPError, match=re.escape('Claude Code 2.1.247 is older than 2.1.248')):
+        await agent.run('Hi')
+
+    assert asked == ['/opt/claude/bin/claude']
+
+
+async def test_a_claude_code_whose_version_cant_be_read_is_refused():
+    agent, _ = claude_agent_at('/opt/claude/bin/claude', 'unknown')
+
+    with pytest.raises(ModelHTTPError, match='Claude Code of an unknown version is older'):
+        await agent.run('Hi')
+
+
+async def test_a_recent_enough_claude_code_is_asked_its_version_once():
+    agent, asked = claude_agent_at(
+        '/opt/claude/bin/claude', '2.1.248', FakeResponse([text('A.')]), FakeResponse([text('B.')])
+    )
+
+    await agent.run('One.')
+    await agent.run('Two.')
+
+    assert asked == ['/opt/claude/bin/claude']
+
+
+@pytest.mark.parametrize('on_path', [True, False])
+async def test_without_a_bundled_claude_code_the_one_on_the_path_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: bool
+):
+    """A `claude-agent-sdk` without a bundled Claude Code, as from its sdist, runs the `claude` on the `PATH`."""
+    monkeypatch.setattr(_claude_agent_sessions, '_bundled_cli', lambda: tmp_path / 'no-bundled-claude')
+    if on_path:
+        (tmp_path / 'claude').write_text('')
+        (tmp_path / 'claude').chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    agent, asked = claude_agent_at(None, '2.1.300', FakeResponse([text('Hi.')]))
+
+    await agent.run('Hi')
+
+    assert asked == ([str(tmp_path / 'claude')] if on_path else [])
+
+
+async def test_a_claude_in_the_working_directory_isnt_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Only the `PATH`'s absolute directories are searched: a checkout can't plant the `claude` that's run."""
+    monkeypatch.setattr(_claude_agent_sessions, '_bundled_cli', lambda: tmp_path / 'no-bundled-claude')
+    (tmp_path / 'claude').write_text('')
+    (tmp_path / 'claude').chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PATH', os.curdir)
+    agent, asked = claude_agent_at(None, '2.1.300', FakeResponse([text('Hi.')]))
+
+    await agent.run('Hi')
+
+    assert asked == []
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='runs a shell script')
+async def test_claude_codes_version_is_what_it_prints(tmp_path: Path):
+    cli = tmp_path / 'claude'
+    cli.write_text('#!/bin/sh\necho "2.1.300 (Claude Code)"\n')
+    cli.chmod(0o755)
+
+    assert await _claude_agent_sessions._cli_version(str(cli)) == '2.1.300 (Claude Code)\n'  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_the_sdks_bundled_claude_code_isnt_asked_its_version():
+    agent, asked = claude_agent_at(None, '2.1.300', FakeResponse([text('Hi.')]))
+
+    assert (await agent.run('Hi')).output == 'Hi.'
+    assert asked == []
 
 
 async def test_the_transport_refuses_a_body_field_it_doesnt_serve():

@@ -162,9 +162,11 @@ async def test_login_runs_a_plugin_sign_in_and_lists_it_in_usage() -> None:
     auth = CodexAuth(Console(file=io.StringIO()), read_line=never_pasted)
     plugins = {'claude': PluginLogin(name='claude', handler=claude)}
     assert await login_command(['claude'], codex=auth, plugins=plugins) == 'Signed in to Claude Code.'
-    with pytest.raises(ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\|claude\]\[@PROFILE\]$'):
+    with pytest.raises(
+        ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\|claude-agent\|claude\]\[@PROFILE\]$'
+    ):
         await login_command(['grok'], codex=auth, plugins=plugins)
-    with pytest.raises(ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\]\[@PROFILE\]$'):
+    with pytest.raises(ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\|claude-agent\]\[@PROFILE\]$'):
         await login_command(['codex', 'extra'], codex=auth)
 
 

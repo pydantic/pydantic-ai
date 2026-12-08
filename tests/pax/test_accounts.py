@@ -153,6 +153,7 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
         ('subscription', 'github-copilot', 'github-copilot'),
         ('plugin', 'claude', 'claude-code'),
         ('plugin', 'solo', 'solo'),
+        ('claude code', 'claude-agent', 'claude-agent'),
         ('connection', 'openrouter', 'openrouter'),
         ('connection', 'vllm', 'vllm'),
         ('api key', 'anthropic', 'anthropic'),

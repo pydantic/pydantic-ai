@@ -338,12 +338,14 @@ async def new_account(store: SettingsStore, plugins: Mapping[str, PluginLogin], 
 _KINDS = {
     'subscription': 'Subscription',
     'plugin': 'Plugin sign-in',
+    'claude code': 'Claude Code',
     'connection': 'Connection',
     'api key': 'API key',
 }
 _HOW = {
     'subscription': 'Signs in through the browser.',
     'plugin': 'Signs in through the plugin.',
+    'claude code': "Runs Claude Code's own sign-in in the terminal; the default account is your normal Claude Code login.",
     'connection': 'Asks for a server or key, as /model add does.',
     'api key': 'Asks for a key or a /keys entry. Other settings come from the environment.',
 }
@@ -381,7 +383,11 @@ async def sign_out_account(store: SettingsStore, item: Account, dialogs: Dialogs
         title=f'Sign out of {item.login}?',
         yes='Sign out',
         no='Keep account',
-        description='Deletes the saved login. Models naming this account stop working.',
+        description=(
+            'Deletes the saved login. Models naming this account stop working.'
+            if item.plugin_login is None
+            else 'Removes it from the list. The sign-in itself stays; Pax then says how to end it.'
+        ),
     ):
         return ''
     return await to_thread.run_sync(sign_out, store, item)

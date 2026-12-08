@@ -44,8 +44,31 @@ provider = ClaudeAgentProvider(cli_path='/usr/local/bin/claude', cwd='/srv/my-ap
 agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider))
 ```
 
-!!! warning "Use Claude Code 2.1.248 or later"
-    Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, an `@path` mention in a prompt or tool result puts that local file's contents in the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
+!!! note "Claude Code 2.1.248 or later"
+    Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim: an `@path` mention in a prompt or tool result would put that local file's contents in the request, and a leading `/command` would run a slash command. So a `claude` other than the one bundled with `claude-agent-sdk`, such as a `cli_path`, is asked its version once, and a request fails with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] when it's older or doesn't say.
+
+### Several accounts
+
+Claude Code keeps its login in its configuration directory, `~/.claude` unless `CLAUDE_CONFIG_DIR` says otherwise. To sign in to another of your accounts, give it a directory of its own and sign in there with Claude Code's own login:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+```
+
+Then pass that directory as `config_dir`. Each provider runs its own Claude Code processes, so agents on different accounts can run side by side in one program:
+
+```python {title="claude_agent_accounts.py" test="skip - requires a Claude Code sign-in"}
+from pydantic_ai import Agent
+from pydantic_ai.models.claude_agent import ClaudeAgentModel
+from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
+
+personal = Agent('claude-agent:{{ anthropic:medium.name }}')
+work = Agent(
+    ClaudeAgentModel('{{ anthropic:medium.name }}', provider=ClaudeAgentProvider(config_dir='~/.claude-work'))
+)
+```
+
+With `config_dir` set, Claude Code uses that directory's login even when a login token such as `CLAUDE_CODE_OAUTH_TOKEN` is in the environment. Pydantic AI still never opens the directory or reads the login: only Claude Code does. Each account has to be your own, under Anthropic's [terms](https://www.anthropic.com/legal/consumer-terms) for sharing account access.
 
 ## How it works
 

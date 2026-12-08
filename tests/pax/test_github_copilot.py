@@ -315,7 +315,7 @@ async def test_login_command(
     assert store.overrides()['model'] == selected
     assert 'Added 3 GitHub Copilot models.' in output.getvalue()
     assert (f'Selected {selected}.' in output.getvalue()) is (current is None)
-    assert 'Usage: /login [openai-codex|github-copilot]' in output.getvalue()
+    assert 'Usage: /login [openai-codex|github-copilot|claude-agent]' in output.getvalue()
     assert 'fake-access' not in output.getvalue()
 
 
