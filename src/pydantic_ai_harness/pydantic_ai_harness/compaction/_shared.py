@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from itertools import takewhile
 from typing import (
     TYPE_CHECKING,
@@ -1230,12 +1230,20 @@ def _with_cleared_nested_returns(metadata: dict[str, object]) -> dict[str, objec
     cleared: dict[object, object] = {}
     for key, nested in returns.items():
         if _is_tool_return(nested):
-            cleared[key] = replace(nested, content=_NESTED_RETURN_CLEARED)
+            cleared[key] = _cleared_nested(nested)
         elif is_str_dict(nested):
             cleared[key] = {**nested, 'content': _NESTED_RETURN_CLEARED}
         else:
             cleared[key] = nested
     return {**metadata, 'tool_returns': cleared}
+
+
+def _cleared_nested(part: ToolReturnPart) -> ToolReturnPart:
+    """*part* with the marker as content; a typed part whose content has a declared shape becomes a plain one."""
+    if _has_clearable_type(part):
+        return replace(part, content=_NESTED_RETURN_CLEARED)
+    plain = {f.name: getattr(part, f.name) for f in fields(ToolReturnPart) if f.name != 'content'}
+    return ToolReturnPart(**plain, content=_NESTED_RETURN_CLEARED)
 
 
 def _is_tool_return(value: object) -> TypeGuard[ToolReturnPart]:
@@ -1254,11 +1262,17 @@ def is_cleared_return(part: ToolReturnPart, placeholder: str) -> bool:
     don't count. A typed result must also carry the mark `cleared_return` leaves in its metadata, as
     its content is the tool's output and may equal the placeholder by coincidence. A plain
     `ToolReturnPart` counts without the mark: histories cleared before the mark existed only ever
-    cleared plain parts.
+    cleared plain parts. A Code Mode `run_code` result needs the mark too, so code that prints the
+    placeholder can't keep its nested returns from being cleared.
     """
     if str(part.content) != placeholder:
         return False
-    return type(part) is ToolReturnPart or has_cleared_mark(part)
+    unmarked_ok = type(part) is ToolReturnPart and not _is_code_mode_result(part)
+    return unmarked_ok or has_cleared_mark(part)
+
+
+def _is_code_mode_result(part: ToolReturnPart) -> bool:
+    return is_str_dict(part.metadata) and part.metadata.get('code_mode') is True
 
 
 PLACEHOLDER_FUNCTION_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'
@@ -1283,7 +1297,8 @@ def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPar
     own output.
     """
     if isinstance(placeholder, str):
-        return cleared_return(part, placeholder) if str(part.content) != placeholder else None
+        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        return None if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
     if not is_str_dict(metadata) or has_cleared_mark(part) or not _has_clearable_type(part):
         return None

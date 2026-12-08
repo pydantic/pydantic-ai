@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import to_jsonable_python
@@ -29,6 +31,11 @@ from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileRead
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 CLEARED = '[tool result cleared]'
+_BLOBS_CODE = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
+
+
+def _call_id_placeholder(part: ToolReturnPart) -> str:
+    return f'[{part.tool_call_id}]'
 
 
 def _first_line(part: ToolReturnPart) -> str:
@@ -583,9 +590,21 @@ class TestClearToolResultsTargeting:
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-async def test_clearing_a_run_code_result_clears_its_nested_returns():
+@pytest.mark.parametrize(
+    ('code', 'placeholder', 'expected'),
+    [
+        pytest.param(_BLOBS_CODE, CLEARED, CLEARED, id='string'),
+        pytest.param(_BLOBS_CODE, _call_id_placeholder, '[rc]', id='function'),
+        # Code returning the placeholder itself doesn't count as an earlier clear.
+        pytest.param(
+            f'await read_blob(i=0)\nawait read_blob(i=1)\n{CLEARED!r}', CLEARED, CLEARED, id='placeholder-output'
+        ),
+    ],
+)
+async def test_clearing_a_run_code_result_clears_its_nested_returns(
+    code: str, placeholder: str | Callable[[ToolReturnPart], str], expected: str
+):
     """`CodeMode` keeps each nested call's full result in `metadata['tool_returns']`, unseen by the model (#16758)."""
-    code = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
     responses = [
         ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='rc')]),
         ModelResponse(parts=[TextPart('done')]),
@@ -605,9 +624,10 @@ async def test_clearing_a_run_code_result_clears_its_nested_returns():
         )
 
     history = (await agent().run('Read the blobs')).all_messages()
-    result = await agent(ClearToolResults(max_messages=1, keep_pairs=0)).run('Again', message_history=history)
+    clear = ClearToolResults[None](max_messages=1, keep_pairs=0, placeholder=placeholder)
+    result = await agent(clear).run('Again', message_history=history)
 
     cleared = _returns(result.all_messages())['rc']
-    assert cleared.content == CLEARED
+    assert cleared.content == expected
     nested = to_jsonable_python(cleared.metadata['tool_returns'])
     assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2

@@ -338,6 +338,8 @@ async def test_clear_tool_results_clears_typed_nested_returns_the_same_way_after
 
     run_code, own = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
 
+    if not round_trip:
+        assert type(run_code.metadata['tool_returns']['1']) is ToolReturnPart
     *nested, odd = to_jsonable_python(run_code.metadata['tool_returns']).values()
     assert [(value['part_kind'], value['content']) for value in nested] == [
         ('tool-return', '[cleared with the enclosing result]'),

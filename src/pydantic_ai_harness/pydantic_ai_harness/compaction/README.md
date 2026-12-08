@@ -830,6 +830,8 @@ floor): their structured content is re-parsed later, and rewriting it via `datac
 would bypass validation and corrupt the part. `FileSystem`'s typed `read_file` results
 (`ReadFileReturnPart`) are cleared and keep their type, unless their `metadata` is neither `None`
 nor a `dict`: clearing marks the `metadata`, so a result that can't hold the mark stays uncleared.
+Clearing a Code Mode `run_code` result also replaces the content of each nested return in its
+`metadata['tool_returns']` with `[cleared with the enclosing result]`.
 
 With `max_messages`, the count starts after the last cleared result, since clearing removes no
 messages. Clearing thus happens in batches: the next clear waits until more than `max_messages`

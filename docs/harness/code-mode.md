@@ -649,6 +649,8 @@ for msg in result.all_messages():
             tool_returns = metadata['tool_returns']  # dict[str, ToolReturnPart]
 ```
 
+Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
+
 ## Recognizing `run_code` calls
 
 `run_code` declares the `'code_mode.run_code'` [tool kind](../tools-advanced.md#typed-tool-parts), so its call parts are promoted to `RunCodeCallPart` (from `pydantic_ai_harness.code_mode`). Hooks and history processors can match them with `isinstance` instead of by tool name, and read the code from `code`, or all arguments, validated as `RunCodeArgs`, from `typed_args`:
