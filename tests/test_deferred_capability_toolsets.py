@@ -317,15 +317,8 @@ async def test_a_toolset_whose_exit_fails_during_a_failed_load_does_not_mask_the
     """A cleanup error while rolling back is not shown, and the toolsets after it are still exited."""
 
     class ExitFails(_Probe):
-        def __init__(self) -> None:
-            super().__init__()
-            self.listings = 0
-
         async def get_tools(self, ctx: RunContext[Any]):
-            self.listings += 1
-            if self.listings % 2 == 0:
-                raise RuntimeError('listing failed')
-            return await super().get_tools(ctx)
+            raise RuntimeError('listing failed')
 
         async def __aexit__(self, *args: Any) -> bool | None:
             await super().__aexit__(*args)
@@ -338,6 +331,7 @@ async def test_a_toolset_whose_exit_fails_during_a_failed_load_does_not_mask_the
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[capability]).run('hi')
 
     assert "Couldn't load capability 'billing'" in str(result.output)
+    assert '(RuntimeError)' in str(result.output)
     assert 'sekret' not in str(result.output)
     assert (first.exits, second.exits) == (1, 1)
 
