@@ -116,7 +116,11 @@ one oversized part, not a large total.
 > summary](#model-inheritance) carries the user's original request. The `CompactionStrategy` and
 > `SupportsFocus` protocols were removed: a strategy is a capability that compacts in its
 > `compact_history` hook and reads the focus from `CompactionRequest.focus`. Importing either raises
-> an `ImportError` saying so.
+> an `ImportError` saying so. `ReportContextUsage` registered after a strategy used to measure the
+> history that strategy had compacted, since both ran before the request; compaction now runs in
+> core's compaction step, after it, so a reading taken when compaction runs is the size before
+> compaction. Pass [`measure_after_compaction=True`](#reporting-usage-reportcontextusage) to also
+> measure the compacted history.
 
 Token counts anchor on the latest response's provider-reported `input_tokens`, which measured the
 whole request, so only messages added since are estimated, with a `tokenizer` callable such as
@@ -1375,9 +1379,12 @@ and `CompactionThreshold` asks again on the next request that's still over it.
 
 The end event follows when a strategy compacted, with the `CompactionRecord` the run result lists in
 `compactions`; its `handler` is the strategy's identifier. Every strategy leaves a `CompactionPart`
-for the record: a summary, or a note of the messages it left out or the results it cleared. A
-strategy that declines, because there was nothing to compact, leaves the start event without an end
-event.
+for the record: a summary, or a note of the messages it left out or the results it cleared. So every
+strategy that compacted emits the end event, the ones that only drop or clear included:
+`SlidingWindowCompaction`, `ClearToolResults`, `DeduplicateFileReads`, `ResetCompaction` and a
+`RelevanceCompaction` without a `summarizer` leave a note of what they left out, and the record
+locates it. On earlier releases they left no part and emitted only the start event. A strategy that
+declines, because there was nothing to compact, leaves the start event without an end event.
 
 `TieredCompaction` is one handler, so its tiers emit one pair, with handler `tiered`, and cancelling
 the start event skips every tier. `FallbackCompaction` emits one pair too, with the handler of the
