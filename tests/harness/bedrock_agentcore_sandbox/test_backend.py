@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 import anyio
 import anyio.to_thread
 import botocore.session
 import pytest
 from botocore.exceptions import ClientError, ConnectionClosedError, NoCredentialsError, ReadTimeoutError
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai.workspaces import (
     WorkspaceError,
@@ -362,12 +363,50 @@ async def test_a_read_stops_at_the_size_the_file_had(
         with path.open('ab') as file:
             file.write(b'more')
 
-    async def growing(*args: Any, **kwargs: Any) -> Any:
+    async def growing(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
         await anyio.to_thread.run_sync(grow)
-        return await code(*args, **kwargs)
+        return await code(adapter, operation, **arguments)
 
     monkeypatch.setattr(backend, '_code', growing)
     assert await backend.read_bytes(str(path)) == b'0123456789more'
+
+
+@pytest.mark.parametrize(('data', 'eof'), [(b'01234', False), (b'', False)], ids=['oversized', 'stalled'])
+async def test_a_read_reply_that_breaks_the_request_is_refused(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch, data: bytes, eof: bool
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
+    path = fake_agentcore.home / 'note'
+    path.write_bytes(b'0123456789')
+
+    async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
+        if operation == 'read':
+            return {'data': base64.b64encode(data).decode(), 'eof': eof}
+        return await code(adapter, operation, **arguments)
+
+    code = backend._code  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(backend, '_code', forged)
+    with pytest.raises(WorkspaceError, match='byte read of'):
+        await backend.read_bytes(str(path))
+
+
+async def test_inline_output_beyond_the_request_is_refused(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
+    code = backend._code  # pyright: ignore[reportPrivateUsage]
+
+    async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
+        if operation == 'finished':
+            out = base64.b64encode(b'01234').decode()
+            return {'exit_code': '0', 'size': 5, 'out': out, 'err': '', 'replaced': False}
+        return await code(adapter, operation, **arguments)
+
+    monkeypatch.setattr(backend, '_code', forged)
+    with pytest.raises(WorkspaceError, match='more inline command output'):
+        await backend.run(['true'])
 
 
 async def test_an_empty_write_creates_the_file(fake_agentcore: FakeAgentCore) -> None:

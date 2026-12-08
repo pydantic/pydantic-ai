@@ -397,8 +397,9 @@ async def stop_session(ref: WorkspaceRef, *, region_name: str | None) -> None:
         await anyio.to_thread.run_sync(stop)
 
 
-def _decode(encoded: str) -> str:
-    return base64.b64decode(encoded).decode(errors='replace')
+def _decode(encoded: str, limit: int) -> str:
+    """The last `limit` bytes of base64 output, decoded: the agent's code shares the kernel, so a reply can be any size."""
+    return base64.b64decode(encoded)[-limit:].decode(errors='replace')
 
 
 class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath):
@@ -549,6 +550,9 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             size = _READ_CHUNK_BYTES if limit is None else min(_READ_CHUNK_BYTES, limit - offset)
             chunk = await self._code(_CHUNK, 'read', path=path, offset=offset, size=size)
             data = base64.b64decode(chunk['data'])
+            # The kernel is shared with the agent's code: refuse a reply that overshoots or stalls the read.
+            if len(data) > size or (size and not data and not chunk['eof']):
+                raise WorkspaceError(f'AgentCore returned {len(data)} bytes for a {size}-byte read of {path!r}.')
             chunks.append(data)
             offset += len(data)
             if chunk['eof'] or offset == limit:
@@ -635,7 +639,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                     # error; read what it wrote and clean up whatever the outcome.
                     logger.debug('Could not stop AgentCore task %s', task_id, exc_info=True)
             out, err = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
-            partial = (_decode(out), _decode(err))
+            partial = (_decode(out, _PARTIAL_OUTPUT_BYTES), _decode(err, _PARTIAL_OUTPUT_BYTES))
             await self._code(_NONE, 'clean_up', directory=directory)
 
         # The deadline covers the command only; `stop` makes three calls, so it gets more than the default grace.
@@ -690,7 +694,12 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                 f'The AgentCore command recorded an exit code that is not a number: {exit_code!r}'
             ) from None
         if finished['out'] is not None and finished['err'] is not None:
-            return CommandResult(exit_code=code, stdout=_decode(finished['out']), stderr=_decode(finished['err']))
+            stdout, stderr = base64.b64decode(finished['out']), base64.b64decode(finished['err'])
+            if len(stdout) + len(stderr) > _READ_CHUNK_BYTES:
+                raise WorkspaceError('AgentCore returned more inline command output than was asked for.')
+            return CommandResult(
+                exit_code=code, stdout=stdout.decode(errors='replace'), stderr=stderr.decode(errors='replace')
+            )
         out, err = f'{directory}/out', f'{directory}/err'
         if finished['size'] <= _MAX_OUTPUT_BYTES:
             # A process the command left in the background can still be writing, so the reads stop at the limit too.
