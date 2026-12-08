@@ -333,7 +333,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     or after resolving symlinks, so everything beneath a match is skipped too, while the directories above it are
     still surfaced. The default covers directories package managers install into, whose instruction files are
     written for the package's own contributors and would otherwise take precedence over the project's, and the
-    directories projects vendor third-party code into. Matching is case-sensitive.
+    directories projects vendor third-party code into. Matching ignores case, as a case-insensitive volume opens
+    `Vendor` as `vendor`.
 
     A directory holding a `.git` file is skipped too, with everything beneath it: that's how Git marks a submodule
     (and a linked worktree), a separate repository whose instruction files aren't the project's. The working
@@ -773,7 +774,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             parts = directory.relative_to(working_dir).parts
         except ValueError:
             return False
-        return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude)
+        folded = [pattern.casefold() for pattern in self.nested_exclude]
+        return any(fnmatchcase(part.casefold(), pattern) for part in parts for pattern in folded)
 
     async def _enqueue_directory(
         self,
@@ -814,7 +816,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         raw = context_file_part_content(context_file)
         # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside `directory`.
         lowered = lowered or await _in_nested_clone(ctx.workspace, context_file.path, directory)
-        operator_text = None if lowered else _inline_text(context_file, source, label)
+        # Only text that can be inlined is checked for a look-alike frame, which normalizes all of it: a pointer, or a
+        # file over the budget, sends none of it.
+        operator_text = None if lowered or not self._fits(len(raw)) else _inline_text(context_file, source, label)
         content = raw if operator_text is None else operator_text
         # A note an earlier version, or the other kind, left holds the file's text as it was sent then.
         if self._already_noted(key, in_history, (raw, content)):
@@ -825,14 +829,18 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # finds no note holding what it wrote, may surface it once more.
         if written_file is not None and await self._same_file(ctx.workspace, written_file, context_file.path):
             return
-        used = self._window_chars + sum(len(pending) for pending in self._pending_inlined.values())
-        inline = self.nested_inject == 'contents' and (
-            self.nested_max_chars is None or used + len(content) <= self.nested_max_chars
-        )
+        inline = self._fits(len(content))
         if inline:
             self._pending_inlined[key] = content
         ctx.enqueue(
             _note(source, key, label=label, content=content if inline else None, operator=operator_text is not None)
+        )
+
+    def _fits(self, length: int) -> bool:
+        """Whether a note inlining `length` characters is allowed: not in pointer mode, and within `nested_max_chars`."""
+        used = self._window_chars + sum(len(pending) for pending in self._pending_inlined.values())
+        return self.nested_inject == 'contents' and (
+            self.nested_max_chars is None or used + length <= self.nested_max_chars
         )
 
     def _already_noted(self, key: str, in_history: dict[str, str | None], texts: tuple[str, str]) -> bool:

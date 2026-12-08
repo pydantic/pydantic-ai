@@ -1389,6 +1389,33 @@ AAAAAAAAAAAAAAAAAAAA
             ]
         )
 
+    def test_a_directory_name_matches_the_exclusions_whatever_its_case(self) -> None:
+        """A case-insensitive volume opens `NODE_MODULES` as `node_modules`, and `realpath` keeps the case it was given."""
+        repo_context = RepoContext(autoload_instructions=False)
+        assert repo_context._nested_excluded(Path('/w/pkg/NODE_MODULES/dep'), Path('/w'))  # pyright: ignore[reportPrivateUsage]
+        assert repo_context._nested_excluded(Path('/w/Vendor'), Path('/w'))  # pyright: ignore[reportPrivateUsage]
+        assert not repo_context._nested_excluded(Path('/w/pkg/src'), Path('/w'))  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.parametrize('limit', [pytest.param(5, id='over-budget'), pytest.param(None, id='pointer')])
+    async def test_a_file_that_is_not_inlined_is_not_checked_for_a_frame(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | None
+    ) -> None:
+        """Checking text for a look-alike frame normalizes all of it, so it is skipped for text that is not sent."""
+        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY' * 10)
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+
+        def checked(text: str) -> bool:
+            raise AssertionError('the file was checked')
+
+        monkeypatch.setattr(capability, 'resembles_frame', checked)
+        result = await self._read_files(
+            tmp_path,
+            ['sub/one.py'],
+            nested_inject='contents' if limit is not None else 'pointer',
+            nested_max_chars=limit if limit is not None else 32_000,
+        )
+        assert _repo_notes(result.all_messages()) == snapshot(['<context_file_path>sub/AGENTS.md</context_file_path>'])
+
     async def test_budget_is_accepted_and_ignored_with_pointers(self, tmp_path: Path) -> None:
         _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
         _write(tmp_path / 'sub' / 'one.py', 'one')
@@ -1445,6 +1472,7 @@ TTTTTTTTTTTTTTTTTTTT
         [
             pytest.param(None, ['pkg/AGENTS.md'], id='default-skips-node-modules'),
             pytest.param(('d?p',), ['pkg/AGENTS.md', 'pkg/node_modules/AGENTS.md'], id='custom-pattern'),
+            pytest.param(('NODE_MODULES',), ['pkg/AGENTS.md'], id='pattern-ignores-case'),
             pytest.param(
                 (), ['pkg/AGENTS.md', 'pkg/node_modules/AGENTS.md', 'pkg/node_modules/dep/AGENTS.md'], id='none'
             ),
@@ -2287,6 +2315,36 @@ NESTED BODY
         assert [(type(note), note.content) for note in notes] == [
             (ContextFileInstructionPart, '<context-file path="sub/CLAUDE.md">\nEDITED BODY\n</context-file>')
         ]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_a_file_the_model_wrote_through_a_link_to_the_instruction_file_is_not_surfaced_again(
+        self, tmp_path: Path
+    ) -> None:
+        """A full write the model made under a name outside `filenames` is its own text, so no note repeats it."""
+        _write(tmp_path / 'sub' / 'CLAUDE.md', 'NESTED BODY')
+        # Only `AGENTS.md` is configured, so the file the model writes isn't named in `filenames`.
+        (tmp_path / 'sub' / 'AGENTS.md').symlink_to('CLAUDE.md')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                args = json.dumps({'path': 'sub/CLAUDE.md', 'content': 'WRITTEN BODY'})
+                yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='call')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path, content_hashes=False),
+                RepoContext(
+                    filenames=['AGENTS.md'],
+                    autoload_instructions=False,
+                    nested_traversal=True,
+                    nested_inject='contents',
+                ),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert self._note_parts(result.all_messages()) == []
 
     async def test_filesystem_rooted_above_the_workspace_resolves_against_its_own_root(self, tmp_path: Path) -> None:
         project = tmp_path / 'project'
