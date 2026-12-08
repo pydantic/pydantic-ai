@@ -400,7 +400,7 @@ class TestSubAgentsForwardDeferredCalls:
 
     async def test_a_child_call_answer_resumes_as_it_was_given(self) -> None:
         """A plain answer that spells a tool return or a file stays data; a `ToolReturn` answer keeps its files."""
-        plain = {
+        plain: dict[str, Any] = {
             'kind': 'tool-return',
             'return_value': 'see attached',
             'content': [
