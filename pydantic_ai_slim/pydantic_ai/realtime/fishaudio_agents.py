@@ -1604,7 +1604,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             yield connection
         finally:
             await opening.__aexit__(None, None, None)
-            if not connection.ended_cleanly:
+            if not connection._ended_cleanly:  # pyright: ignore[reportPrivateUsage]
                 await self._end_session_rest(session.session_id)
 
 
@@ -1643,8 +1643,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._turn_interrupted = False
         self._agent_state: str | None = None
         self._active_agent_segments: set[str] = set()
-        self._interrupted_segments: set[str] = set()
-        self._suppress_interrupted_audio = False
+        self._barge_in_pending = False
         self._transcript_tail_deadline: float | None = None
         self._session_ended = False
         self._hangup_sent = False
@@ -1671,7 +1670,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return self._end_reason
 
     @property
-    def ended_cleanly(self) -> bool:
+    def _ended_cleanly(self) -> bool:
         """Whether the server announced `session.ended` or the connection delivered `user.hangup`."""
         return self._session_ended or self._hangup_sent
 
@@ -1926,7 +1925,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if self._agent_state != 'speaking':
             self._response_open = False
         self._turn_interrupted = False
-        self._suppress_interrupted_audio = False
         self._transcript_tail_deadline = None
         if not call.expects_response:
             self._fire_and_forget_tool_call_ids.add(call.call_id)
@@ -1998,7 +1996,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _handle_audio_chunk(self, event: _AudioChunkEvent) -> RealtimeFrame:
         # LiveKit's remote agent audio track continuously emits silent PCM frames while idle, listening,
         # or thinking; gate playback on `lk.agent.state == 'speaking'` so idle silence never opens a turn.
-        if self._text_output or self._suppress_interrupted_audio or self._agent_state != 'speaking' or not event.data:
+        if self._text_output or self._agent_state != 'speaking' or not event.data:
             return []
         ended = self._end_calls() if self._calls_open and not self._response_open else []
         self._response_open = True
@@ -2013,15 +2011,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         ended: list[RealtimeCodecEvent] = []
         if self._calls_open and not self._response_open:
             ended.extend(self._end_calls())
-        # User speaking while the agent is actively speaking indicates a barge-in.
-        # Close the interrupted response immediately and suppress straggling audio/transcript frames
-        # until `lk.agent.state` leaves `'speaking'` or a new segment/tool call opens.
+        # Do not cut off the open reply or mute audio on user transcription alone: the server may keep
+        # speaking (e.g. `first_message_interruptible=False` or an ignored backchannel). Mark barge-in
+        # pending and only report an interruption if the server stops speaking without new reply text.
         if self._response_open and self._agent_state == 'speaking' and event.text:
-            self._interrupted_segments.update(self._active_agent_segments)
-            self._active_agent_segments.clear()
-            self._suppress_interrupted_audio = True
-            ended.append(RealtimeResponseInterruptedEvent())
-            ended.extend(self._finalize_response(interrupted=True))
+            self._barge_in_pending = True
         transcript = InputTranscript(
             text=event.text,
             is_final=event.is_final,
@@ -2032,11 +2026,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _handle_agent_transcription(self, event: _TranscriptionEvent) -> RealtimeFrame:
         segment_key = event.segment_id or '__default__'
-        if segment_key in self._interrupted_segments:
-            if event.stream_closed:
-                self._interrupted_segments.discard(segment_key)
-            return []
-        self._suppress_interrupted_audio = False
         ended = self._end_calls() if self._calls_open and not self._response_open else []
         if event.stream_started:
             self._active_agent_segments.add(segment_key)
@@ -2050,6 +2039,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _map_agent_transcript_delta(self, event: _TranscriptionEvent) -> list[RealtimeCodecEvent]:
         if not event.text:
             return []
+        self._barge_in_pending = False
         self._response_open = True
         return [
             OutputTranscript(
@@ -2099,8 +2089,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _handle_agent_state(self, event: _AgentStateEvent) -> RealtimeFrame:
         previous = self._agent_state
         self._agent_state = event.state
-        if event.state != 'speaking':
-            self._suppress_interrupted_audio = False
         ended = self._end_calls() if self._calls_open and not self._response_open and event.state == 'speaking' else []
         if self._transcript_tail_deadline is not None and self._starting_new_reply(event.state):
             # New reply starting before an earlier hung transcript segment closed: close the previous turn now
@@ -2146,15 +2134,20 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self, *, interrupted: bool, provider_details: dict[str, Any] | None = None
     ) -> list[RealtimeCodecEvent]:
         """Close the active spoken turn, ending it with `SessionUsage` if it also made client tool calls."""
-        if self._calls_open and not interrupted:
+        barge_in = self._barge_in_pending
+        self._barge_in_pending = False
+        is_interrupted = interrupted or barge_in
+        if self._calls_open and not is_interrupted:
             return self._end_calls()
-        return self._finalize_response(interrupted=interrupted, provider_details=provider_details)
+        prefix: list[RealtimeCodecEvent] = [RealtimeResponseInterruptedEvent()] if barge_in and not interrupted else []
+        return [*prefix, *self._finalize_response(interrupted=is_interrupted, provider_details=provider_details)]
 
     def _end_calls(self) -> list[RealtimeCodecEvent]:
         self._calls_open = False
         self._calls_batch_deadline = None
         self._response_open = False
         self._turn_interrupted = False
+        self._barge_in_pending = False
         self._transcript_tail_deadline = None
         self._native_part_index = 0
         return [SessionUsage(usage=RequestUsage(unmeasured_requests=1), response_scoped=True)]
@@ -2186,8 +2179,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._turn_interrupted = False
         self._transcript_tail_deadline = None
         self._active_agent_segments.clear()
-        self._interrupted_segments.clear()
-        self._suppress_interrupted_audio = False
+        self._barge_in_pending = False
         self._native_calls.clear()
         self._native_part_index = 0
 

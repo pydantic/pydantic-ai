@@ -1414,8 +1414,7 @@ async def test_barge_in_via_user_transcription_and_transcript_tail_timeout(monke
             stream_started=True,
         )
     )
-    # User starts talking over agent -> RealtimeResponseInterruptedEvent + interrupted ResponseDone immediately;
-    # trailing delta and close from the interrupted `seg1` are ignored instead of opening a duplicate response.
+    # User talks over agent and the server cuts off `seg1` and leaves `'speaking'`.
     transport.push(
         _TranscriptionEvent(
             participant_identity='user_local',
@@ -1430,16 +1429,7 @@ async def test_barge_in_via_user_transcription_and_transcript_tail_timeout(monke
         _TranscriptionEvent(
             participant_identity='agent_1',
             segment_id='seg1',
-            text=' straggler',
-            is_final=False,
-            is_delta=True,
-        )
-    )
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='agent_1',
-            segment_id='seg1',
-            text='Partial straggler',
+            text='Speaking...',
             is_final=True,
             is_delta=False,
             stream_closed=True,
@@ -2413,10 +2403,70 @@ async def test_tool_sync_aborts_when_draft_changes_during_tool_patch() -> None:
     assert not any(path.endswith('/publish') for _, path, _, _ in rest_race.requests)
 
 
-async def test_barge_in_suppresses_trailing_audio_and_stragglers_during_client_tools(
+async def test_user_transcription_during_non_interruptible_speech_keeps_audio_and_completes() -> None:
+    """User speech while the agent keeps speaking (e.g. `first_message_interruptible=False`) does not mute or interrupt."""
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_non_interruptible')
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_greet',
+            text='Welcome to ',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u_backchannel',
+            text='uh-huh',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    # Server ignored the user speech and continues voicing the greeting.
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_greet',
+            text='Acme Support.',
+            is_final=False,
+            is_delta=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_greet',
+            text='Welcome to Acme Support.',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='listening'))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    assert not any(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat)
+    audio_deltas = [ev for ev in flat if isinstance(ev, rt_fish.AudioDelta)]
+    assert len(audio_deltas) == 2
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 1 and done_events[0].interrupted is False
+    final_transcripts = [ev.text for ev in flat if isinstance(ev, rt_fish.OutputTranscript) and ev.is_final]
+    assert final_transcripts == ['Welcome to Acme Support.']
+
+
+async def test_barge_in_followed_by_new_client_tool_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Barge-in suppresses trailing audio/interims and interrupted stragglers do not split open tool calls."""
+    """Server-confirmed barge-in ends the cut-off reply as interrupted without affecting subsequent client tool calls."""
     monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge')
@@ -2436,40 +2486,11 @@ async def test_barge_in_suppresses_trailing_audio_and_stragglers_during_client_t
         _TranscriptionEvent(
             participant_identity='user_local',
             segment_id='u1',
-            text='Wait',
-            is_final=False,
-            is_delta=False,
-            stream_closed=True,
-        )
-    )
-    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='user_local',
-            segment_id='u1',
             text='Wait a second',
             is_final=True,
             is_delta=False,
             stream_closed=True,
         )
-    )
-    transport.push_agent_event(
-        {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
-    )
-    transport.push_agent_event(
-        {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
-    )
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='agent_1',
-            segment_id='seg_cut',
-            text='straggler',
-            is_final=False,
-            is_delta=True,
-        )
-    )
-    transport.push_agent_event(
-        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
     )
     transport.push(
         _TranscriptionEvent(
@@ -2482,6 +2503,15 @@ async def test_barge_in_suppresses_trailing_audio_and_stragglers_during_client_t
         )
     )
     transport.push(_AgentStateEvent(state='listening'))
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push_agent_event(
+        {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
+    )
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
+    )
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
     frames = [frame async for frame in conn.frames()]
