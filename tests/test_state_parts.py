@@ -23,7 +23,12 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._state import RESTATE_AFTER, json_patch
-from pydantic_ai._state_parts import _DIFF_MAX_LINES, statement_content  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._state_parts import (  # pyright: ignore[reportPrivateUsage]
+    _DIFF_MAX_LINES,
+    drop_rewritten_state,
+    project_state,
+    statement_content,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -659,6 +664,30 @@ async def test_rewrite_of_a_withdrawn_key_sends_nothing():
     assert len(received.texts(0)) == 3
     assert received.texts(1) == ['Two']
     assert not any(isinstance(part, StatePart) for message in received.messages[1] for part in message.parts)
+
+
+def test_a_rewrite_withdrawal_ends_the_append_statements_before_it():
+    def request(prompt: str, part: StatePart) -> ModelRequest:
+        return ModelRequest(parts=[UserPromptPart(prompt), part])
+
+    history: list[ModelMessage] = [
+        request('One', StatePart(key='doc', content='first', source=UserSource())),
+        ModelResponse(parts=[TextPart('Ok.')]),
+        request('Two', StatePart(key='doc', content='', withdrawn=True, on_change='rewrite', source=UserSource())),
+        ModelResponse(parts=[TextPart('Ok.')]),
+        request('Three', StatePart(key='doc', content='third', source=UserSource())),
+    ]
+
+    projected = [
+        part for message in project_state(history) if isinstance(message, ModelRequest) for part in message.parts
+    ]
+    # The withdrawal ended `first`, and the model is never sent it, even though a later append follows the withdrawal.
+    assert [part.content for part in projected if isinstance(part, StatePart)] == ['third']
+    # A realtime session's seeded history leaves them out the same way.
+    seeded = [
+        part for message in drop_rewritten_state(history) if isinstance(message, ModelRequest) for part in message.parts
+    ]
+    assert [part.content for part in seeded if isinstance(part, StatePart)] == ['third']
 
 
 @pytest.mark.moves_cache_prefix(reason='sanitizing a client-held history drops the statements an earlier request sent')

@@ -22,7 +22,7 @@ bytes on every request, for every model that serves it.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, Literal, cast
 
@@ -506,10 +506,7 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     if not has_state_parts(messages):
         return messages
     start = _post_compaction_window_start(messages)
-    last: dict[StateKey, StatePart] = {}
-    for _, part in loaded_window_parts(messages):
-        if isinstance(part, StatePart):
-            last[state_key(part)] = part
+    last, ended = _latest(part for _, part in loaded_window_parts(messages) if isinstance(part, StatePart))
     fold = StateFold()
     projected: list[ModelMessage] = []
     for index, message in enumerate(messages):
@@ -520,7 +517,7 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
         for part_index, part in enumerate(message.parts):
             if not isinstance(part, StatePart):
                 parts.append(part)
-            elif (index, part_index) >= start and (rendered := _projected(part, last, fold)) is not None:
+            elif (index, part_index) >= start and (rendered := _projected(part, last, ended, fold)) is not None:
                 parts.append(rendered)
         projected.append(replace(message, parts=parts))
     return projected
@@ -535,14 +532,15 @@ def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
-    last: dict[StateKey, StatePart] = {}
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            for part in message.parts:
-                if isinstance(part, StatePart):
-                    last[state_key(part)] = part
+    last, ended = _latest(
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    )
     return [
-        replace(message, parts=[part for part in message.parts if not _rewritten(part, last)])
+        replace(message, parts=[part for part in message.parts if not _rewritten(part, last, ended)])
         if isinstance(message, ModelRequest)
         else message
         for message in messages
@@ -602,18 +600,39 @@ def _revive_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     ]
 
 
-def _rewritten(part: ModelRequestPart, last: dict[StateKey, StatePart]) -> bool:
+def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[int]]:
+    """The latest statement of each key in `parts`, and the ids of those a later `on_change='rewrite'` one ended.
+
+    A rewrite statement replaces everything its key was stated before it, whatever those statements' `on_change`.
+    """
+    last: dict[StateKey, StatePart] = {}
+    earlier: dict[StateKey, list[int]] = {}
+    ended: set[int] = set()
+    for part in parts:
+        key = state_key(part)
+        if part.on_change == 'rewrite':
+            ended.update(earlier.get(key, ()))
+        earlier.setdefault(key, []).append(id(part))
+        last[key] = part
+    return last, ended
+
+
+def _rewritten(part: ModelRequestPart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
     """Whether `part` is a statement of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
     if not isinstance(part, StatePart):
         return False
+    if id(part) in ended:
+        return True
     latest = last[state_key(part)]
     if part.on_change != 'rewrite' and latest.on_change != 'rewrite':
         return False
     return part is not latest or part.withdrawn
 
 
-def _projected(part: StatePart, last: dict[StateKey, StatePart], fold: StateFold) -> StatePart | None:
+def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int], fold: StateFold) -> StatePart | None:
     """What `part` is sent as after the statements `fold` holds, or `None` to leave it out."""
+    if id(part) in ended:
+        return None
     if part.on_change == 'rewrite' or last[state_key(part)].on_change == 'rewrite':
         if part is not last[state_key(part)] or part.withdrawn:
             return None
