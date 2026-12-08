@@ -54,7 +54,6 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowResourceLimits,
 )
 from tests.harness._recording_durability import RecordingDurability
-from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
 from ._concurrent_sub_agents import DeferredStarts
@@ -1010,8 +1009,7 @@ class _UnitDurability(RecordingDurability):
 
 @pytest.mark.parametrize('durability', [RecordingDurability, _UnitDurability])
 async def test_durable_sub_agents_charge_usage_against_parent_limits(durability: type[RecordingDurability]) -> None:
-    # In a unit of its own, a sub-agent is still checked against the parent's usage so far, and the usage it adds is
-    # charged to the parent, even when it fails. Without a unit, it shares the parent's usage live.
+    # In a unit of its own or not, a sub-agent shares the parent's usage live, so limits bound the whole tree.
     failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[durability()])
     usages: list[RunUsage] = []
 
@@ -1027,36 +1025,7 @@ async def test_durable_sub_agents_charge_usage_against_parent_limits(durability:
     with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
         await _run_script(ts, "await failing(task='x')", ctx)
     assert ctx.usage.requests == 2
-    assert (usages[0] is ctx.usage) is (durability is RecordingDurability)
-
-
-class _CancellingDurability(RecordingDurability):
-    """Runs concurrent work as units, and is cancelled as a unit's work finishes, as when the run is cancelled."""
-
-    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
-        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
-            await body()
-            raise asyncio.CancelledError
-
-        return run
-
-
-async def test_a_cancelled_durable_sub_agent_charges_what_it_added() -> None:
-    sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_CancellingDurability()])
-    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
-    ctx = replace(_ctx(), root_capability=RecordingDurability())
-    with pytest.raises(asyncio.CancelledError):
-        await _run_script(ts, "await sub(task='x')", ctx)
-    assert ctx.usage.requests == 1
-
-
-async def test_sub_agents_on_an_engine_without_start_order_run_concurrently_under_a_plain_orchestrator() -> None:
-    """Only a delegate on an engine that identifies units by start order needs a durable orchestrator to overlap."""
-    calls: list[str] = []
-    orchestrator = build_orchestrator(RecordingDurability, summarize_model(calls), durable_orchestrator=False)
-    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
-    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
-    assert calls[-1] == 'alpha 3'
+    assert usages[0] is ctx.usage
 
 
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:

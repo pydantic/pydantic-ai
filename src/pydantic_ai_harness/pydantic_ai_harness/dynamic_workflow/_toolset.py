@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Protocol, Self, cast
 
-import anyio
 from pydantic import Field, TypeAdapter
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
@@ -26,7 +25,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
@@ -41,7 +40,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 
 try:
@@ -971,43 +970,9 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             # their results; the delegate's name keeps different delegates' units apart.
             key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
             runner = await found[0].dispatch_concurrent_unit(ctx, key)
-        if runner is None:
-            return await self._run_sub_agent(agent_name, task, ctx)
-        return await self._run_sub_agent_unit(runner, agent_name, task, ctx)
-
-    async def _run_sub_agent_unit(
-        self, runner: UnitRunner, agent_name: str, task: str, ctx: RunContext[AgentDepsT]
-    ) -> Any:
-        """Run one sub-agent in a durable unit, charging the usage it adds to the parent, live or replayed.
-
-        The sub-agent checks limits against the parent's usage so far, and the usage it adds is recorded with the
-        unit's result, failed or not, so a replay of the unit charges it too. Cancelled, it charges what it added live.
-        """
-        usage = copy.copy(ctx.usage) if self.forward_usage else None
-        start = copy.copy(usage)
-
-        def added() -> RunUsage | None:
-            return usage - start if usage is not None and start is not None else None
-
-        async def run() -> tuple[Any, RunUsage | None, Exception | None]:
-            output, error = None, None
-            try:
-                output = await self._run_sub_agent(agent_name, task, ctx, usage=usage)
-            except Exception as e:
-                error = e
-            return output, added(), error
-
-        try:
-            output, recorded, error = await runner(run)
-        except anyio.get_cancelled_exc_class():
-            if (live := added()) is not None:
-                ctx.usage.incr(live)
-            raise
-        if recorded is not None:
-            ctx.usage.incr(recorded)
-        if error is not None:
-            raise error
-        return output
+        run = partial(self._run_sub_agent, agent_name, task, ctx)
+        # A unit shares the parent's live usage, so limits see every sibling's spending, as without one.
+        return await (runner(run) if runner is not None else run())
 
     async def _run_recorded(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> dict[str, Any]:
         """Run one sub-agent with its failure carried as data, so its branch records it rather than failing."""
@@ -1016,13 +981,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         except RuntimeError as exc:
             return {'error': str(exc)}
 
-    async def _run_sub_agent(
-        self, agent_name: str, task: str, ctx: RunContext[AgentDepsT], *, usage: RunUsage | None = None
-    ) -> Any:
-        """Run one sub-agent and return its output as JSON-compatible data.
-
-        With `usage`, forwarded usage goes there instead of to the parent's, which the caller then charges.
-        """
+    async def _run_sub_agent(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> Any:
+        """Run one sub-agent and return its output as JSON-compatible data."""
         # `ctx.model` is an `AbstractModel`; only a request-response `Model` can drive a sub-agent
         # run. A realtime run's model isn't one, so fall back to the sub-agent's own default rather
         # than forwarding a model it cannot run with. Bind to a local, then `cast` to recover
@@ -1042,7 +1002,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 task,
                 deps=ctx.deps,
                 model=inherited_model,
-                usage=usage if usage is not None else ctx.usage if self.forward_usage else None,
+                usage=ctx.usage if self.forward_usage else None,
                 usage_limits=usage_limits,
                 capabilities=[serving_model, *([deny] if deny is not None else [])],
             )
