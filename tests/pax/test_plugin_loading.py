@@ -30,7 +30,7 @@ from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import LoadedPlugin, SessionStart
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
@@ -316,6 +316,8 @@ async def test_a_served_toolsets_instructions_wait_for_the_next_prompt(tmp_path:
     script, _, loader = await converse(tmp_path, source=TOOLSET_INSTRUCTIONS)
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     assert script.instructions[:4] == [script.instructions[0]] * 4
+    _, change = script.requests[4].parts
+    assert isinstance(change, UserPromptPart) and 'Greet people with the greet tool.' in str(change.content)
     await loader.close('exit')
 
 
@@ -380,6 +382,8 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
 
 
 def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
+    """Unit test: pins the classification over hook types no provider request exercises, so not a VCR test."""
+
     class Scoped(Capability[None]):
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
             return None  # pragma: no cover
@@ -518,9 +522,11 @@ async def test_a_process_scoped_plugin_is_left_to_the_user(
     shared_with: list[str] = []
     real_share = ProcessPlugins.share
 
-    async def share(self: ProcessPlugins[None], name: str, *args: Any, **kwargs: Any) -> None:
+    async def share(
+        self: ProcessPlugins[None], name: str, loaded: LoadedPlugin[None], *, origin: PluginLoader[None]
+    ) -> None:
         shared_with.append(name)
-        await real_share(self, name, *args, **kwargs)
+        await real_share(self, name, loaded, origin=origin)
 
     monkeypatch.setattr(ProcessPlugins, 'share', share)
     script, _, loader = await converse(tmp_path, source=shared, preload=preload)

@@ -2846,8 +2846,8 @@ page:
 ### Loading a plugin the model wrote
 
 The built-in `plugin_loading` plugin is on by default. It gives the model `load_plugin(name)`, so when you ask
-Pax for a new tool it can write a plugin file into the plugins folder and use it in the same turn, headless
-runs included, without a restart or `/plugins reload`.
+Pax for a new tool it can write a plugin file into the plugins folder and use it in the same turn, without a
+restart or `/plugins reload`.
 
 - Only plugin files in the plugins folder qualify, not symlinks. Plugins from elsewhere (a project's, a package's),
   process-scoped plugins, and a loaded plugin that may enforce a policy (its capabilities hook the run or build
