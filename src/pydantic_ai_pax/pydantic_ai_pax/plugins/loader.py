@@ -88,6 +88,8 @@ _LOGGER = logging.getLogger(__name__)
 FAILED_SESSION_END_TIMEOUT = 5.0
 """Seconds a plugin that failed to load may spend in `on_session_end` before loading continues without it."""
 TURN_NOTICE = 'The running turn keeps the plugins it started with; the agent sees the change on the next prompt.'
+# What a process-scoped plugin's host keeps when another session takes it over; the rest is the session's.
+_HOST_OWN = frozenset({'name', '_settings', '_requirements', '_persist'})
 
 
 class PluginError(Exception):
@@ -561,7 +563,7 @@ class SessionPlugins(Generic[DepsT]):
             entry.loaded = loaded
             self._loaded[name] = loaded
             if process:
-                self._process.register_shared(name, loaded=loaded)
+                self._process.register_shared(name, loaded=loaded, origin=self)
             with handling(self.live_session):
                 await loaded.dispatch(self._session_start())
         except asyncio.CancelledError:
@@ -584,9 +586,11 @@ class SessionPlugins(Generic[DepsT]):
         # Taken now: `/plugins disable` or `remove` drops the name from the launch before other sessions unload it.
         launched = entry.name in self._process.launch
 
+        process_plugins = self._process
+
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
-            self._save(entry, host, settings, launched=launched)
+            _save(process_plugins, entry, host, settings, launched=launched)
 
         def here() -> PluginHost[None]:
             return self._process.here(self)._base
@@ -661,6 +665,12 @@ class SessionPlugins(Generic[DepsT]):
         self._loaded[name] = loaded
         await self._unload_included(entry, loaded)
 
+    def adopt(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
+        """Bind a process-scoped plugin's host to this session as `origin`, the session it was bound to, closes."""
+        entry = origin._entries[name]
+        fresh = self._host(entry, entry.declaration, process=True)
+        vars(loaded.host).update({key: value for key, value in vars(fresh).items() if key not in _HOST_OWN})
+
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
         """Whether this session has `loaded` as its plugin `name`."""
         return self._loaded.get(name) is loaded
@@ -688,31 +698,6 @@ class SessionPlugins(Generic[DepsT]):
         # Validated again so the declaration's own defaults, such as `Coder`'s `sub_agents`, apply.
         declaration = PluginSettings.model_validate({**saved.model_dump(), 'settings': applied.settings})
         return declaration, ignored_notice(entry.name, applied.ignored)
-
-    def _save(
-        self, entry: PluginEntry[DepsT], host: PluginHost[DepsT], settings: dict[str, JsonValue], *, launched: bool
-    ) -> None:
-        """Persist a host's saved settings, or, while `/plugins add` is trying them, update what it will save.
-
-        Saved values this build ignored are written back unchanged, with their tags: it cannot judge them.
-        A plugin `launched` for this launch only leaves the saved declaration as enabled or disabled as it is.
-        """
-        update: dict[str, object] = {'settings': settings, 'enabled': True}
-        store = self._process.store
-        staged = self._process.staged.get(entry.name)
-        if staged is not None:
-            self._process.staged[entry.name] = staged.model_copy(update=update)
-            return
-        # The declaration saved now, not at load: another Pax process may have replaced it since.
-        stored = self._process.stored(entry.name)
-        if launched:
-            update['enabled'] = (stored or entry.declaration).enabled
-        if stored is None:
-            store.save_plugin(entry.declaration.model_copy(update=update), requires=host.requirements)
-            return
-        tags = stored_requirements(store.plugin_requirements(entry.name), stored.settings)
-        update['settings'] = {**settings, **withheld(stored.settings, tags)}
-        store.save_plugin(stored.model_copy(update=update), requires=host.requirements)
 
     def _requirements(self, entry: PluginEntry[DepsT]) -> Requirements:
         """What the plugin declares for its settings: its host's, or the capability table's while it is not loaded."""
@@ -1225,6 +1210,37 @@ class _HerePlugins(Generic[DepsT]):
 
     async def edit_settings(self, name: str, edit: Callable[[SettingsMenu], Awaitable[ResultT]]) -> ResultT:
         return await self._here().edit_settings(name, edit)
+
+
+def _save(
+    process: ProcessPlugins[DepsT],
+    entry: PluginEntry[DepsT],
+    host: PluginHost[DepsT],
+    settings: dict[str, JsonValue],
+    *,
+    launched: bool,
+) -> None:
+    """Persist a host's saved settings, or, while `/plugins add` is trying them, update what it will save.
+
+    Saved values this build ignored are written back unchanged, with their tags: it cannot judge them.
+    A plugin `launched` for this launch only leaves the saved declaration as enabled or disabled as it is.
+    """
+    update: dict[str, object] = {'settings': settings, 'enabled': True}
+    store = process.store
+    staged = process.staged.get(entry.name)
+    if staged is not None:
+        process.staged[entry.name] = staged.model_copy(update=update)
+        return
+    # The declaration saved now, not at load: another Pax process may have replaced it since.
+    stored = process.stored(entry.name)
+    if launched:
+        update['enabled'] = (stored or entry.declaration).enabled
+    if stored is None:
+        store.save_plugin(entry.declaration.model_copy(update=update), requires=host.requirements)
+        return
+    tags = stored_requirements(store.plugin_requirements(entry.name), stored.settings)
+    update['settings'] = {**settings, **withheld(stored.settings, tags)}
+    store.save_plugin(stored.model_copy(update=update), requires=host.requirements)
 
 
 def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:

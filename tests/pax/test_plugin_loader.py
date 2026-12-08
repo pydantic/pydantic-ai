@@ -1,10 +1,12 @@
 """Loading, unloading, reloading, and dispatching between turns."""
 
 import asyncio
+import gc
 import io
 import json
 import re
 import sys
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
@@ -1267,7 +1269,26 @@ async def test_a_process_plugin_is_built_once_and_hears_every_session(tmp_path: 
     assert 'shared stopped' not in a.text and 'shared' not in a.commands
     assert [entry.loaded for entry in b.loader.entries()] == [in_b.loaded] and 'shared' in b.commands
     await b.loader.close('eof')
-    assert a.text.count('shared stopped') == 1 and a.text.endswith('shared stopped eof\n')
+    assert 'shared stopped' not in a.text and b.text.endswith('shared stopped eof\n'), 'b took over from closed a'
+
+
+async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_closes(tmp_path: Path) -> None:
+    a, b = two_sessions(tmp_path)
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    [in_b] = b.loader.entries()
+    assert in_b.loaded is not None
+    host = in_b.loaded.plugin.host
+    closed = weakref.ref(a.loader)
+    await a.loader.close('exit')
+    del a
+    gc.collect()
+    assert closed() is None, 'a closed session is not kept by a process plugin it loaded'
+    await b.loader.fire(TurnEnd(text='hi', outcome='completed'))
+    assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
+    await b.loader.close('eof')
+    assert b.text.endswith('shared stopped eof\n')
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:

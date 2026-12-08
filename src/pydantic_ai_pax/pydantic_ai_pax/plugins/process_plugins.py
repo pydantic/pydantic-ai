@@ -449,6 +449,8 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions: list[SessionPlugins[DepsT]] = []
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
+        # The session each process-scoped plugin's host is bound to: the one that loaded it, until that one leaves.
+        self._hosts: dict[str, SessionPlugins[DepsT]] = {}
         self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
         # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
@@ -657,9 +659,13 @@ class ProcessPlugins(Generic[DepsT]):
             self.live.changed(session.live_session)
 
     def leave(self, session: 'SessionPlugins[DepsT]') -> None:
-        """Stop counting `session` among the live ones."""
+        """Stop counting `session` among the live ones; the oldest left takes over the plugin hosts bound to it."""
         if session in self._sessions:
             self._sessions = [joined for joined in self._sessions if joined is not session]
+            for name, bound in self._hosts.items():
+                if bound is session and self._sessions:
+                    self._hosts[name] = heir = self._sessions[0]
+                    heir.adopt(name, self._shared[name], origin=session)
             self.live.changed(session.live_session)
 
     def loading(self, name: str) -> Lock:
@@ -708,14 +714,16 @@ class ProcessPlugins(Generic[DepsT]):
         """Every loaded process-scoped plugin, in load order."""
         return list(self._shared.items())
 
-    def register_shared(self, name: str, *, loaded: LoadedPlugin[DepsT]) -> None:
-        """Record a process-scoped plugin as it starts; `forget_shared` drops it if starting fails."""
+    def register_shared(self, name: str, *, loaded: LoadedPlugin[DepsT], origin: 'SessionPlugins[DepsT]') -> None:
+        """Record a process-scoped plugin as `origin` starts it; `forget_shared` drops it if starting fails."""
         self._shared[name] = loaded
+        self._hosts[name] = origin
 
     def forget_shared(self, name: str, *, loaded: LoadedPlugin[DepsT] | None) -> None:
         """Drop a process-scoped plugin that failed to start; no other session joined it, as `loading` held them."""
         if loaded is not None and self._shared.get(name) is loaded:
             del self._shared[name]
+            del self._hosts[name]
 
     async def share(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
         """Join a process-scoped plugin `origin` just loaded to every other live session."""
@@ -726,6 +734,7 @@ class ProcessPlugins(Generic[DepsT]):
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
+        del self._hosts[name]
         holders = [session for session in self._sessions if session.holds(name, loaded)]
         for session in holders:
             session.detach(name, loaded)
@@ -756,6 +765,7 @@ class ProcessPlugins(Generic[DepsT]):
         """
         for name in reversed(list(self._shared)):
             loaded = self._shared.pop(name)
+            del self._hosts[name]
             for session in self._sessions:
                 session.detach(name, loaded)
             if not origin.retire(name, loaded, reason=reason):
