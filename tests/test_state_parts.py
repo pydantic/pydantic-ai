@@ -23,8 +23,8 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._state import RESTATE_AFTER, json_patch
-from pydantic_ai._state_parts import (  # pyright: ignore[reportPrivateUsage]
-    _DIFF_MAX_LINES,
+from pydantic_ai._state_parts import (
+    _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
     drop_rewritten_state,
     project_state,
     statement_content,
@@ -1939,7 +1939,9 @@ async def test_equal_statements_repeated_in_one_history_keep_one_entry_each_in_a
     assert loaded is not None
     assert loaded.messages == messages
     assert len(records(loaded.messages)) == 2
-    assert len(await store.load_entries('dups')) == 4
+    entries = await store.load_entries('dups')
+    assert entries is not None
+    assert len(entries) == 4
 
 
 def test_a_state_part_survives_the_history_codec_unchanged():
