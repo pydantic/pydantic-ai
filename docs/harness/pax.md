@@ -177,6 +177,7 @@ These are on from the start:
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
 - `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
+- `diffs`: `/diffs`, a Git diff browser with review checkpoints and line notes for the prompt draft
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
 - `notifications`: a desktop notification when a turn finishes
@@ -265,6 +266,16 @@ and press <kbd>Enter</kbd>. Pax removes it and everything after it from the conv
 it back in the editor so you can change it. Rewinding does not undo changes to files.
 
 ![The rewind picker listing earlier prompts](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/rewind.png)
+
+### Review changes: `/diffs`
+
+`/diffs` opens a full-screen Git diff browser for the session's repository, during or between
+turns. Cycle **All**, **Uncommitted**, and **Since review** with <kbd>Ctrl+V</kbd>, press
+<kbd>Ctrl+A</kbd> to record a persistent review checkpoint so later openings show only new edits,
+and press <kbd>Ctrl+N</kbd> on any diff line or file heading to leave a note. Closing `/diffs`
+inserts each note into your prompt draft with its `path:line` anchor and surrounding diff context.
+
+![The /diffs review browser showing changed files and an inline review note](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/diffs.png)
 
 ### Usage, cost, and `/compact`
 

@@ -10,7 +10,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
-- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
+- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Reviewing diffs: /diffs](#reviewing-diffs-diffs), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
 - [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Terminal status](#terminal-status), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
@@ -55,6 +55,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
+| `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
 | `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-sandbox-bubblewrap) |
@@ -538,7 +539,7 @@ with those edits already saved. `/settings` is
 an alias of `/set` and accepts the same arguments.
 
 While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model decision`,
-`/model settings`, `/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/keys`, `/login`, `/resume`, and the
+`/model settings`, `/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/diffs`, `/keys`, `/login`, `/resume`, and the
 `/google_workspace`, `/grain`, and `/pylon` settings menus typed without further
 arguments open right away instead of queueing.
 The turn keeps running: its output is held while the menu is open
@@ -737,7 +738,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -3654,6 +3655,52 @@ git branch -d clai-my-task
 A worktree separates working files, not permissions. Pax's default tools can
 still access files outside it. Creation runs before the agent starts and emits
 no agent telemetry spans.
+
+### Reviewing diffs: `/diffs`
+
+`/diffs` opens a full-screen diff browser for the session's Git repository, during a turn or
+between turns. It reviews this machine's checkout, so it refuses in a conversation that works in a sandbox. It lists every changed file on the left and shows all diffs in one scrollable pane
+on the right, including untracked non-ignored files without touching your staging area.
+
+Pass an optional view name (`/diffs all`, `/diffs uncommitted`, or `/diffs since-review`) or cycle
+views inside the browser with **Ctrl+V** (or `v`):
+
+- **All**: every change against the branch's merge-base with `origin/HEAD`, `main`, or `master`
+  (or against `HEAD` on the base branch, or the empty tree before the first commit). Files with
+  uncommitted edits are marked `●`.
+- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Staged
+  content that differs from the file on disk is not shown separately.
+- **Since review**: changes since you last pressed **Ctrl+A** (mark reviewed). When a review
+  checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
+  Committing reviewed files without editing them does not count as new.
+
+Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
+into an immutable Git tree in `.git/objects` via a temporary index (untracked files above 2 MB are
+listed as `Too large to diff.` without hashing their contents), and diffs all three views against
+that snapshot so concurrent edits never sneak into what you reviewed. Pressing **Ctrl+A** records
+that exact reviewed tree as the checkpoint and reloads, so any edits made while `/diffs` was open
+appear immediately under **Since review**. Outside **Since review** (or **All** before the first checkpoint), or when the view leaves out files
+or content (cut-short, binary, filtered, or too-large files, or a file filter hides some), **Ctrl+A** asks you
+to press it again. For saved sessions, Pax anchors the tree under
+`refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps those blobs reachable
+until the saved session is deleted (or you remove the ref manually with
+`git update-ref -d refs/pax/reviews/<session-id>`). Unignored files up to 2 MB such as a local
+`.env` are included in those objects; normal `git push` omits `refs/pax/reviews/*`, while
+`git push --mirror` or a refspec that pushes `refs/*` includes them. Unsaved sessions keep the
+checkpoint in memory until the conversation is saved, cleared, or closed.
+
+Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **Enter** to save or
+**Esc** to cancel. Pressing **Ctrl+N** on a file heading or from the file list attaches a
+file-level note; saving an empty note (press **Enter** on an inline note row, clear it, and press
+**Enter**) removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your
+notes to the prompt draft with each `path:line` anchor and surrounding diff context, ready to edit
+or send.
+
+Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
+`k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,
+`/` (or **Ctrl+F**) searches the focused pane with **Ctrl+S**/**Ctrl+R** for next/previous match,
+**Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
+and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
 ### Sandboxes: `/sandbox`
 
