@@ -531,7 +531,8 @@ A plugin with any visual part counts too. Reviewers judge a UI change by looking
   `demo:tour` model, so nothing private appears). Run `capture.sh <tape>` for only the tape you need: with no
   arguments it re-renders every README image. Use the tape that already shows the feature, or add one under
   `scripts/screenshots/tapes/`; add it to the default list in `capture.sh` only if a docs page shows it. For the
-  web UI, a browser screenshot of `pax --web` against the same demo setup works too.
+  web UI, capture only the `pax --web` page against the same demo setup, leaving out the address bar (its URL
+  carries the launch token) and terminal output. Check the PNG for tokens and private data before publishing it.
 - `capture.sh` writes into `docs/images/`, overwriting the README images. Copy your PNG out, then run
   `git checkout -- src/pydantic_ai_pax/docs/images` before committing. With `PAX_SHOTS_KEEP=1`, the shot also
   stays in the kept temp directory's `shots/`.
