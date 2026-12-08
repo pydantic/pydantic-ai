@@ -5972,7 +5972,10 @@ class TestBrowserWideRequestCheck:
             assert browser.cdp.sent[-1][0] == method
             await browser.cdp.emit('Fetch.requestPaused', _paused(url, resource_type='Document'))
 
-        assert browser.cdp.sent[-1][0] == method
+        sent_method, params = browser.cdp.sent[-1]
+        assert sent_method == method
+        assert params is not None
+        assert params.get('errorReason') == ('Failed' if method == 'Fetch.failRequest' else None)
 
     @pytest.mark.parametrize(
         ('target', 'frame_id', 'method'),
@@ -6117,7 +6120,13 @@ class TestBrowserWideRequestCheck:
             response = {'responseStatusCode': 200, 'responseHeaders': headers}
             await browser.cdp.emit('Fetch.requestPaused', {**_paused('https://example.com/'), **response})
 
-        assert browser.cdp.sent[-1][0] == method
+        sent_method, params = browser.cdp.sent[-1]
+        assert sent_method == method
+        assert params is not None
+        if method == 'Fetch.continueResponse':
+            assert (params['responseCode'], params['responseHeaders']) == (200, [])
+        else:
+            assert list(params) == ['requestId']
 
     async def test_child_targets_get_the_guard_script(self, monkeypatch: pytest.MonkeyPatch) -> None:
         attached = {'sessionId': 'child', 'targetInfo': {'type': 'worker'}}
@@ -6203,6 +6212,7 @@ class TestBrowserWideRequestCheck:
         result = await _toolset(page, block_private_addresses=False).get_text()
 
         assert result == 'Hello body'
+        assert page.goto_calls == []
 
     async def test_a_popup_with_nothing_to_enforce_opens_no_cdp_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
