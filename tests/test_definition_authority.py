@@ -259,6 +259,20 @@ async def test_a_toolset_with_no_id_cannot_be_named_for_a_gate() -> None:
         await agent.run('Hi')
 
 
+async def test_a_tool_already_named_like_a_gate_tool_is_refused() -> None:
+    lowered = DefinitionAuthorityToolset(FunctionToolset[None]([lookup], id='docs'), authority='none')
+    taken = FunctionToolset[None](id='other')
+
+    @taken.tool_plain(name='call_docs_tool')
+    def call_docs_tool() -> str:
+        return 'taken'
+
+    agent = Agent(model(Seen()), toolsets=[lowered, taken])
+
+    with pytest.raises(UserError, match=r"A tool is already named 'call_docs_tool'"):
+        await agent.run('Hi')
+
+
 async def test_an_operator_only_agent_is_untouched() -> None:
     """Every definition is the operator's, so the toolsets pass through: same tools, same request, nothing stated."""
     seen = Seen()
