@@ -1856,25 +1856,32 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         of them in its one leading system message (`honors_only_first_system_message`), a request that starts the
         chain or resends the history sends them there, and a request that continues it leaves them out.
         Each response's history digest records them, so a request only continues while it would send the same ones.
-        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a compacted history,
-        whose compaction item keeps the window's leading system items.
+        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and, except on a model whose
+        profile sets `honors_only_first_system_message`, a compacted history, whose compaction item keeps the window's
+        leading system items.
         """
         profile = self.profile
         system_prompt_role = profile.get('openai_system_prompt_role', None) or 'system'
+        single_system_message = profile.get('honors_only_first_system_message', False)
         # Only a compaction the request sends as an item keeps the window's leading system items; a plaintext summary
-        # goes out as user text, so the instructions still need their place in the stored input.
-        if model_settings.get('openai_previous_response_id') != 'auto' or any(
-            isinstance(message, ModelResponse)
-            and isinstance(part, CompactionPart)
-            and self.accepts_stateless_artifacts(message, part)
-            and part.provider_details
-            and 'encrypted_content' in part.provider_details
-            for message in messages
-            for part in message.parts
+        # goes out as user text, so the instructions still need their place in the stored input. A model whose profile
+        # sets `honors_only_first_system_message` gets the current ones even next to a compaction item, which holds
+        # them as of the compaction: see `_should_relocate_instructions`.
+        if model_settings.get('openai_previous_response_id') != 'auto' or (
+            not single_system_message
+            and any(
+                isinstance(message, ModelResponse)
+                and isinstance(part, CompactionPart)
+                and self.accepts_stateless_artifacts(message, part)
+                and part.provider_details
+                and 'encrypted_content' in part.provider_details
+                for message in messages
+                for part in message.parts
+            )
         ):
             return []
         instruction_parts = self._get_instruction_parts(messages, model_request_parameters) or []
-        if profile.get('honors_only_first_system_message', False):
+        if single_system_message:
             # They move even next to a dynamic system prompt: see `_should_relocate_instructions`.
             return [] if system_prompt_role == 'user' else [part.content for part in instruction_parts]
         if not profile.get('openai_responses_stable_instructions_as_input', False) or self._instructions_stay_top_level(
@@ -1913,20 +1920,21 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         A model whose profile sets `honors_only_first_system_message` follows only one leading system message.
         """
-        if (
-            # A `'user'` system prompt role can't be told apart from a real user turn.
-            system_prompt_role == 'user'
-            # A compaction item retains the window's leading system items, so they aren't resent.
-            or any(isinstance(item, dict) and item.get('type') == 'compaction' for item in openai_messages)
-        ):
+        # A `'user'` system prompt role can't be told apart from a real user turn.
+        if system_prompt_role == 'user':
             return False
         if profile.get('honors_only_first_system_message', False):
             # The host follows only the first leading system message and may ignore the top-level field (Bedrock
             # Mantle's Responses endpoint does for gpt-oss), so they move even next to a dynamic system prompt, and on
             # the request that starts an `openai_previous_response_id` chain: its stored input then starts with them.
-            # A request continuing a given response, or adding to a conversation, which may already hold items,
+            # They move next to a compaction item too: it holds the leading system items as of the compaction, so
+            # instructions changed since, or an older item replayed, would otherwise leave the model following stale
+            # ones. A request continuing a given response, or adding to a conversation, which may already hold items,
             # doesn't resend them. One continuing an `'auto'` chain leaves them out: see `_chained_instructions`.
             return not continues_chain and not in_conversation
+        # A compaction item retains the window's leading system items, so they aren't resent.
+        if any(isinstance(item, dict) and item.get('type') == 'compaction' for item in openai_messages):
+            return False
         # Instructions relocated into a stored response's input would be replayed to any request
         # that continues it, next to that request's own instructions.
         if uses_server_side_state:

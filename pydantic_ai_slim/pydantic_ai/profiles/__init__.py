@@ -244,8 +244,9 @@ class ModelProfile(TypedDict, total=False):
     means the instructions go in that message instead of the top-level `instructions` field. A request that continues
     an `openai_previous_response_id='auto'` chain leaves them out, since the chain's stored input already starts with
     them, and the chain only continues while they're unchanged. A request that continues a given
-    `openai_previous_response_id`, adds to a conversation (`openai_conversation_id`) or continues a compacted history
-    sends them in the top-level field, since its stored input may already start with system messages. With the `'user'`
+    `openai_previous_response_id` or adds to a conversation (`openai_conversation_id`) sends them in the top-level
+    field, since its stored input may already start with system messages. A request that sends a compaction item still
+    starts with the current ones, though the item holds those of the compaction, which may have changed. With the `'user'`
     [`openai_system_prompt_role`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_system_prompt_role],
     nothing is merged, as a system prompt sent as a user message can't be told apart from a real one.
 

@@ -684,3 +684,88 @@ async def test_mantle_gpt_oss_responses_follows_the_instructions(
             {'role': 'user', 'content': 'Reply with one word: what color is the sky on a clear day?'},
         ]
     )
+
+
+@pytest.mark.parametrize(
+    'settings',
+    [
+        pytest.param(None, id='no-chain'),
+        pytest.param(OpenAIResponsesModelSettings(openai_previous_response_id='auto'), id='auto-chain'),
+    ],
+)
+async def test_a_compaction_item_does_not_keep_the_current_instructions_out(
+    settings: OpenAIResponsesModelSettings | None,
+):
+    """The current instructions lead the request even when it sends a compaction item.
+
+    The item holds the window's leading system items as of the compaction, so instructions changed since then, or an
+    older item replayed, would leave the model following stale ones: a duplicate when they're unchanged is the
+    lesser cost. Not a VCR test: the claim is the request body, which cassette matching doesn't check.
+    """
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_or_responses(request)
+
+    new_instructions = 'End every answer with the code word YAK.'
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = flagged_compatible_responses(OpenAIModelProfile())(client)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Earlier question')], instructions=INSTRUCTIONS),
+            ModelResponse(
+                parts=[
+                    CompactionPart(
+                        id='cmp_1', provider_name=model.system, provider_details={'encrypted_content': 'encrypted'}
+                    )
+                ],
+                provider_name=model.system,
+            ),
+        ]
+        assert model.accepts_stateless_artifacts(history[1], history[1].parts[0])
+        agent = Agent(model, instructions=new_instructions, model_settings=settings)
+        await agent.run('What color is the sky?', message_history=history)
+
+    [body] = bodies
+    assert 'instructions' not in body and 'previous_response_id' not in body
+    assert body['input'] == [
+        {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{new_instructions}'},
+        {'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'encrypted'},
+        {'role': 'user', 'content': 'What color is the sky?'},
+    ]
+
+
+async def test_an_auto_chain_started_next_to_a_compaction_item_continues():
+    """The chain's stored input starts with the instructions sent next to the compaction item, so it continues.
+
+    Not a VCR test: the claim is the request body, which cassette matching doesn't check.
+    """
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_or_responses(request)
+
+    settings = OpenAIResponsesModelSettings(openai_previous_response_id='auto')
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = flagged_compatible_responses(OpenAIModelProfile())(client)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Earlier question')], instructions=INSTRUCTIONS),
+            ModelResponse(
+                parts=[
+                    CompactionPart(
+                        id='cmp_1', provider_name=model.system, provider_details={'encrypted_content': 'encrypted'}
+                    )
+                ],
+                provider_name=model.system,
+            ),
+        ]
+        agent = Agent(model, instructions=INSTRUCTIONS, model_settings=settings)
+        first = await agent.run('What color is the sky?', message_history=history)
+        await agent.run('And at night?', message_history=first.all_messages())
+
+    started, continued = bodies
+    assert started['input'][0] == {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{INSTRUCTIONS}'}
+    assert continued['previous_response_id'] == 'resp_1'
+    assert 'instructions' not in continued
+    assert continued['input'] == [{'role': 'user', 'content': 'And at night?'}]
