@@ -15,7 +15,12 @@ from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.toolsets._deferred_capability_loader import registered_beneath
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
-from .abstract import AbstractCapability, CapabilityOrdering, _combination_roots  # pyright: ignore[reportPrivateUsage]
+from .abstract import (
+    AbstractCapability,
+    CapabilityOrdering,
+    _combination_roots,  # pyright: ignore[reportPrivateUsage]
+    _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
+)
 from .combined import CombinedCapability
 from .wrapper import WrapperCapability
 
@@ -293,15 +298,12 @@ def _register_beneath(
     the capability that registers them, so the catalog keeps its order when nothing changed.
     """
     # Imported here: the agent module imports this one.
-    from pydantic_ai.agent import (
-        _synthetic_capability_id,  # pyright: ignore[reportPrivateUsage]
-        _validate_capability_ids,  # pyright: ignore[reportPrivateUsage]
-    )
+    from pydantic_ai.agent import _synthetic_capability_id  # pyright: ignore[reportPrivateUsage]
 
     stale = [old for _, previous in refreshed for old in previous]
     others = {key: cap for key, cap in registry.items() if not any(cap is old for old in stale)}
     current = [(capability, registered_beneath(capability)) for capability, _ in refreshed]
-    taken = others.keys() | _validate_capability_ids([*others.values(), *(cap for _, caps in current for cap in caps)])
+    taken = _check_ids(others, current)
     entries: list[tuple[PerStepDynamicCapability[Any], dict[str, AbstractCapability[Any]]]] = []
     for capability, caps in current:
         beneath: dict[str, AbstractCapability[Any]] = {}
@@ -316,6 +318,29 @@ def _register_beneath(
         for capability, beneath in entries:
             if cap is capability:
                 registry.update(beneath)
+
+
+def _check_ids(
+    registered: dict[str, AbstractCapability[Any]],
+    current: Sequence[tuple[PerStepDynamicCapability[Any], list[AbstractCapability[Any]]]],
+) -> set[str]:
+    """Check the ids of the capabilities the factories returned, and return every key and explicit id now taken.
+
+    Unlike when the run starts, a class's default `id` can't repeat: the run combines such repeats into one when it
+    starts, but nothing combines them mid-run, so a repeat would leave both capabilities in the run under one
+    registry entry.
+    """
+    # Imported here: the agent module imports this one.
+    from pydantic_ai.agent import _validate_capability_ids  # pyright: ignore[reportPrivateUsage]
+
+    returned = [cap for _, caps in current for cap in caps]
+    taken = registered.keys() | _validate_capability_ids([*registered.values(), *returned])
+    owners = dict(registered)
+    for capability_id, cap in [(cap.id, cap) for cap in returned if cap.id is not None]:
+        if (owner := owners.get(capability_id)) is not None:
+            raise UserError(_repeated_id_message(capability_id, [owner, cap]))
+        owners[capability_id] = cap
+    return taken
 
 
 async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
