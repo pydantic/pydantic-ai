@@ -27,6 +27,7 @@ from douwebot_opencode_run import (
     MISTRAL,
     MODEL_DECLARATIONS,
     OPENCODE_GO,
+    OPENCODE_GO_2,
     OPENCODE_ZEN_FREE,
     ZAI,
     Provider,
@@ -331,6 +332,7 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     assert launch.config.providers == (declared if provider.declares_model else {})
     secrets = {
         'OPENCODE_API_KEY': 'go-key',
+        'OPENCODE_API_KEY_2': 'go-key-2',
         'ZAI_API_KEY': 'zai-key',
         'SECOND_ZAI_KEY': 'second-zai-key',
         'MISTRAL_API_KEY': 'mistral-key',
@@ -1142,6 +1144,18 @@ def test_configured_chain_alternates_consecutive_links_on_one_model(
     invoked = fake_opencode(monkeypatch, (FINISHED, None))
     assert review_on(review_env, json.dumps(accounts), matrix_index) == replace(first, declares_model=True)
     assert_runs_on(invoked[0], replace(first, declares_model=True))
+
+
+def test_configured_chain_runs_a_second_go_subscription_with_its_own_key(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenCode reads the second subscription's key as `OPENCODE_API_KEY`, in place of the first's."""
+    monkeypatch.setenv('OPENCODE_API_KEY_2', 'go-key-2')
+    invoked = fake_opencode(monkeypatch, (FINISHED, None))
+    second = replace(OPENCODE_GO_2, declares_model=True)
+    chain = json.dumps([{'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY_2'}])
+    assert review_on(review_env, chain) == second
+    assert_runs_on(invoked[0], second)
 
 
 INVALID_CHAIN_WARNING = (
