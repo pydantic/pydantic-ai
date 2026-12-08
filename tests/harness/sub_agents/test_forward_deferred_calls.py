@@ -389,7 +389,7 @@ class TestSubAgentsForwardDeferredCalls:
         assert second.output == 'parent saw: the page, yes'
 
     async def test_a_child_call_answer_resumes_as_it_was_given(self) -> None:
-        """A plain answer that spells a tool return stays data; a `ToolReturn` answer keeps its files."""
+        """A plain answer that spells a tool return or a file stays data; a `ToolReturn` answer keeps its files."""
         plain = {
             'kind': 'tool-return',
             'return_value': 'see attached',
@@ -402,13 +402,18 @@ class TestSubAgentsForwardDeferredCalls:
                 }
             ],
         }
+        binary = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
         document = DocumentUrl('https://example.com/report.pdf')
         seen: list[ModelMessage] = []
 
         def fetcher_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
                 return ModelResponse(
-                    parts=[ToolCallPart('fetch', {}, tool_call_id='f1'), ToolCallPart('report', {}, tool_call_id='r1')]
+                    parts=[
+                        ToolCallPart('fetch', {}, tool_call_id='f1'),
+                        ToolCallPart('fetch', {}, tool_call_id='f2'),
+                        ToolCallPart('report', {}, tool_call_id='r1'),
+                    ]
                 )
             seen.extend(messages)
             return ModelResponse(parts=[TextPart('fetched')])
@@ -427,7 +432,7 @@ class TestSubAgentsForwardDeferredCalls:
         first = await parent.run('go')
         assert isinstance(first.output, DeferredToolRequests)
         results = delegated_requests(first.output).build_results(
-            calls={'c1:f1': plain, 'c1:r1': ToolReturn('attached', content=['The report:', document])}
+            calls={'c1:f1': plain, 'c1:f2': binary, 'c1:r1': ToolReturn('attached', content=['The report:', document])}
         )
         second = await parent.run(
             message_history=first.all_messages(), deferred_tool_results=delegated_results(first.output, results)
@@ -438,6 +443,7 @@ class TestSubAgentsForwardDeferredCalls:
         assert isinstance(request, ModelRequest)
         assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
             ('f1', plain),
+            ('f2', binary),
             ('r1', 'attached'),
         ]
         assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [

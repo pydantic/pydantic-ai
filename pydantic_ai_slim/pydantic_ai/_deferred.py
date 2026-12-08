@@ -310,17 +310,38 @@ def filter_deferred_results(requests: DeferredToolRequests, results: DeferredToo
     )
 
 
+_CALL_RESULT_TAGS = frozenset({'tool-return', 'tool-failed', 'model-retry', 'retry-prompt'})
+"""The tags by which `DeferredToolCallResult` reads a value as one of its members."""
+
+
 def wrap_plain_call_values(results: DeferredToolResults) -> DeferredToolResults:
-    """`results`, with each plain `calls` value wrapped in the `ToolReturn` it stands for.
+    """`results`, with each plain `calls` value that would read back as a call result wrapped in its `ToolReturn`.
 
     A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a value whose
     dump is a mapping with a `kind` of, say, `'tool-return'` is indistinguishable from the result it spells, and
     would read back as that result. Serialize this instead of `results` wherever the serialized form is read back,
-    so each value reads back as what it was.
+    so each value reads back as what it was. Any other plain value already reads back as the data it dumps as.
     """
     call_result_types = _utils.get_union_args(DeferredToolCallResult)
     calls = {
-        tool_call_id: value if isinstance(value, call_result_types) else ToolReturn(value)
+        tool_call_id: ToolReturn(value)
+        if not isinstance(value, call_result_types) and _dumps_as_call_result(value)
+        else value
         for tool_call_id, value in results.calls.items()
     }
     return replace(results, calls=calls)
+
+
+def _dumps_as_call_result(value: Any) -> bool:
+    """Whether `value`'s JSON dump is a mapping `DeferredToolCallResult` would read back as one of its members.
+
+    A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
+    """
+    dumped = to_jsonable_python(value)
+    if not isinstance(dumped, dict):
+        return False
+    mapping = cast(dict[str, Any], dumped)
+    if 'kind' not in mapping and 'part_kind' not in mapping:
+        return False
+    kind = mapping['kind'] if 'kind' in mapping else mapping['part_kind']
+    return not isinstance(kind, str) or kind in _CALL_RESULT_TAGS

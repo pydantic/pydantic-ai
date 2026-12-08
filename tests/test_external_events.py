@@ -466,11 +466,14 @@ class TestInProcess:
             ['The report:', document]
         ]
 
-    @pytest.mark.parametrize('form', ['mapping', 'root_model', 'unhashable_kind'])
+    @pytest.mark.parametrize(
+        'form', ['mapping', 'root_model', 'unhashable_kind', 'binary', 'binary_root_model', 'part_kind', 'no_kind']
+    )
     async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self, form: str) -> None:
         """A plain value given to `resolve_external_event` stays data, even with a file record that matches it.
 
-        That holds whatever the value is: a mapping, a model that dumps as one, or one whose `kind` is no tag at all.
+        That holds whatever the value is: a mapping, a model that dumps as one, one whose `kind` is no tag at all, or
+        one shaped like a file.
         """
         file = {
             'kind': 'document-url',
@@ -488,7 +491,13 @@ class TestInProcess:
         }
         if form == 'unhashable_kind':
             plain = {'kind': [], 'content': [file]}
-        answer: object = RootModel[dict[str, Any]](plain) if form == 'root_model' else plain
+        elif form == 'part_kind':
+            plain = {'part_kind': 'retry-prompt', 'content': 'try again', 'tool_name': 'look_up'}
+        elif form == 'no_kind':
+            plain = {'content': [file]}
+        elif form.startswith('binary'):
+            plain = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
+        answer: object = RootModel[dict[str, Any]](plain) if form.endswith('root_model') else plain
         seen: list[ModelMessage] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
