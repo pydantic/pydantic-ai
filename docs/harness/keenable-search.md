@@ -38,19 +38,20 @@ flowchart TB
 ## Usage
 
 `KeenableSearch` is a [capability](../capabilities/overview.md) that adds
-`web_search` and `get_page`, caps what each returns, and puts short research
-guidance in the system prompt. Keenable's endpoints are keyless by default, and
-the capability talks to them over `httpx2` (already a dependency of
-`pydantic-ai-harness`), so nothing extra needs to be installed or configured.
-The examples use an Anthropic model, so set `ANTHROPIC_API_KEY` for them.
+`web_search` and `get_page`, caps what each returns, and adds short research
+guidance to the system prompt. Keenable's endpoints are keyless by default, and
+the capability uses `httpx2` (already a `pydantic-ai-harness` dependency), so
+nothing extra needs to be installed or configured. The examples use an Anthropic
+model, so set `ANTHROPIC_API_KEY`.
 
-```python {title="keenable_search.py" test="skip" lint="skip"}
+```python {title="keenable_search.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 
 agent = Agent('{{ anthropic:medium }}', capabilities=[KeenableSearch()])
 result = agent.run_sync('What changed in the EU AI Act this year? Cite your sources.')
 print(result.output)
+#> General-purpose AI obligations took effect in August (artificialintelligenceact.eu).
 ```
 
 The capability adds two tools:
@@ -68,7 +69,7 @@ parsing the text.
 
 ## Configuration
 
-```python {title="keenable_search_configured.py" test="skip" lint="skip"}
+```python {title="keenable_search_configured.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 
@@ -115,7 +116,7 @@ fragment: the endpoint path is appended to it.
 To configure either explicitly rather than through the environment, pass a
 client:
 
-```python {title="keenable_client.py" test="skip" lint="skip"}
+```python {title="keenable_client.py" lint="skip"}
 from pydantic_ai_harness.keenable import HttpKeenableClient, KeenableSearch
 
 KeenableSearch(client=HttpKeenableClient(api_key='keen_...'))
@@ -174,7 +175,7 @@ elsewhere, pass its tool to core `WebSearch` instead of adding the capability.
 This adds only `web_search`, not `get_page`, so the agent needs another tool to
 read the pages it finds.
 
-```python {title="keenable_fallback.py" test="skip" lint="skip"}
+```python {title="keenable_fallback.py" lint="skip"}
 from pydantic_ai.capabilities import WebSearch
 from pydantic_ai_harness import KeenableSearch
 
@@ -206,7 +207,7 @@ capabilities:
       num_results: 10
 ```
 
-```python
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 

@@ -10,6 +10,7 @@ recording can observe it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pytest
@@ -104,7 +105,9 @@ def _history() -> list[ModelMessage]:
     ]
 
 
-def _as_system_message(part: CapabilityPart, *, inlines_text_file: InlinesTextFile) -> RenderedCapabilityPart:
+def _as_system_message(
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: Callable[[UserPromptPart], list[str]]
+) -> RenderedCapabilityPart:
     """A broken renderer that sends a capability part's text as a system message."""
     content = part.model_content()
     assert isinstance(content, str)

@@ -1,7 +1,9 @@
+import importlib.util
 import inspect
 import json
 import linecache
 import logging
+import py_compile
 import re
 import sys
 import threading
@@ -11,12 +13,23 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 import pydantic_core
 import pytest
 from griffe import Docstring
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+)
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
 from pytest import LogCaptureFixture
@@ -66,6 +79,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
@@ -80,6 +94,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
 
 
@@ -5902,7 +5917,14 @@ def test_tool_annotations_serialization_round_trip():
     )
     dumped = ta.dump_python(annotated)
     assert dumped['annotations'] == snapshot(
-        {'read_only': True, 'destructive': None, 'idempotent': None, 'open_world': False, 'long_running': True}
+        {
+            'read_only': True,
+            'destructive': None,
+            'idempotent': None,
+            'open_world': False,
+            'long_running': True,
+            'model_facing': None,
+        }
     )
     assert ta.validate_python(dumped) == annotated
 
@@ -6405,6 +6427,44 @@ def test_an_opted_in_enum_whose_source_cannot_be_read_warns_once(monkeypatch: py
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_an_opted_in_enum_from_a_bytecode_only_module_warns_to_install_its_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A module installed as `.pyc` alone already defines the enum with a `class`; the remedy is its `.py` source.
+
+    Not a VCR test: the warning is raised while the enum's JSON schema is generated, before any model request.
+    """
+    source = tmp_path / 'bytecode_only_urgency.py'
+    source.write_text(
+        'from enum import Enum\n'
+        'from pydantic_ai import UseEnumMemberDocstrings\n'
+        'class Urgency(UseEnumMemberDocstrings, str, Enum):\n'
+        "    low = 'low'\n"
+        '    """Can wait."""\n'
+    )
+    installed = tmp_path / 'installed'
+    installed.mkdir()
+    py_compile.compile(str(source), cfile=str(installed / 'bytecode_only_urgency.pyc'), doraise=True)
+    spec = importlib.util.spec_from_file_location('bytecode_only_urgency', installed / 'bytecode_only_urgency.pyc')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, 'bytecode_only_urgency', module)
+    spec.loader.exec_module(module)
+    Urgency = module.Urgency
+    # The module stays registered, so only the missing `.py` file makes the source unreadable.
+    with pytest.raises(OSError):
+        inspect.getsource(Urgency)
+
+    with pytest.warns(EnumDocstringsUnavailableWarning) as warned:
+        schema = TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema == snapshot({'enum': ['low'], 'title': 'Urgency', 'type': 'string'})
+    assert str(warned[0].message) == snapshot(
+        '`Urgency` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its members are '
+        'described to the model by their values alone. Define it with a `class` statement in a notebook cell or in '
+        'a module whose `.py` source is installed (not only its bytecode), or describe the options with `Choices`.'
+    )
 
 
 def test_registered_text_that_does_not_parse_or_a_module_that_is_not_running_keeps_no_source(
@@ -7043,3 +7103,73 @@ async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> N
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
     assert result.output.kind('approval') == 'question'
+
+
+_RESOURCE = object()
+
+
+async def test_tool_receives_the_object_a_validator_returns():
+    """A value other than a dict, list or tuple reaches the tool as the validator returned it.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[Any] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'r': 'name'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def my_tool(r: Annotated[Any, AfterValidator(lambda _: _RESOURCE)]) -> str:
+        seen.append(r)
+        return 'ok'
+
+    await agent.run('hi')
+
+    assert seen == [_RESOURCE]
+
+
+async def test_tool_call_with_deeply_nested_args():
+    """Deeply nested dict and list arguments are copied without a `RecursionError`.
+
+    Not a VCR test: `FunctionModel` can't serialize arguments this deep.
+    """
+    nested: Any = 1
+    for _ in range(2000):
+        nested = {'a': [nested]}
+
+    def my_tool(o: Any) -> str:
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+
+    assert await tool_manager.handle_call(ToolCallPart('my_tool', {'o': nested})) == 'ok'
+
+
+def _append_item(value: list[str]) -> list[str]:
+    value.append('validated')
+    return value
+
+
+async def test_validation_works_on_own_copy_without_capabilities():
+    """Validation works on its own copy of the arguments, including on a `ToolManager` with no root capability.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[list[str]] = []
+
+    def my_tool(items: Annotated[list[str], BeforeValidator(_append_item)]) -> str:
+        seen.append(items)
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+    call = ToolCallPart('my_tool', {'items': ['a']})
+
+    assert await tool_manager.handle_call(call) == 'ok'
+    assert seen == [['a', 'validated']]
+    assert call.args == {'items': ['a']}

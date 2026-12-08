@@ -499,9 +499,9 @@ unaffected.
 
 The docstrings are read from the enum's source, including the cell of a Jupyter or IPython notebook it was
 defined in. An opted-in enum with no source to read, such as one built by calling an opted-in enum class
-(`Priority('Urgency', {...})`), is sent as its plain list of values, with an
-[`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning]; describe such
-options with [`Choices()`][pydantic_ai.output.Choices] instead.
+(`Priority('Urgency', {...})`) or one in a module installed as bytecode only, without its `.py` file, is sent as
+its plain list of values, with an [`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning].
+Install the module's `.py` source, or describe such options with [`Choices()`][pydantic_ai.output.Choices] instead.
 
 Wherever Pydantic AI describes an opted-in enum to a model — a tool parameter, an [output type](output.md), or a
 field of a model of your own — the descriptions come along.
@@ -523,14 +523,15 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
 
 ## Behavior Annotations {#behavior-annotations}
 
-You can declare what a tool _does to the world_ using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
-a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`:
+You can declare how a tool behaves using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
+a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`:
 
 - `read_only`: the tool does not modify its environment.
 - `destructive`: the tool may perform destructive updates (only meaningful when not `read_only`).
 - `idempotent`: calling the tool repeatedly with the same arguments has no additional effect (only meaningful when not `read_only`).
 - `open_world`: the tool interacts with an "open world" of external entities (e.g. a web search), rather than a closed domain (e.g. a memory store).
 - `long_running`: the tool typically takes seconds or more to complete. MCP has no equivalent, so tools from an MCP server never set it.
+- `model_facing`: the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at), so it only does its job when the model calls it and sees the result directly. MCP has no equivalent, so tools from an MCP server never set it. Pydantic AI sets it on `search_tools` and `load_capability`, and [Code Mode](harness/code-mode.md) keeps such tools as direct tool calls instead of moving them into `run_code`.
 
 ```python {title="tool_annotations.py"}
 from pydantic_ai import Agent, ToolAnnotations
@@ -550,7 +551,9 @@ The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]
 
 Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
 annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
-anything. Nothing in Pydantic AI itself acts on annotations yet. How a tool runs is also set by separate fields on the tool:
+anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
+[`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
+default, and [Code Mode](harness/code-mode.md) keeps a `model_facing` tool out of `run_code`. How a tool runs is also set by separate fields on the tool:
 
 - `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
