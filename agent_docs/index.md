@@ -134,7 +134,9 @@ Check these when working in specific areas:
 - **[API Design & Interfaces](api-design.md)**: When designing or modifying public APIs, parameters, or class interfaces
 - **[Async & Concurrency](concurrency.md)**: When spawning tasks, using task groups or cancel scopes, creating locks/events/streams, writing async context managers or generators, crossing a thread or event-loop boundary, or testing any of it
 - **[Capability Conformance](capability-conformance.md)**: When adding a capability, changing what one contributes (tools, tool hooks, instructions, parts it enqueues, a workspace), or reviewing a PR that does
+- **[Conversation Storage](conversation-storage.md)**: When changing `Conversation`, `ConversationStore` or a backend, editing a run's history from framework code, or changing how a harness capability stores or searches conversations
 - **[Message History & Prompt Caching](message-history-and-caching.md)**: When enqueuing, editing, or rendering messages, contributing instructions or tools, wrapping content in tags, or converting history to or from a UI protocol
+- **[Agent Loop, Run and Output](agent-loop.md)**: When changing how a run starts, steps, retries, streams, pauses or ends, how tool calls and output are processed under `end_strategy`, or the run methods and their results
 - **[Pydantic AI Slim Architecture](pydantic-ai-slim.md)**: When changing agents, tools, output, message history, providers, profiles, capabilities, toolsets, UI adapters, or durable execution
 - **[Provider Adapters](provider-adapters.md)**: When mapping messages to or from a provider's wire format in a model adapter, adding a capability check, or adding a profile flag an adapter reads
 - **[Cognitive Complexity](complexity.md)**: When pre-commit or CI reports a function's cognitive complexity, or before you add a branch to a function that is already over the limit
