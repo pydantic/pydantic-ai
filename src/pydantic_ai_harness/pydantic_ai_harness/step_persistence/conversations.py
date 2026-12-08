@@ -222,6 +222,10 @@ _WRITTEN_MESSAGES = 100_000
 """How many messages, plus one per conversation, a store remembers the last writes of, oldest forgotten first."""
 
 
+def _digests(messages: Sequence[ModelMessage]) -> tuple[bytes, ...]:
+    return tuple(blake2b(_message_json(message), digest_size=16).digest() for message in messages)
+
+
 def _message_json(message: ModelMessage) -> bytes:
     """`message` as JSON, escaping what UTF-8 can't encode, such as a lone surrogate."""
     try:
@@ -354,14 +358,13 @@ class SqliteSessionStore:
 
         Returns `None` when the row is no longer the one `written` describes.
         """
-        digests: list[bytes] = []
-        fragments: list[str] = []
-        for index, message in enumerate(messages):
-            data = _message_json(message)
-            digests.append(blake2b(data, digest_size=16).digest())
-            if fragments or not written or index >= len(written.digests) or written.digests[index] != digests[-1]:
-                fragments.append(await self._fragment(message, data))
-        shared = len(messages) - len(fragments)
+        digests = await run_sync(_digests, messages)
+        shared = 0
+        for new, old in zip(digests, written.digests if written else ()):
+            if new != old:
+                break
+            shared += 1
+        fragments = [await self._fragment(message, _message_json(message)) for message in messages[shared:]]
         message_ends = list(written.message_ends[:shared]) if written else []
         text_ends = list(written.text_ends[:shared]) if written else []
         prefix = (message_ends[-1] if message_ends else 0, text_ends[-1] if text_ends else 0)
@@ -386,7 +389,7 @@ class SqliteSessionStore:
         return saved, _Written(
             token=token,
             revision=saved.revision,
-            digests=tuple(digests),
+            digests=digests,
             message_ends=tuple(message_ends),
             text_ends=tuple(text_ends[:clean]),
         )
@@ -433,7 +436,7 @@ class SqliteSessionStore:
                         summary.updated_at.isoformat(),
                     ),
                 )
-                conn.execute('INSERT INTO conversation_writes VALUES (?, ?)', (summary.id, token))
+                conn.execute('INSERT OR REPLACE INTO conversation_writes VALUES (?, ?)', (summary.id, token))
                 return summary
             prior = self._summary.validate_json(row[0])
             if prior.revision != expected:
@@ -466,7 +469,7 @@ class SqliteSessionStore:
                     summary.id,
                 ),
             )
-            conn.execute('INSERT INTO conversation_writes VALUES (?, ?)', (summary.id, token))
+            conn.execute('INSERT OR REPLACE INTO conversation_writes VALUES (?, ?)', (summary.id, token))
             return summary
 
     async def get(self, *, conversation_id: str) -> SavedConversation:

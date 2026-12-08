@@ -399,19 +399,46 @@ async def test_saving_more_messages_keeps_the_saved_ones_out_of_memory(tmp_path:
     assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
 
 
-async def test_remembered_writes_stay_within_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 4)
+async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 30)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    one: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
-    a = await store.save(summary=ConversationSummary(workspace='/w'), messages=one)
-    b = await store.save(summary=ConversationSummary(workspace='/w'), messages=one)
-    await store.save(summary=ConversationSummary(workspace='/w'), messages=one * 4)
-    assert list(store._written) == [a.id, b.id]  # pyright: ignore[reportPrivateUsage]
-    c = await store.save(summary=ConversationSummary(workspace='/w'), messages=one)
-    assert list(store._written) == [b.id, c.id]  # pyright: ignore[reportPrivateUsage]
-    await store.delete(source=c)
-    assert list(store._written) == [b.id]  # pyright: ignore[reportPrivateUsage]
-    assert store._written_size == 2  # pyright: ignore[reportPrivateUsage]
+    other = SqliteSessionStore(database=store.database)
+
+    def large(count: int) -> list[ModelMessage]:
+        return [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(count)]
+
+    async def grow(summary: ConversationSummary, history: list[ModelMessage]) -> tuple[ConversationSummary, bool]:
+        history.append(ModelRequest(parts=[UserPromptPart('next')]))
+        tracemalloc.start()
+        try:
+            summary = await store.save(summary=summary, messages=history)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        loaded = await other.get(conversation_id=summary.id)
+        assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
+        # A rewrite allocates at least the 200 KB history; a kept prefix about one message.
+        return summary, peak < 100_000
+
+    first = large(20)
+    a = await store.save(summary=ConversationSummary(workspace='/w'), messages=first)
+    a, kept = await grow(a, first)
+    assert kept
+    second = large(10)
+    b = await store.save(summary=ConversationSummary(workspace='/w'), messages=second)
+    b, kept = await grow(b, second)
+    assert kept
+    a, kept = await grow(a, first)
+    assert not kept
+    oversized = large(30)
+    c = await store.save(summary=ConversationSummary(workspace='/w'), messages=oversized)
+    _, kept = await grow(c, oversized)
+    assert not kept
+
+    await other.delete(source=b)
+    b = await other.save(summary=ConversationSummary(id=b.id, workspace='/w'), messages=second)
+    _, kept = await grow(b, second)
+    assert not kept
 
 
 @pytest.mark.parametrize('encoding', ['UTF-8', 'UTF-16le'])
