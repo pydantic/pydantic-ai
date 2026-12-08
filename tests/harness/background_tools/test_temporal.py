@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 try:
     from temporalio import activity, workflow
     from temporalio.client import Client, WorkflowHistory
     from temporalio.common import RetryPolicy
+    from temporalio.exceptions import ApplicationError
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -23,7 +26,8 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
-from pydantic_ai import Agent, DeferredToolRequests, Tool
+from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
@@ -48,14 +52,16 @@ TASK_QUEUE = 'pydantic-ai-harness-background-tools'
 _tool_calls = 0
 
 
-def _research_result_seen(messages: list[ModelRequest | ModelResponse]) -> bool:
+def _result_seen(
+    messages: list[ModelRequest | ModelResponse], tool_name: str = 'research', tool_call_id: str = 'research-call'
+) -> bool:
     # The model sees the result framed in its `<tool_result>` tag naming the call.
     return any(
         isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
         and any(
             isinstance(item, TextContent)
-            and item.content == '<tool_result tool_name="research" tool_call_id="research-call">'
+            and item.content == f'<tool_result tool_name="{tool_name}" tool_call_id="{tool_call_id}">'
             for item in part.content
         )
         for message in messages
@@ -65,7 +71,7 @@ def _research_result_seen(messages: list[ModelRequest | ModelResponse]) -> bool:
 
 
 def _model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
-    if _research_result_seen(messages):
+    if _result_seen(messages):
         return ModelResponse(parts=[TextPart(content='done')])
 
     if any(
@@ -153,7 +159,7 @@ class BackgroundToolsWorkflow:
 
 
 def _sibling_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
-    if _research_result_seen(messages):
+    if _result_seen(messages):
         return ModelResponse(parts=[TextPart(content='done')])
     return ModelResponse(
         parts=[
@@ -200,6 +206,76 @@ class BackgroundToolsSiblingWorkflow:
     async def run(self, prompt: str) -> list[list[str]]:
         result = await _sibling_agent.run(prompt)
         return [[type(part).__name__ for part in message.parts] for message in result.all_messages()]
+
+
+async def gather() -> str:
+    return 'gathered'
+
+
+async def check() -> str:
+    return 'checked'
+
+
+@dataclass
+class _YieldBeforeCheck(AbstractCapability[object]):
+    """Yields to the event loop once before `check` runs, which moves when its activity is scheduled."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if call.tool_name == 'check':
+            await anyio.lowlevel.checkpoint()
+        return args
+
+
+def _shared_toolset_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    if _result_seen(messages, 'gather', 'gather-call'):
+        return ModelResponse(parts=[TextPart(content='done')])
+    if any(isinstance(message, ModelResponse) for message in messages):
+        return ModelResponse(parts=[TextPart(content='waiting')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart(tool_name='gather', args={}, tool_call_id='gather-call'),
+            ToolCallPart(tool_name='check', args={}, tool_call_id='check-call'),
+        ]
+    )
+
+
+_shared_toolset_agent = Agent(
+    FunctionModel(_shared_toolset_model),
+    name='background_tools_temporal_shared_toolset_agent',
+    # One toolset, so both calls' activities have the same type: Temporal tells them apart only by the order they're
+    # scheduled in.
+    toolsets=[FunctionToolset(tools=[gather, check], id='shared-tools')],
+    capabilities=[
+        BackgroundTools(tools=['gather']),
+        _YieldBeforeCheck(),
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=30), retry_policy=RetryPolicy(maximum_attempts=1)
+            )
+        ),
+    ],
+)
+
+
+@workflow.defn
+class BackgroundToolsSharedToolsetWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> dict[str, str]:
+        result = await _shared_toolset_agent.run(prompt)
+        received = {
+            part.tool_call_id: str(part.content)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, BackgroundToolResultPart)
+            or (isinstance(part, ToolReturnPart) and part.tool_name == 'check')
+        }
+        # A replay that schedules the two activities in the other order gives each call the other's recorded result.
+        if received != {'gather-call': 'gathered', 'check-call': 'checked'}:
+            raise ApplicationError(f'The calls received the wrong results: {received}', non_retryable=True)
+        return received
 
 
 def _workflow_runner() -> SandboxedWorkflowRunner:
@@ -348,6 +424,39 @@ async def test_result_arriving_during_a_foreground_sibling_gets_its_own_request_
 
     assert replay.replay_failure is None
     assert _tool_calls == 1
+
+
+async def test_calls_in_one_toolset_get_their_own_results_under_temporal(client: Client) -> None:
+    """A background call and a foreground one from the same toolset each get their own result, live and on replay.
+
+    Their activities share a type, so Temporal matches each recorded result to a call by the order the activities
+    were scheduled in. The foreground call yields once before it runs, as a hook may.
+    """
+    workflow_id = 'test_background_tools_temporal_shared_toolset'
+    # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BackgroundToolsSharedToolsetWorkflow],
+        plugins=[AgentPlugin(_shared_toolset_agent)],
+        workflow_runner=_workflow_runner(),
+        debug_mode=True,
+    ):
+        output = await client.execute_workflow(
+            BackgroundToolsSharedToolsetWorkflow.run, args=['go'], id=workflow_id, task_queue=TASK_QUEUE
+        )
+
+    assert output == {'gather-call': 'gathered', 'check-call': 'checked'}
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[BackgroundToolsSharedToolsetWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+        debug_mode=True,
+    ).replay_workflow(history)
+
+    assert replay.replay_failure is None
 
 
 HISTORIES = Path(__file__).parent / 'histories'
