@@ -49,8 +49,9 @@ class Support:
     - `supported`: the suite runs it under the engine and checks what the engine records and recovers.
     - `limited`: the same, and `check` asserts the limit, which `reason` documents.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching the `match` regex
-      before the refused operation records anything: its unit, if it runs in one, is in `EngineRun.failed`, with no
-      result in `EngineRun.units`. The record it leaves recovers unaffected.
+      before the refused operation records a result: its unit, if it runs in one, is in `EngineRun.failed`, with no
+      result in `EngineRun.units`. The record it leaves recovers unaffected, though it may hold the operation's
+      inputs and the failure.
     - `broken`: the engine runs it and gets it wrong. `match` is a regex of the symptom and `issue` tracks the bug.
       The suite checks the symptom still shows, so the cell fails, saying to update it, once the bug is fixed.
     - `untested`: no suite runs it under the engine yet. Only the generated docs table uses it: a suite fails a cell
