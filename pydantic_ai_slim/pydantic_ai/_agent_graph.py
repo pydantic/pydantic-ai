@@ -76,7 +76,10 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.capability import Capability
+from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.models import (
     CompletedStreamedResponse,
     ModelRequestContext,
@@ -195,8 +198,9 @@ from .toolsets._deferred_capability_loader import (
     resolve_loaded_capability_instructions,
 )
 from .toolsets._instruction_collection import collect_toolset_instructions
-from .toolsets.abstract import ToolsetTool
+from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .toolsets.combined import CombinedToolset
+from .toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -2385,6 +2389,46 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     return [] if loader is None else await loader.catalog(run_context)
 
 
+def _may_add_deferred_tools(capability: AbstractCapability[Any]) -> bool:
+    """Whether a deferred capability may reveal tools, judged from its configuration alone.
+
+    A capability that only loads instructions or settings contributes no toolset (a `Capability` without tools hands
+    over only its own empty function toolset), so it can never reveal a deferred tool. Any toolset it was given may,
+    even an empty one: a tool can be added to it mid-run, and an MCP server's or a dynamic toolset's tools aren't known
+    until it runs. A wrapper toolset may add tools too, so a capability that overrides `get_wrapper_toolset` counts.
+    """
+    may_add = False
+    empty_own_toolsets: list[AbstractToolset[Any]] = []
+
+    def visit_capability(leaf: AbstractCapability[Any]) -> None:
+        nonlocal may_add
+        if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
+            may_add = True
+        if isinstance(leaf, Capability) and not leaf.toolsets and not leaf._function_toolset.tools:  # pyright: ignore[reportPrivateUsage]
+            empty_own_toolsets.append(leaf._function_toolset)  # pyright: ignore[reportPrivateUsage]
+
+    def visit_toolset(toolset: AbstractToolset[Any]) -> None:
+        nonlocal may_add
+        # `apply` also visits what a wrapper wraps, so only the leaves decide.
+        if not isinstance(toolset, WrapperToolset) and not any(toolset is own for own in empty_own_toolsets):
+            may_add = True
+
+    capability.apply(visit_capability)
+    toolset = capability.get_toolset()
+    if isinstance(toolset, AbstractToolset):
+        toolset.apply(visit_toolset)
+    elif toolset is not None:
+        may_add = True  # A toolset function: its tools are known only once it runs.
+    return may_add
+
+
+_DELEGATING_GET_WRAPPER_TOOLSET = (
+    AbstractCapability.get_wrapper_toolset,
+    WrapperCapability.get_wrapper_toolset,
+    CombinedCapability.get_wrapper_toolset,
+)
+
+
 async def _prepare_request_parameters(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     instruction_parts: list[_messages.InstructionPart] | None,
@@ -2432,7 +2476,10 @@ async def _prepare_request_parameters(
         _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(ctx.deps.tool_manager.toolset),
         deferred_capability_ids=deferred_capability_ids,
         deferred_capabilities=await _deferred_capability_catalog(run_context),
-        may_add_deferred_tools=bool(deferred_capability_ids),
+        may_add_deferred_tools=any(
+            _may_add_deferred_tools(run_context.capabilities[capability_id])
+            for capability_id in deferred_capability_ids
+        ),
         revealed_tool_names=_revealed_tool_names(
             run_context.discovered_tool_names,
             function_tools,
