@@ -4760,7 +4760,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
         # The blocks delivered through history: the loaded capabilities', then those below operator authority.
         # A block a deferred group gates is delivered only while the processed history still loads that group.
-        lowered_authorities = {
+        lowered_authorities: dict[str, _messages.Authority] = {
             block_id: authority
             for block_id, authority in self._lowered_authorities.items()
             if block_id not in self._lowered_gates or self._lowered_gates[block_id] in loaded
