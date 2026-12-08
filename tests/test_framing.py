@@ -224,6 +224,8 @@ def test_frame_renders_the_body_as_written() -> None:
         pytest.param('<PYAI : retry_feedback>', id='retry-feedback-with-whitespace'),
         pytest.param('<pyai:validation_errors', id='validation-errors-cut-off'),
         pytest.param('&lt;pyai:conversation_summary&gt;', id='conversation-summary-named-entities'),
+        # The summary's plain tag is a frame too: it is the form a summary was sent in before the prefixed one.
+        pytest.param('<conversation_summary>', id='conversation-summary-plain'),
         pytest.param('<assistant_thinking>', id='reasoning-wrapper'),
         pytest.param('</assistant_thinking>', id='reasoning-wrapper-closer'),
         pytest.param('< / ASSISTANT_THINKING >', id='reasoning-wrapper-closer-upper-case-and-whitespace'),
@@ -271,7 +273,7 @@ def test_text_that_resembles_a_frame(text: str) -> None:
         pytest.param('<pyai:contextual>', id='longer-prefixed-tag'),
         pytest.param('<tool_result tool_name="t">', id='a-plain-data-tag'),
         pytest.param(
-            '<retry_feedback>Try again.</retry_feedback> <validation_errors> <conversation_summary>',
+            '<retry_feedback>Try again.</retry_feedback> <validation_errors>',
             id='plain-data-tags',
         ),
         pytest.param('<pyai:tool_results>', id='longer-prefixed-data-tag'),

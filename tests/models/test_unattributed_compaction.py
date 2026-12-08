@@ -1003,7 +1003,7 @@ class _EchoModel(Model):
             if not isinstance(message, ModelRequest):
                 continue
             for part in sendable_request_parts(message.parts):
-                assert isinstance(part, (SystemPromptPart, UserPromptPart, ToolReturnPart)), part
+                assert isinstance(part, (SystemPromptPart, UserPromptPart)), part
                 self.seen.append(
                     part.content
                     if isinstance(part.content, str)
