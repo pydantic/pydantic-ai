@@ -505,6 +505,12 @@ class TestFirecrawlSearchToolset:
             'http://2852039166/',
             'http://localhost:3000/',
             'http://api.localhost/',
+            # Ambiguous authorities: percent-encoded hosts, backslashes, and userinfo.
+            'http://%31%36%38.63.129.16/',
+            'http://local%68ost/',
+            'http://127.0.0.1\\@example.com/',
+            'http://127.0.0.1\\example.com/',
+            'http://user@example.com/',
         ],
     )
     async def test_get_page_refuses_urls_a_scraper_should_not_fetch(self, url: str):
@@ -656,6 +662,28 @@ class TestHttpFirecrawlClient:
         await HttpFirecrawlClient().scrape('https://a.dev')
 
         assert [str(request.url) for request in seen] == ['http://localhost:3002/v2/scrape']
+
+    @pytest.mark.parametrize(
+        ('base_url', 'expected_trust_env'),
+        [('http://localhost:3002', False), ('https://api.firecrawl.dev', True)],
+    )
+    async def test_plaintext_loopback_disables_env_proxies(
+        self, monkeypatch: pytest.MonkeyPatch, base_url: str, expected_trust_env: bool
+    ):
+        monkeypatch.setenv('HTTP_PROXY', 'http://proxy.invalid:8888')
+        trust_envs: list[bool] = []
+        real_client = httpx2.AsyncClient
+        transport = httpx2.MockTransport(lambda _request: httpx2.Response(200, json={'success': True, 'data': {}}))
+
+        def build_client(*, timeout: float, trust_env: bool = True) -> httpx2.AsyncClient:
+            trust_envs.append(trust_env)
+            return real_client(timeout=timeout, trust_env=trust_env, transport=transport)
+
+        monkeypatch.setattr(httpx2, 'AsyncClient', build_client)
+
+        await HttpFirecrawlClient(base_url=base_url, api_key='fc-test').scrape('https://a.dev')
+
+        assert trust_envs == [expected_trust_env]
 
     async def test_an_injected_http_client_carries_every_request_and_stays_open(self):
         seen: list[httpx2.Request] = []

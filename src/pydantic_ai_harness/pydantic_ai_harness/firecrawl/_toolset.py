@@ -232,7 +232,15 @@ def _check_page_url(url: str) -> None:
         parsed = httpx2.URL(url)
     except httpx2.InvalidURL:
         parsed = None
-    if parsed is None or parsed.scheme not in ('http', 'https') or not parsed.host or any(c.isspace() for c in url):
+    if (
+        parsed is None
+        or parsed.scheme not in ('http', 'https')
+        or not parsed.host
+        or parsed.userinfo
+        or '%' in parsed.host
+        or '\\' in parsed.host
+        or any(c.isspace() for c in url)
+    ):
         raise ModelRetry(f'{url!r} is not an absolute http(s) URL.')
     host = _domain(parsed.host)
     address = _ip_address(host)

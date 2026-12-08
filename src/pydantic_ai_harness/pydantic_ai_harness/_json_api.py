@@ -60,6 +60,7 @@ class JsonApiClient:
                 f'got {base!r}'
             )
         self._base_url = base
+        self._loopback_http = loopback_http
         self._http_client = http_client
         self._headers = dict(headers)
 
@@ -94,11 +95,14 @@ class JsonApiClient:
         try:
             # The default client lives for one request: nothing here would close
             # a shared one, and its connections belong to the event loop that
-            # opened them, which each `run_sync` call replaces.
+            # opened them, which each `run_sync` call replaces. Plaintext loopback
+            # skips ambient `HTTP_PROXY`/`ALL_PROXY` so credentials stay local.
             client = (
                 self._http_client
                 if self._http_client is not None
-                else await stack.enter_async_context(httpx2.AsyncClient(timeout=self._TIMEOUT_SECONDS))
+                else await stack.enter_async_context(
+                    httpx2.AsyncClient(timeout=self._TIMEOUT_SECONDS, trust_env=not self._loopback_http)
+                )
             )
             with anyio.fail_after(self._TIMEOUT_SECONDS):
                 # An injected client may follow redirects, and HTTPX keeps
