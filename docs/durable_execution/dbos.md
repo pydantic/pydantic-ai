@@ -308,7 +308,7 @@ deploy the change as a new application version; DBOS can't recover a workflow st
 
 To use a test model with an agent built at module level, register it in your test setup with `register_model()` on the same `DBOSDurability` instance, then select it with [`agent.override(model=...)`][pydantic_ai.agent.Agent.override], by key or by that instance:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: durability, agent and my_workflow are defined in the reader's app" lint="skip"}
 durability.register_model('test', FunctionModel(my_model_function))
 with agent.override(model='test'):
     result = await my_workflow()
