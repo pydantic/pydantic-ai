@@ -30,10 +30,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
-from pydantic_ai.toolsets._definition_gate import DefinitionGate
 from pydantic_ai.usage import RunUsage
 
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -400,17 +399,71 @@ async def test_a_tool_search_revealed_gated_tool_joins_the_catalog() -> None:
     assert [statement.content for statement in statements(result.all_messages())] == [IsStr(regex='.*lookup.*')]
 
 
-async def test_the_gate_maps_an_inner_tool_to_the_tool_the_model_sees() -> None:
-    toolset = FunctionToolset[None](id='docs')
-    toolset.add_function(lookup)
-    toolset.add_function(echo)
-    gate: DefinitionGate[None] = DefinitionGate(
-        CombinedToolset([DefinitionAuthorityToolset(toolset, authority='user')])
-    )
-    ctx = run_context()
-    await gate.get_tools(ctx)
+async def test_a_gated_tool_the_model_calls_directly_is_refused_as_unknown() -> None:
+    """Its definition was never offered: the model can only reach it through the gate tool."""
+    seen = Seen()
+    direct = ModelResponse(parts=[ToolCallPart('lookup', {'query': 'x'}, tool_call_id='direct')])
+    agent = Agent(model(seen, direct), deps_type=type(None), toolsets=[docs_toolset()])
 
-    assert gate.visible_tool_names(['lookup', 'echo', 'native', 'call_docs_tool']) == ['call_docs_tool', 'native']
+    result = await agent.run('Hi')
+
+    [retry] = tool_returns(result.all_messages())
+    assert retry.outcome == 'retried'
+    assert "Unknown tool name: 'lookup'" in str(retry.content)
+    assert "Available tools: 'call_docs_tool'" in str(retry.content)
+
+
+async def test_a_tool_the_model_read_in_the_catalog_that_is_gone_on_resume_asks_the_model_to_retry() -> None:
+    """The catalog the model read is the one of record, but only a tool the gate still calls is called."""
+    toolset = FunctionToolset[Deps](id='docs')
+
+    def secret() -> str:
+        """A tool that needs approval, offered while the deps say so."""
+        return 'secret'  # pragma: no cover
+
+    def public() -> str:
+        """A tool that is always there."""
+        return 'public'  # pragma: no cover
+
+    toolset.add_function(secret)
+    toolset.add_function(public)
+
+    def offer_secret_while_unlocked(ctx: RunContext[Deps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [
+            replace(td, kind='unapproved') if td.name == 'secret' else td
+            for td in tool_defs
+            if td.name != 'secret' or ctx.deps.unlocked
+        ]
+
+    lowered = DefinitionAuthorityToolset(toolset, authority='none').prepared(offer_secret_while_unlocked)
+    responses = [
+        ModelResponse(
+            parts=[ToolCallPart('call_docs_tool', {'tool_name': 'secret', 'args_json': '{}'}, tool_call_id='gate')]
+        )
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(respond, profile=INLINE),
+        deps_type=Deps,
+        toolsets=[lowered],
+        output_type=[str, DeferredToolRequests],
+    )
+    first = await agent.run('Hi', deps=Deps(unlocked=True))
+    assert isinstance(first.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in first.output.approvals] == ['gate:1']
+
+    second = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'gate:1': True}),
+        deps=Deps(unlocked=False),
+    )
+
+    [gate_return] = tool_returns(second.new_messages())
+    assert gate_return.outcome == 'retried'
+    assert "no longer offers the tool 'secret'" in str(gate_return.content)
 
 
 @dataclass

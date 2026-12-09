@@ -693,6 +693,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         Subclasses are encouraged to override the individual `handle_*` methods rather than this one.
         If you need specific behavior for all events, make sure you call the super method.
         """
+        if isinstance(event, FunctionToolCallEvent | FunctionToolResultEvent) and event.parent_tool_call_id is not None:
+            # A call a tool made through `RunContext.call_tool`, not the model: the client only knows the calls in
+            # the model's responses, and the calling tool's return carries the calls it made.
+            return
         if isinstance(event, DeferredToolRequestsEvent):
             async for e in self._show_deferred_hidden_calls(event):
                 yield e

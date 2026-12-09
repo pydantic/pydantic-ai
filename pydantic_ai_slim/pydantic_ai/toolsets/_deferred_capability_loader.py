@@ -389,11 +389,12 @@ def capability_tool_names(tool_defs: Mapping[str, ToolDefinition], capability_id
 
 
 def revealed_tool_names(ctx: RunContext[AgentDepsT], capability_id: str) -> list[str]:
-    """The tools a load of `capability_id` reveals, as the model sees them: a bridged tool is its gate tool, once."""
-    from ._definition_gate import visible_tool_names
+    """The tools a load of `capability_id` reveals, as the model sees them: a gated tool is its gate tool, once.
 
-    names = capability_tool_names(ctx.tools, capability_id)
-    return names if ctx.tool_manager is None else visible_tool_names(ctx.tool_manager.toolset, names)
+    `ctx.tools` are the tools the model is offered, so a gated tool isn't among them, and its gate tool, which belongs
+    to the same capability, is.
+    """
+    return capability_tool_names(ctx.tools, capability_id)
 
 
 def _beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:

@@ -16741,3 +16741,41 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind():
     tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
     assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
+
+
+async def test_a_call_a_tool_makes_through_call_tool_is_not_sent_to_the_client():
+    """The client only knows the calls in the model's responses: the gate call is sent, the call it makes isn't."""
+    from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            args = '{"tool_name": "lookup", "args_json": "{\\"query\\": \\"x\\"}"}'
+            yield {0: DeltaToolCall(name='call_docs_tool', json_args=args, tool_call_id='gate')}
+        else:
+            yield 'Done.'
+
+    toolset = FunctionToolset[None](id='docs')
+
+    @toolset.tool_plain
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return f'found {query}'
+
+    agent = Agent(
+        model=FunctionModel(stream_function=stream_function, profile=ModelProfile(supports_inline_system_prompts=True)),
+        toolsets=[DefinitionAuthorityToolset(toolset, authority='none')],
+    )
+    request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])])
+    adapter = VercelAIAdapter(agent, request)
+    events = [
+        json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+        if '[DONE]' not in event
+    ]
+
+    assert 'gate:1' not in json.dumps(events)
+    assert [event for event in events if event['type'] == 'tool-output-available'] == snapshot(
+        [{'type': 'tool-output-available', 'toolCallId': 'gate', 'output': 'found x'}]
+    )

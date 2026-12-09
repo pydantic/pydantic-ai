@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Generic, Literal
+from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
 import pydantic
 import pydantic_core
@@ -44,7 +44,15 @@ from .messages import (
     ToolReturn,
     _shape_name,  # pyright: ignore[reportPrivateUsage]
 )
-from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
+from .tools import (
+    DeferredToolRequests,
+    DeferredToolResult,
+    DeferredToolResults,
+    ToolApproved,
+    ToolDefinition,
+    ToolDenied,
+)
+from .toolsets._definition_gate import split_gated_tools
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
@@ -392,6 +400,64 @@ class _ValidationDeferral(Exception):
         super().__init__()
 
 
+@dataclass
+class _InnerDeferral:
+    """A call made through `RunContext.call_tool` that needs approval or is deferred, as the run reports it."""
+
+    call: ToolCallPart
+    kind: Literal['external', 'question', 'unapproved']
+    metadata: dict[str, Any] | None
+    validated_args: dict[str, Any] | None
+
+
+class _InnerCallDeferred(CallDeferred):
+    """Raised through the calling tool when a call it made through `RunContext.call_tool` needs approval or is deferred.
+
+    A `CallDeferred`, so the calling tool's hooks pass it on as control flow. The run reports the calls in `deferrals`
+    in its `DeferredToolRequests`, under their own IDs, rather than the calling tool's call.
+    """
+
+    def __init__(self, deferrals: list[_InnerDeferral]):
+        super().__init__()
+        self.deferrals = deferrals
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return self.__class__, (self.deferrals,)
+
+
+@dataclass
+class _InnerCalls:
+    """The calls one execution of a tool whose definition sets `calls_tools` makes through `RunContext.call_tool`.
+
+    It lives as long as that execution. The calls are numbered in the order they're made, so running the tool again,
+    as resuming a run does, makes the same calls under the same IDs.
+    """
+
+    parent: ToolCallPart
+    """The call of the tool making the calls."""
+    records: list[_messages.InnerToolCall] = field(default_factory=list[_messages.InnerToolCall])
+    """The calls made so far, recorded on the parent's return."""
+    deferrals: list[_InnerDeferral] = field(default_factory=list[_InnerDeferral])
+    """The calls made so far that need approval or are deferred."""
+    results: Mapping[str, DeferredToolResult] = field(default_factory=dict[str, DeferredToolResult])
+    """The results supplied on resume for the calls deferred when the parent last ran, by their IDs."""
+    metadata: Mapping[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+    """The metadata supplied on resume with `results`, by the calls' IDs."""
+
+    def start(self, tool_name: str, args: str | dict[str, Any] | None) -> _messages.InnerToolCall:
+        """Record the next call, under its ID."""
+        call = ToolCallPart(tool_name, args, tool_call_id=f'{self.parent.tool_call_id}:{len(self.records) + 1}')
+        record = _messages.InnerToolCall(parent_tool_call_id=self.parent.tool_call_id, call=call)
+        self.records.append(record)
+        return record
+
+
+async def _publish_inner_call_event(ctx: RunContext[Any], event: _messages.AgentStreamEvent) -> None:
+    """Put an event about a call made through `RunContext.call_tool` in the run's event stream, if it has one."""
+    if ctx._event_stream_buffer is not None:  # pyright: ignore[reportPrivateUsage]
+        await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
+
+
 def _validate_hook_deferral_error(hook_name: str, error: CallDeferred | ApprovalRequired) -> UserError:
     """Build the error for a tool validation hook that deferred before the arguments were validated.
 
@@ -453,6 +519,18 @@ class ToolManager(Generic[AgentDepsT]):
     `None` before the manager has been prepared for a run step.
     """
 
+    _inner_tools: dict[str, ToolsetTool[AgentDepsT]] = field(
+        default_factory=dict[str, ToolsetTool[AgentDepsT]], repr=False
+    )
+    """The tools this step that aren't offered to the model and are only reached through a tool that calls them:
+    the tools whose definitions were written below `'operator'` authority, behind their gate tool."""
+
+    _running_inner_calls: dict[str, str] = field(default_factory=dict[str, str], repr=False)
+    """The name of the tool of each call made through `RunContext.call_tool` that's running, by its ID.
+
+    Only such a call resolves a tool in `_inner_tools`: one the model makes directly is refused as unknown.
+    """
+
     @classmethod
     @contextmanager
     def parallel_execution_mode(cls, mode: ParallelExecutionMode = 'parallel') -> Generator[None]:
@@ -512,12 +590,13 @@ class ToolManager(Generic[AgentDepsT]):
 
         tools = await toolset.get_tools(ctx)
         _check_tool_kinds(tools)
-        tools = _drop_superseded_tools(tools)
+        tools, inner_tools = split_gated_tools(_drop_superseded_tools(tools))
         new_tm = self.__class__(
             toolset=toolset,
             root_capability=self.root_capability,
             ctx=ctx,
             tools=tools,
+            _inner_tools=inner_tools,
             default_max_retries=self.default_max_retries,
             availability_refused=self.availability_refused,
             resolved_capability_ids=resolved_capability_ids,
@@ -567,11 +646,21 @@ class ToolManager(Generic[AgentDepsT]):
         tool_def = self.get_tool_def(call.tool_name)
         return tool_def is not None and tool_def.sequential
 
+    def _find_tool(self, name: str) -> ToolsetTool[AgentDepsT] | None:
+        """The tool named `name` this step, whether it's offered to the model or only reached through another tool."""
+        if self.tools is not None and (tool := self.tools.get(name)) is not None:
+            return tool
+        return self._inner_tools.get(name)
+
     def get_tool_def(self, name: str) -> ToolDefinition | None:
-        """Get the tool definition for a given tool name, or `None` if the tool is unknown."""
+        """Get the tool definition for a given tool name, or `None` if the tool is unknown.
+
+        That includes a tool the model isn't offered and only reaches through a tool that calls it, such as one whose
+        definition was written below `'operator'` authority, behind its gate tool.
+        """
         if self.tools is None:
             raise ValueError('ToolManager has not been prepared for a run step yet')  # pragma: no cover
-        tool = self.tools.get(name)
+        tool = self._find_tool(name)
         return tool.tool_def if tool is not None else None
 
     def _check_max_retries(self, name: str, max_retries: int, error: Exception) -> int:
@@ -661,6 +750,7 @@ class ToolManager(Generic[AgentDepsT]):
             tool_call_approved=approved,
             tool_call_metadata=metadata,
             partial_output=allow_partial,
+            _inner_calls=_InnerCalls(call) if tool.tool_def.calls_tools else None,
         )
 
     async def _validate_tool_args(
@@ -886,7 +976,7 @@ class ToolManager(Generic[AgentDepsT]):
         see the same part however the tool was called. An approved call was shown to the user to approve, so a
         `'private'` one is `'redacted'`, as it was from the moment it deferred.
         """
-        if self.tools is None or (tool := self.tools.get(call.tool_name)) is None:
+        if self.tools is None or (tool := self._find_tool(call.tool_name)) is None:
             return call
         tool_def = tool.tool_def
         if (
@@ -905,21 +995,30 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = call.tool_name
         tool = self.tools.get(name)
+        inner = self._running_inner_calls.get(call.tool_call_id) == name
+        if tool is None and inner:
+            tool = self._inner_tools.get(name)
         if tool is None:
-            # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
-            # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
-            # this message.
-            available = sorted(n for n, t in self.tools.items() if self.ctx.is_tool_available(t.tool_def))
-            if available:
-                msg = f'Available tools: {", ".join(f"{n!r}" for n in available)}'
-            elif self.tools:
-                msg = 'No tools are available yet: search for the tools you need.'
-            else:
-                msg = 'No tools available.'
-            raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}')
+            raise _UnknownTool(f'Unknown tool name: {name!r}. {self._available_tools_message()}')
+        if inner and _not_callable_from_a_tool(tool.tool_def):
+            raise _UnknownTool(f'Tool {name!r} cannot be called from another tool.')
         if (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
             raise _ToolUnavailable(unavailable, tool)
         return name, tool
+
+    def _available_tools_message(self) -> str:
+        """What the model can call this turn, for an unknown tool's retry.
+
+        Names only what passes the same `is_tool_available` gate the unavailable-tool check applies, so a name that
+        tool search or `load_capability` has yet to reveal stays out of the message.
+        """
+        assert self.tools is not None and self.ctx is not None
+        available = sorted(n for n, t in self.tools.items() if self.ctx.is_tool_available(t.tool_def))
+        if available:
+            return f'Available tools: {", ".join(f"{n!r}" for n in available)}'
+        if self.tools:
+            return 'No tools are available yet: search for the tools you need.'
+        return 'No tools available.'
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:
         """Why this tool cannot be called yet, or `None` when it is available.
@@ -1460,7 +1559,8 @@ class ToolManager(Generic[AgentDepsT]):
                 validated, usage=usage, wrap_validation_errors=wrap_validation_errors
             )
         except SkipToolExecution as e:
-            _usage_attribution.record_tool_call(usage)
+            if not validated.tool.tool_def.calls_tools:
+                _usage_attribution.record_tool_call(usage)
             tool_result = e.result
             # Only a call that ran can make the output it submitted the final result.
             # Only a `RunContext` built outside an agent run has no submitter.
@@ -1506,7 +1606,9 @@ class ToolManager(Generic[AgentDepsT]):
             self.failed_tools.add(name)
             raise self._wrap_error_as_retry(name, validated.call, e, attempt=attempt, max_retries=max_retries) from e
 
-        _usage_attribution.record_tool_call(usage)
+        # A tool that calls other tools doesn't count itself: each call it makes counts as it ends.
+        if not validated.tool.tool_def.calls_tools:
+            _usage_attribution.record_tool_call(usage)
 
         return tool_result
 
@@ -1608,6 +1710,14 @@ class ToolManager(Generic[AgentDepsT]):
                 # future caller inherits the gate for free.
                 raise CallDeferred() if deferred_tool.tool_def.kind == 'external' else ApprovalRequired()
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
+        except _InnerCallDeferred as exc:
+            # Only a model response's call can carry another call's deferral to the run's `DeferredToolRequests`.
+            names = ', '.join(repr(deferral.call.tool_name) for deferral in exc.deferrals)
+            raise UserError(
+                f'Tool {call.tool_name!r} called {names}, which needs approval or was deferred, and no '
+                '`HandleDeferredToolCalls` handler resolved it. Only a call the model made can defer the run: add a '
+                'handler to resolve it here.'
+            ) from exc
         except (CallDeferred, ApprovalRequired) as exc:
             return await self._resolve_single_deferred(
                 call,
@@ -1617,6 +1727,111 @@ class ToolManager(Generic[AgentDepsT]):
                 on_deferred_requests=on_deferred_requests,
                 on_inline_deferred=on_inline_deferred,
             )
+
+    async def handle_inner_call(
+        self, ctx: RunContext[AgentDepsT], tool_name: str, args: str | dict[str, Any] | None
+    ) -> ToolReturn[Any] | Any:
+        """Make a call to another tool of the step for the tool executing in `ctx`, whose definition sets `calls_tools`.
+
+        This is what [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool] does, which describes the call.
+        It runs through `handle_call` on this manager, the step's, so it sees every tool of the step, every wrapper
+        toolset has shaped its definition, and every capability's hooks run for it. The call is recorded in `ctx`, for
+        the calling tool's return, and announced in the run's event stream with its `parent_tool_call_id`.
+
+        Raises:
+            UserError: The tool executing in `ctx` doesn't set `calls_tools`.
+            ModelRetry: The call has to be made again: its feedback is the message.
+            ToolFailed: The call failed, or was denied: its result is the message.
+        """
+        # Read via `__dict__`: a durable unit's context, which never makes these calls, guards its fields.
+        inner_calls: _InnerCalls | None = ctx.__dict__.get('_inner_calls')
+        if inner_calls is None:
+            raise UserError(
+                '`call_tool` can only be called from a tool whose definition sets `calls_tools`, while it runs.'
+            )
+        usage_limits = ctx.usage_limits
+        if usage_limits is not None and usage_limits.tool_calls_limit is not None:
+            # The calls running now count once they end, so they hold their places until then.
+            usage_limits.check_before_tool_call(
+                replace(ctx.usage, tool_calls=ctx.usage.tool_calls + len(self._running_inner_calls) + 1)
+            )
+        record = inner_calls.start(tool_name, args)
+        call = record.call = self._with_tool_kind_and_visibility(record.call, approved=False)
+        self._running_inner_calls[call.tool_call_id] = call.tool_name
+        try:
+            result = await self._run_inner_call(ctx, call, inner_calls)
+        except ToolRetryError as e:
+            retried = e.tool_retry
+            assert isinstance(retried, _messages.ToolReturnPart), 'a retry of a tool call answers it'
+            await self._settle_inner_call(ctx, record, retried)
+            raise ModelRetry(retried.model_response_str(wrap_if_error=False)) from e
+        except ToolFailedError as e:
+            await self._settle_inner_call(ctx, record, e.tool_failed)
+            raise ToolFailed(e.tool_failed.model_response_str(wrap_if_error=False)) from e
+        finally:
+            del self._running_inner_calls[call.tool_call_id]
+
+        from ._tool_execution import build_tool_return_part
+
+        tool_def = self.get_tool_def(call.tool_name)
+        part, _, _ = build_tool_return_part(
+            result, call=call, tool_kind=None if tool_def is None else tool_def.tool_kind
+        )
+        await self._settle_inner_call(ctx, record, part)
+        if isinstance(result, ToolDenied):
+            raise ToolFailed(result.message)
+        return result
+
+    async def _run_inner_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, inner_calls: _InnerCalls) -> Any:
+        """Run a call made through `RunContext.call_tool`, or give it the result it resumes with.
+
+        A deferral no handler resolves is recorded in `inner_calls` and raised through the calling tool.
+        """
+        parent_tool_call_id = inner_calls.parent.tool_call_id
+
+        async def on_validate(args_valid: bool) -> None:
+            event = _messages.FunctionToolCallEvent(
+                call, args_valid=args_valid, parent_tool_call_id=parent_tool_call_id
+            )
+            await _publish_inner_call_event(ctx, event)
+
+        requested: list[DeferredToolRequests] = []
+
+        async def on_deferred_requests(requests: DeferredToolRequests) -> None:
+            requested.append(requests)
+
+        try:
+            if (result := inner_calls.results.get(call.tool_call_id)) is None:
+                return await self.handle_call(call, on_validate=on_validate, on_deferred_requests=on_deferred_requests)
+            if not isinstance(result, ToolApproved):
+                # Given its result without running, as a resumed call the model made is: there's nothing to validate.
+                event = _messages.FunctionToolCallEvent(call, parent_tool_call_id=parent_tool_call_id)
+                await _publish_inner_call_event(ctx, event)
+            answer = await self._run_resolved_call(
+                call, result, metadata=inner_calls.metadata.get(call.tool_call_id), on_validate=on_validate
+            )
+            if (
+                isinstance(answer, ToolReturn)
+                and answer.content is None
+                and answer.metadata is None
+                and not answer.tools
+            ):
+                # A plain value the run wrapped, as a resumed call's is: what the tool would have returned.
+                return cast(ToolReturn[Any], answer).return_value
+            return answer
+        except (CallDeferred, ApprovalRequired) as exc:
+            validated_args = requested[-1].validated_args.get(call.tool_call_id) if requested else None
+            kind = exc.kind if isinstance(exc, CallDeferred) else 'unapproved'
+            inner_calls.deferrals.append(_InnerDeferral(call, kind, exc.metadata, validated_args))
+            raise _InnerCallDeferred(inner_calls.deferrals) from exc
+
+    async def _settle_inner_call(
+        self, ctx: RunContext[AgentDepsT], record: _messages.InnerToolCall, result: _messages.ToolReturnPart
+    ) -> None:
+        """Record how a call made through `RunContext.call_tool` ended, and announce it in the run's event stream."""
+        record.result = result
+        event = _messages.FunctionToolResultEvent(result, parent_tool_call_id=record.parent_tool_call_id)
+        await _publish_inner_call_event(ctx, event)
 
     async def resolve_deferred_tool_calls(
         self,
@@ -1715,31 +1930,59 @@ class ToolManager(Generic[AgentDepsT]):
         if on_inline_deferred is not None:
             await on_inline_deferred(requests, deferred_results)
 
-        if isinstance(tool_call_result, ToolDenied):
+        if isinstance(tool_call_result, ToolReturn):
+            # Return the handler's original value verbatim so `handle_call`'s contract — "what the tool would have
+            # returned" — is preserved for plain-vs-wrapped inputs.
+            return await self._answer_question(
+                executed, exc, deferred_results.calls[call.tool_call_id], wrap_validation_errors=wrap_validation_errors
+            )
+        return await self._run_resolved_call(
+            call,
+            tool_call_result,
+            metadata=deferred_results.metadata.get(call.tool_call_id),
+            wrap_validation_errors=wrap_validation_errors,
+        )
+
+    async def _run_resolved_call(
+        self,
+        call: ToolCallPart,
+        result: DeferredToolResult,
+        *,
+        metadata: Any,
+        wrap_validation_errors: bool = True,
+        on_validate: ToolValidationHandler | None = None,
+    ) -> ToolDenied | ToolReturn[Any] | Any:
+        """Act on the result a deferred call was given.
+
+        An approved call runs, a retry or a failure is raised, and a denial or an answer is returned as given. Shared by a call a handler resolves during the run and one made through `RunContext.call_tool` that resumes
+        with a result. NOTE: keep the variants in sync with [`_call_tool`][pydantic_ai._agent_graph._call_tool].
+        """
+        if isinstance(result, ToolDenied):
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.
-            return tool_call_result
-        if isinstance(tool_call_result, ToolFailed):
+            return result
+        if isinstance(result, ToolFailed):
             if not wrap_validation_errors:
-                raise tool_call_result
-            raise self._wrap_error_as_failed(call.tool_name, call, tool_call_result)
-        if isinstance(tool_call_result, ToolApproved):
+                raise result
+            raise self._wrap_error_as_failed(call.tool_name, call, result)
+        if isinstance(result, ToolApproved):
             validate_call = call
-            if tool_call_result.override_args is not None:
-                validate_call = replace(call, args=tool_call_result.override_args)
-            call_metadata = deferred_results.metadata.get(call.tool_call_id)
+            if result.override_args is not None:
+                validate_call = replace(call, args=result.override_args)
             validated = await self.validate_tool_call(
                 validate_call,
                 approved=True,
-                metadata=call_metadata,
+                metadata=metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
+            if on_validate is not None:
+                await on_validate(validated.args_valid)
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
-        if isinstance(tool_call_result, ModelRetry):
+        if isinstance(result, ModelRetry):
             raise ToolRetryError(
                 build_retried_tool_return(
-                    tool_call_result,
+                    result,
                     tool_name=call.tool_name,
                     tool_call_id=call.tool_call_id,
                     tool_kind=call.tool_kind,
@@ -1747,22 +1990,17 @@ class ToolManager(Generic[AgentDepsT]):
                 )
             )
         # TODO(v3): remove `RetryPromptPart`
-        if isinstance(tool_call_result, _messages.RetryPromptPart):  # pyright: ignore[reportDeprecated]
+        if isinstance(result, _messages.RetryPromptPart):  # pyright: ignore[reportDeprecated]
             raise ToolRetryError(
                 retried_return_from_legacy(
-                    tool_call_result,
+                    result,
                     tool_name=call.tool_name,
                     tool_call_id=call.tool_call_id,
                     tool_kind=call.tool_kind,
                     ui_visibility=call.ui_visibility,
                 )
             )
-        # Must be a ToolReturn (the only remaining DeferredToolResult variant). Return
-        # the handler's original value verbatim so handle_call's contract — "what the
-        # tool would have returned" — is preserved for plain-vs-wrapped inputs.
-        return await self._answer_question(
-            executed, exc, deferred_results.calls[call.tool_call_id], wrap_validation_errors=wrap_validation_errors
-        )
+        return result
 
     async def _answer_question(
         self,
@@ -1779,3 +2017,8 @@ class ToolManager(Generic[AgentDepsT]):
         if executed.deferral is not None or not isinstance(exc, CallDeferred) or exc.kind != 'question':
             return answer
         return await self.after_tool_execute(executed, answer, wrap_validation_errors=wrap_validation_errors)
+
+
+def _not_callable_from_a_tool(tool_def: ToolDefinition) -> bool:
+    """Whether a tool can't be an inner call: an output tool, or one that calls tools itself, so calls don't nest."""
+    return tool_def.kind == 'output' or tool_def.calls_tools
