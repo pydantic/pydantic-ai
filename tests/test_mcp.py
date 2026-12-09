@@ -92,6 +92,7 @@ with try_import() as imports_successful:
     from fastmcp.client.client import CallToolResult
     from fastmcp.client.transports import (
         ClientTransport,
+        FastMCPTransport,
         SSETransport,
         StdioTransport,
         StreamableHttpTransport,
@@ -2581,7 +2582,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch):
         levels: list[mcp_types.LoggingLevel] = []
-        original_set_logging_level = ClientSession.set_logging_level
+        original_set_logging_level = ClientSession.set_logging_level  # pyright: ignore[reportDeprecated]
 
         async def record_set_logging_level(
             session: ClientSession, level: mcp_types.LoggingLevel
@@ -2592,24 +2593,38 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         monkeypatch.setattr(ClientSession, 'set_logging_level', record_set_logging_level)
         client = make_legacy_client(fastmcp_server)
         toolset = MCPToolset(client, log_level='warning')
-        async with toolset:
-            assert toolset.is_running
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            async with toolset:
+                assert toolset.is_running
         assert levels == ['warning']
 
-    async def test_log_level_warns_but_connects_without_logging_capability(
-        self,
-        fastmcp_server: FastMCP[None],
-        as_legacy_mcp_session: None,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        set_logging_level = AsyncMock(side_effect=AssertionError('unexpected logging/setLevel request'))
-        monkeypatch.setattr(ClientSession, 'set_logging_level', set_logging_level)
-        toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
+    async def test_log_level_warns_but_connects_when_server_has_no_set_level_handler(self):
+        """A server with no `logging/setLevel` handler answers `-32601`; that must not abort setup."""
+        if MCP_SDK_V2:
+            from mcp.server.mcpserver import MCPServer
+
+            transport = FastMCPTransport(MCPServer('bare'))
+        else:  # pragma: lax no cover
+            from mcp.server.fastmcp import FastMCP as SDKFastMCP  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
+
+            transport = FastMCPTransport(SDKFastMCP('bare'))  # pyright: ignore[reportUnknownArgumentType]
+        toolset = MCPToolset(make_legacy_client(transport), log_level='warning')
         with pytest.warns(UserWarning, match='`log_level` was not applied'):
             async with toolset:
                 assert toolset.is_running
-                assert await toolset.list_tools()
-        set_logging_level.assert_not_awaited()
+
+    async def test_log_level_error_other_than_method_not_found_raises(
+        self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
+    ):
+        async def reject(session: ClientSession, level: mcp_types.LoggingLevel) -> mcp_types.EmptyResult:
+            raise make_mcp_error(mcp_types.INTERNAL_ERROR, 'boom')
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', reject)
+        toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
+        with pytest.raises(McpError, match='boom'):
+            async with toolset:
+                pass  # pragma: no cover
 
     async def test_log_level_warns_but_connects_on_modern_session(
         self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None
