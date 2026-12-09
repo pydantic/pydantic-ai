@@ -1,0 +1,108 @@
+"""`Advisor` with `max_uses` under `TemporalDurability`: the limit is counted in workflow code, once per run.
+
+These tests start a local Temporal dev server via `WorkflowEnvironment.start_local()`.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.advisor import Advisor
+
+pytest.importorskip('temporalio')
+
+from temporalio import workflow
+from temporalio.client import Client
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Replayer, Worker
+from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
+
+from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
+from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.temporal_utils import temporal_dev_server_cache_dir
+
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal'),
+    skip_temporal_sandbox_on_314,
+    ignore_source_reads_left_open,
+]
+
+# The sandbox imports this module again for workflow code, so this list is the one the worker's activities fill.
+consultations: list[str] = []
+
+
+def _advisor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    consultations.append('consulted')
+    return ModelResponse(parts=[TextPart('advice')])
+
+
+def _executor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Consult the advisor three times in one response, then answer with the results in call order."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
+    return ModelResponse(
+        parts=[ToolCallPart('advisor', {'prompt': f'Question {i}'}, tool_call_id=f'question-{i}') for i in (1, 2, 3)]
+    )
+
+
+executor = Agent(
+    FunctionModel(_executor),
+    name='advisor_max_uses',
+    capabilities=[Advisor[None](FunctionModel(_advisor), native=False, max_uses=1), TemporalDurability[None]()],
+)
+
+
+@workflow.defn
+class ExecutorWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [executor]
+
+    @workflow.run
+    async def run(self) -> str:
+        return (await executor.run('Go.')).output
+
+
+async def test_max_uses_is_counted_in_workflow_code() -> None:
+    """The three consultations run in separate activities, and only one is allowed in each run.
+
+    The `advisor` tool registered when the agent was built serves every run, and each workflow task replays the run
+    from history, which rebuilds the count.
+    """
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules('annotated_types', 'coverage')
+    )
+    outputs: list[str] = []
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client,
+            task_queue='advisor-max-uses',
+            workflows=[ExecutorWorkflow],
+            workflow_runner=runner,
+            max_cached_workflows=0,
+        ):
+            for attempt in (1, 2):
+                outputs.append(
+                    await client.execute_workflow(
+                        ExecutorWorkflow.run,
+                        id=f'advisor-max-uses-{attempt}',
+                        task_queue='advisor-max-uses',
+                        execution_timeout=timedelta(seconds=60),
+                    )
+                )
+        history = await client.get_workflow_handle('advisor-max-uses-2').fetch_history()
+
+    limit = 'Advisor consultation limit reached for this model request. Continue without further advice.'
+    assert outputs == [f'advice | {limit} | {limit}'] * 2
+    assert consultations == ['consulted'] * 2
+
+    replay = await Replayer(
+        workflows=[ExecutorWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

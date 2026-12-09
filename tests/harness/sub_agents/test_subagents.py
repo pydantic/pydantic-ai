@@ -17,9 +17,17 @@ from pydantic_ai.capabilities import (
     BatchModelRequests,
     HandleDeferredToolCalls,
     LocalWorkspace,
+    PrefixTools,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelRetry,
+    SkipToolExecution,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ModelMessage,
@@ -32,7 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -1016,15 +1024,15 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
     async def test_call_counts_reset_between_runs(self) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         capability = SubAgents(agents=[SubAgent(worker, max_calls=1)])
-        # Two parents share the one capability (and its run-scoped count store); each
-        # gets a fresh delegate-once model so the second run actually delegates again.
+        # Two parents share the one capability; each gets a fresh delegate-once model so the
+        # second run actually delegates again.
         first = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
         second = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
         # A fresh run starts the budget over: each delegation succeeds, none is exhausted.
         assert _delegate_returns(first) == ['W']
         assert _delegate_returns(second) == ['W']
-        # wrap_run clears each run's counts, so the store does not accumulate.
-        assert capability._call_counts == {}  # pyright: ignore[reportPrivateUsage]
+        # Each run counts on its own `for_run` copy, so nothing is left on the shared capability.
+        assert capability._calls == {}  # pyright: ignore[reportPrivateUsage]
 
     async def test_on_failure_makes_child_failure_soft(self) -> None:
         def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1123,8 +1131,8 @@ steer: decide\
 
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
-        # Two delegations issued in a single parent model step run concurrently; the
-        # synchronous increment in _budget_exhausted must still cap them at max_calls=1.
+        # Two delegations issued in a single parent model step run concurrently; the charge
+        # `SubAgents.wrap_tool_execute` takes before its first await must still cap them at max_calls=1.
         step = {'n': 0}
 
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1150,6 +1158,77 @@ steer: decide\
         assert len(returns) == 2
         assert 'W' in returns
         assert any("Delegate budget for 'worker' is exhausted" in r for r in returns)
+
+    async def test_max_calls_is_charged_under_a_tool_prefix(self) -> None:
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) < 5:
+                call = ToolCallPart('team_delegate_task', {'agent_name': 'worker', 'task': 't'})
+                return ModelResponse(parts=[call])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn),
+            capabilities=[PrefixTools(SubAgents(agents=[SubAgent(worker, max_calls=1)]), prefix='team')],
+        )
+        result = await parent.run('go')
+        returns = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns[0] == 'W'
+        assert "Delegate budget for 'worker' is exhausted" in returns[1]
+
+    async def test_a_delegation_refused_before_it_starts_does_not_use_a_max_calls_slot(self) -> None:
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        args = [
+            {'agent_name': 'worker', 'task': 't', 'working_directory': 'elsewhere'},
+            {'agent_name': 'worker', 'task': 't'},
+        ]
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = (len(messages) - 1) // 2
+            if step < len(args):
+                return ModelResponse(parts=[ToolCallPart('delegate_task', args[step], tool_call_id=f'c{step}')])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn), capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)])]
+        )
+        result = await parent.run('go')
+        # The first call is refused for its `working_directory` after it was charged, which gives the slot back.
+        retries = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert retries == ['`working_directory` requires `SubAgents(workspace_resolver=...)`.']
+        assert _delegate_returns(result) == ['W']
+
+    async def test_a_delegation_another_capability_skips_does_not_use_a_max_calls_slot(self) -> None:
+        @dataclass
+        class SkipFirst(AbstractCapability[object]):
+            skipped: bool = False
+
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+            ) -> dict[str, Any]:
+                if not self.skipped:
+                    self.skipped = True
+                    raise SkipToolExecution('skipped')
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), SkipFirst()],
+        )
+        result = await parent.run('go')
+        assert _delegate_returns(result) == ['skipped', 'W']
 
 
 def _crash(message: str = 'provider down') -> FunctionModel:

@@ -5,15 +5,21 @@ import re
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import AdvisorTool, Agent, RunContext, Tool
+from pydantic_ai import AdvisorTool, Agent, RunContext, Tool, ToolDefinition
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, PrefixTools
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    SkipToolExecution,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -387,6 +393,42 @@ class TestAdvisor:
         await agent.run('Ask twice.')
 
         assert advisor_calls == 1
+
+    async def test_a_call_another_capability_skips_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class SkipFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+            ) -> dict[str, Any]:
+                if call.tool_call_id == 'skipped':
+                    raise SkipToolExecution('skipped')
+                return args
+
+        tool_returns: list[str] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal tool_returns
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='skipped'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                    ]
+                )
+            tool_returns = [
+                str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1), SkipFirst()])
+
+        await agent.run('Ask twice.')
+
+        assert tool_returns == ['skipped', 'advice']
 
     async def test_max_uses_resets_for_each_executor_request(self) -> None:
         advisor_calls = 0

@@ -401,6 +401,80 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(client: C
     assert 'does not support' in str(child_error.cause)
 
 
+def _delegate_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Delegate to `worker` twice in one response, then answer with both results in call order."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
+    return ModelResponse(
+        parts=[
+            ToolCallPart(
+                'delegate_task', {'agent_name': 'worker', 'task': f'Work on part {i}'}, tool_call_id=f'part-{i}'
+            )
+            for i in (1, 2)
+        ]
+    )
+
+
+# The sandbox imports this module again for workflow code, so this instance is the one the worker's activities use.
+budgeted_sub_agents = SubAgents[None](agents=[SubAgent(worker, max_calls=1)])
+max_calls_agent = Agent(
+    FunctionModel(_delegate_twice),
+    name='max_calls_delegating_agent',
+    deps_type=type(None),
+    capabilities=[budgeted_sub_agents, TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class MaxCallsWorkflow:
+    @workflow.run
+    async def run(self, run_id: str) -> str:
+        return (await max_calls_agent.run('Delegate it', run_id=run_id)).output
+
+
+async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> None:
+    """`max_calls` is charged in workflow code, on the run's own copy of the capability.
+
+    The two delegations run in separate activities, and only one is allowed. Two runs with the same `run_id`, as a
+    business key gives them, each get a fresh budget, and no counts are left on the worker. Each workflow task
+    replays the run from history, which rebuilds the count.
+    """
+    exhausted = (
+        "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+        "choose the next action; do not delegate to 'worker' again."
+    )
+    outputs: list[str] = []
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MaxCallsWorkflow],
+        plugins=[AgentPlugin(max_calls_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+    ):
+        for attempt in (1, 2):
+            outputs.append(
+                await client.execute_workflow(
+                    MaxCallsWorkflow.run,
+                    'ticket-42',
+                    id=f'test_subagents_temporal_max_calls_{attempt}',
+                    task_queue=TASK_QUEUE,
+                    execution_timeout=timedelta(seconds=60),
+                )
+            )
+    assert outputs == [f'from the worker | {exhausted}'] * 2
+    assert budgeted_sub_agents._calls == {}  # pyright: ignore[reportPrivateUsage]
+
+    history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()
+    replay = await Replayer(
+        workflows=[MaxCallsWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
 background_events = EventKinds()
 
 

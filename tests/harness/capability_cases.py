@@ -839,8 +839,11 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: Advisor(TestModel()),
         calls=Calls(
             (('advisor', {'prompt': 'q'}),),
+            # `max_uses` gives each run its own copy of the capability, which must keep the registered `advisor` tool.
             lambda _: Advisor(
-                counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])), native=False
+                counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])),
+                native=False,
+                max_uses=1,
             ),
             durable_steps=DurableSteps(
                 dbos=('capability__advisor.consult',),

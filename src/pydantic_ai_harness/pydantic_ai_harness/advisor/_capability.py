@@ -12,9 +12,15 @@ from typing_extensions import TypeIs, deprecated
 
 from pydantic_ai import Agent
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, ModelSelection, NativeOrLocalTool, durable_operation
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    ModelSelection,
+    NativeOrLocalTool,
+    WrapToolExecuteHandler,
+    durable_operation,
+)
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UnexpectedModelBehavior, UserError
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
 from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
@@ -24,6 +30,10 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
+
+_TOOL_KEY = 'pydantic_ai_harness.advisor.tool'
+"""The `ToolDefinition.metadata` key that marks the built `advisor` tool, so `max_uses` finds its calls under a
+`PrefixTools` prefix."""
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
 
@@ -152,7 +162,11 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     """
 
     _local_uses: int = field(init=False, repr=False, compare=False, default=0)
+    """This executor request's local consultations, on the instance `for_run` returns."""
     _local_max_uses: int | None = field(init=False, repr=False, compare=False, default=None)
+    """This executor request's local consultation limit, on the instance `for_run` returns."""
+    _toolset: AbstractToolset[AgentDepsT] | None = field(init=False, repr=False, compare=False, default=None)
+    """The local toolset, built on first use so every per-run copy returns the instance durable execution registered."""
 
     # TODO(harness 1.0, #12997): remove `_MODE_DECLARATIONS` and `_MODE_REPLACEMENTS` along with `mode`.
     _MODE_DECLARATIONS: ClassVar[dict[_Mode, tuple[bool, bool]]] = {
@@ -338,6 +352,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             raise ValueError('Advisor.max_uses must be at least 1')
         if self.max_tokens is not None and self.max_tokens < 1024:
             raise ValueError('Advisor.max_tokens must be at least 1024')
+        self._toolset = None
         if self.output_type is not str:
             self._check_typed_output()
         if self.native is True and self.local is False:
@@ -392,17 +407,12 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         output_type, forward_history = self.output_type, self.forward_history
 
         async def advisor(ctx: RunContext[AgentDepsT], prompt: str) -> object:
-            if self._local_max_uses is not None:
-                if self._local_uses >= self._local_max_uses:
-                    return _LIMIT_REACHED
-                self._local_uses += 1
-
             history = ctx.messages[:-1] if forward_history else None
             return raise_retry(await self._consult(ctx, prompt, history)).output
 
         return Tool(
             advisor,
-            prepare=self._prepare_local,
+            metadata={_TOOL_KEY: True},
             description=(
                 'Consult a stronger model about a difficult or high-impact decision. '
                 + ('' if output_type is str else 'Returns a validated answer in the configured output format. ')
@@ -485,18 +495,53 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         stated = [value for value in values if value is not None]
         return stated[-1] if stated else None
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        """Return a fresh capability with local usage isolated to this run.
+    def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        """The local `advisor` toolset, the same instance on every per-run copy."""
+        if self._toolset is None:
+            self._toolset = super().get_toolset()
+        return self._toolset
 
-        The `advisor` tool counts consultations on the capability it was built from, so the copy
-        builds its own.
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
+        """Return a copy that counts this run's local consultations against `max_uses`.
+
+        The copy keeps the `advisor` tool built when the agent was, which durable execution registered.
         """
         if self.max_uses is None or self._declared_local is not True:
             return self
-        fresh = replace_no_init(self, native=self._declared_native, local=self._declared_local)
-        fresh._local_uses = 0
-        fresh.__post_init__()
-        return fresh
+        return replace_no_init(self, _local_uses=0, _local_max_uses=None)
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Fix the local limit once per request, so parallel calls share it."""
+        if self.max_uses is not None and any(d.metadata and d.metadata.get(_TOOL_KEY) for d in tool_defs):
+            self._local_max_uses = self._max_uses_for(ctx)
+        return tool_defs
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Count a consultation of the built `advisor` tool against `max_uses`, refusing one over the limit.
+
+        Counted in workflow code under durable execution, before the first `await`, so parallel calls can't
+        overshoot and a durable engine rebuilds the count when it replays the run.
+        """
+        limit = self._local_max_uses
+        if limit is None or not (tool_def.metadata and tool_def.metadata.get(_TOOL_KEY)):
+            return await handler(args)
+        if self._local_uses >= limit:
+            return _LIMIT_REACHED
+        self._local_uses += 1
+        try:
+            return await handler(args)
+        except (SkipToolExecution, ApprovalRequired):
+            # Another capability held the call, so the advisor wasn't consulted.
+            self._local_uses -= 1
+            raise
 
     async def after_model_request(
         self,
@@ -516,11 +561,6 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     def _max_uses_for(self, ctx: RunContext[AgentDepsT]) -> int | None:
         """The consultation limit for the executor request `ctx` belongs to."""
         return self.max_uses(ctx) if callable(self.max_uses) else self.max_uses
-
-    async def _prepare_local(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition:
-        """Fix the local limit once per request, so parallel calls share it."""
-        self._local_max_uses = self._max_uses_for(ctx)
-        return tool_def
 
     def _native_advisor(self, ctx: RunContext[AgentDepsT]) -> AdvisorTool | None:
         """Build a native tool only when an explicit advisor model name is lossless."""

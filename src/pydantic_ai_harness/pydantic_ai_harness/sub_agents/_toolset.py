@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 import warnings
+from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -367,6 +368,31 @@ RecordDelegation = Callable[
 delegating run's level in its delegation tree, and whether it is a task, under an owner's usage rules."""
 
 
+@dataclass
+class DelegationCharge:
+    """A delegate tool call's `max_calls` slot, charged by `SubAgents` before the call runs.
+
+    `SubAgents` counts in its per-run instance, in workflow code under durable execution, so the counts are rebuilt on
+    replay and nothing is left on a worker. The toolset reports back through this when the call runs in the same
+    process, so a delegation that never started gives its slot back.
+    """
+
+    run_id: str | None
+    tool_call_id: str | None
+    seen: bool = False
+    """Whether the call reached the delegate tool in this process, rather than in a durable unit elsewhere."""
+    started: bool = False
+    """Whether the delegation passed every check that could refuse it, and no listener vetoed it."""
+
+
+_DELEGATE_TOOL_KEY = 'pydantic_ai_harness.sub_agents.delegate_tool'
+"""The `ToolDefinition.metadata` key that marks a delegate tool, with its unprefixed name, so `SubAgents` finds its
+calls under a `PrefixTools` prefix."""
+
+_charge: ContextVar[DelegationCharge | None] = ContextVar('pydantic_ai_harness.sub_agents.charge', default=None)
+"""The charge `SubAgents.wrap_tool_execute` took for the delegate tool call it is running."""
+
+
 @dataclass(frozen=True)
 class _Forwarding:
     """The delegation a child's deferred tool calls are saved for when they go to the parent run's caller."""
@@ -609,7 +635,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         tool_name: str,
         tool_retries: int | None,
         contain_errors: bool,
-        call_counts: dict[str, dict[str, int]],
+        call_counts: dict[str, dict[str, int]] | None = None,
         models: Mapping[str, ModelOption] | None = None,
         include_self: bool = False,
         max_depth: int = DEFAULT_MAX_DEPTH,
@@ -661,8 +687,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self._max_depth = max_depth
         for name, sub_agent in self._agents.items():
             validate_restriction(name, sub_agent.models, self._models)
-        # Run-scoped delegation counts, keyed by run_id then sub-agent name.
-        # Shared with the capability, which clears each run's entry in wrap_run.
+        # Run-scoped delegation counts, keyed by run_id then sub-agent name, for a toolset used without `SubAgents`,
+        # which counts in its per-run instance instead and passes `None`.
         self._call_counts = call_counts
         # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
         # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
@@ -680,6 +706,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             retries=tool_retries,
             prepare=self._prepare_delegate,
             durable=False if in_workflow else None,
+            metadata={_DELEGATE_TOOL_KEY: tool_name},
         )
         if task_control is not None:
             self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})
@@ -760,26 +787,87 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if not _is_capability_contributed(toolset)
         ]
 
-    def _call_budget_message(
-        self, ctx: RunContext[AgentDepsT], agent_name: str, sub_agent: SubAgent[AgentDepsT]
-    ) -> str | None:
-        """Charge this run's delegation to `agent_name` against `max_calls`, and steer the model away when it is over.
+    async def _run_charged(
+        self,
+        ctx: RunContext[AgentDepsT],
+        tool_def: ToolDefinition,
+        args: Mapping[str, Any],
+        counts: Counter[str],
+        handler: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """Run a delegate tool call, charging it against its delegate's `max_calls` in `counts` first.
 
-        Runs synchronously before any await, so concurrent delegations in one run
-        count without a lock.
+        `SubAgents.wrap_tool_execute` calls this for every tool call, with its per-run counts; a call to another tool
+        just runs. A call over budget gets the budget-exhausted steering message without running. A call to a
+        delegate without `max_calls`, or one the tool will refuse for an unknown delegate or a model key off its menu,
+        costs nothing. The check and the charge happen before the first await, so concurrent delegations in one run
+        can't overshoot.
+
+        A delegation that never started gives its slot back: one another capability held before the tool ran, and,
+        when the tool runs in this process, one it refused or a listener vetoed.
         """
+        if (tool_def.metadata or {}).get(_DELEGATE_TOOL_KEY) != self._tool_name:
+            return await handler()
+        agent_name: str = args['agent_name']
+        if (owner := DelegationTasks.current()) is not None:
+            agent_name = owner.aliases.get(agent_name, agent_name)
+        try:
+            sub_agent = self._resolve_agent(ctx, agent_name)
+            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+        except ModelRetry:
+            return await handler()
         if sub_agent.max_calls is None:
+            return await handler()
+        if counts[agent_name] >= sub_agent.max_calls:
+            return self._budget_exhausted(agent_name, sub_agent)
+        counts[agent_name] += 1
+        charge = DelegationCharge(ctx.run_id, ctx.tool_call_id)
+        token = _charge.set(charge)
+        try:
+            return await handler()
+        except (SkipToolExecution, ApprovalRequired):
+            # Unless the delegation itself deferred, another capability held the call before it reached the tool.
+            charge.seen = True
+            raise
+        finally:
+            _charge.reset(token)
+            if charge.seen and not charge.started:
+                counts[agent_name] -= 1
+
+    @staticmethod
+    def _charge_of(ctx: RunContext[AgentDepsT]) -> DelegationCharge | None:
+        """The charge `SubAgents` took for the call `ctx` belongs to, when the call runs in its process."""
+        charge = _charge.get()
+        if charge is None or charge.run_id != ctx.run_id or charge.tool_call_id != ctx.tool_call_id:
             return None
-        counts = self._call_counts.setdefault(ctx.run_id or '', {})
-        counts[agent_name] = counts.get(agent_name, 0) + 1
-        if counts[agent_name] <= sub_agent.max_calls:
-            return None
+        return charge
+
+    def _budget_exhausted(self, agent_name: str, sub_agent: SubAgent[AgentDepsT]) -> str:
         return self._steer(
             sub_agent.on_failure,
             f'Delegate budget for {agent_name!r} is exhausted for this run '
             f'({sub_agent.max_calls} call(s)). Synthesize from existing evidence and '
             f'choose the next action; do not delegate to {agent_name!r} again.',
         )
+
+    def _call_budget_message(
+        self, ctx: RunContext[AgentDepsT], agent_name: str, sub_agent: SubAgent[AgentDepsT]
+    ) -> str | None:
+        """Mark the delegation started, charging it against `max_calls` here when `SubAgents` didn't already.
+
+        Runs synchronously before any await, so concurrent delegations in one run
+        count without a lock.
+        """
+        if (charge := self._charge_of(ctx)) is not None:
+            charge.started = True
+            return None
+        if sub_agent.max_calls is None or self._call_counts is None:
+            return None
+        counts = self._call_counts.setdefault(ctx.run_id or '', {})
+        counts[agent_name] = counts.get(agent_name, 0) + 1
+        if counts[agent_name] <= sub_agent.max_calls:
+            return None
+        return self._budget_exhausted(agent_name, sub_agent)
 
     def _admit_controlled(
         self,
@@ -799,14 +887,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return None
         return self._call_budget_message(ctx, agent_name, sub_agent)
 
-    def _refund_call(
-        self, ctx: RunContext[AgentDepsT], agent_name: str, sub_agent: SubAgent[AgentDepsT] | None
-    ) -> None:
-        """Give back the `max_calls` slot `_call_budget_message` charged for a delegation that never started."""
-        if sub_agent is None or sub_agent.max_calls is None:
-            return
-        counts = self._call_counts[ctx.run_id or '']
-        counts[agent_name] -= 1
+    def _refund_call(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Give back the `max_calls` slot `SubAgents` charged for a task a listener vetoed."""
+        if (charge := self._charge_of(ctx)) is not None:
+            charge.started = False
 
     def _resolve_model_key(self, agent_name: str, sub_agent: SubAgent[AgentDepsT], key: str | None) -> str | None:
         """The menu key one delegation runs on, or `None` to leave the model as it was.
@@ -860,6 +944,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             working_directory: Start the child in this directory using the configured workspace resolver.
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
         """
+        if (charge := self._charge_of(ctx)) is not None:
+            charge.seen = True
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
         if owner is not None:
@@ -1132,7 +1218,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             )
         if start.vetoed:
             # The task never started, so it doesn't count against `max_calls`.
-            self._refund_call(ctx, agent_name, sub_agent)
+            self._refund_call(ctx)
             return _vetoed_reply('The task was not sent', start)
         run = partial(
             self._run_announced,
