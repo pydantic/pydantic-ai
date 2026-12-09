@@ -14,10 +14,9 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.commands import config_command
@@ -32,7 +31,6 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     describe,
     display_path,
-    lowered_folder_workspaces,
     needs_folder_trust,
     prompt_detail,
     repository_files,
@@ -221,402 +219,6 @@ async def test_a_launch_directory_workspace_is_asked_about(
         await shell.close('exit')
 
 
-async def test_no_lowers_the_agents_own_launch_directory_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Answering "No" reaches a supplied `LocalWorkspace('.')`, which keeps its other settings; `/trust` follows."""
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    monkeypatch.chdir(launch)
-    shell, probe = agent_shell(launch, SettingsStore(tmp_path / 'config.db'), LocalWorkspace('.'))
-    try:
-        await shell.session.prompt('undecided')
-        await shell.commands.execute_async('/trust yes')
-        await shell.session.prompt('yes')
-        await shell.commands.execute_async('/trust no')
-        await shell.session.prompt('no')
-        assert probe.seen == ['none', 'operator', 'none']
-    finally:
-        await shell.close('exit')
-
-
-class Sandboxed(AbstractCapability[None]):
-    """Stands in for a sandbox the agent supplies: its workspace is its own folder, not the launch directory."""
-
-    def __init__(self, directory: Path) -> None:
-        self.directory = directory
-
-    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        return LocalWorkspaceBackend(self.directory) if ref is None else None
-
-
-async def test_an_agents_own_sandbox_before_the_launch_directory_workspace_keeps_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Answering "No" lowers the launch folder's authority without moving the run out of the agent's sandbox."""
-    launch, sandbox = tmp_path / 'launch', tmp_path / 'sandbox'
-    launch.mkdir()
-    sandbox.mkdir()
-    monkeypatch.chdir(launch)
-    where: list[str] = []
-
-    class Where(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            where.append(await ctx.workspace.working_dir())
-
-    probe = Where()
-    agent = Agent(
-        TestModel(call_tools=[]),
-        deps_type=type(None),
-        output_type=str,
-        capabilities=[Sandboxed(sandbox), LocalWorkspace('.')],
-    )
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(probe,),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-        workspace=launch,
-    )
-    try:
-        assert shell.session.trust is not None
-        await shell.session.prompt('undecided')
-        assert where == [str(sandbox.resolve())]
-    finally:
-        await shell.close('exit')
-
-
-async def test_the_launch_directory_workspace_before_the_agents_sandbox_is_lowered_and_keeps_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Listed first, `LocalWorkspace('.')` is the run's workspace as before, and "No" lowers it."""
-    launch, sandbox = tmp_path / 'launch', tmp_path / 'sandbox'
-    launch.mkdir()
-    sandbox.mkdir()
-    monkeypatch.chdir(launch)
-    shell, probe = agent_shell(launch, SettingsStore(tmp_path / 'config.db'), LocalWorkspace('.'), Sandboxed(sandbox))
-    try:
-        await shell.session.prompt('undecided')
-        assert probe.seen == ['none']
-    finally:
-        await shell.close('exit')
-
-
-async def test_a_wrapper_with_its_own_id_before_the_launch_directory_workspace_keeps_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Core tells workspaces apart by the registered capability's `id`, so a wrapper with its own isn't the lowered one."""
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    monkeypatch.chdir(launch)
-    seen: list[bool] = []
-
-    class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.append(ctx.workspace.read_only)
-
-    guarded = WrapperCapability[None](LocalWorkspace('.', read_only=True, authority='none'), id='guarded')
-    agent = Agent(
-        TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[guarded, LocalWorkspace('.')]
-    )
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(Probe(),),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-        workspace=launch,
-    )
-    try:
-        await shell.session.prompt('undecided')
-        assert seen == [True]
-    finally:
-        await shell.close('exit')
-
-
-def test_wrappers_with_their_own_ids_are_lowered_apart(tmp_path: Path) -> None:
-    """Wrappers with different `id`s are different workspaces, even when the `LocalWorkspace`s in them share one.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
-    launch.mkdir()
-    pinned.mkdir()
-
-    lowered = lowered_folder_workspaces(
-        [
-            WrapperCapability[None](LocalWorkspace(launch, id='w'), id='a'),
-            WrapperCapability[None](LocalWorkspace(pinned, id='w'), id='b'),
-        ],
-        launch,
-        'none',
-        lambda capability: False,
-    )
-
-    assert [copy.id for _, copy in lowered] == ['a']
-
-
-def test_a_none_rule_in_the_untrusted_folder_is_kept(tmp_path: Path) -> None:
-    """A `'none'` rule only lowers, so it stays even where a grant would be dropped.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-
-    [(_, lowered)] = lowered_folder_workspaces(
-        [LocalWorkspace(launch, path_authority={'vendor': 'none', 'AGENTS.md': 'operator'})],
-        launch,
-        'none',
-        lambda c: False,
-    )
-
-    assert isinstance(lowered, LocalWorkspace) and lowered.path_authority == {'vendor': 'none'}
-
-
-def test_the_callers_occurrence_of_an_agent_workspace_wins_where_the_caller_put_it(tmp_path: Path) -> None:
-    """The same instance on the agent and in `plugins` is lowered once, as the caller's, which yields to nothing.
-
-    Not a VCR test: pure decision logic, with no model request.
-    """
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    earlier = LocalWorkspace(tmp_path)
-    workspace = LocalWorkspace(launch, read_only=True, id='w')
-
-    [(_, lowered)] = lowered_folder_workspaces(
-        [earlier, workspace], launch, 'none', lambda capability: capability is earlier, run=[workspace]
-    )
-
-    assert isinstance(lowered, LocalWorkspace) and lowered.read_only and lowered.authority == 'none'
-
-
-def test_a_wrapper_around_the_workspace_is_lowered_in_place(tmp_path: Path) -> None:
-    """An enclosing wrapper, such as a sandbox's, is kept around the lowered workspace, and doesn't count as earlier.
-
-    Not a VCR test: pure decision logic, with no model request.
-    """
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    other = LocalWorkspace(tmp_path, read_only=True, id='other')
-    wrapper = WrapperCapability[None](CombinedCapability([LocalWorkspace(launch), other]))
-
-    [(target, lowered)] = lowered_folder_workspaces([wrapper], launch, 'none', lambda capability: True)
-
-    assert target is wrapper
-    assert isinstance(lowered, WrapperCapability) and isinstance(lowered.wrapped, CombinedCapability)
-    first, second = lowered.wrapped.capabilities
-    assert isinstance(first, LocalWorkspace) and first.authority == 'none'
-    assert second is other
-
-
-async def test_a_caller_workspace_passed_twice_is_lowered_everywhere(tmp_path: Path) -> None:
-    """The run keeps the last of the same workspace in two bundles, so each occurrence takes the answer."""
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    workspace = LocalWorkspace(launch)
-    probe = AuthorityProbe()
-    shell = create_shell(
-        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str),
-        deps=None,
-        plugins=(CombinedCapability([workspace]), CombinedCapability([workspace]), probe),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-        workspace=launch,
-    )
-    try:
-        await shell.session.prompt('go')
-        assert probe.seen == ['none']
-    finally:
-        await shell.close('exit')
-
-
-def test_a_grant_through_a_link_in_the_untrusted_folder_is_dropped(tmp_path: Path) -> None:
-    """`docs/../AGENTS.md` names the folder's own file, as the workspace collapses `..` first, wherever `docs` leads.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch, outside = tmp_path / 'launch', tmp_path / 'outside' / 'docs'
-    launch.mkdir()
-    outside.mkdir(parents=True)
-    (launch / 'docs').symlink_to(outside, target_is_directory=True)
-
-    [(_, lowered)] = lowered_folder_workspaces(
-        [LocalWorkspace(launch, path_authority={'docs/../AGENTS.md': 'operator'})], launch, 'none', lambda c: False
-    )
-
-    assert isinstance(lowered, LocalWorkspace) and lowered.path_authority is None
-
-
-async def test_a_read_only_workspace_a_caller_passes_stays_read_only_when_the_folder_is_untrusted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The lowered copy of the workspace that wins keeps its access settings, so "No" never makes it writable."""
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    monkeypatch.chdir(launch)
-    seen: list[tuple[bool, str]] = []
-
-    class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.append((ctx.workspace.read_only, await ctx.workspace.authority_of('AGENTS.md')))
-
-    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[LocalWorkspace('.')])
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(LocalWorkspace('.', read_only=True), Probe()),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-        workspace=launch,
-    )
-    try:
-        await shell.session.prompt('undecided')
-        assert seen == [(True, 'none')]
-    finally:
-        await shell.close('exit')
-
-
-async def test_a_per_path_grant_cannot_exceed_the_answer_inside_the_untrusted_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A grant for a folder above, or a path in, the declined folder is dropped; one for a file elsewhere stays."""
-    home, elsewhere = tmp_path / 'home', tmp_path / 'elsewhere'
-    launch = home / 'repo'
-    launch.mkdir(parents=True)
-    elsewhere.mkdir()
-    (elsewhere / 'notes.md').write_text('mine')
-    monkeypatch.chdir(launch)
-    grants: dict[str, Authority] = {str(home): 'operator', str(launch / 'AGENTS.md'): 'operator'}
-    grants[str(elsewhere / 'notes.md')] = 'operator'
-    seen: list[tuple[Authority, Authority]] = []
-
-    class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            inside = await ctx.workspace.authority_of('AGENTS.md')
-            seen.append((inside, await ctx.workspace.authority_of(str(elsewhere / 'notes.md'))))
-
-    agent = Agent(
-        TestModel(call_tools=[]),
-        deps_type=type(None),
-        output_type=str,
-        capabilities=[LocalWorkspace('.', path_authority=grants)],
-    )
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(Probe(),),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-        workspace=launch,
-    )
-    try:
-        await shell.session.prompt('undecided')
-        assert seen == [('none', 'operator')]
-    finally:
-        await shell.close('exit')
-
-
-def test_a_workspace_link_retargeted_into_the_launch_folder_is_still_under_the_answer(tmp_path: Path) -> None:
-    """A link that led to the launch directory and now leads to a folder in it is still Pax's pick; a root elsewhere isn't.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch, elsewhere = tmp_path / 'launch', tmp_path / 'elsewhere'
-    (launch / 'sub').mkdir(parents=True)
-    elsewhere.mkdir()
-    inside, outside = tmp_path / 'inside', tmp_path / 'outside'
-    inside.symlink_to(launch / 'sub', target_is_directory=True)
-    outside.symlink_to(elsewhere, target_is_directory=True)
-
-    assert needs_folder_trust([LocalWorkspace(inside)], launch)
-    assert not needs_folder_trust([LocalWorkspace(outside)], launch)
-    assert not needs_folder_trust([LocalWorkspace(launch / 'sub')], launch), (
-        'a root named in the folder is the agent code'
-    )
-    [(_, lowered)] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none', lambda capability: False)
-    assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
-
-
-def test_a_pinned_workspace_is_left_alone_when_the_launch_directory_has_one_too(tmp_path: Path) -> None:
-    """Only Pax's pick is lowered: the workspace the agent pinned elsewhere keeps what it declared.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
-    launch.mkdir()
-    pinned.mkdir()
-
-    lowered = lowered_folder_workspaces(
-        [LocalWorkspace(pinned, id='a'), LocalWorkspace(launch, id='b')], launch, 'none', lambda capability: False
-    )
-
-    assert [(w.working_dir, w.authority) for _, w in lowered if isinstance(w, LocalWorkspace)] == [
-        (str(launch.resolve()), 'none')
-    ]
-
-
-def test_a_relative_grant_resolves_against_the_workspace_and_not_the_process_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A grant for a file in the untrusted folder is dropped, even after `--worktree` moved the process elsewhere.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch, elsewhere = tmp_path / 'launch', tmp_path / 'elsewhere'
-    launch.mkdir()
-    elsewhere.mkdir()
-    workspace = LocalWorkspace(launch, path_authority={'AGENTS.md': 'operator', str(elsewhere / 'x.md'): 'user'})
-    monkeypatch.chdir(elsewhere)
-
-    [(_, lowered)] = lowered_folder_workspaces([workspace], launch, 'none', lambda capability: False)
-
-    assert isinstance(lowered, LocalWorkspace)
-    assert lowered.path_authority == {str(elsewhere / 'x.md'): 'user'}
-
-
-async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    launch = tmp_path / 'launch'
-    launch.mkdir()
-    monkeypatch.chdir(launch)
-    shell, probe = agent_shell(launch, SettingsStore(tmp_path / 'config.db'), WrapperCapability(LocalWorkspace('.')))
-    try:
-        await shell.session.prompt('undecided')
-        await shell.commands.execute_async('/trust yes')
-        await shell.session.prompt('yes')
-        assert probe.seen == ['none', 'operator']
-    finally:
-        await shell.close('exit')
-
-
 async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was_imported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -628,11 +230,9 @@ async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was
     workspace = LocalWorkspace('.')
     monkeypatch.chdir(moved)
     assert not needs_folder_trust([workspace], moved), 'compared with the session folder, it looks pinned elsewhere'
-    shell, probe = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace, agent_folder=imported.resolve())
+    shell, _ = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace, agent_folder=imported.resolve())
     try:
         assert shell.session.trust is not None
-        await shell.session.prompt('go')
-        assert probe.seen == ['none']
     finally:
         await shell.close('exit')
 
@@ -640,7 +240,7 @@ async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was
 async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`--resume` moves Pax to another folder, but `LocalWorkspace('.')` stays where it was pinned: "No" there holds."""
+    """`--resume` moves Pax to another folder, but `LocalWorkspace('.')` stays where it was pinned: the decision is that folder's."""
     imported, moved = tmp_path / 'imported', tmp_path / 'moved'
     imported.mkdir()
     moved.mkdir()
@@ -650,10 +250,9 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
     monkeypatch.chdir(imported)
     workspace = LocalWorkspace('.')
     monkeypatch.chdir(moved)
-    shell, probe = agent_shell(moved, store, workspace, agent_folder=imported.resolve())
+    shell, _ = agent_shell(moved, store, workspace, agent_folder=imported.resolve())
     try:
-        await shell.session.prompt('go')
-        assert probe.seen == ['none']
+        assert shell.session.trust is not None and not shell.session.trust.trusted
     finally:
         await shell.close('exit')
 
@@ -661,7 +260,7 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: "No" holds."""
+    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
     imported, destination = tmp_path / 'imported', tmp_path / 'destination'
     imported.mkdir()
     destination.mkdir()
@@ -669,7 +268,7 @@ async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned
     store.set_workspace_trust(imported.resolve(), trusted=False)
     store.set_workspace_trust(destination.resolve(), trusted=True)
     monkeypatch.chdir(imported)
-    shell, probe = agent_shell(imported, store, LocalWorkspace('.'), agent_folder=imported.resolve())
+    shell, _ = agent_shell(imported, store, LocalWorkspace('.'), agent_folder=imported.resolve())
     try:
         assert shell.session.trust is not None and not shell.session.trust.trusted
         workspace = SessionWorkspace(
@@ -680,49 +279,24 @@ async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned
             settings=lambda _: Settings(model=None),
         )
         await workspace.move(str(destination))
-        await shell.session.prompt('go')
 
         assert not shell.session.trust.trusted, 'the destination is trusted, but the agent still works in the checkout'
-        assert probe.seen == ['none']
     finally:
         await shell.close('exit')
 
 
-def test_two_workspaces_without_an_id_are_each_lowered(tmp_path: Path) -> None:
-    """A workspace with no `id` replaces nothing, so both are lowered and neither is mistaken for the other's duplicate.
-
-    Not a VCR test: pure path and decision logic, with no model request.
-    """
-    launch = tmp_path / 'launch'
-    sub = launch / 'sub'
-    sub.mkdir(parents=True)
-    link = tmp_path / 'link'
-    link.symlink_to(sub, target_is_directory=True)
-
-    lowered = lowered_folder_workspaces(
-        [LocalWorkspace(launch, id=None), LocalWorkspace(link, id=None)], launch, 'none', lambda capability: False
-    )
-
-    assert [w.authority for _, w in lowered if isinstance(w, LocalWorkspace)] == ['none', 'none']
-
-
-@pytest.mark.parametrize('anonymous', [False, True])
-async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_path: Path, anonymous: bool) -> None:
-    """The caller's `LocalWorkspace` wins at run time, so the trust decision is made for it, not for the agent's own.
-
-    One without an `id` isn't combined with its lowered copy, so the copy takes its place in the run.
-    """
+async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_path: Path) -> None:
+    """The caller's `LocalWorkspace` on the launch directory is Pax's pick, so Pax asks, whatever the agent pins."""
     launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
     launch.mkdir()
     pinned.mkdir()
     agent = Agent(
         TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[LocalWorkspace(pinned)]
     )
-    probe = AuthorityProbe()
     shell = create_shell(
         agent,
         deps=None,
-        plugins=(LocalWorkspace(launch, id=None) if anonymous else LocalWorkspace(launch), probe),
+        plugins=(LocalWorkspace(launch),),
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=Settings(model=None),
@@ -733,9 +307,7 @@ async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_pa
         workspace=launch,
     )
     try:
-        assert shell.session.trust is not None, "the caller's workspace is Pax's pick, so Pax asks"
-        await shell.session.prompt('go')
-        assert probe.seen == ['none']
+        assert shell.session.trust is not None
     finally:
         await shell.close('exit')
 

@@ -81,7 +81,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, folder_pax_picked, lowered_folder_workspaces
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -261,30 +261,6 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
         """
         return None
-
-
-def _swap_lowered(capabilities: list[AgentCapability[DepsT]], pending: dict[int, AbstractCapability[DepsT]]) -> None:
-    """Replace each capability `pending` names (by `id`) in `capabilities`, where it is, and add the ones not found.
-
-    Every occurrence of a capability listed twice is replaced, as the run keeps the last one.
-    """
-    if not pending:
-        return
-    swapped: set[int] = set()
-
-    def swap(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
-        if (copy := pending.get(id(capability))) is None:
-            return capability
-        swapped.add(id(capability))
-        return copy
-
-    capabilities[:] = [
-        cast('AbstractCapability[DepsT]', capability).visit_and_replace(swap) or capability
-        if isinstance(capability, AbstractCapability)
-        else capability
-        for capability in capabilities
-    ]
-    capabilities.extend(copy for key, copy in pending.items() if key not in swapped)
 
 
 LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
@@ -1481,22 +1457,6 @@ class Session(Generic[DepsT, OutputT]):
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
             )
         ) is None:
-            # The `LocalWorkspace` on the folder Pax picked takes the answer too, for this run: the agent's own and a
-            # caller's, whose settings (`read_only`) the lowered copy keeps. One the run lists is replaced where it is,
-            # as one without an `id` isn't combined with a copy; the agent's by adding the copy to the run.
-            pending = {
-                id(original): copy
-                for original, copy in lowered_folder_workspaces(
-                    agent_capabilities(self.agent) or (),
-                    folder_pax_picked(Path(self.workspace), self.agent_folder),
-                    authority,
-                    lambda capability: _supplies_workspace(
-                        [capability], include_dynamic=False, messages=self._messages
-                    ),
-                    run=capabilities,
-                )
-            }
-            _swap_lowered(capabilities, pending)
             return False
         capabilities.append(local)
         return True
