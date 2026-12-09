@@ -70,6 +70,8 @@ class _EvalReportEntry:
     dataset_name: str
     report: EvaluationReport[Any, Any, Any]
     test_config: _EvaluationTestConfig
+    failed: bool = False
+    """Whether the test failed on the report, by its criteria or its `report_check`."""
 
 
 _EVAL_REPORTS_KEY: pytest.StashKey[list[_EvalReportEntry]] = pytest.StashKey()
@@ -278,8 +280,12 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
         task = _call_task_factory(pyfuncitem)
 
     report = config.dataset.evaluate_sync(task, **config.evaluate_kwargs)
-    _add_report(pyfuncitem, config.dataset.name, report, config.test_config)
-    _assert_report_passes(report, config.test_config)
+    entry = _add_report(pyfuncitem, config.dataset.name, report, config.test_config)
+    try:
+        _assert_report_passes(report, config.test_config)
+    except BaseException:
+        entry.failed = True
+        raise
     return True
 
 
@@ -301,7 +307,7 @@ def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int,
 
     entries = reports
     if report_mode == 'failures':
-        entries = [entry for entry in reports if _collect_report_problems(entry.report, entry.test_config)]
+        entries = [entry for entry in reports if entry.failed]
     if not entries:
         return
 
@@ -332,15 +338,12 @@ def _add_report(
     dataset_name: str,
     report: EvaluationReport[Any, Any, Any],
     test_config: _EvaluationTestConfig,
-) -> None:
-    pyfuncitem.config.stash[_EVAL_REPORTS_KEY].append(
-        _EvalReportEntry(
-            nodeid=pyfuncitem.nodeid,
-            dataset_name=dataset_name,
-            report=report,
-            test_config=test_config,
-        )
+) -> _EvalReportEntry:
+    entry = _EvalReportEntry(
+        nodeid=pyfuncitem.nodeid, dataset_name=dataset_name, report=report, test_config=test_config
     )
+    pyfuncitem.config.stash[_EVAL_REPORTS_KEY].append(entry)
+    return entry
 
 
 def _logfire_evals_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
@@ -452,7 +455,7 @@ def _format_failure_message(
 ) -> str:
     lines = [f'Evaluation {report.name!r} failed pytest criteria:', '']
     lines.extend(f'- {problem}' for problem in problems)
-    failed_assertions = _failed_assertion_lines(report)
+    failed_assertions = _failed_assertion_lines(report, include_reasons=config.include_reasons)
     if failed_assertions:
         lines.append('')
         lines.append('Failed assertions:')
@@ -483,14 +486,14 @@ def _count_assertions(report: EvaluationReport[Any, Any, Any]) -> tuple[int, int
     return n_assertions, n_failed_assertions
 
 
-def _failed_assertion_lines(report: EvaluationReport[Any, Any, Any]) -> list[str]:
+def _failed_assertion_lines(report: EvaluationReport[Any, Any, Any], *, include_reasons: bool) -> list[str]:
     lines: list[str] = []
     for case in report.cases:
         for assertion in case.assertions.values():
             if assertion.value:
                 continue
             line = f'{case.name}: {assertion.name}'
-            if assertion.reason:
+            if include_reasons and assertion.reason:
                 line += f' - {assertion.reason}'
             lines.append(line)
     return lines
