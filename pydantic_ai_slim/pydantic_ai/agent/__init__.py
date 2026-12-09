@@ -1291,6 +1291,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._override_root_capability: ContextVar[
             _utils.Option[tuple[CombinedCapability[AgentDepsT], frozenset[int]]]
         ] = ContextVar('_override_root_capability', default=None)
+        self._override_active: ContextVar[bool] = ContextVar('_override_active', default=False)
         self._entered_count = 0
         self._exit_stack = None
         self._entered_model_ids: set[int] = set()
@@ -3079,9 +3080,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._set_override(self._override_tool_retries, override_tool_retries),
             self._set_override(self._override_root_capability, root_capability),
         )
+        active = self._override_active.set(True)
         try:
             yield
         finally:
+            self._override_active.reset(active)
             for reset in resets:
                 reset()
 
@@ -4551,6 +4554,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         """The root capability of the agent, containing all registered capabilities."""
         return self._root_capability
+
+    def _overridden(self) -> bool:
+        return self._override_active.get()
 
     @property
     def toolsets(self) -> Sequence[AbstractToolset[AgentDepsT]]:
