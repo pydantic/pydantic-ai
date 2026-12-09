@@ -856,18 +856,28 @@ _MAX_COMBINING_RUN: Final = 32
 def _long_combining_runs() -> re.Pattern[str]:
     """A pattern matching a run of more than `_MAX_COMBINING_RUN` combining marks, as this Python's Unicode data has them.
 
-    Built on first use, from every code point with a nonzero combining class: the ones NFKC reorders.
+    Built on first use, from every code point NFKC turns into nothing but combining marks: those with a nonzero
+    combining class, and the few with class 0 that decompose into such marks (U+0F73 is U+0F71 U+0F72). Each of
+    those decomposes into at most two marks, so a run cut to `_MAX_COMBINING_RUN` stays short once decomposed.
     """
     ranges: list[str] = []
     start: int | None = None
     for code_point in range(sys.maxunicode + 2):
-        combining = code_point <= sys.maxunicode and unicodedata.combining(chr(code_point)) != 0
+        combining = code_point <= sys.maxunicode and _only_combining_marks(chr(code_point))
         if combining and start is None:
             start = code_point
         elif not combining and start is not None:
             ranges.append(f'{re.escape(chr(start))}-{re.escape(chr(code_point - 1))}')
             start = None
     return re.compile(f'[{"".join(ranges)}]{{{_MAX_COMBINING_RUN + 1:d},}}')
+
+
+def _only_combining_marks(char: str) -> bool:
+    """Whether NFKC's decomposition of `char` holds only marks with a nonzero combining class, the ones it reorders."""
+    if unicodedata.combining(char):
+        return True
+    parts = [part for part in unicodedata.decomposition(char).split() if not part.startswith('<')]
+    return bool(parts) and all(_only_combining_marks(chr(int(part, 16))) for part in parts)
 
 
 def _comparable(text: str) -> str:

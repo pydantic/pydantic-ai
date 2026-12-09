@@ -13,7 +13,7 @@ import json
 import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -1842,7 +1842,7 @@ def test_a_long_run_of_combining_marks_is_cut_before_it_is_normalized(monkeypatc
     normalize = unicodedata.normalize
     normalized: list[str] = []
 
-    def recording(form: Any, text: str) -> str:
+    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
         normalized.append(text)
         return normalize(form, text)
 
@@ -1854,12 +1854,28 @@ def test_a_long_run_of_combining_marks_is_cut_before_it_is_normalized(monkeypatc
     assert [len(text) for text in normalized] == [2 + 32, 8 + 32]
 
 
+def test_a_run_of_characters_that_decompose_into_combining_marks_is_cut_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U+0F73 has combining class 0, but NFKC decomposes it into two combining marks, so a run of it is cut as well."""
+    normalize = unicodedata.normalize
+    normalized: list[str] = []
+
+    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+        normalized.append(text)
+        return normalize(form, text)
+
+    monkeypatch.setattr(unicodedata, 'normalize', recording)
+
+    assert lookalike_tags('<system>' + '\u0f73' * 100_000) == ['system']
+
+    assert [len(text) for text in normalized] == [8 + 32]
+
+
 def test_a_run_of_combining_marks_up_to_the_cap_is_normalized_whole(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run of 32 marks or fewer, as ordinary accented text has, reaches NFKC as it is."""
     normalize = unicodedata.normalize
     normalized: list[str] = []
 
-    def recording(form: Any, text: str) -> str:
+    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
         normalized.append(text)
         return normalize(form, text)
 
