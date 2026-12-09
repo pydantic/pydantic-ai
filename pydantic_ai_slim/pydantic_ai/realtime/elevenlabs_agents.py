@@ -543,15 +543,14 @@ class _DependentBranch(BaseModel):
 
     model_config = ConfigDict(extra='allow')
 
-    agent_id: str | None = None
     is_main: bool | None = None
 
 
 class _DependentAgentsResponse(BaseModel):
     """One page of `GET /v1/convai/tools/{tool_id}/dependent-agents` (verified live).
 
-    Only who is listed is read: any agent but this one, any branch but its main one, or a further page, means the
-    tool is shared.
+    Only who is listed is read: any agent but this one, any branch but a main one, or a further page, means the tool
+    is shared.
     """
 
     model_config = ConfigDict(extra='allow')
@@ -1379,7 +1378,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         return workspace_tools
 
     async def _tool_used_elsewhere(self, tool_id: str) -> bool:
-        """Whether an agent other than this one, or a branch other than its main one, references the tool.
+        """Whether an agent other than this one, or any agent's branch other than its main one, references the tool.
 
         Workspace tools are shared: changing one changes every agent and branch it is attached to. So an attached
         tool is only updated in place, and an unattached one only adopted, when nothing else uses it.
@@ -1395,7 +1394,9 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         return (
             page.has_more
             or any(agent.id != self.agent_id for agent in page.agents)
-            or any(branch.agent_id != self.agent_id or not branch.is_main for branch in page.branches)
+            # An agent's main branch is what `agents` lists it for; a branch the tool outlived (its agent deleted)
+            # stays listed, so only the other branches count here (verified live).
+            or any(not branch.is_main for branch in page.branches)
         )
 
     async def _create_tool(self, config: dict[str, Any]) -> str:
