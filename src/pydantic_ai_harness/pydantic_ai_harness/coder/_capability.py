@@ -29,6 +29,7 @@ from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.repo_context._loader import dir_context_file_path
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
@@ -206,8 +207,9 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         # Without any `path_authority` there is nothing to look up, so a plain run asks the workspace nothing.
         if not any(path_authority for _, path_authority in workspace._authority_layers()):  # pyright: ignore[reportPrivateUsage]
             return False
-        root = (await workspace.working_dir()).rstrip('/')
-        return any([await workspace.authority_of(f'{root}/{name}') != 'operator' for name in self.filenames])
+        # `RepoContext` loads only the first of the files that exists, so that is the only one to look up.
+        loaded = await dir_context_file_path(workspace, Path(await workspace.working_dir()), self.filenames)
+        return loaded is not None and await workspace.authority_of(str(loaded)) != 'operator'
 
 
 _FALLBACK_MODEL_WARNING = (
