@@ -146,8 +146,12 @@ class FakeChrome:
     opened_tabs: list[str] = field(default_factory=list[str])
     """Tabs opened with `Target.createTarget`, attached after the first page when auto-attach turns on."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
+    preferences: list[object] = field(default_factory=list[object])
+    """The profile preferences each launch found, which are gone once the profile is removed."""
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
+    signalled_groups: list[int] = field(default_factory=list[int])
+    """Every `killpg` call, including those for a group already gone."""
     _ws: ServerConnection | None = None
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     _verdict_events: dict[str, tuple[anyio.Event, list[str]]] = field(
@@ -166,6 +170,9 @@ class FakeChrome:
         self.processes.append(process)
         profile = Path(next(arg for arg in args if arg.startswith('--user-data-dir=')).split('=', 1)[1])
         self.port_file_at_launch.append(await anyio.Path(profile / 'DevToolsActivePort').exists())
+        file = anyio.Path(profile / 'Default' / 'Preferences')
+        preferences: object = json.loads(await file.read_text()) if await file.exists() else None
+        self.preferences.append(preferences)
         if self.write_port:
             await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n/devtools/browser/fake\n')
         if self.exit_on_start:
@@ -180,6 +187,7 @@ class FakeChrome:
         """Replaces `os.killpg`: an exited Chrome has no group left to signal, as on Linux."""
         process = next(p for p in self.processes if p.pid == pgid)
         assert sig == signal.SIGKILL
+        self.signalled_groups.append(pgid)
         if process.returncode is not None:
             raise ProcessLookupError(pgid)
         self.killed_groups.append(pgid)

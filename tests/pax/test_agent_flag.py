@@ -270,6 +270,46 @@ def test_cli_prompt_passes_agent_to_headless(fixture_module: Path, monkeypatch: 
     assert seen == [sys.modules[_MODULE].agent]
 
 
+@pytest.mark.parametrize(
+    ('mode', 'target', 'flags'),
+    [
+        ('chat', 'pydantic_ai_pax.app.chat', []),
+        ('headless', 'pydantic_ai_pax.cli.headless.run_headless', ['-p', 'hi']),
+        ('web', 'pydantic_ai_pax.cli.web.run_web', ['--web']),
+    ],
+)
+def test_agent_folder_is_where_the_agent_was_imported_before_pax_moves(
+    fixture_module: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    target: str,
+    flags: list[str],
+) -> None:
+    """`--worktree` or `--resume` changes directory after `--agent` is imported; the folder Pax compares with is the import's."""
+    moved = tmp_path_factory.mktemp('moved')
+
+    def enter(*_: object, **__: object) -> None:
+        monkeypatch.chdir(moved)
+
+    monkeypatch.setattr(cli, '_enter_launch_directory', enter)
+    monkeypatch.setattr(
+        'sys.argv', ['pax', '--database', str(fixture_module / 'config.db'), '-a', f'{_MODULE}:agent', *flags]
+    )
+    seen: list[Path | None] = []
+
+    async def launch(*_: object, agent_folder: Path | None, **__: object) -> int:
+        seen.append(agent_folder)
+        return 0
+
+    monkeypatch.setattr(target, launch)
+    try:
+        cli.run()
+    except SystemExit as error:
+        assert error.code == 0, mode
+    assert seen == [fixture_module.resolve()]
+
+
 def _plugin_sources(tmp_path: Path) -> tuple[SettingsStore, ProjectSettings]:
     """A saved user plugin, a drop-in file, and a project plugin that all fail loudly if loaded."""
     store = SettingsStore(tmp_path / 'config.db')
