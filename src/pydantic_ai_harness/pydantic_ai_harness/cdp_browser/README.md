@@ -185,8 +185,9 @@ one when the file is missing or nothing answers on its port. The shared Chrome k
 The launching run keeps Chrome open until the runs in its process that attached to it have ended: its `agent.run()`
 (in `'agent'` scope, its capability's `aclose()` or `async with` exit) returns only then, once Chrome has exited, or
 after 30 seconds, when it closes Chrome under them. A Pax session that launched Chrome, for example, finishes closing
-once the other sessions on its profile have. A run starting while it waits launches a new Chrome once it has closed. A run in another process loses its tab when the
-launching run ends, and every run loses it if the launching run is cancelled.
+once the other sessions on its profile have. A run starting while it waits launches a new Chrome once it has closed. A
+run in another process loses its tab when the launching run ends, and every run loses it if the launching run is
+cancelled.
 
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
 `headless` and `extra_args`, whose launching process is still running, since the egress proxies are the launching
