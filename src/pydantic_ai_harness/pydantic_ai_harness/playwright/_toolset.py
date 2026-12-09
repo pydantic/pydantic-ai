@@ -173,7 +173,7 @@ from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
-from urllib.request import getproxies, getproxies_environment
+from urllib.request import getproxies_environment
 
 import anyio
 from opentelemetry import trace
@@ -1915,9 +1915,10 @@ class PlaywrightBrowserSession:
         """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
 
         `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
-        reaches the web only through it. `getproxies` reads the `http_proxy`, `https_proxy` and `all_proxy`
-        variables, and on macOS and Windows the system settings when none is set. A `socks_proxy` variable does not
-        count, since Chromium ignores it; a SOCKS entry in the system settings does.
+        reaches the web only through it. A proxy is set when the `http_proxy`, `https_proxy` or `all_proxy` variable
+        is, or on macOS and Windows when the system settings hold an HTTP, HTTPS or SOCKS proxy. A `socks_proxy`
+        variable does not count, since Chromium ignores it. The system settings are read directly because
+        `urllib.request.getproxies` skips them whenever any `*_proxy` variable is set, `NO_PROXY` included.
 
         The proxy applies the private-address block to every address it dials, so a name that resolved to a public
         address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
@@ -1926,10 +1927,16 @@ class PlaywrightBrowserSession:
         """
         if not self.policy.block_private_addresses:
             return None
-        proxies = set(getproxies())
-        if getproxies_environment():
-            proxies.discard('socks')
-        if proxies & {'http', 'https', 'all', 'socks'}:
+        proxies = set(getproxies_environment()) & {'http', 'https', 'all'}
+        if sys.platform == 'darwin':
+            from urllib.request import getproxies_macosx_sysconf
+
+            proxies |= set(getproxies_macosx_sysconf()) & {'http', 'https', 'all', 'socks'}
+        elif sys.platform == 'win32':
+            from urllib.request import getproxies_registry
+
+            proxies |= set(getproxies_registry()) & {'http', 'https', 'all', 'socks'}
+        if proxies:
             return None
         if self._proxy is None:
             port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))

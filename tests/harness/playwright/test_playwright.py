@@ -17,13 +17,13 @@ import inspect
 import json
 import socket
 import sys
+import urllib.request
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
-from urllib.request import getproxies_environment
 
 import anyio
 import anyio.lowlevel
@@ -4960,7 +4960,7 @@ class TestEnforcedPolicyPageApis:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage(), executable_missing=True)
-        monkeypatch.setattr(toolset_module, 'getproxies', dict)
+        monkeypatch.setattr(sys, 'platform', 'linux')
 
         async def installed() -> None:
             return None
@@ -4990,7 +4990,7 @@ class TestConnectionProxy:
         for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
             monkeypatch.delenv(name, raising=False)
             monkeypatch.delenv(name.upper(), raising=False)
-        monkeypatch.setattr(toolset_module, 'getproxies', getproxies_environment)
+        monkeypatch.setattr(sys, 'platform', 'linux')
 
     @pytest.mark.parametrize('variable', ['http_proxy', 'HTTPS_PROXY', 'all_proxy'])
     async def test_a_launched_browser_keeps_a_proxy_that_is_already_set(
@@ -5002,11 +5002,34 @@ class TestConnectionProxy:
             await session.ensure_page()
         assert cm.driver.chromium.proxies == [None]
 
-    async def test_a_socks_entry_in_the_system_settings_counts_as_a_proxy_that_is_set(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ('platform', 'reader', 'settings', 'environment'),
+        [
+            pytest.param(
+                'darwin', 'getproxies_macosx_sysconf', {'http': 'http://p:1'}, {'NO_PROXY': 'x'}, id='mac-no-proxy'
+            ),
+            pytest.param(
+                'win32', 'getproxies_registry', {'https': 'http://p:1'}, {'NO_PROXY': 'x'}, id='windows-no-proxy'
+            ),
+            pytest.param('darwin', 'getproxies_macosx_sysconf', {'socks': 'http://p:1'}, {}, id='mac-socks'),
+            pytest.param(
+                'win32', 'getproxies_registry', {'socks': 'http://p:1'}, {'socks_proxy': 'x'}, id='windows-socks'
+            ),
+        ],
+    )
+    async def test_a_proxy_in_the_system_settings_is_kept_whatever_other_variables_are_set(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        platform: str,
+        reader: str,
+        settings: dict[str, str],
+        environment: dict[str, str],
     ) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage())
-        monkeypatch.setattr(toolset_module, 'getproxies', lambda: {'socks': 'http://proxy.example:1080'})
+        monkeypatch.setattr(sys, 'platform', platform)
+        monkeypatch.setattr(urllib.request, reader, lambda: settings, raising=False)
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
         async with PlaywrightBrowserSession() as session:
             await session.ensure_page()
         assert cm.driver.chromium.proxies == [None]
