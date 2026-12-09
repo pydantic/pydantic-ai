@@ -13,7 +13,6 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
 from typing import Literal
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -28,12 +27,14 @@ from douwebot_opencode_run import (
     AnswerRejected,
     Attempt,
     Usage,
+    attempt_span_fields,
     check_symlinks,
+    cli_runner,
+    correction_runner,
     export_spans,
     final_text_for,
+    interrupt,
     otlp_span,
-    run_opencode,
-    run_vibe,
     run_with_fallback,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -203,31 +204,6 @@ def check_answer(task: TriageTask, stream: Path, usage: Usage, expected_numbers:
         raise rejected(f'The {task.name} answer was rejected: {rejection_reason(error)}') from None
 
 
-def _interrupt(signum: int, frame: FrameType | None) -> None:
-    """Raise `KeyboardInterrupt` once, then ignore cancellation's later signals while spans export."""
-    del signum, frame
-    for each in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(each, signal.SIG_IGN)
-    raise KeyboardInterrupt
-
-
-def _attempt_span_fields(attempts: list[Attempt]) -> dict[str, str | int | bool]:
-    """Summarize the chain's attempts for the parent workflow span."""
-    if not attempts:
-        return {}
-    last = attempts[-1]
-    failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
-    return {
-        'triage.provider': last.provider.name,
-        'triage.model': last.provider.model,
-        'triage.plan': last.provider.plan,
-        'triage.attempts': len(attempts),
-        **{f'triage.{key}': value for key, value in failure.items() if value is not None},
-        **({} if last.finished is None else {'triage.step_finish': last.finished}),
-        **({'triage.restarted': True} if any(run.finished or run.rejected for run in attempts[:-1]) else {}),
-    }
-
-
 def run_task(task: TriageTask, *, snapshot_path: Path, output_path: Path) -> list[dict[str, str]]:
     """Run one triage task on `PR_REVIEW_MODEL_CHAIN` in an isolated directory holding only its snapshot."""
     candidates = snapshot_candidates(str(snapshot_path), limit=task.candidate_limit)
@@ -248,7 +224,7 @@ def run_task(task: TriageTask, *, snapshot_path: Path, output_path: Path) -> lis
         'github.run_attempt': env['GITHUB_RUN_ATTEMPT'],
     }
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, _interrupt)
+        signal.signal(signum, interrupt)
     started = time.time_ns()
     trace_id, span_id = secrets.token_hex(16), secrets.token_hex(8)
     attempts: list[Attempt] = []
@@ -265,14 +241,7 @@ def run_task(task: TriageTask, *, snapshot_path: Path, output_path: Path) -> lis
             stream = runner_temp / f'{task.name}.ndjson'
             deadline = time.monotonic() + task.max_minutes * 60
             usage, _ = run_with_fallback(
-                lambda command, cli_env, log, provider: (run_vibe if provider.cli == 'vibe' else run_opencode)(
-                    command,
-                    prompts[provider.cli],
-                    cwd=context_dir,
-                    env=cli_env,
-                    log=log,
-                    seconds=deadline - time.monotonic(),
-                ),
+                cli_runner(prompts, cwd=context_dir, deadline=deadline),
                 agent=task.agent,
                 output=stream,
                 steps=MAX_STEPS,
@@ -283,17 +252,7 @@ def run_task(task: TriageTask, *, snapshot_path: Path, output_path: Path) -> lis
                 configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
                 restart_errors=RESTART_ERRORS,
                 validate=lambda served: check_answer(task, stream, served, expected_numbers),
-                correct=lambda command, cli_env, log, served, rejection: (
-                    served
-                    + (run_vibe if served.cli == 'vibe' else run_opencode)(
-                        command,
-                        CORRECTION.format(rejection=rejection),
-                        cwd=context_dir,
-                        env=cli_env,
-                        log=log,
-                        seconds=deadline - time.monotonic(),
-                    )
-                ),
+                correct=correction_runner(CORRECTION, cwd=context_dir, deadline=deadline),
             )
             values = {
                 'triage.steps': usage.steps,
@@ -310,7 +269,7 @@ def run_task(task: TriageTask, *, snapshot_path: Path, output_path: Path) -> lis
         values |= {'triage.outcome': 'FAILED', 'triage.exception': type(error).__name__}
         raise
     finally:
-        values |= _attempt_span_fields(attempts)
+        values |= attempt_span_fields(attempts, 'triage')
         if token := env.get('LOGFIRE_TOKEN', ''):
             span = otlp_span(
                 task.title,

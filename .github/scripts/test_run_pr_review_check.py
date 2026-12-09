@@ -37,6 +37,8 @@ from douwebot_opencode_run import (
     AnswerInvalid,
     AnswerRejected,
     Provider,
+    run_opencode,
+    run_vibe,
     run_with_fallback,
     step_tokens,
 )
@@ -46,8 +48,6 @@ from run_pr_review_check import (
     build_prompt,
     check_result,
     report_privately,
-    run_opencode,
-    run_vibe,
     strip_instructions,
     write_context,
 )
@@ -1196,7 +1196,7 @@ def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
     Its run served, so its span marks the turn without marking the run rejected.
     """
     _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, _in_session('ses_review', 'Still reading.', 7), []))
-    review = run_pr_review_check.run_opencode
+    review = douwebot_opencode_run.run_opencode
 
     def stopped_turn(
         command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
@@ -1206,7 +1206,7 @@ def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
             return Usage(stopped=True)
         return review(command, prompt, cwd=cwd, env=env, log=log, seconds=seconds)
 
-    monkeypatch.setattr(run_pr_review_check, 'run_opencode', stopped_turn)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', stopped_turn)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
     assert (
@@ -1288,7 +1288,7 @@ def test_cancelled_review_exports_its_span(
         os.kill(os.getpid(), signum)
         raise AssertionError(f'{signum.name} did not interrupt the review')
 
-    monkeypatch.setattr(run_pr_review_check, 'run_opencode', cancelled)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', cancelled)
     with pytest.raises(KeyboardInterrupt):
         run_pr_review_check.main()
     run, span = exported

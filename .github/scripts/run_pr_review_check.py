@@ -14,7 +14,6 @@ import urllib.request
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
-from types import FrameType
 from typing import Literal
 from urllib.parse import quote
 
@@ -26,12 +25,14 @@ from douwebot_opencode_run import (
     AnswerRejected,
     Attempt,
     Usage,
+    attempt_span_fields,
     check_symlinks,
+    cli_runner,
+    correction_runner,
     export_spans,
     final_text_for,
+    interrupt,
     otlp_span,
-    run_opencode,
-    run_vibe,
     run_with_fallback,
 )
 from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
@@ -236,13 +237,6 @@ def report_privately(webhook: str, check: str, pr_number: int, repository: str, 
         pass
 
 
-def _interrupt(signum: int, frame: FrameType | None) -> None:
-    """Raise `KeyboardInterrupt` once, then ignore the cancellation's later signals while the spans export."""
-    for each in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(each, signal.SIG_IGN)
-    raise KeyboardInterrupt
-
-
 def main() -> None:
     """Review one check and write its publishable result for the publisher job."""
     env = os.environ
@@ -263,7 +257,7 @@ def main() -> None:
     # SIGTERM 7.5 s later, and kills it 2.5 s after that. The first raises `KeyboardInterrupt`, so the `finally` below
     # exports the review's span, and the rest cannot cut that export short.
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, _interrupt)
+        signal.signal(signum, interrupt)
     started = time.time_ns()
     # The review's span, which each OpenCode run's span names as its parent.
     trace_id, span_id = secrets.token_hex(16), secrets.token_hex(8)
@@ -288,9 +282,7 @@ def main() -> None:
         # A run on the fallback provider gets only what is left of the time budget.
         deadline = time.monotonic() + check.max_minutes * 60
         usage, _ = run_with_fallback(
-            lambda command, cli_env, log, provider: (run_vibe if provider.cli == 'vibe' else run_opencode)(
-                command, prompts[provider.cli], cwd=workspace, env=cli_env, log=log, seconds=deadline - time.monotonic()
-            ),
+            cli_runner(prompts, cwd=workspace, deadline=deadline),
             agent='reviewer',
             output=stream,
             steps=check.max_steps,
@@ -305,17 +297,7 @@ def main() -> None:
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
             # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
-            correct=lambda command, cli_env, log, served, rejection: (
-                served
-                + (run_vibe if served.cli == 'vibe' else run_opencode)(
-                    command,
-                    CORRECTION.format(rejection=rejection),
-                    cwd=workspace,
-                    env=cli_env,
-                    log=log,
-                    seconds=deadline - time.monotonic(),
-                )
-            ),
+            correct=correction_runner(CORRECTION, cwd=workspace, deadline=deadline),
         )
         values = {
             'pr_review_checks.steps': usage.steps,
@@ -337,24 +319,7 @@ def main() -> None:
         values |= {'pr_review_checks.outcome': 'FAILED', 'pr_review_checks.exception': type(error).__name__}
         raise
     finally:
-        if attempts:
-            # The provider, model and plan of the last OpenCode run, which served the review or failed it.
-            last = attempts[-1]
-            failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
-            values |= {
-                'pr_review_checks.provider': last.provider.name,
-                'pr_review_checks.model': last.provider.model,
-                'pr_review_checks.plan': last.provider.plan,
-                'pr_review_checks.attempts': len(attempts),
-                **{f'pr_review_checks.{key}': value for key, value in failure.items() if value is not None},
-                **({} if last.finished is None else {'pr_review_checks.step_finish': last.finished}),
-                # Only a restart moves the chain past a run that finished a step or served a rejected answer.
-                **(
-                    {'pr_review_checks.restarted': True}
-                    if any(run.finished or run.rejected for run in attempts[:-1])
-                    else {}
-                ),
-            }
+        values |= attempt_span_fields(attempts, 'pr_review_checks')
         if token := env.get('LOGFIRE_TOKEN', ''):
             # OpenCode's own spans carry no model, token or step counts.
             span = otlp_span(

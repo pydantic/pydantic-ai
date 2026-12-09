@@ -601,8 +601,7 @@ SUBAGENT_TIMEOUT_SECS = 15 * 60  # 15 min per Task sub-agent
 COMPACTION_TIMEOUT_SECS = 120  # 2 min for the compaction summariser call
 
 # The run's last minutes belong to the parent: sub-agents are cut off before they start,
-# and the parent is then told to emit its safe output. Successful `CI Review` runs need
-# up to about 4 min between their last sub-agent returning and their posted review.
+# and the parent is then told to emit its safe output before the job hits its timeout.
 RUN_TIME_RESERVE_SECS = 5 * 60
 TIME_BUDGET_NOTICE = (
     '## Time budget nearly spent\n\n'

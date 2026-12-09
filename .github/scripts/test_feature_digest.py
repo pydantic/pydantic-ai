@@ -174,7 +174,7 @@ def test_pick_parsing_rejects_malformed_entries(tmp_path: Path, value: dict[str,
     path = picks_file(tmp_path, [value])
 
     with pytest.raises(ValueError):
-        digest.agent_items(path, digest.Pick, tag='record_feature_pick', limit=digest._PICK_LIMIT)  # pyright: ignore[reportPrivateUsage]
+        digest.agent_items(path, digest.Pick, tag='record_feature_pick', limit=digest.PICK_LIMIT)
 
 
 def test_pick_parsing_rejects_too_many_and_duplicates(tmp_path: Path):
@@ -183,7 +183,7 @@ def test_pick_parsing_rejects_too_many_and_duplicates(tmp_path: Path):
             picks_file(tmp_path, [pick(number) for number in range(1, 7)]),
             digest.Pick,
             tag='record_feature_pick',
-            limit=digest._PICK_LIMIT,  # pyright: ignore[reportPrivateUsage]
+            limit=digest.PICK_LIMIT,
         )
 
     with pytest.raises(ValueError, match='too many or duplicate'):
@@ -191,7 +191,7 @@ def test_pick_parsing_rejects_too_many_and_duplicates(tmp_path: Path):
             picks_file(tmp_path, [pick(7), pick(7)]),
             digest.Pick,
             tag='record_feature_pick',
-            limit=digest._PICK_LIMIT,  # pyright: ignore[reportPrivateUsage]
+            limit=digest.PICK_LIMIT,
         )
 
 
@@ -202,7 +202,7 @@ def test_pick_parsing_ignores_foreign_output_types(tmp_path: Path):
     # cannot drift silently along with the validator under test.
     assert [
         parsed.model_dump()
-        for parsed in digest.agent_items(path, digest.Pick, tag='record_feature_pick', limit=digest._PICK_LIMIT)  # pyright: ignore[reportPrivateUsage]
+        for parsed in digest.agent_items(path, digest.Pick, tag='record_feature_pick', limit=digest.PICK_LIMIT)
     ] == [{'item_number': 7, 'reason': pick(7)['reason']}]
 
 
@@ -232,7 +232,7 @@ def test_apply_rejects_an_injection_shaped_pick_before_any_write(tmp_path: Path)
     [
         ([candidate(7), candidate(7)], 'unique numbers'),
         ([{**candidate(7), 'number': '7'}], r'number\s+Input should be a valid integer'),
-        ([candidate(number) for number in range(1, digest._CANDIDATE_LIMIT + 2)], 'at most'),  # pyright: ignore[reportPrivateUsage]
+        ([candidate(number) for number in range(1, digest.CANDIDATE_LIMIT + 2)], 'at most'),
     ],
 )
 def test_apply_rejects_a_tampered_snapshot(tmp_path: Path, candidates: list[dict[str, Any]], message: str):
@@ -385,7 +385,7 @@ def test_workflow_pick_limit_matches_the_host_limit():
     workflow = yaml.safe_load(text)
 
     assert run_triage_chain.TASKS['feature-digest'].candidate_limit == digest.CANDIDATE_LIMIT
-    assert digest._PICK_LIMIT == 5  # pyright: ignore[reportPrivateUsage]
+    assert digest.PICK_LIMIT == 5
     assert workflow['jobs']['rank']['permissions'] == {'contents': 'read', 'issues': 'read'}
     assert workflow['jobs']['apply']['permissions'] == {'contents': 'read', 'issues': 'write'}
     assert 'feature_digest.py snapshot' in text

@@ -174,7 +174,7 @@ def test_community_demand_runs_in_isolated_dir_and_emits_apply_format(
         )
 
     monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
-    monkeypatch.setattr(run_triage_chain, 'run_opencode', fake_opencode)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', fake_opencode)
 
     items = run_triage_chain.run_task(
         run_triage_chain.TASKS['community-demand'], snapshot_path=snapshot, output_path=output
@@ -238,7 +238,7 @@ def test_feature_digest_runs_on_vibe_and_uses_correction_turn(
             cli='vibe',
         )
 
-    monkeypatch.setattr(run_triage_chain, 'run_vibe', fake_vibe)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_vibe', fake_vibe)
 
     items = run_triage_chain.run_task(
         run_triage_chain.TASKS['feature-digest'], snapshot_path=snapshot, output_path=output
@@ -269,7 +269,7 @@ def test_community_demand_rejects_missing_candidate_without_echoing_text(
         log.write(_opencode_stream(f'SECRET_INJECTION\n{answer}'))
         return Usage(steps=1, tokens=22, seconds=1)
 
-    monkeypatch.setattr(run_triage_chain, 'run_opencode', fake_opencode)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', fake_opencode)
 
     with pytest.raises(AnswerInvalid, match='every snapshot candidate exactly once') as exc_info:
         run_triage_chain.run_task(
@@ -334,8 +334,8 @@ def test_step_budget_exhausted_skips_correction_turn_and_hands_off(
         log.write(_vibe_stream(answer))
         return Usage(steps=1, tokens=35, seconds=1, cli='vibe')
 
-    monkeypatch.setattr(run_triage_chain, 'run_opencode', fake_opencode)
-    monkeypatch.setattr(run_triage_chain, 'run_vibe', fake_vibe)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', fake_opencode)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_vibe', fake_vibe)
 
     items = run_triage_chain.run_task(
         run_triage_chain.TASKS['community-demand'], snapshot_path=snapshot, output_path=output

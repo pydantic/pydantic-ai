@@ -96,7 +96,7 @@ def answer(
             steps=1, tokens=195, tokens_by_kind=Counter({'input': 120, 'output': 30, 'reasoning': 5, 'cache.read': 40})
         )
 
-    monkeypatch.setattr(gh_aw_opencode_detect, 'run_opencode', fake_opencode)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', fake_opencode)
     return invoked
 
 
@@ -204,7 +204,7 @@ def test_configured_chain_runs_vibe_and_writes_usage_summary(
             steps=2, tokens=35, tokens_by_kind=Counter({'input': 10, 'output': 5, 'cache.read': 20}), cli='vibe'
         )
 
-    monkeypatch.setattr(gh_aw_opencode_detect, 'run_vibe', fake_vibe)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_vibe', fake_vibe)
 
     gh_aw_opencode_detect.main()
 
@@ -263,7 +263,7 @@ def test_engine_failure_concludes_as_agent_failure(detection_dir: Path, monkeypa
         attempts.append(command)
         raise subprocess.CalledProcessError(1, command)
 
-    monkeypatch.setattr(gh_aw_opencode_detect, 'run_opencode', failed_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', failed_run)
 
     with pytest.raises(SystemExit):
         gh_aw_opencode_detect.main()
@@ -300,6 +300,7 @@ def test_go_refusal_runs_detection_on_the_coding_plan(detection_dir: Path, monke
     invoked = answer(monkeypatch, 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN), refused_runs=1, clock=clock)
     stub = SimpleNamespace(monotonic=lambda: clock[0], time_ns=douwebot_opencode_run.time.time_ns)
     monkeypatch.setattr(gh_aw_opencode_detect, 'time', stub)
+    monkeypatch.setattr(douwebot_opencode_run, 'time', stub)
 
     gh_aw_opencode_detect.main()
 
@@ -338,7 +339,7 @@ def test_coding_plan_failure_names_its_error_type(
         log.write(json.dumps({'type': 'error', 'error': error}) + '\n')
         raise subprocess.CalledProcessError(1, command)
 
-    monkeypatch.setattr(gh_aw_opencode_detect, 'run_opencode', failed_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', failed_run)
 
     with pytest.raises(SystemExit):
         gh_aw_opencode_detect.main()
@@ -366,7 +367,7 @@ def test_deadline_stops_retries_and_reports_a_timeout(
         attempts.append(command)
         return Usage(stopped=True)
 
-    monkeypatch.setattr(gh_aw_opencode_detect, 'run_opencode', slow_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', slow_run)
 
     with pytest.raises(SystemExit):
         gh_aw_opencode_detect.main()

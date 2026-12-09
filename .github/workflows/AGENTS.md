@@ -545,10 +545,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
     normally, hands the run on without a turn. The job log says the turn started.
 
-The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
-those four callers (`douwebot` and `Category Classify`), no caller passes `restart_errors`, so Go hands a run on only
-before its first step, and a `provider.quota` after a step fails the job. The Coding Plan, the last link there, never
-restarts a run. The chain leaves out a link without its key.
+The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
+`douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Go hands a run on only before its
+first step, and a `provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts
+a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a Z.AI HTTP 429 whose message names a plan, quota or balance limit,
 `provider.quota`. Those 429s include the 5-hour, weekly and monthly windows (`1308`, `1310`, `1316` to `1321`), an

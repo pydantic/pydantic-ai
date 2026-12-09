@@ -15,9 +15,8 @@ from douwebot_opencode_run import (
     RESTART_ERRORS,
     Attempt,
     check_symlinks,
+    cli_runner,
     final_text_for,
-    run_opencode,
-    run_vibe,
     run_with_fallback,
 )
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -112,14 +111,7 @@ def main() -> None:
                 raise subprocess.TimeoutExpired('opencode', DEADLINE_SECONDS)
             try:
                 usage, provider = run_with_fallback(
-                    lambda command, cli_env, log, provider: (run_vibe if provider.cli == 'vibe' else run_opencode)(
-                        command,
-                        prompts[provider.cli],
-                        cwd=DETECTION_DIR,
-                        env=cli_env,
-                        log=log,
-                        seconds=max(0.0, deadline - time.monotonic()),
-                    ),
+                    cli_runner(prompts, cwd=DETECTION_DIR, deadline=deadline),
                     agent='detector',
                     output=stream,
                     attempts=attempts,

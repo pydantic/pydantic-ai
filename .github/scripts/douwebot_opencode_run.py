@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import tempfile
 import threading
@@ -17,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import FrameType
 from typing import Annotated, Literal, TextIO, TypeVar
 from urllib.parse import quote
 
@@ -282,6 +284,68 @@ def export_spans(token: str, service: str, spans: list[dict[str, object]], *, ti
     # Callers export while a failed run's own exception propagates, so a failed export must not replace it.
     except (OSError, ValueError, http.client.HTTPException) as error:
         print(f'::warning::Could not export spans to Logfire: {error}')
+
+
+def interrupt(signum: int, frame: FrameType | None) -> None:
+    """Raise `KeyboardInterrupt` once, then ignore cancellation's later signals while spans export."""
+    del signum, frame
+    for each in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(each, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def attempt_span_fields(attempts: list[Attempt], prefix: str) -> dict[str, str | int | bool]:
+    """Summarize the chain's attempts for a caller's parent workflow span."""
+    if not attempts:
+        return {}
+    # The provider, model and plan of the last run, which served the task or failed it.
+    last = attempts[-1]
+    failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
+    return {
+        f'{prefix}.provider': last.provider.name,
+        f'{prefix}.model': last.provider.model,
+        f'{prefix}.plan': last.provider.plan,
+        f'{prefix}.attempts': len(attempts),
+        **{f'{prefix}.{key}': value for key, value in failure.items() if value is not None},
+        **({} if last.finished is None else {f'{prefix}.step_finish': last.finished}),
+        # Only a restart moves the chain past a run that finished a step or served a rejected answer.
+        **({f'{prefix}.restarted': True} if any(run.finished or run.rejected for run in attempts[:-1]) else {}),
+    }
+
+
+def cli_runner(
+    prompts: Mapping[str, str] | Mapping[Literal['opencode', 'vibe'], str], *, cwd: Path, deadline: float
+) -> Callable[[list[str], dict[str, str], TextIO, Provider], Usage]:
+    """Return a `run_with_fallback` runner dispatching each provider to OpenCode or Vibe."""
+
+    def launch(command: list[str], cli_env: dict[str, str], log: TextIO, provider: Provider) -> Usage:
+        runner = run_vibe if provider.cli == 'vibe' else run_opencode
+        return runner(
+            command, prompts[provider.cli], cwd=cwd, env=cli_env, log=log, seconds=deadline - time.monotonic()
+        )
+
+    return launch
+
+
+def correction_runner(
+    template: str, *, cwd: Path, deadline: float
+) -> Callable[[list[str], dict[str, str], TextIO, Usage, AnswerInvalid], Usage]:
+    """Return a `run_with_fallback` correction callback continuing the session on the same CLI."""
+
+    def correct(
+        command: list[str], cli_env: dict[str, str], log: TextIO, served: Usage, rejection: AnswerInvalid
+    ) -> Usage:
+        runner = run_vibe if served.cli == 'vibe' else run_opencode
+        return served + runner(
+            command,
+            template.format(rejection=rejection),
+            cwd=cwd,
+            env=cli_env,
+            log=log,
+            seconds=deadline - time.monotonic(),
+        )
+
+    return correct
 
 
 def check_symlinks(root: Path, *, skip_pr_head: bool = False) -> None:
