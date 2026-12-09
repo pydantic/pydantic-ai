@@ -2696,9 +2696,9 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset` and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
-`config` word, such as `git add config`), `git init`, which can copy a template's hooks in, and `git remote add` or `set-url`, which change where a push goes. Under `auto`, Code Mode's `run_code`
+`config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
 can be asked in denies them. Commands are matched by their words, so one that builds the path as it runs, such as
 `cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not

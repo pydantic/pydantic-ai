@@ -27,7 +27,7 @@ from pydantic_ai.tools import (
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
-from pydantic_ai_harness.permissions._protected import command_locations, matches_any, write_locations
+from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -443,16 +443,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return False
         durable = in_durable_context(ctx)
         if action == 'write':
-            locations = await write_locations(ctx.workspace, text)
-        else:
-            # Inside a durable run, expanding `~` or a variable from this process's environment could decide
-            # differently on replay: such a command counts as protected.
-            found = await command_locations(ctx.workspace, text, posix=posix, expand=not durable)
-            if found is None:
-                return True
-            locations = found
-        pattern = action == 'command'
-        return matches_any(locations, self.protected_paths, posix=posix, pattern=pattern, home=not durable)
+            return matches_any(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+        cwd = await working_dir(ctx.workspace)
+        # Inside a durable run, expanding `~` or a variable from this process's environment could decide
+        # differently on replay: such a command counts as protected.
+        locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
+        return locations is None or matches_any(
+            locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
+        )
 
     def _mode_asks(
         self,

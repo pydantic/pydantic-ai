@@ -95,6 +95,8 @@ PROTECTED_COMMANDS = (
     # They change where a later push goes, in `.git/config`, without naming it.
     'git remote add',
     'git remote set-url',
+    # It writes where the patch says, `.git/hooks/` included.
+    'git apply --unsafe-paths',
 )
 """The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
 `.git/config`, which ask outside `full` like a write to them."""

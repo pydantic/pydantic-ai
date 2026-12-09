@@ -215,8 +215,13 @@ def _matches_word(word: str, expected: str) -> bool:
 
     A bare wildcard such as `*` stands for any file, not for the program or flag a rule names.
     """
+    # Each `[` stands for at least one character, so more than `expected` has can't match; checking first keeps
+    # `fnmatch`, which reads to the word's end for each `[`, from taking quadratic time.
     return word == expected or (
-        _GLOB.search(word) is not None and _LITERAL.search(word) is not None and fnmatchcase(expected, word)
+        word.count('[') <= len(expected)
+        and _GLOB.search(word) is not None
+        and _LITERAL.search(word) is not None
+        and fnmatchcase(expected, word)
     )
 
 

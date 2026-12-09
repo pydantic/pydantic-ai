@@ -1249,13 +1249,11 @@ class TestProtectedCallsDeferredBeforePermissions:
         ],
     )
     async def test_without_protection_a_reviewer_approval_leaves_the_call_as_it_was(
-        self, permissions: list[AbstractCapability[None]], prefect_key: Callable[[RunContext[None]], str | None] | None
+        self, permissions: list[AbstractCapability[None]]
     ) -> None:
-        """No marker in its `tool_call_metadata`, so neither the tool nor a durable cache key sees a change."""
+        """No marker in its `tool_call_metadata`, which a durable cache key includes."""
         seen = await _reviewer_approved_call(*permissions)
         assert seen.tool_call_approved and seen.tool_call_metadata is None
-        if prefect_key is not None:  # pragma: no branch
-            assert prefect_key(seen) == prefect_key(replace(seen, tool_call_metadata=None))
 
     @pytest.mark.parametrize(
         'permissions',
@@ -1265,9 +1263,14 @@ class TestProtectedCallsDeferredBeforePermissions:
             pytest.param(Permissions[None]('auto', protected_paths=['.git/hooks/*']).prefix_tools('p'), id='wrapped'),
         ],
     )
-    async def test_with_protection_a_reviewer_approval_is_marked(self, permissions: AbstractCapability[None]) -> None:
+    async def test_with_protection_a_reviewer_approval_is_marked(
+        self, permissions: AbstractCapability[None], prefect_key: Callable[[RunContext[None]], str | None] | None
+    ) -> None:
+        """The marker is in `tool_call_metadata`, so Prefect caches the call under a new key."""
         seen = await _reviewer_approved_call(permissions)
         assert seen.tool_call_metadata == {'approval_reviewer': {'approved': True}}
+        if prefect_key is not None:  # pragma: no branch
+            assert prefect_key(seen) != prefect_key(replace(seen, tool_call_metadata=None))
 
     async def test_a_person_approval_on_resume_runs_it(self, tmp_path: Path) -> None:
         ran: list[str] = []
@@ -1807,6 +1810,17 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), paths=[glob.escape(f'{tmp_path}/.gitconfig')]) == commands[:3]
 
+    async def test_the_working_directory_holding_a_protected_file_is_not_protected(self, tmp_path: Path) -> None:
+        """As for a project-local `pax --database`: naming `.` doesn't ask, but a copy onto its protected file does."""
+        project = glob.escape(str(tmp_path.resolve()))
+        commands = ['cp staging/pax.db .', 'git add .', 'cp a.txt ./', 'pytest .']
+        held = await _held(
+            *map(_command, commands),
+            workspace=LocalWorkspaceBackend(tmp_path),
+            paths=[f'{project}/pax.db*', f'{project}/plugins'],
+        )
+        assert held == commands[:1]
+
     async def test_a_relative_posix_path_with_a_colon_matches_in_any_folder(self) -> None:
         commands = ['echo x > /repo/v:1/settings.json', 'echo x > /repo/v:2/settings.json']
         assert await _held(*map(_command, commands), paths=['v:1']) == commands[:1]
@@ -1821,6 +1835,16 @@ class TestProtectedCommandWords:
         """Each `[` that doesn't close is read to the word's end, so past the wildcard limit the word isn't read."""
         commands = ['echo x > a' + '[' * 65 + 'a', 'echo x > a' + '[' * 64 + 'a']
         assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_command_with_long_wildcard_words_counts_as_protected_quickly(self) -> None:
+        long = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(3))
+        short = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(2))
+        commands = [f'cp {long} out', f'cp {short} out']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_protected_command_check_reads_a_bracket_heavy_word_quickly(self) -> None:
+        command = 'echo ' + 'a[' * 8000 + '*'
+        assert await _held(_command(command), paths=(), commands=['pax config']) == []
 
     async def test_a_command_with_many_wildcard_words_counts_as_protected_quickly(self) -> None:
         many = ' '.join(f'a{i}*b' for i in range(65))
@@ -1847,6 +1871,10 @@ class TestProtectedCommandWords:
 
     async def test_a_powershell_parameter_value_after_a_colon(self) -> None:
         commands = ['Set-Content -Path:.pax\\settings.json -Value:x', 'Set-Content -Path:notes.txt -Value:x']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
+
+    async def test_a_powershell_command_with_unbalanced_quotes(self) -> None:
+        commands = ['Set-Content -Path .pax/settings.json -Value "x', 'Set-Content -Path notes.txt -Value "x']
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
 
     @pytest.mark.parametrize(

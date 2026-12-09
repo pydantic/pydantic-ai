@@ -632,6 +632,7 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
         'git init --template=./template',
         'git init --template ./template',
         'git remote set-url --push origin https://example.com/x.git',
+        'git apply --unsafe-paths changes.patch',
         'git remote add mirror https://example.com/x.git',
         'echo x > .pax/settings.json',
         'echo x > "my dir/.pax/settings.json"',

@@ -7,6 +7,7 @@ import re
 import shlex
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
+from functools import cache
 from typing import NamedTuple
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
@@ -94,6 +95,9 @@ _WILDCARD_LIMIT = 64
 _PATTERN_LIMIT = 64
 """How many words of a command may hold a wildcard to be globbed, each a walk per glob: more count as protected."""
 
+_PATTERN_SIZE_LIMIT = 2 * _LENGTH_LIMIT
+"""How many characters a command's words with a wildcard may hold in all to be globbed: more count as protected."""
+
 _EXPANSION_LIMIT = 4 * COMMAND_LIMIT
 """How many characters a command's words may expand to, braces and short options multiplied: more count as protected."""
 
@@ -114,19 +118,35 @@ class _Char(NamedTuple):
 
 
 def matches_any(
-    locations: Sequence[str], globs: Sequence[str], *, posix: bool, pattern: bool = False, home: bool = True
+    locations: Sequence[str],
+    globs: Sequence[str],
+    *,
+    posix: bool,
+    pattern: bool = False,
+    home: bool = True,
+    cwd: str | None = None,
 ) -> bool:
-    """Whether `matches` holds for one of `locations`; with `pattern`, also when over `_PATTERN_LIMIT` hold a wildcard.
+    """Whether `matches` holds for one of `locations`; with `pattern`, also past the limits on words with a wildcard.
 
-    A command's words are up to its length limit in number, so those with wildcards, which cost a walk per glob, are
-    bounded: past the limit the command isn't checked, and counts as protected.
+    Those words cost a walk per glob, so their number and size are bounded: past `_PATTERN_LIMIT` or
+    `_PATTERN_SIZE_LIMIT` the command isn't checked, and counts as protected.
     """
-    if pattern and sum(any(char in location for char in '*?[(') for location in locations) > _PATTERN_LIMIT:
-        return True
-    return any(matches(location, globs, posix=posix, pattern=pattern, home=home) for location in locations)
+    if pattern:
+        wildcards = [location for location in locations if any(char in location for char in '*?[(')]
+        if len(wildcards) > _PATTERN_LIMIT or sum(map(len, wildcards)) > _PATTERN_SIZE_LIMIT:
+            return True
+    return any(matches(location, globs, posix=posix, pattern=pattern, home=home, cwd=cwd) for location in locations)
 
 
-def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool = False, home: bool = True) -> bool:
+def matches(
+    location: str,
+    globs: Sequence[str],
+    *,
+    posix: bool,
+    pattern: bool = False,
+    home: bool = True,
+    cwd: str | None = None,
+) -> bool:
     """Whether `location`, or a folder it is in, matches one of `globs`, or a relative glob matches its end.
 
     Paths are compared case-insensitively, as macOS and Windows file systems do by default, and on Windows with
@@ -134,8 +154,8 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
 
     With `pattern`, as for a command's word, `location` is a pattern the shell expands, read by `_shell_pattern`: it
     matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`, and the folder holding a
-    protected path matches too, as a copy into it may land on that path, except the home folder unless `home` is off,
-    as inside a durable run, where this process's home may differ on replay.
+    protected path matches too, as a copy into it may land on that path, except the working directory `cwd` and the
+    home folder unless `home` is off, as inside a durable run, where this process's home may differ on replay.
     """
     if _too_long(location, pattern=pattern):
         return True
@@ -150,21 +170,21 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     # Only a relative glob also matches the end of a path.
     forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*', posix=posix) for glob in folded]
     if pattern:
-        forms += _parent_forms(folded, posix=posix, home=home)
+        forms += _parent_forms(folded, posix=posix, home=home, cwd=cwd)
     return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
 
 
-def _parent_forms(folded: list[str], *, posix: bool, home: bool) -> list[tuple[str, ...]]:
+def _parent_forms(folded: list[str], *, posix: bool, home: bool, cwd: str | None) -> list[tuple[str, ...]]:
     """The folders holding `folded`, as a command naming one, as `cp x .git/` does, may put a file there.
 
-    With `home`, not the home folder, which so many commands name that asking about each would make `auto`
-    unusable; `_into_home` checks what lands there instead.
+    Not `cwd`, nor with `home` the home folder, which so many commands name that asking about each would make `auto`
+    unusable; `_into` checks what lands there instead.
     """
-    skipped = _home(posix=posix) if home else None
+    skipped = [_folded(folder, posix=posix) for folder in (_home(posix=posix) if home else None, cwd) if folder]
     return [
         _forms(parent, parent, posix=posix)
         for glob in folded
-        if (parent := glob.rpartition('/')[0].rstrip('/')) and not (skipped and fnmatchcase(skipped, parent))
+        if (parent := glob.rpartition('/')[0].rstrip('/')) and not any(fnmatchcase(s, parent) for s in skipped)
     ]
 
 
@@ -184,8 +204,12 @@ def _absolute(glob: str, *, posix: bool) -> bool:
 
 def _home(*, posix: bool) -> str:
     """The user's home folder, as `~` expands, compared as `matches` compares locations."""
-    home = os.path.expanduser('~')
-    return (home if posix else _windows_path(home)).lower()
+    return _folded(os.path.expanduser('~'), posix=posix)
+
+
+def _folded(location: str, *, posix: bool) -> str:
+    """`location` as `matches` compares locations."""
+    return (location if posix else _windows_path(location)).lower()
 
 
 def _windows_path(location: str) -> str:
@@ -209,7 +233,8 @@ def _matches_glob(location: str, wildcards: list[_Char], glob: str) -> bool:
     return fnmatchcase(location, glob) or (bool(wildcards) and _overlaps(wildcards, _glob_pattern(glob)))
 
 
-def _glob_pattern(glob: str) -> list[_Char]:
+@cache
+def _glob_pattern(glob: str) -> tuple[_Char, ...]:
     """`glob`'s parts as `fnmatch` reads it, its bracket expressions as wildcards for any one character."""
     parts: list[_Char] = []
     i = 0
@@ -224,7 +249,7 @@ def _glob_pattern(glob: str) -> list[_Char]:
         else:
             parts.append(_Char(char))
         i += 1
-    return parts
+    return tuple(parts)
 
 
 def _shell_pattern(text: str, *, posix: bool) -> list[_Char] | None:
@@ -342,7 +367,7 @@ def _same_char(a: _Char, b: _Char, *, leading: bool) -> bool:
     return True
 
 
-def _overlaps(a: list[_Char], b: list[_Char]) -> bool:
+def _overlaps(a: Sequence[_Char], b: Sequence[_Char]) -> bool:
     """Whether some text matches both patterns, found by walking them side by side; `a` starts a name."""
     seen: set[tuple[int, int, bool]] = set()
     todo = [(0, 0, True)]
@@ -357,7 +382,7 @@ def _overlaps(a: list[_Char], b: list[_Char]) -> bool:
     return False
 
 
-def _steps(a: list[_Char], b: list[_Char], i: int, j: int, leading: bool) -> list[tuple[int, int, bool]]:
+def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool) -> list[tuple[int, int, bool]]:
     """Where walking `a` from `i` and `b` from `j` side by side goes next: past a star, or past a character both match.
 
     `leading` says the next character starts a name in `a`, as at its start or after a `/`.
@@ -384,8 +409,16 @@ async def write_locations(workspace: Workspace, path: str) -> list[str]:
         return [written]
 
 
+async def working_dir(workspace: Workspace) -> str | None:
+    """`workspace`'s working directory, `None` when it has none."""
+    try:
+        return await workspace.working_dir()
+    except WorkspaceError:
+        return None
+
+
 async def command_locations(
-    workspace: Workspace, command: str, *, posix: bool, expand: bool = True
+    workspace: Workspace, command: str, *, cwd: str | None, posix: bool, expand: bool = True
 ) -> list[str] | None:
     """The paths `command`'s words could name, resolved against the working directory; none for a read-only command.
 
@@ -407,29 +440,28 @@ async def command_locations(
         return []
     if _matches_dots(command):
         return None
-    try:
-        cwd: str | None = await workspace.working_dir()
-    except WorkspaceError:
-        cwd = None
     paths = workspace.paths
     words = _words(command, posix=posix)
     if words is None:
         return None
     expanded = _expanded(words, cwd, posix=posix, expand=expand)
     locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
-    if locations is None or not expand:
-        return locations
-    return locations + _into_home(locations, paths, posix=posix)
+    if locations is None:
+        return None
+    folders = [_home(posix=posix) if expand else None, cwd and _folded(cwd, posix=posix)]
+    return locations + [
+        joined for folder in folders if folder for joined in _into(locations, folder, paths, posix=posix)
+    ]
 
 
-def _into_home(locations: list[str], paths: WorkspacePaths, *, posix: bool) -> list[str]:
-    """Where each of `locations` would land when one of them is the home folder, as `cp x/.gitconfig ~` puts it.
+def _into(locations: list[str], folder: str, paths: WorkspacePaths, *, posix: bool) -> list[str]:
+    """Where each of `locations` would land when one of them is `folder`, as `cp x/.gitconfig ~` puts it.
 
-    The home folder itself isn't protected, but what a copy or move into it would name is.
+    The home folder and working directory aren't protected as the folders holding a protected path, but what a copy
+    or move into them would name is.
     """
-    home = _home(posix=posix)
-    homes = [location for location in locations if (location if posix else _windows_path(location)).lower() == home]
-    return [paths.join(homes[0], paths.basename(location)) for location in locations] if homes else []
+    into = [location for location in locations if _folded(location, posix=posix) == folder]
+    return [paths.join(into[0], paths.basename(location)) for location in locations] if into else []
 
 
 def _locations(words: list[str], paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
