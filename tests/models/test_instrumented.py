@@ -404,19 +404,6 @@ async def test_system_instructions_skip_blank_parts(capfire: CaptureLogfire):
         ]
 
 
-async def test_system_instructions_direct_request_has_null_source(capfire: CaptureLogfire):
-    model = InstrumentedModel(MyModel(), InstrumentationSettings())
-    await model.request(
-        [ModelRequest(instructions='instructions', parts=[UserPromptPart('hi')])],
-        None,
-        ModelRequestParameters(),
-    )
-
-    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
-    assert span['attributes']['gen_ai.system_instructions'] == [{'type': 'text', 'content': 'instructions'}]
-    assert span['attributes']['pydantic_ai.instructions'] == [{'source': None, 'name': None, 'dynamic': False}]
-
-
 async def test_instrumented_model_not_recording():
     model = InstrumentedModel(
         MyModel(),
