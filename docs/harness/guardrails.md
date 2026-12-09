@@ -571,7 +571,7 @@ Two of its capabilities have no equivalent. `PromptInjection` matches phrases li
 
 ## API
 
-```python {test="skip"}
+```python {test="skip - type listing for reference, not runnable code"}
 InputGuardrailFunc = (
     Callable[[str], bool | GuardrailResult | Awaitable[bool | GuardrailResult]]
     | Callable[[RunContext[AgentDepsT], str], bool | GuardrailResult | Awaitable[bool | GuardrailResult]]

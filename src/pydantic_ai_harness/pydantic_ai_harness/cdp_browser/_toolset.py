@@ -25,12 +25,12 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
+from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
-from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
     'Page.navigate',
@@ -71,8 +71,33 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long Chrome gets to attach its first tab once it is running."""
 
-GUARD_ARGS = ('--disable-features=FedCm',)
-"""Chrome flags `CDPBrowser` always launches with."""
+GUARD_ARGS = ('--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments',)
+"""Chrome flags `CDPBrowser` always launches with, so Chrome matches the egress policy.
+
+Chrome keeps only the last `--disable-features` it is given, so every feature goes in this one.
+"""
+
+GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}}
+"""Profile preferences `CDPBrowser` always launches with, so Chrome matches the egress policy.
+
+`chrome-headless-shell` does not read them.
+"""
+
+
+def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
+    """The Chrome flags that send WebSockets to the proxy on `socket_port`, and `http` and `https` to `http_port`.
+
+    No rule names `ws` or `wss`, so Chrome sends them to the `socks` entry. With no `http_port`, `http` and `https` go
+    direct. `<-loopback>` removes Chrome's implicit exemption for loopback and link-local hosts, and Chrome has no
+    fallback to a direct connection, so a connection a proxy does not relay fails. `scripts/cdp_browser_smoke.py`
+    checks this on a real Chrome.
+    """
+    http = 'direct://' if http_port is None else f'socks5://127.0.0.1:{http_port}'
+    return [
+        f'--proxy-server=http={http};https={http};socks=socks5://127.0.0.1:{socket_port}',
+        '--proxy-bypass-list=<-loopback>',
+    ]
+
 
 MAX_SCREENSHOT_BYTES = 5_000_000
 """Largest screenshot returned as image content, the strictest per-image limit among mainstream model providers.
@@ -218,10 +243,16 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _start(self) -> None:
         stack = AsyncExitStack()
         try:
-            proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
+            socket_port = await stack.enter_async_context(socks_proxy(self.policy))
+            http_port = (
+                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+                if self.policy.block_private_addresses
+                else None
+            )
             self._client = await stack.enter_async_context(
                 launch_chrome(
-                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                    extra_args=[*proxy_args(socket_port, http_port), *GUARD_ARGS],
+                    preferences=GUARD_PREFERENCES,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,

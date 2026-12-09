@@ -15,12 +15,12 @@ typed, one-action-per-call browsing, use [Playwright Browser](../playwright/) in
 ```mermaid
 flowchart TB
     accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
-    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods, such as Browser.*, Target.*, Fetch.*, and Network.*, are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. Every HTTP request and WebSocket from Chrome passes through the egress guard (CDP Fetch interception and local WebSocket proxy), which lets allowed sites on the web through while refusing navigation and data requests to other domains (allowed_domains) and loopback, private, and metadata addresses (block_private_addresses).
+    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods, such as Browser.*, Target.*, Fetch.*, and Network.*, are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. HTTP requests and WebSockets from the targets Chrome opens pass through the egress guard (CDP Fetch interception and local proxies), which lets allowed sites on the web through while refusing navigation and data requests to other domains (allowed_domains) and loopback, private, and metadata addresses (block_private_addresses).
     model(["model<br/>directly or via CodeMode"])
     tool["CDPBrowser()<br/>browser_cdp(method, params)"]:::capability
     disallowed["Browser.*, Target.*,<br/>Fetch.*, Network.* and<br/>other commands"]:::blocked
     chrome["Chrome tab<br/>throwaway profile,<br/>one per run"]:::external
-    guard["egress guard<br/>CDP Fetch +<br/>WebSocket proxy"]:::capability
+    guard["egress guard<br/>CDP Fetch +<br/>local proxies"]:::capability
     web["allowed sites<br/>on the web"]:::external
     offdomain["navigation and<br/>data requests<br/>to other domains"]:::blocked
     private["loopback, private<br/>and metadata<br/>addresses"]:::blocked
@@ -100,7 +100,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
-| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
+| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
@@ -190,12 +190,30 @@ policy allows or refuses it. That covers navigations a page script starts and re
 not only `Page.navigate`. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`, and pages cannot register
 service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 
+With the private-address block on, Chrome also sends its `http` and `https` connections through a local SOCKS5
+proxy, so it does not resolve names itself. The proxy resolves each name, reusing the answer the guard looked up,
+and connects only to addresses that pass the block, so a record that changes between the guard's lookup and the
+connection (DNS rebinding) cannot reach a private address. A connection it refuses fails with
+`net::ERR_SOCKS_CONNECTION_FAILED`. The proxy applies the address block alone: Chrome shares one connection between
+requests of different kinds to a host, so the domain lists stay with the guard, which sees each request. It checks
+every name it connects to, whatever `resolved_kinds` holds, and a custom `EgressPolicy.refuse` that admits a private
+address does not reach it over `http` or `https`; set `block_private_addresses=False` for that.
+
+Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
+the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
+Logging, Web Payments, and network prediction, which covers prefetch, prerender and preconnect. A
+`<link rel="prefetch">` still loads, and the egress policy applies to it as to other requests. Pages that rely on the
+turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do not work. Network prediction is turned
+off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
+reach a host the policy refuses. Use Chrome or Chromium.
+
 What the guard does not cover:
 
-- DNS rebinding on HTTP requests: Chrome resolves a name again before it connects, so a record that changes between
-  the two lookups gets past the block.
-- Speculative connections: Chrome can open a TCP connection to a refused host before the request is refused,
-  without sending it.
+- Speculative connections: Chrome can open a TCP connection to a host the domain lists refuse before the request is
+  refused, without sending it. With the private-address block off, that includes private addresses.
+- 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
+  connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
+  level.
 - Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are
@@ -203,9 +221,9 @@ acceptable.
 
 ### WebSockets
 
-`Fetch` interception does not pause WebSocket handshakes, so Chrome is launched with a local proxy that carries
-every WebSocket and nothing else. The proxy applies the same policy to the socket's host and port, and connects to
-the addresses it checked. A socket it refuses fails to connect. A custom `EgressPolicy.refuse` sees the socket as
+`Fetch` interception does not pause WebSocket handshakes, so Chrome sends every WebSocket to a local proxy of its
+own. That proxy applies the whole policy to the socket's host and port, and connects to the addresses it checked. A
+socket it refuses fails to connect. A custom `EgressPolicy.refuse` sees the socket as
 `ws://host:port/`, without its real scheme or path. Chrome's own proxy settings are replaced, so a system proxy is
 not used.
 
