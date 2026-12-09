@@ -255,9 +255,30 @@ async def test_thinking_budget_is_sent_as_is_and_rejected(
 def test_thinking_budget_is_fitted_only_where_the_rejection_is_verified(
     model_name: str, client_type: str, fits: bool
 ) -> None:
-    """Other clients and models keep the budget unified `thinking` maps to, as the rejection is unverified there."""
+    """Other clients and models keep the budget unified `thinking` maps to, as the rejection is unverified there.
+
+    This reads the profile, since there are no Foundry credentials to record with and no real model named `not-claude`.
+    """
     client_class = AsyncAnthropicFoundry if client_type == 'AsyncAnthropicFoundry' else AsyncAnthropic
     client = client_class(api_key='test', base_url='https://example.com')
     model = AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
 
     assert model.profile.get('anthropic_fits_thinking_budget_to_max_tokens') is fits
+
+
+async def test_thinking_budget_is_sent_as_is_when_not_fitted(allow_model_requests: None) -> None:
+    """A client the rejection isn't verified on sends the budget unified `thinking` maps to.
+
+    This is mocked because that rejection can't be recorded on a client it isn't verified on.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='391', type='text')], BetaUsage(input_tokens=5, output_tokens=2))
+    )
+    agent = Agent(AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=mock_client)))
+    await agent.run('What is 17 * 23?', model_settings={'thinking': 'high', 'max_tokens': 16000})
+
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['thinking'] == {
+        'type': 'enabled',
+        'budget_tokens': 16384,
+        'display': 'summarized',
+    }
