@@ -1,4 +1,4 @@
-"""The models a Pax session resolves: built once, reused each turn, and closed when retired or the session ends.
+"""The models a Pax session resolves: entered for one turn and closed when it, or the tasks it delegated, end.
 
 Not VCR tests: a cassette records the requests sent, not how many models were entered or closed.
 """
@@ -13,12 +13,8 @@ from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.resolver import ModelResolver
-from pydantic_ai_pax.plugins import ModelProvider
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -80,66 +76,59 @@ def _shell(tmp_path: Path, build: _Builder):
     return shell
 
 
-async def test_session_reuses_and_closes_the_models_it_resolves() -> None:
-    """One model per selected name, entered once; a switch, a new resolver or a revision retires it."""
-    build, revision = _Builder(), [0]
+async def test_each_turn_closes_the_models_it_resolved() -> None:
+    """Built afresh per turn, so a sign-in or setting changed since the last one applies."""
+    build = _Builder()
     session = _session(build)
-
-    async def models_revision() -> int:
-        return revision[0]
-
-    session.models_revision = models_revision
     assert (await session.prompt('hello')).output == 'a:x'
-    assert (await session.prompt('hello')).output == 'a:x'
-    assert build.entries == [1]
-
+    assert build.entries == [0]
     session.model = 'a:y'
     assert (await session.prompt('hello')).output == 'a:y'
-    assert build.entries == [0, 1]
+    assert build.entries == [0, 0]
 
-    revision[0] += 1
+
+async def test_models_resolved_between_turns_are_not_reused_and_close_with_the_next_turn() -> None:
+    build = _Builder()
+    session = _session(build)
+    first, second = await session.resolved_model(), await session.resolved_model()
+    assert first is not second
+    assert build.entries == [1, 1]
     await session.prompt('hello')
-    assert build.entries == [0, 0, 1]
+    assert build.entries == [0, 0, 0]
 
-    other = _Builder()
-    session.resolve_model = other
-    await session.prompt('hello')
-    assert (build.entries, other.entries) == ([0, 0, 0], [1])
-
+    await session.resolved_model()
     await session.close_models()
-    assert other.entries == [0]
+    assert build.entries == [0, 0, 0, 0]
 
 
-async def test_models_retired_while_a_task_runs_close_once_none_does() -> None:
+async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
     build = _Builder()
     session = _session(build)
     async with DelegationTasks().opened() as session.delegations:
+        session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
+        )
         await session.prompt('hello')
-        session.model = 'a:y'
+        assert build.entries == [1]  # The task may still run on it.
+
+        del session.delegations.records['task']
         await session.prompt('hello')
-        assert build.entries == [0, 1]  # No task was running, so nothing could still use the first.
+        assert build.entries == [0, 0]
 
         session.delegations.records['task'] = DelegationTask(
             id='task', agent_name='worker', prompt='hello', conversation_id='another'
         )
-        session.model = 'a:x'
         await session.prompt('hello')
-        assert build.entries == [0, 1, 1]  # The task may still run on the second.
-
-        del session.delegations.records['task']
-        await session.prompt('hello')
-        assert build.entries == [0, 0, 1]
     await session.close_models()
     assert build.entries == [0, 0, 0]
 
 
-async def test_a_retired_model_failing_to_close_fails_neither_the_turn_nor_the_others(
+async def test_a_model_failing_to_close_fails_neither_the_turn_nor_the_others(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     build = _Builder(failing='a:y')
     session = _session(build)
     async with DelegationTasks().opened() as session.delegations:
-        await session.prompt('hello')
         session.delegations.records['task'] = DelegationTask(
             id='task', agent_name='worker', prompt='hello', conversation_id='another'
         )
@@ -148,74 +137,15 @@ async def test_a_retired_model_failing_to_close_fails_neither_the_turn_nor_the_o
             await session.prompt('hello')
         del session.delegations.records['task']
         assert (await session.prompt('hello')).output == 'a:z'
-        assert build.entries == [0, 0, 1]
+        assert build.entries == [0, 0, 0]
     assert 'Could not close a retired model' in caplog.text
-    await session.close_models()
-
-
-async def test_plugin_models_are_built_each_turn_and_closed_after_it() -> None:
-    """A plugin's provider may read a rotated token, so its model is built per turn, as it was before caching."""
-    build = _Builder()
-    session = _session(build)
-    session.models_per_run = lambda name: name == 'a:x'
-    await session.prompt('hello')
-    await session.prompt('hello')
-    assert build.entries == [0, 1]
-    await session.close_models()
-    assert build.entries == [0, 0]
-
-
-async def test_plugins_settings_keys_and_environment_rebuild_the_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    build = _Builder()
-    session = _session(build)
-    store = SettingsStore(tmp_path / 'config.db')
-    resolver = ModelResolver(console=Console(file=io.StringIO()), store=store)
-    session.models_revision = resolver.revision
-    await session.prompt('hello')
-    await session.prompt('hello')
-    assert build.entries == [1]
-
-    save_key(name='KEY', value='old')
-    await session.prompt('hello')
-    save_key(name='KEY', value='rotated')
-    await session.prompt('hello')
-    assert build.entries == [0, 0, 1]
-
-    # Another process saving to the same database.
-    SettingsStore(store.path).save_model_settings('a:x', {'base_url': 'https://elsewhere'})
-    await session.prompt('hello')
-    monkeypatch.setenv('KEY', 'from-environment')
-    await session.prompt('hello')
-    assert build.entries == [0, 0, 0, 0, 1]
-
-    # A CA bundle edited in place.
-    (bundle := tmp_path / 'ca.pem').write_text('old')
-    monkeypatch.setenv('SSL_CERT_FILE', str(bundle))
-    await session.prompt('hello')
-    bundle.write_text('one CA fewer')
-    await session.prompt('hello')
-    assert build.entries == [0, 0, 0, 0, 0, 0, 1]
-
-    # A plugin reload replacing a provider, and `/set` changing a setting.
-    resolver.plugins = lambda: {'a': ModelProvider(prefix='a', resolve=build)}
-    assert (resolver.from_plugin('a@work:x'), resolver.from_plugin('b:x'), resolver.from_plugin('x')) == (
-        True,
-        False,
-        False,
-    )
-    await session.prompt('hello')
-    resolver.settings = lambda: Settings(model='a:x')
-    await session.prompt('hello')
-    assert build.entries == [0, 0, 0, 0, 0, 0, 0, 0, 1]
 
 
 async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
     build = _Builder()
     shell = _shell(tmp_path, build)
     shell.session.model = 'a:x'
-    await shell.session.prompt('hello')
+    await shell.session.resolved_model()
     assert build.entries == [1]
     await shell.close('exit')
     assert build.entries == [0]

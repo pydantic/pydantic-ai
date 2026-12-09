@@ -1,12 +1,8 @@
 """Model names to models: provider integrations loaded on demand, accounts, profiles, and `chain:` fallbacks."""
 
-import os
-import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anyio import to_thread
@@ -78,8 +74,6 @@ class ModelResolver:
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, which the process's sessions share; sign-ins prompt on `console`."""
     _auth: 'CodexAuth | None' = None
-    _expiries: dict[str, float] = field(default_factory=dict[str, float])
-    """When each Copilot model built so far stops working, so `revision` changes then and resolution says so."""
 
     def codex_auth(self) -> 'CodexAuth':
         if self._auth is None:
@@ -87,32 +81,6 @@ class ModelResolver:
 
             self._auth = CodexAuth(self.console, providers=self.codex_providers)
         return self._auth
-
-    def from_plugin(self, name: str) -> bool:
-        """Whether a plugin's `ModelProvider` builds `name`, which it may do differently each run."""
-        prefix, separator, _ = name.partition(':')
-        return bool(separator) and prefix.partition('@')[0] in self.plugins()
-
-    async def revision(self) -> object:
-        """Changes when a name may build differently: plugin providers, settings or saved credentials changed."""
-        expired = tuple(name for name, deadline in self._expiries.items() if time.time() >= deadline)
-        live = tuple(self.plugins().items()), repr(self.settings()), expired
-        return live, await to_thread.run_sync(self._revision, abandon_on_cancel=True)
-
-    def _revision(self) -> object:
-        from pydantic_ai_pax.config.credential_store import credentials_path
-
-        paths = sorted(credentials_path(account='').parent.glob('credentials-*'))
-        if self.store is not None:
-            paths.append(self.store.path)
-        # Clients load their CA bundle when built, so an edited bundle rebuilds them.
-        paths += [Path(bundle) for var in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE') if (bundle := os.environ.get(var))]
-        stats: list[tuple[str, int, int]] = []
-        for path in paths:
-            with suppress(OSError):
-                stat = path.stat()
-                stats.append((str(path), stat.st_mtime_ns, stat.st_size))
-        return tuple(stats), hash(frozenset(os.environ.items()))
 
     async def login(self, args: list[str], dialogs: Dialogs | None = None) -> str:
         """`/login`; `dialogs` asks wherever a menu was opened, such as the web UI, instead of the terminal."""
@@ -198,17 +166,6 @@ class ModelResolver:
             return members if len(members) > 1 else []
         return []
 
-    async def _connection_model(self, provider: str, name: str, endpoint: Mapping[str, str]) -> Model:
-        from pydantic_ai_pax.models import github_copilot, openrouter, vllm
-
-        build = {'openrouter': openrouter.model, 'vllm': vllm.model, 'github-copilot': github_copilot.model}
-        model = await to_thread.run_sync(partial(build[provider], name, **endpoint), abandon_on_cancel=True)
-        if provider == 'github-copilot':
-            deadline = await to_thread.run_sync(github_copilot.expires_at, name, abandon_on_cancel=True)
-            if deadline is not None:
-                self._expiries[name] = deadline
-        return model
-
     async def _one_account(self, name: str) -> Model | str:
         """Build a model on the one account it names, the default one when it names none or `@default`."""
         ref = _parse(name)
@@ -220,7 +177,10 @@ class ModelResolver:
         provider = self.plugins().get(ref.provider)
         _check_built(ref.provider, built, plugin=provider is not None)
         if ref.provider in ('openrouter', 'vllm', 'github-copilot'):
-            return await self._connection_model(ref.provider, name, endpoint)
+            from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+
+            build = {'openrouter': openrouter.model, 'vllm': vllm.model, 'github-copilot': github_copilot.model}
+            return await to_thread.run_sync(partial(build[ref.provider], name, **endpoint), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
             return self.codex_auth().model(name, **endpoint)
         if provider is not None:

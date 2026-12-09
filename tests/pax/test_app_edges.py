@@ -331,7 +331,7 @@ async def test_codex_login_and_turns_share_lazy_auth(tmp_path: Path, monkeypatch
         store=SettingsStore(tmp_path / 'config.db'),
         console=Console(file=output),
     )
-    assert len(instances) == 2  # Login, then one model the session reuses for both turns.
+    assert len(instances) == 3
     assert all(instance is instances[0] for instance in instances)
     assert 'Signed in.' in output.getvalue()
     assert output.getvalue().count('Connected response') == 2

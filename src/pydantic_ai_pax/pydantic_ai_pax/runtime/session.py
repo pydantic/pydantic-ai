@@ -421,10 +421,6 @@ class SessionModels(ResolveModelId[DepsT]):
         return CapabilityOrdering(position='outermost')
 
 
-async def _no_revision() -> None:
-    return None
-
-
 def _unwrapped(model: Model) -> Model:
     while isinstance(model, WrapperModel):
         model = model.wrapped
@@ -824,13 +820,8 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
-        self.models_revision: Callable[[], Awaitable[object]] = _no_revision
-        """Changes when `resolve_model` may build a name differently, as after `/model settings` or `/keys`."""
-        self.models_per_run: Callable[[str], bool] = lambda name: False
-        """Whether `resolve_model` builds a name afresh for each turn, as a plugin's provider may read a new token."""
         self._resolved: dict[str, Model] = {}
-        """The models `resolve_model` built, by name, entered on `_models_stack` and reused by each turn."""
-        self._models_key: tuple[object, ...] = ()
+        """The models `resolve_model` built for the running turn, by name, entered on `_models_stack`."""
         self._models_stack = AsyncExitStack()
         self._retired_models: list[AsyncExitStack] = []
         self._models_lock = Lock()
@@ -1369,39 +1360,28 @@ class Session(Generic[DepsT, OutputT]):
         return await self._session_model(model_id)
 
     async def _session_model(self, model_id: str) -> Model | None:
-        """What `resolve_model_name` makes of `model_id`, built once and kept open while it would build the same.
-
-        A change to the model, `resolve_model` or `models_revision` retires the models built before it, which
-        the next prompt closes once no delegated task is running, else `close_models` does. The next prompt
-        also retires a model `models_per_run` names, so a plugin's provider builds it again.
-        """
+        """What `resolve_model_name` makes of `model_id`, entered until the turn ends; the running turn reuses it."""
         async with self._models_lock:
-            await self._retire_stale_models()
             if (model := self._resolved.get(model_id)) is None:
                 if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
                     return None
-                self._resolved[model_id] = await self._models_stack.enter_async_context(model)
+                model = await self._models_stack.enter_async_context(model)
+                if self._running:
+                    self._resolved[model_id] = model
             return model
-
-    async def _retire_stale_models(self) -> None:
-        if (key := (self.model, self.resolve_model, await self.models_revision())) != self._models_key:
-            self._models_key = key
-            self._retire_models()
 
     def _retire_models(self) -> None:
         self._retired_models.append(self._models_stack)
         self._models_stack, self._resolved = AsyncExitStack(), {}
 
-    async def _refresh_models(self) -> None:
-        """Retire stale models and those built per run, closing the retired ones once no delegated task can still run on them."""
-        async with self._models_lock:
-            await self._retire_stale_models()
-            if any(self.models_per_run(name) for name in self._resolved):
-                self._retire_models()
+    async def _end_turn_models(self) -> None:
+        """Retire the models resolved so far, closing them, and any retired before, once no delegated task can run on them."""
+        self._retire_models()
         # `delegations` is the process-wide owner: any session's running task keeps these open, as a task
         # started before a `/new` or `/resume` belongs to another conversation yet may run on them.
         if self.delegations is None or not any(r.status == 'running' for r in self.delegations.records.values()):
-            await self._close_retired_models()
+            with move_on_after(5, shield=True):
+                await self._close_retired_models()
 
     async def _close_retired_models(self) -> None:
         """Close each retired model, logging a failure: it's housekeeping, never the turn's or the caller's error."""
@@ -1416,7 +1396,6 @@ class Session(Generic[DepsT, OutputT]):
     async def close_models(self) -> None:
         """Close the models this session resolved, as when it ends."""
         self._retire_models()
-        self._models_key = ()
         await self._close_retired_models()
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
@@ -1459,6 +1438,7 @@ class Session(Generic[DepsT, OutputT]):
                 )
         finally:
             self._running = False
+            await self._end_turn_models()
         self._monty_notes.append((self.summary.id, cell.note()))
         return cell
 
@@ -1585,7 +1565,6 @@ class Session(Generic[DepsT, OutputT]):
                         # The first save titles a new conversation. Inside the handlers below, so a
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
-                        await self._refresh_models()
                         models = await self._models()
                         run_model, capabilities, workspace = self._bind_prompt(text, previous, models)
                         result = await self.agent.run(
@@ -1635,6 +1614,7 @@ class Session(Generic[DepsT, OutputT]):
                 self._run_context = None
                 self._pending_steering.clear()
                 self._running = False
+                await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
 
