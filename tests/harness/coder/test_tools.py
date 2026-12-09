@@ -32,7 +32,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -879,6 +879,50 @@ Available sub-agents:
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert "if any, that it loads as instructions are already in your context; don't search for them." in text
 
+    async def test_a_delegate_below_operator_authority_is_not_told_the_instruction_files_are_loaded(
+        self, tmp_path: Path
+    ) -> None:
+        """The delegate's text is rebuilt alongside the parent's, so it too leaves the instruction-file sentences out."""
+        seen: dict[str, str] = {}
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return _finish_or_delegate(seen, messages, info)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            response = _finish_or_delegate(seen, messages, info)
+            part = response.parts[0]
+            if isinstance(part, ToolCallPart) and part.tool_name == 'delegate_task':
+                yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+            else:
+                yield 'done'
+
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+        agent = Agent(FunctionModel(respond, stream_function=stream), capabilities=[Coder()])
+        result = await agent.run('Delegate it', workspace=workspace)
+        assert result.output == 'done'
+        for prompt in ('Delegate it', 'Run it'):
+            assert "if any, are already in your context; don't search for them" not in seen[prompt]
+            assert "A subdirectory's instruction files are added to your context" not in seen[prompt]
+
+    async def test_a_path_authority_zone_with_no_instruction_file_keeps_the_plain_sentence(
+        self, tmp_path: Path
+    ) -> None:
+        """With no instruction file in the working directory, a `path_authority` layer withholds nothing."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={str(tmp_path / 'vendor'): 'none'},
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert (
+            "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+            in text
+        )
+        assert 'that it loads as instructions' not in text
+
     async def test_a_path_authority_zone_for_something_else_keeps_the_plain_sentence(self, tmp_path: Path) -> None:
         """Only the instruction file `RepoContext` loads decides it, not the mere presence of a `path_authority` layer."""
         (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
@@ -915,7 +959,8 @@ Available sub-agents:
         )
         await Agent(TestModel(call_tools=[]), capabilities=[Coder()]).run('go', workspace=workspace)
         assert 'CLAUDE.md' not in looked_up
-        assert 'AGENTS.md' in looked_up
+        # Once for `RepoContext`'s autoload of the walk-up candidate, and once for `Coder`'s own lookup.
+        assert looked_up.count('AGENTS.md') == 2
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
