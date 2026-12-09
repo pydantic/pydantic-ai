@@ -37,6 +37,7 @@ from pydantic_ai.workspaces import (
     lowest_authority_under,
 )
 from pydantic_ai_harness._warn import (
+    NO_TOOLS,
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -256,7 +257,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     [authority][pydantic_ai.workspaces.Workspace.authority_of] level.
     """
 
-    tools: Sequence[str] = ()
+    tools: Sequence[str] = NO_TOOLS
     """Optional tools to register: the asset-inventory tool, by its `inventory_tool_name`, is Strategy 2."""
 
     expose_inventory_tool: bool | None = None
@@ -394,7 +395,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             'expose_inventory_tool',
             self.expose_inventory_tool,
             self.tools,
-            default=(),
+            default=NO_TOOLS,
             tool=self.inventory_tool_name,
             available=(self.inventory_tool_name,),
         )

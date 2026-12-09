@@ -25,7 +25,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
+from pydantic_ai_harness._warn import NO_TOOLS, HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
@@ -64,13 +64,6 @@ PriceFunc = Callable[[ModelResponse], Decimal | None]
 _RUN_SCOPED_WINDOWS = ('run', 'conversation')
 _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
-
-
-class _NoTools(tuple[str, ...]):
-    """`SpendLimits.tools` when not passed: its own object, as every plain `()` is one."""
-
-
-_NO_TOOLS = _NoTools()
 
 
 @positional_args_deprecated('budgets', 'store', 'price', 'on_spend', 'on_unpriced', 'expose_tools', 'clock')
@@ -156,7 +149,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     incomplete, they are lower bounds.
     """
 
-    tools: Sequence[str] = _NO_TOOLS
+    tools: Sequence[str] = NO_TOOLS
     """Optional tools to offer the agent: `'get_spend'`.
 
     Off by default: a tool costs schema tokens on every request, and most
@@ -201,7 +194,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             'expose_tools',
             self.expose_tools,
             self.tools,
-            default=_NO_TOOLS,
+            default=NO_TOOLS,
             tool='get_spend',
             available=('get_spend',),
         )
@@ -281,7 +274,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Merge field by field, except that the last stated `tools` replaces the others, so a later opt-out holds."""
         merged = super().combine(capabilities)
-        stated = [c.tools for c in capabilities if isinstance(c, SpendLimits) and c.tools is not _NO_TOOLS]
+        stated = [c.tools for c in capabilities if isinstance(c, SpendLimits) and c.tools is not NO_TOOLS]
         return replace_no_init(merged, tools=stated[-1]) if stated else merged
 
     @classmethod
@@ -682,7 +675,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         *,
         budgets: Sequence[BudgetSpec] = (),
         on_unpriced: Literal['zero', 'raise'] = 'zero',
-        tools: Sequence[str] = _NO_TOOLS,
+        tools: Sequence[str] = NO_TOOLS,
         expose_tools: bool | None = None,
         id: str | None = 'spend_limits',
         description: str | None = None,

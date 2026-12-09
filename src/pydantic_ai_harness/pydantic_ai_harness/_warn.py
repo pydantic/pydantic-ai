@@ -173,6 +173,13 @@ def renamed_selector(
     return value
 
 
+class _NoTools(tuple[str, ...]):
+    """A `tools` field's default when not passed: its own object, as every plain `()` is one."""
+
+
+NO_TOOLS = _NoTools()
+
+
 def tools_from_flag(
     owner: str,
     flag: str,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 
 from pydantic_ai.toolsets import FunctionToolset
@@ -52,7 +54,8 @@ def test_code_mode_toolset_tool_selector_is_renamed() -> None:
         CodeModeToolset[None](wrapped=FunctionToolset(), tool_selector=['a'], tools=['b'])
 
 
-def test_repo_context_expose_inventory_tool_names_the_tool() -> None:
+@pytest.mark.parametrize('no_tools', [[], ()])
+def test_repo_context_expose_inventory_tool_names_the_tool(no_tools: Sequence[str]) -> None:
     assert tuple(RepoContext[None]().tools) == ()
     with pytest.warns(
         HarnessDeprecationWarning, match=_flag('RepoContext', 'expose_inventory_tool', 'inventory_agent_context')
@@ -61,7 +64,7 @@ def test_repo_context_expose_inventory_tool_names_the_tool() -> None:
     with pytest.warns(HarnessDeprecationWarning):
         assert tuple(RepoContext[None](expose_inventory_tool=False).tools) == ()
     with pytest.raises(TypeError, match='Pass `tools` only: `expose_inventory_tool` is its deprecated form'):
-        RepoContext[None](expose_inventory_tool=True, tools=[])
+        RepoContext[None](expose_inventory_tool=True, tools=no_tools)
     with pytest.raises(ValueError, match=r'Unknown RepoContext tools: nope. Available: inventory_agent_context'):
         RepoContext[None](tools=['nope'])
 
