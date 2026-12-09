@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
-from types import FunctionType, MethodType
+from types import FunctionType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
 from urllib.parse import quote
 
@@ -60,8 +61,8 @@ _CONFIG_KWARGS = {
 _MARKER_KWARGS = _EVALUATE_KWARGS | _CONFIG_KWARGS | {'task_factory'}
 _EVAL_REPORT_OPTION = '--pydantic-evals-report'
 
-_DIRECT_TASKS: weakref.WeakSet[FunctionType] = weakref.WeakSet()
-"""The `pytest.mark.eval` test functions that are the task themselves, rather than a task factory."""
+_STAND_INS: weakref.WeakSet[FunctionType] = weakref.WeakSet()
+"""The functions pytest collects in place of `pytest.mark.eval` test functions; see `pytest_pycollect_makeitem`."""
 
 
 @dataclass(kw_only=True)
@@ -247,8 +248,8 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_pycollect_makeitem(
     collector: pytest.Module | pytest.Class, name: str, obj: object
-) -> pytest.Collector | pytest.Item | None:
-    if not isinstance(obj, FunctionType):
+) -> pytest.Collector | pytest.Item | list[pytest.Collector | pytest.Item] | None:
+    if not isinstance(obj, FunctionType) or obj in _STAND_INS:
         return None
 
     eval_mark = _get_eval_mark(obj)
@@ -259,25 +260,38 @@ def pytest_pycollect_makeitem(
     if _has_parametrize_mark(obj):
         raise pytest.UsageError('`pytest.mark.eval` cannot be combined with `pytest.mark.parametrize`.')
 
-    if not config.task_factory and _is_direct_task(obj):
-        _DIRECT_TASKS.add(obj)
-        # pytest requests a fixture for each parameter of a test function, but a direct task's one parameter is
-        # each case's inputs, which `pytest_pyfunc_call` passes in. An empty signature stops pytest requesting it.
-        obj.__signature__ = inspect.Signature()
-    return None
+    # pytest requests a fixture for each parameter of a test function, but a direct task's last parameter takes each
+    # case's inputs, which the plugin passes in. So pytest collects the test from a stand-in without that parameter,
+    # which leaves the test function itself unchanged. The items it makes still run the test function.
+    stand_in = _stand_in(obj, direct_task=not config.task_factory and _is_direct_task(obj))
+    _STAND_INS.add(stand_in)
+    return collector.ihook.pytest_pycollect_makeitem(collector=collector, name=name, obj=stand_in)
 
 
-def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
-    function = _test_function(pyfuncitem)
+@pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, object | None, object | None]:
+    # Plugins that run coroutine tests, like anyio, claim them in a `tryfirst` `pytest_pyfunc_call`. While this
+    # wrapper runs, an eval test's call object is a synchronous function that evaluates the dataset, so they leave it
+    # to pytest, which calls it with the test's fixtures.
+    function: object = pyfuncitem.obj
     eval_mark = _get_eval_mark(function)
-    if eval_mark is None:
-        return None
+    if eval_mark is None or not callable(function):
+        return (yield)
 
-    config = _parse_eval_mark(eval_mark)
-    if function in _DIRECT_TASKS:
-        task = pyfuncitem.obj
+    pyfuncitem.obj = functools.partial(_evaluate, pyfuncitem, function, _parse_eval_mark(eval_mark))
+    try:
+        return (yield)
+    finally:
+        pyfuncitem.obj = function
+
+
+def _evaluate(
+    pyfuncitem: pytest.Function, function: Callable[..., Any], config: _EvalMarkConfig, /, **fixtures: Any
+) -> None:
+    if not config.task_factory and _is_direct_task(function):
+        task = function
     else:
-        task = _call_task_factory(pyfuncitem)
+        task = _call_task_factory(function, fixtures)
 
     report = config.dataset.evaluate_sync(task, **config.evaluate_kwargs)
     entry = _add_report(pyfuncitem, config.dataset.name, report, config.test_config)
@@ -286,13 +300,19 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
     except BaseException:
         entry.failed = True
         raise
-    return True
 
 
-def _test_function(pyfuncitem: pytest.Function) -> object:
-    """The function `pyfuncitem` runs: a test method's function, rather than the method bound to its instance."""
-    obj: object = pyfuncitem.obj
-    return obj.__func__ if isinstance(obj, MethodType) else obj
+def _stand_in(function: FunctionType, *, direct_task: bool) -> FunctionType:
+    """A function with `function`'s name and marks, and its parameters but a direct task's inputs."""
+    stand_in = FunctionType(_never_called.__code__, function.__globals__)
+    functools.update_wrapper(stand_in, function)
+    parameters = list(inspect.signature(function).parameters.values())
+    stand_in.__signature__ = inspect.Signature(parameters[:-1] if direct_task else parameters)
+    return stand_in
+
+
+def _never_called(*args: Any, **kwargs: Any) -> None:  # pragma: no cover
+    raise AssertionError('pytest runs the `pytest.mark.eval` test function, not the stand-in it collected.')
 
 
 def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int, config: pytest.Config) -> None:
@@ -375,9 +395,8 @@ def _terminal_hyperlink(label: str, url: str) -> str:
     return f'\033]8;;{url}\033\\\033[36m{label}\033[0m\033]8;;\033\\'
 
 
-def _call_task_factory(pyfuncitem: pytest.Function) -> EvalTask[Any, Any]:
-    kwargs = _task_factory_kwargs(pyfuncitem)
-    task = pyfuncitem.obj(**kwargs)
+def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) -> EvalTask[Any, Any]:
+    task = factory(**fixtures)
     if inspect.isawaitable(task):
         from ._utils import get_event_loop
 
@@ -385,21 +404,6 @@ def _call_task_factory(pyfuncitem: pytest.Function) -> EvalTask[Any, Any]:
     if not callable(task):
         raise TypeError('A `pytest.mark.eval(..., task_factory=True)` test must return the task callable.')
     return task
-
-
-def _task_factory_kwargs(pyfuncitem: pytest.Function) -> dict[str, Any]:
-    parameters = inspect.signature(pyfuncitem.obj).parameters
-    kwargs: dict[str, Any] = {}
-    for name, parameter in parameters.items():
-        if parameter.kind not in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            continue
-        if name in pyfuncitem.funcargs:  # pragma: no branch
-            kwargs[name] = pyfuncitem.funcargs[name]
-    return kwargs
 
 
 def _assert_report_passes(report: EvaluationReport[InputsT, OutputT, MetadataT], config: _EvaluationTestConfig) -> None:

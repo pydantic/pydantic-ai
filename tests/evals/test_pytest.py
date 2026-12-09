@@ -279,7 +279,7 @@ def _with_dataset(body: str) -> str:
 
 def _run(pytester: pytest.Pytester, *args: str) -> pytest.RunResult:
     # `pytest-pretty` replaces the terminal output that `assert_outcomes` and `fnmatch_lines` parse.
-    return pytester.runpytest('-p', 'no:pretty', *args)
+    return pytester.runpytest('-p', 'no:pretty', '-p', 'pydantic_evals.pytest', *args)
 
 
 def _output(result: pytest.RunResult) -> str:
@@ -784,3 +784,66 @@ def test_eval_mark_task_factory_must_return_callable(pytester: pytest.Pytester) 
 
     assert result.ret != 0
     assert 'A `pytest.mark.eval(..., task_factory=True)` test must return the task callable.' in _output(result)
+
+
+def test_eval_mark_leaves_test_function_signature_alone(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            _UPPERCASE_TEST
+            + """
+
+def test_signature_after_collection() -> None:
+    import inspect
+
+    assert list(inspect.signature(test_uppercase).parameters) == ['text']
+"""
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=2)
+
+
+_ASYNC_EVAL_TESTS = """
+@pytest.fixture
+def anyio_backend() -> str:
+    return 'asyncio'
+
+
+@pytest.mark.eval(dataset)
+async def test_uppercase(text: str) -> str:
+    return text.upper()
+
+
+@pytest.mark.eval(
+    Dataset(name='wrong', cases=[Case(name='basic', inputs='hello', expected_output='WRONG')], evaluators=[EqualsExpected()]),
+    task_factory=True,
+)
+async def test_factory():
+    async def task(text: str) -> str:
+        return text.upper()
+
+    return task
+"""
+
+
+@pytest.mark.parametrize(
+    ('ini', 'module_mark'),
+    [
+        pytest.param('anyio_mode = auto', '', id='anyio-auto-mode'),
+        pytest.param('', 'pytestmark = pytest.mark.anyio', id='anyio-marker'),
+    ],
+)
+def test_eval_mark_runs_async_tests_under_anyio(pytester: pytest.Pytester, ini: str, module_mark: str) -> None:
+    """anyio's `tryfirst` hooks run every coroutine test it claims, so an `async def` eval test must not be claimed.
+
+    Claimed, the direct task would be called without its inputs, and the task factory would pass without evaluating.
+    """
+    pytester.makeini(f'[pytest]\n{ini}\n')
+    pytester.makepyfile(_with_dataset(module_mark + '\n' + _ASYNC_EVAL_TESTS))
+
+    result = _run(pytester, '--pydantic-evals-report=none')
+
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(['*_ test_factory _*', '*- 1 failed assertion'])
