@@ -174,7 +174,7 @@ class Settings(BaseModel):
     )
     input_bindings: InputBindings = Field(
         default=InputBindings(),
-        description='Decoded send, steer and newline keys. /input test checks your terminal.',
+        description='Decoded send, steer, newline, question and queue keys. /input test checks your terminal.',
     )
     keyboard_labels: KeyboardLabels = Field(
         default='neutral',
@@ -195,7 +195,7 @@ class Settings(BaseModel):
         default='picker',
         description=(
             'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
-            'your draft and keys, and F2 reviews the choices.'
+            'your draft and keys, and the question binding (Alt+A by default) reviews the choices.'
         ),
     )
     request_limit: int = Field(

@@ -10,7 +10,14 @@ from pydantic_ai_pax.plugins.menus import CloseMenu, Dialogs, FieldRow, Option, 
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 
 INPUT_SETTINGS = ('input.keyboard_labels', 'input.questions', 'input.question_submit', 'input.busy_delivery')
-_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline')
+_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
+_ACTION_DESCRIPTIONS: dict[InputAction, str] = {
+    'send': 'Choose a decoded key; test it on this client.',
+    'steer': 'Choose a decoded key; test it on this client.',
+    'newline': 'Choose a decoded key; test it on this client.',
+    'question': 'Focus a waiting question or approval in composer mode; test it on this client.',
+    'queue': 'Open queue actions and busy delivery controls; test it on this client.',
+}
 
 
 class InputSource(SettingsSource):
@@ -27,7 +34,7 @@ class InputSource(SettingsSource):
                 FieldRow(
                     key=action,
                     label=action.capitalize(),
-                    description='Choose a decoded key; test it on this client.',
+                    description=_ACTION_DESCRIPTIONS[action],
                     default='',
                 )
                 for action in _ACTIONS

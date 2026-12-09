@@ -2307,7 +2307,17 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     assert reopened.load().question_submit == 'answer'
     assert reopened.load().busy_delivery == 'next-checkpoint'
     assert reopened.load().question_placement == 'composer'
-    assert reopened.load().input_bindings.send == 'ctrl-s'
+    assert reopened.load().input_bindings == InputBindings(
+        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='alt-a', queue='alt-q'
+    )
+    store.set(
+        'input.bindings',
+        {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter', 'question': 'f2', 'queue': 'ctrl-t'},
+    )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='ctrl-t'
+    )
+    reopened = SettingsStore(store.path)
     saved = reopened.overrides()
     with pytest.raises(ValidationError, match='collide'):
         reopened.set('input.bindings', {'send': 'enter', 'newline': 'ctrl-enter'})

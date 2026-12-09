@@ -591,7 +591,7 @@ async def test_questions_keep_the_picker_unless_the_composer_is_chosen(
                 assert responses == [None], 'no composer serves the session, so the picker asks'
             else:
                 assert responses == [] and home.questions.menu is not None
-                terminal.editor.feed('f2')
+                terminal.editor.feed('alt-a')
                 await anyio.lowlevel.checkpoint()
                 terminal.editor.feed('ctrl-c')
         if answerer == 'composer':
@@ -1070,7 +1070,7 @@ async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_ca
             await settle(lambda: terminal.shown is home and home.questions.menu is not None)
             printed = terminal.transcript.printed(width=100)
             assert printed.find(f'run_command {HELD}:\n{COMMAND}') > printed.find('Showing session'), 'once shown'
-            terminal.editor.feed('f2')
+            terminal.editor.feed('alt-a')
             await anyio.lowlevel.checkpoint()
             terminal.editor.feed('enter')
         await until(desk.live, lambda: home.idle)
@@ -1081,7 +1081,7 @@ async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_ca
 
 
 async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path) -> None:
-    """An approval focused with F2 loses focus when another session is shown, so Enter later cannot approve it unseen."""
+    """An approval focused with the question key loses focus when another session is shown, so Enter later cannot approve it unseen."""
     ran: list[str] = []
     desk = Desk(
         tmp_path,
@@ -1097,17 +1097,17 @@ async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path)
         home.send_input('clean up')
         await settle(lambda: home.questions.menu is not None)
         assert terminal.editor is not None
-        terminal.editor.feed('f2')
+        terminal.editor.feed('alt-a')
         await anyio.lowlevel.checkpoint()
         assert home.questions.focused
         await terminal.show(desk.runtimes[b.id])
-        terminal.editor.feed('f4')
+        terminal.editor.feed('alt-q')
         await anyio.lowlevel.checkpoint()
         await terminal.show(home)
         terminal.editor.feed('enter')
         await anyio.wait_all_tasks_blocked()
         assert ran == [] and home.questions.menu is not None, 'Enter through the open panel approved unseen'
-        terminal.editor.feed('f2')
+        terminal.editor.feed('alt-a')
         await anyio.lowlevel.checkpoint()
         terminal.editor.feed('ctrl-c')
         await until(desk.live, lambda: home.idle)
@@ -1178,7 +1178,7 @@ async def test_an_approval_shown_again_prints_its_held_command_after_the_redraw(
         printed = terminal.transcript.printed(width=100)
         assert printed.find(HELD) > printed.find('Showing session'), 'the redraw drops it, so it is printed after'
         assert terminal.editor is not None
-        terminal.editor.feed('f2')
+        terminal.editor.feed('alt-a')
         await anyio.lowlevel.checkpoint()
         terminal.editor.feed('enter')
         await until(desk.live, lambda: home.idle)
