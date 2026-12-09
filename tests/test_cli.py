@@ -1702,10 +1702,32 @@ def test_clai_intro_shows_cached_updates_then_starts_the_check(
 
     assert cli(['hello']) == 0
 
-    assert 'update available: pydantic-ai v2.46.0' in _plain(capfd.readouterr().out)
+    output = _plain(capfd.readouterr().out)
+    assert 'update available: pydantic-ai v2.46.0' in output
+    assert 'checks for updates daily' not in output
     read_cache.assert_called_once_with()
     cached_updates.assert_called_once_with(cache)
     start.assert_called_once_with(cache)
+
+
+def test_clai_intro_announces_the_check_before_the_first_one(
+    capfd: CaptureFixture[str],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    env: TestEnv,
+    terminal_clai: None,
+):
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
+    monkeypatch.delenv('DO_NOT_TRACK', raising=False)
+    env.set('OPENAI_API_KEY', 'test')
+    mocker.patch('pydantic_ai._cli.ask_agent')
+    mocker.patch.object(_version_check, 'read_cache', return_value=None)
+    start = mocker.patch.object(_version_check, 'start_version_check')
+
+    assert cli(['hello']) == 0
+
+    assert 'checks for updates daily from the next run' in _plain(capfd.readouterr().out)
+    start.assert_called_once_with(None)
 
 
 def test_clai_nested_in_an_agent_still_opens_with_a_banner(
