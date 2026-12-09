@@ -351,7 +351,7 @@ Cases that a person corrected, rejected or dismissed are the best labeled data: 
 
 ### Run a dataset as a pytest test
 
-To re-run a dataset in CI, mark a test with `pytest.mark.eval(dataset)`: the test function is the task, called with each case's inputs, and the test fails when an assertion fails or a case errors. Pass `task_factory=True` when the test needs fixtures and returns the task instead. The plugin loads with `pydantic-evals` and changes nothing for tests without the marker; it doesn't configure Logfire, so configure it in `conftest.py` to send the runs there. See [Pytest integration](https://pydantic.dev/docs/ai/evals/how-to/pytest/).
+To re-run a dataset in CI, mark a test with `pytest.mark.eval(dataset)`: the test function is the task, called with each case's inputs, and the test fails when an assertion fails or a case errors. Pass `task_factory=True` when the test needs fixtures and returns the task instead. Enable the plugin with `pytest_plugins = ['pydantic_evals.pytest']` in `conftest.py` or `-p pydantic_evals.pytest`; it doesn't configure Logfire, so configure it in `conftest.py` to send the runs there. See [Pytest integration](https://pydantic.dev/docs/ai/evals/how-to/pytest/).
 
 ## Build Custom Toolsets, Models, or Agents
 

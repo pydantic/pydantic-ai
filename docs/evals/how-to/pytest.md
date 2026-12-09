@@ -8,22 +8,24 @@ Install the optional pytest integration:
 pip install 'pydantic-evals[pytest]'
 ```
 
-## Plugin Loading
+## Enable the Plugin
 
-The plugin is registered with pytest as the `pydantic_evals` entry point, so pytest loads it automatically in any
-environment where `pydantic-evals` is installed, including one with `pydantic-ai`.
+pytest doesn't load the plugin on its own, so suites that don't use it are unaffected. Enable it in the
+`conftest.py` at the root of your tests:
 
-It does nothing to a suite unless a test is marked with `pytest.mark.eval(dataset, ...)` whose first argument is a
-[`Dataset`][pydantic_evals.dataset.Dataset]. An `eval` marker without a dataset is left to your project.
+```python {title="conftest.py"}
+pytest_plugins = ['pydantic_evals.pytest']
+```
 
-To turn the plugin off entirely, pass `-p no:pydantic_evals` on the command line or in `addopts`:
+Or pass `-p pydantic_evals.pytest` on the command line or in `addopts`:
 
 ```toml
 [tool.pytest.ini_options]
-addopts = "-p no:pydantic_evals"
+addopts = "-p pydantic_evals.pytest"
 ```
 
-Setting `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` also disables it, along with every other auto-loaded pytest plugin.
+The plugin only acts on tests marked with `pytest.mark.eval(dataset, ...)` whose first argument is a
+[`Dataset`][pydantic_evals.dataset.Dataset]. An `eval` marker without a dataset is left to your project.
 
 ## Mark a Task Function
 

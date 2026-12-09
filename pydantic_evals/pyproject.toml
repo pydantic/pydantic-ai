@@ -64,9 +64,6 @@ dependencies = [
 logfire = ["logfire>=3.14.1"]
 pytest = ["pytest>=9.0.3"]
 
-[project.entry-points.pytest11]
-pydantic_evals = "pydantic_evals.pytest"
-
 [project.urls]
 Homepage = "https://pydantic.dev/docs/ai/evals/evals/"
 Source = "https://github.com/pydantic/pydantic-ai"
