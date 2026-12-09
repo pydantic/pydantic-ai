@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
 
@@ -26,7 +28,7 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
-from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
@@ -61,9 +63,76 @@ DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
 """The CDP commands the model may send by default: reading and interacting with the page.
 
 Anything else is refused, including `Browser.*` and `Target.*` (which reach beyond the tab), `Fetch.*` and
-`Network.*` (which could lift the egress guard), and `DOM.setFileInputFiles` and `Input.dispatchDragEvent` (which
-take host file paths).
+`Network.*` (which could lift the egress guard), and `FILE_UPLOAD_CDP_METHODS`.
 """
+
+FILE_UPLOAD_CDP_METHODS: tuple[str, ...] = (
+    'DOM.setFileInputFiles',
+    'Page.setInterceptFileChooserDialog',
+    'Input.dispatchDragEvent',
+)
+"""The CDP commands for file uploads: setting a file input, intercepting the chooser so one can be set, dropping files.
+
+Left out of `DEFAULT_ALLOWED_CDP_METHODS`, since a page can send an uploaded file to any host it may reach. Add them
+to `allowed_methods` to allow uploads, and check each call with `uploads_outside` before it runs, such as in a
+`before_tool_execute` hook.
+"""
+
+
+def _upload_paths(method: str, params: object) -> list[str]:
+    """The host files a `browser_cdp` call uploads: a file input's `files`, or the `data.files` of a drag event."""
+    try:  # Check what Chrome receives: `CDPClient.send` sends `json.dumps` of the params, tuples and int keys included.
+        params = json.loads(json.dumps(params))
+    except (TypeError, ValueError):  # `send` can't send it either.
+        return []
+    if method == 'DOM.setFileInputFiles':
+        holder = params
+    elif method == 'Input.dispatchDragEvent':
+        holder = params.get('data') if is_str_keyed_dict(params) else None
+    else:
+        return []
+    files = holder.get('files') if is_str_keyed_dict(holder) else None
+    return [str(file) for file in files] if is_object_list(files) else []
+
+
+@dataclass(frozen=True)
+class OutsideUpload:
+    """A file a `browser_cdp` call uploads from outside the allowed root."""
+
+    written: str
+    """The path as the model wrote it."""
+    resolved: Path | None
+    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
+
+
+async def uploads_outside(method: str, params: object, *, root: Path) -> list[OutsideUpload]:
+    """The files a `browser_cdp` call uploads from outside `root`.
+
+    Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
+    resolving it would contact its server.
+
+    Raises:
+        ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
+            which path resolution and Chrome read differently.
+    """
+    if not (files := _upload_paths(method, params)):
+        return []
+    if any('\x00' in file for file in files):
+        raise ModelRetry('Upload paths must not contain NUL characters')
+    # Either separator, as Windows reads `/\server`, and on every OS, so no host resolves one.
+    network: list[str] = []
+    local: list[str] = []
+    for file in files:
+        (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
+    if relative := [file for file in local if not Path(file).is_absolute()]:
+        raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
+    workspace = await anyio.Path(root).resolve()
+    outside = [OutsideUpload(file, None) for file in network]
+    for file in local:
+        if not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
+            outside.append(OutsideUpload(file, resolved))
+    return outside
+
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 """How long one `browser_cdp` call waits for its command and its awaited event, unless the model passes `timeout`."""

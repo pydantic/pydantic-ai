@@ -505,6 +505,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """The root capability of the agent, containing all registered capabilities."""
         raise NotImplementedError
 
+    def _overridden(self) -> bool:
+        """Whether an `override` is active, which the agent's own attributes (`model`, `root_capability`) don't reflect."""
+        return False
+
     def _get_validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
         """Return the agent's private validation-context specification."""
         return None
@@ -2514,6 +2518,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface.
 
+        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent with
+        no Pax plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session
+        follows Pax's own behaviour: its workspace trust prompt, saved sessions and `!` shell lines. `prog_name`,
+        `message_history`, `model_settings`, `model` and an active `override()` have no Pax equivalent: any of them, or
+        not having Pax, opens the deprecated `clai` chat instead.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2532,6 +2542,23 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             await agent.to_cli()
         ```
         """
+        if (
+            prog_name == 'pydantic-ai'
+            and message_history is None
+            and model_settings is None
+            and model is None
+            and not self._overridden()
+        ):
+            try:
+                from pydantic_ai_pax import chat
+                from pydantic_ai_pax.config import Settings
+            except ModuleNotFoundError as e:
+                if e.name != 'pydantic_ai_pax':
+                    raise
+            else:
+                settings = Settings(model=None, code_mode=False, session_namer=False)
+                return await chat(self, deps=deps, usage_limits=usage_limits, settings=settings, load_plugins=False)
+
         from rich.console import Console
 
         from pydantic_ai._cli import run_chat
@@ -2560,6 +2587,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface with the non-async interface.
 
+        Opens Pax or `clai` as [`to_cli`][pydantic_ai.agent.AbstractAgent.to_cli] does.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2573,7 +2602,6 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         agent = Agent('openai:gpt-5.2', instructions='You always respond in Italian.')
         agent.to_cli_sync()
-        agent.to_cli_sync(prog_name='assistant')
         ```
         """
         return _utils.run_until_complete(

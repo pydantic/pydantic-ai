@@ -6,7 +6,8 @@ discoveries: the model's `load_capability` exchange, or else a `CapabilityLoadDe
 code leaves. A strategy that summarizes or drops the record therefore unloads the capability: its tools
 leave the request and its instructions stop being delivered, while a summary of the same turns may still
 say it is loaded. So each such load is recorded again after what replaced it, as a `CapabilityLoadDeltaPart`
-rather than an exchange the model never made, and core then delivers the capability's current instructions again.
+rather than an exchange the model never made, and core then states the capability's instructions again, on the
+request that offers its tools again.
 
 Core's compaction step calls `keep_loaded_state` once per attempt, after whichever `compact_history` hook
 compacted, a provider's included. It's a no-op on a history it already recorded the loads in, and a plain function
@@ -19,6 +20,7 @@ from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
 from pydantic_ai._deferred_capabilities import LoadExchanges
+from pydantic_ai._instructions import restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -215,6 +217,21 @@ def keep_loaded_state(
     """
     result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
+
+
+def keep_lowered_instructions(
+    original: Sequence[ModelMessage], compacted: list[ModelMessage], *, kept_from: int
+) -> list[ModelMessage]:
+    """State again in *compacted* the instructions below `'operator'` authority its compaction of *original* dropped.
+
+    See `restated_lowered_instructions`. They go where the load records go, in a request of their own. A no-op when
+    nothing was dropped, including on its own result.
+    """
+    statements = restated_lowered_instructions(original, compacted)
+    if not statements:
+        return compacted
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*statements]), *compacted[index:]]
 
 
 def is_load_part(part: ModelRequestPart | ModelResponsePart) -> bool:
