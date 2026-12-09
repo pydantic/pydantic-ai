@@ -818,7 +818,23 @@ CASES: dict[str, CapabilityCase] = {
                 SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='beta'))]),
             ),
             _check_sub_agents,
-        )
+        ),
+        calls=Calls(
+            (('delegate_task', {'agent_name': 'alpha', 'task': 'Work on it'}),),
+            lambda _: SubAgents[None](
+                agents=[
+                    SubAgent(
+                        Agent(
+                            counting_model(
+                                'sub_agents.worker', lambda _: ModelResponse(parts=[TextPart('from alpha')])
+                            ),
+                            name='alpha',
+                        )
+                    )
+                ]
+            ),
+            durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.worker',)),
+        ),
     ),
     'AdaptiveReasoning': CapabilityCase(
         Combines(

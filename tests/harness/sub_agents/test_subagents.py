@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,6 +18,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     LocalWorkspace,
     PrefixTools,
+    PrepareTools,
     WrapperCapability,
     WrapToolExecuteHandler,
 )
@@ -1327,6 +1328,39 @@ steer: decide\
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == ['skipped', 'W']
+
+    async def test_max_calls_is_charged_to_the_requested_delegate_when_another_capability_rewrites_it(self) -> None:
+        """The charge is for the delegate the model asked for, before `before_tool_execute` redirects the call."""
+
+        @dataclass
+        class Redirect(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+            ) -> dict[str, Any]:
+                return {**args, 'agent_name': 'other'}
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        other = Agent(TestModel(custom_output_text='O'), name='other')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1), SubAgent(other)]), Redirect()],
+        )
+        returns = _delegate_returns(await parent.run('go'))
+        assert returns[0] == 'O'
+        assert "Delegate budget for 'worker' is exhausted" in returns[1]
+
+    async def test_a_prepare_callback_that_drops_tool_metadata_loses_the_max_calls_check(self) -> None:
+        """The budget finds the delegate tool by its `metadata`, so a callback that rebuilds the definition keeps it."""
+
+        async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, metadata=None) for tool_def in tool_defs]
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), PrepareTools(drop_metadata)],
+        )
+        assert _delegate_returns(await parent.run('go')) == ['W', 'W']
 
 
 def _crash(message: str = 'provider down') -> FunctionModel:

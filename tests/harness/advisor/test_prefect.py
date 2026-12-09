@@ -58,6 +58,7 @@ async def test_a_flow_retry_counts_max_uses_as_the_original_run_did(prefect_test
     agent = Agent(
         FunctionModel(executor),
         name='advisor_prefect_max_uses_retry',
+        deps_type=type(None),
         capabilities=[
             Advisor[None](FunctionModel(advisor), native=False, max_uses=1),
             SkipFlagged(),

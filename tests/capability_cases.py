@@ -945,6 +945,10 @@ DURABLE_DBOS = Contract(
         'BrowserUse': Exempt(
             f"its browser agent's model requests don't run in DBOS steps, so recovery sends them again: {_ISSUES}14885"
         ),
+        'SubAgents': Exempt(
+            "a plain `Agent` delegate's model requests don't run in DBOS steps, so recovery sends them again; "
+            '`tests/harness/sub_agents/test_dbos.py` covers delegation under DBOS'
+        ),
         'Timers': Exempt(
             'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),

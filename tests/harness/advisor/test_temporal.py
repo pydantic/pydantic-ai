@@ -73,6 +73,7 @@ class SkipFlagged(AbstractCapability[None]):
 executor = Agent(
     FunctionModel(_executor),
     name='advisor_max_uses',
+    deps_type=type(None),
     capabilities=[
         Advisor[None](FunctionModel(_advisor), native=False, max_uses=1),
         SkipFlagged(),
