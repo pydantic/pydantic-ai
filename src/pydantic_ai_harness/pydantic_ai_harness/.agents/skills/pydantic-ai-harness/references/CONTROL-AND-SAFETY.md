@@ -84,9 +84,9 @@ validation/retry. `Coder` already includes it.
 
 ## Guardrails
 
-`InputGuardrail`, `OutputGuardrail`, `StreamGuardrail`, `ToolGuardrail`, `GuardrailResult`, `InputBlocked`,
-`OutputBlocked`, `GuardrailError` are top-level (`from pydantic_ai_harness import ...`);
-`ToolBlocked`, `ToolCallInfo`, `ToolResultInfo`, `StreamGuardrailPart`, `detectors` live in `pydantic_ai_harness.guardrails`.
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four
+capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from
+`pydantic_ai_harness.guardrails`.
 
 A guard is a sync or async callable taking the value, optionally preceded by `RunContext` (taken
 when a second positional parameter is required, for `*args` with another parameter, or when the
@@ -143,8 +143,7 @@ it, so serialize or build a `replace` mapping from `dict(call.args)`.
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def no_prod(call: ToolCallInfo) -> GuardrailResult:

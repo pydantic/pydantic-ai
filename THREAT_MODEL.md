@@ -177,6 +177,8 @@ A `HandleDeferredToolCalls` handler that takes a resume token takes a decision f
 
 Prompt injection is not a vulnerability by itself. That covers untrusted content steering the model, including text that imitates the application's instructions or voice, a framework frame, or a chat-template turn. The notes that mark who wrote a part, and the breaking of chat-template special tokens, are best-effort hardening, not boundaries. Prompt injection becomes a vulnerability only when it gets past a control this model documents, such as running a tool the application requires approval for.
 
+`PromptInjectionDefender` is a classifier, not a security boundary.
+
 A `wrap_*` hook that short-circuits skips that stage's `before_*` hooks, including policy hooks. Review where a mandatory control sits in the hook order.
 
 On routes that can reach a host that encodes chat-template special tokens found in message content as control tokens, Pydantic AI breaks those tokens in user, tool and file text and in replayed model output, to make it harder for that text to open a real turn (`may_tokenize_special_tokens_in_content` in the model profile). It's an opt-out default and best-effort hardening, not a boundary: the flag is on only for the routes we know or expect to need it, and we can't vouch for how every host, gateway or model tokenizes content. It doesn't cover system prompts, instructions or tool definitions, including tool descriptions from an MCP server, nor files a provider fetches itself, and it doesn't stop a model from following text shaped like a turn. See [Special tokens in content](docs/message-history.md#special-tokens-in-content).
