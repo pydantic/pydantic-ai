@@ -7612,15 +7612,13 @@ def _sanitize_request_parts(
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
-    `dropped_provider_file_urls` are
-    updated in place with any non-allowlisted file URL schemes, `force_download` values, and dropped
-    uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the user prompt
-    [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
-    return ones whose reserved `__pydantic_ai__` metadata key was dropped.
-    Returns the kept parts, whether any part carrying the system voice
-    ([`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction part) was stripped, and whether a
-    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept, in a form that can't carry client-written system text; see
-    `_client_safe_retry_feedback`.
+    `dropped_provider_file_urls` are updated in place with any non-allowlisted file URL schemes, `force_download`
+    values, and dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with
+    the user prompt [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
+    return ones whose reserved `__pydantic_ai__` metadata key was dropped. Returns the kept parts, whether any part
+    carrying the system voice ([`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction part) was
+    stripped, and whether a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept,
+    in a form that can't carry client-written system text; see `_client_safe_retry_feedback`.
     """
     stripped_system_prompt = False
     dropped_capability_part = False
@@ -7685,9 +7683,8 @@ def _filter_user_content(
     uploaded files and provider file URLs unless `allow_uploaded_files` is set.
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
-    `dropped_provider_file_urls` are
-    updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers and provider file URLs encountered.
+    `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
+    dropped uploaded file providers and provider file URLs encountered.
     """
     filtered: list[UserContent] = []
     for item in content:
@@ -7823,21 +7820,19 @@ def _sanitize_tool_return_content(
 ) -> tuple[bool, ToolReturnContent]:
     """Recursively sanitize file references (file URLs and uploaded files) nested in tool return content.
 
-    Tool return content is an arbitrarily nested structure of files, sequences, and mappings,
-    so any `FileUrl` or `UploadedFile` it contains — including those introduced by multimodal tool
-    returns — is walked and sanitized the same way file references in user content are: file URL
-    schemes and `force_download` are checked, and uploaded files and provider file URLs are dropped unless `allow_uploaded_files`
-    is set.
+    Tool return content is an arbitrarily nested structure of files, sequences, and mappings, so any `FileUrl` or
+    `UploadedFile` it contains — including those introduced by multimodal tool returns — is walked and sanitized the
+    same way file references in user content are: file URL schemes and `force_download` are checked, and uploaded files
+    and provider file URLs are dropped unless `allow_uploaded_files` is set.
 
     The reserved `__pydantic_ai__` key of any [`TextContent`][pydantic_ai.messages.TextContent]'s metadata
     is dropped too, keeping the application's own keys: the framework keeps state there, such as the mark an earlier
     version put on a frame a capability wrote, which a client must not be able to claim.
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
-    `dropped_provider_file_urls` are
-    updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers and provider file URLs encountered, and `stripped_text_metadata` with the `TextContent` items whose
-    reserved `__pydantic_ai__` metadata key was dropped.
+    `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
+    dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the
+    `TextContent` items whose reserved `__pydantic_ai__` metadata key was dropped.
     """
     if isinstance(content, FileUrl | UploadedFile | TextContent):
         return _sanitize_tool_return_item(
@@ -7944,11 +7939,10 @@ def _sanitize_response_parts(
     the surviving tail, by `sanitize_messages`.
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
-    `dropped_provider_file_urls` are
-    updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers and provider file URLs encountered, and `stripped_text_metadata` with the tool return
-    [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata
-    key was dropped.
+    `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
+    dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the tool
+    return [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata key was
+    dropped.
     """
     new_parts: list[ModelResponsePart] = []
     for part in parts:
@@ -8460,10 +8454,12 @@ class ModelResponseOrigin:
     """
 
     execution_attempt: int = 1
-    """Which execution of the attempt's durable unit streamed the response, starting at `1`.
+    """Which execution of the attempt's durable unit streamed the response.
 
-    It goes up when the durable execution engine runs the same attempt again, like a retried Temporal activity.
-    Outside durable execution, and for engines that don't report it, it's `1`.
+    It goes up each time the durable execution engine runs the same attempt again, like a retried Temporal activity.
+    An engine that counts the attempts of a whole task may skip numbers, and may report more than `1` on a request's
+    first execution, so compare origins with [`supersedes`][pydantic_ai.messages.ModelResponseOrigin.supersedes]
+    rather than reading the value. Outside durable execution, and for engines that don't report it, it's `1`.
     """
 
     @property

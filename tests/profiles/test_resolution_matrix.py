@@ -1971,6 +1971,8 @@ def test_bedrock_openai_gpt_converse():
             'supports_thinking': True,
             'default_cache_retention': timedelta(seconds=1800),
             'supports_video_input': False,
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
+            'supports_document_input': False,
         }
     )
     assert {
