@@ -34,6 +34,10 @@
 
 ::: pydantic_ai.providers.elevenlabs
 
+::: pydantic_ai.providers.deepgram
+
+::: pydantic_ai.providers.assemblyai
+
 ::: pydantic_ai.providers.deepseek
 
 ::: pydantic_ai.providers.bedrock

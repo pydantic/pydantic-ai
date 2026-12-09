@@ -1,6 +1,6 @@
 # Orchestration and Integrations
 
-Read this file when the user wants multi-agent coordination, graphs, direct model calls, A2A, durable execution, embeddings, image generation, evals, or third-party integrations.
+Read this file when the user wants multi-agent coordination, graphs, direct model calls, A2A, durable execution, embeddings, image generation, transcription, evals, or third-party integrations.
 
 ## Coordinate Multiple Agents
 
@@ -276,6 +276,24 @@ Pass reference images through `images=[...]` to edit or transform them. A provid
 When the agent rather than the application should decide, use the `ImageGeneration` capability with `fallback_image_model='openai:gpt-image-2'` (or an `ImageGenerationModel`; an `ImageGenerator` goes on `local`), which calls the direct image model as a tool when the conversational model has no native image generation.
 
 The image such a run generates is in its message history, not in `result.output`: a local fallback returns it from the `generate_image` tool call (`ToolReturnPart.files`), and the native tool puts it in that response's `ModelResponse.images`. `output_type=BinaryImage` requires the agent's model itself to support image output, and the output is then that model's own image, even beside `native=False`, not the fallback's.
+
+## Transcribe Audio
+
+Use `Transcriber(...)` for batch speech-to-text: one request per clip, audio in and text out. It's the way to handle voice input for an agent whose model doesn't take audio; for live voice conversations, use realtime instead.
+
+```python
+from pathlib import Path
+
+from pydantic_ai import BinaryContent, Transcriber
+
+transcriber = Transcriber('openai:gpt-transcribe', settings={'languages': ['en']})
+result = transcriber.transcribe_sync(BinaryContent.from_path(Path('voice-message.ogg')))
+text = result.text
+```
+
+Use `await transcriber.transcribe(...)` from async code. Built-in providers: `openai:`, `azure:`, `mistral:`, `groq:`, `elevenlabs:`, `deepgram:`, `assemblyai:`, `google-cloud:`, and `cohere:` (plus `gateway/openai:` and `gateway/groq:`, or any OpenAI-compatible provider via `OpenAITranscriptionModel`). Audio input is `AudioUrl`, `VideoUrl`, `BinaryContent` (including `BinaryAudio`), or `UploadedFile` (for providers that accept pre-uploaded file IDs or URIs: Mistral, AssemblyAI, Google Cloud). Providers that support remote URLs (Mistral, Groq, ElevenLabs, Deepgram, AssemblyAI, and `gs://` on Google Cloud) pass `AudioUrl`/`VideoUrl` directly unless `force_download=True`.
+
+Shared `TranscriptionSettings` carries `languages` (ISO-639-1 or BCP-47; pass whenever known because detection can guess wrong on short clips), `timestamps` (`True`, `False`, `'word'`, or `'segment'`), `diarize`, `keyterms`, `timeout`, `extra_headers`, `extra_body`, and `extra_query`; provider-specific options live on `<Provider>TranscriptionSettings` (e.g. `OpenAITranscriptionSettings`, `DeepgramTranscriptionSettings`, `AssemblyAITranscriptionSettings`, `ElevenLabsTranscriptionSettings`, `MistralTranscriptionSettings`, `GroqTranscriptionSettings`, `GoogleTranscriptionSettings`, `CohereTranscriptionSettings`). Override per-model capability flags (such as multi-language support on a custom Azure deployment) via `profile=` (`TranscriptionModelProfile`). `TranscriptionResult` holds `text`, detected `language`, `timestamps` (`SpeechTimestamp`, including optional `speaker_id`), `usage` (tokens or `audio_seconds`), `provider_details`, and `cost()`. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
 
 ## Use LangChain Tools
 

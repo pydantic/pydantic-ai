@@ -4413,26 +4413,29 @@ class DownloadedItem(TypedDict, Generic[DataT]):
     """
 
 
-async def _download_within_request_budget(url: str, *, allow_local: bool) -> httpx2.Response:
+async def _download_within_request_budget(
+    url: str, *, allow_local: bool, max_bytes: int | None = None
+) -> httpx2.Response:
     """Download `url` within the per-file limit and what is left of the current model request's total."""
     from .._ssrf import DownloadTooLargeError, safe_download
 
+    file_limit = _MAX_FILE_URL_DOWNLOAD_BYTES if max_bytes is None else min(max_bytes, _MAX_FILE_URL_DOWNLOAD_BYTES)
     budget = _request_download_budget.get()
     if budget is None:
-        return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
+        return await safe_download(url, allow_local=allow_local, max_bytes=file_limit)
 
     # Reserved before the download and the unused part refunded after, so downloads running at the same time can't
     # each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight at once
     # than the total holds per-file limits are refused however small they are: no model downloads concurrently, and
     # one that starts to needs a different scheme.
-    max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
+    max_bytes = min(file_limit, budget.remaining)
     budget.remaining -= max_bytes
     downloaded = 0
     try:
         response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
         downloaded = len(response.content)
     except DownloadTooLargeError as e:
-        if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
+        if max_bytes == file_limit:
             raise
         raise ValueError(
             f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '

@@ -29,6 +29,26 @@ class GoogleCloudProvider(BaseGoogleProvider):
     def name(self) -> str:
         return 'google-cloud'
 
+    @property
+    def project(self) -> str | None:
+        """The resolved Google Cloud project ID, if configured."""
+        return self._client._api_client.project  # pyright: ignore[reportPrivateUsage]
+
+    @property
+    def location(self) -> str | None:
+        """The resolved Google Cloud location (e.g. `'us-central1'`, `'us'`, `'eu'`), if configured."""
+        return self._client._api_client.location  # pyright: ignore[reportPrivateUsage]
+
+    @property
+    def credentials(self) -> Credentials | None:
+        """The Google Auth credentials configured on the underlying client, if any."""
+        return self._client._api_client._credentials  # pyright: ignore[reportPrivateUsage]
+
+    @property
+    def http_client(self) -> AsyncHTTPClient | None:
+        """The async HTTP client configured on the underlying Google client, if any."""
+        return self._client._api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
+
     def __init__(
         self,
         *,
