@@ -2253,6 +2253,11 @@ class TestFromSpecBackendValidation:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='sqlite', database=str(tmp_path / 'runs.db'))
         assert isinstance(cap.store, SqliteStepStore)
 
+    @pytest.mark.parametrize('flag', ['capture_frontier', 'defer_loading'])
+    def test_spec_refuses_a_non_bool_flag(self, flag: str) -> None:
+        with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
+            StepPersistence.from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
+
 
 # ---------------------------------------------------------------------------
 # Identity model contract: run_id is per-call; conversation_id groups turns
@@ -2805,9 +2810,3 @@ class TestAtomicFileWrites:
 
         assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [0, 1]
         assert (tmp_path / 'r1' / 'snapshots' / '1.json').exists()
-
-
-@pytest.mark.parametrize('flag', ['capture_frontier', 'defer_loading'])
-def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
-    with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
-        StepPersistence.from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]

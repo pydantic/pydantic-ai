@@ -353,6 +353,13 @@ def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
         Coder[None].from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
 
 
+def test_python_spec_takes_configured_parts() -> None:
+    repo_context = RepoContext[None](walk_up=None)
+    sub_agents = SubAgents[None]()
+    coder = Coder[None].from_spec(repo_context=repo_context, sub_agents=sub_agents)  # pyright: ignore[reportArgumentType]
+    assert repo_context in coder.capabilities and sub_agents in coder.capabilities
+
+
 def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
     class Quiet(Coder[object]):
         def __init__(self, *, sub_agents: bool = False, label: str = 'quiet') -> None:

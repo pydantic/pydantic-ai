@@ -9,9 +9,9 @@ from pydantic_ai.tools import AgentDepsT
 
 
 def check_spec_bools(**flags: object) -> None:
-    """Refuse a non-bool flag, such as a quoted `'false'`, which `Agent.from_file` passes through unchecked."""
+    """Refuse a quoted flag such as `'false'`, which `Agent.from_file` passes through unchecked."""
     for name, value in flags.items():
-        if not isinstance(value, bool):
+        if isinstance(value, str):
             raise TypeError(f'`{name}` must be a bool, got {value!r}.')
 
 
