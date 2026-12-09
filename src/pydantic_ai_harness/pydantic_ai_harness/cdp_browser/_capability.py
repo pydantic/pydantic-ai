@@ -91,7 +91,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     extra_args: Sequence[str] = ()
-    """More Chrome command-line flags, such as `--window-size=1280,900`, added after the ones `CDPBrowser` always passes.
+    """More Chrome command-line flags, such as `--window-size=1280,900`, after the ones `CDPBrowser` always passes.
 
     Flags `CDPBrowser` sets itself, such as `--proxy-server`, `--user-data-dir` and `--disable-features`, raise
     `UserError`: a second one would replace its own, and with it the egress guard's set-up.

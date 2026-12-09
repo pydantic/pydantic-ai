@@ -222,7 +222,8 @@ def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
         # its switches, so it opens the items after one too. The values are not repeated, since one can be a secret
         # meant as a flag's `=value`.
         raise UserError(
-            f'extra_args takes only `--flag` or `--flag=value` items; item {", ".join(map(str, positional))} is not one.'
+            f'extra_args takes only `--flag` or `--flag=value` items; '
+            f'item {", ".join(map(str, positional))} is not one.'
         )
     # Chrome trims its arguments, and on Windows lowercases switch names, before reading them.
     if reserved := sorted({name.lower() for name in names} & RESERVED_FLAGS):

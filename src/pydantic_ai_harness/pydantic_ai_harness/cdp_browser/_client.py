@@ -582,7 +582,7 @@ def devtools_url(lines: Sequence[str]) -> str | None:
 
 @asynccontextmanager
 async def connect_devtools(ws_url: str) -> AsyncGenerator[ClientConnection]:
-    """Open the DevTools websocket on a socket connected to it directly, so a proxy from the environment never sees it."""
+    """Open the DevTools websocket on a direct socket, so a proxy from the environment never sees it."""
     sock = socket.socket()
     try:
         sock.setblocking(False)
