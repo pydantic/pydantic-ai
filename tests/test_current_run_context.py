@@ -15,7 +15,7 @@ import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelMessage, ModelRequestContext, ModelResponse, RunContext
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, RawToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -68,6 +68,12 @@ class Recorder(AbstractCapability[None]):
         self.record('after_model_request')
         return response
 
+    async def before_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        self.record('before_tool_validate')
+        return args
+
     async def before_tool_execute(
         self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
@@ -118,6 +124,7 @@ LOCATIONS = [
     'history_processor',
     'before_model_request',
     'after_model_request',
+    'before_tool_validate',
     'before_tool_execute',
     'tool',
     'tool_task',
@@ -144,6 +151,17 @@ async def test_set_at_every_location_in_run():
     await agent.run('hi', event_stream_handler=await event_handler_for(recorder))
     assert {location: _is_set(recorder.seen, location) for location in LOCATIONS} == dict.fromkeys(LOCATIONS, True)
     assert get_current_run_context() is None
+
+
+async def test_tool_call_context_is_current_while_the_call_is_validated_and_executed():
+    """The tool call's own context is current from validation on, not only around execution."""
+    recorder = Recorder()
+    await build_agent(recorder).run('hi')
+    tool_names = {
+        location: getattr(recorder.seen[location], 'tool_name', None)
+        for location in ('before_tool_validate', 'before_tool_execute', 'tool')
+    }
+    assert tool_names == {'before_tool_validate': 'tool', 'before_tool_execute': 'tool', 'tool': 'tool'}
 
 
 async def test_not_set_in_wrap_run_before_its_handler():

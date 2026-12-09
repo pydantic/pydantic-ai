@@ -1119,7 +1119,10 @@ class ToolManager(Generic[AgentDepsT]):
         try:
             _name, tool = self._resolve_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
-            validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
+            # without a `RunContext` find the call they belong to, as in the execute phase.
+            with set_current_run_context(ctx):
+                validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
