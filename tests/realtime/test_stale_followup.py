@@ -21,6 +21,9 @@ from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import try_import
 from .test_session import FakeRealtimeModel, make_tool_manager
 
+# Filled once the optional imports succeed, so the module still collects (and is skipped) without them.
+CONNECTION_TYPES: list[Any] = []
+
 with try_import() as imports_successful:
     from pydantic_ai.realtime import RealtimeSession
     from pydantic_ai.realtime.azure import AzureRealtimeConnection
@@ -31,14 +34,14 @@ with try_import() as imports_successful:
 
     from .test_openai import PushWebSocket, QueuedWebSocket, drain, response_frames, settle
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai / websockets not installed')
+    CONNECTION_TYPES = [
+        pytest.param(OpenAIRealtimeConnection, id='openai'),
+        pytest.param(AzureRealtimeConnection, id='azure'),
+        pytest.param(XaiRealtimeConnection, id='xai'),
+        pytest.param(ElevenLabsRealtimeConnection, id='eleven-realtime'),
+    ]
 
-CONNECTION_TYPES = [
-    pytest.param(OpenAIRealtimeConnection, id='openai'),
-    pytest.param(AzureRealtimeConnection, id='azure'),
-    pytest.param(XaiRealtimeConnection, id='xai'),
-    pytest.param(ElevenLabsRealtimeConnection, id='eleven-realtime'),
-]
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai / websockets not installed')
 
 
 def _tool_call_frames(response_id: str, call_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
