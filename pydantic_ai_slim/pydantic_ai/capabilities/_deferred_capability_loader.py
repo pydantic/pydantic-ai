@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 
 from pydantic_ai._deferred_capabilities import (
@@ -123,6 +123,11 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
     _catalog: list[DeferredCapabilityEntry] = field(
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> CapabilityLoader[AgentDepsT]:
+        # The catalog is cached per step, and its descriptions can depend on the run's `deps`: a loader shared by
+        # runs, even ones given the same `run_id`, mustn't hand one run's catalog to another.
+        return replace(self)
 
     def __post_init__(self) -> None:
         if not resolve_capability_noun(self.noun)['singular'].strip():

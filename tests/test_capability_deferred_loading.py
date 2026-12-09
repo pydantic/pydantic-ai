@@ -5111,3 +5111,26 @@ async def test_loads_recorded_under_another_noun_still_count(recorded: str, resu
     ]
     assert loaded == [{'refunds'}]
     assert tool_names == [[f'load_{resumed}', 'refund_status']]
+
+
+async def test_capability_loader_shared_across_runs_with_one_run_id_keeps_each_run_catalog() -> None:
+    """A loader's catalog is per run, even when runs are given the same `run_id` and so share a step."""
+    catalogs: list[list[str | None]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        catalogs.append([entry.description for entry in info.model_request_parameters.deferred_capabilities])
+        return make_text_response('done')
+
+    def describe(ctx: RunContext[str]) -> str:
+        return f'Playbook for {ctx.deps}.'
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=str,
+        capabilities=[Capability[str](id='playbook', description=describe, defer_loading=True), CapabilityLoader()],
+    )
+
+    await agent.run('Hi.', deps='tenant-a', run_id='shared')
+    await agent.run('Hi.', deps='tenant-b', run_id='shared')
+
+    assert catalogs == [['Playbook for tenant-a.'], ['Playbook for tenant-b.']]
