@@ -52,10 +52,14 @@ async def test_internal_run_is_traced_under_an_instrumented_parent(capfire: Capt
     assert _parent_of(spans, 'invoke_agent inner') == 'invoke_agent parent'
 
 
+def _instrumentation_from_a_function(ctx: RunContext[None]) -> Instrumentation:
+    return Instrumentation()
+
+
 @pytest.mark.parametrize(
     'instrumentation',
     [
-        pytest.param(lambda ctx: Instrumentation(), id='capability-function'),
+        pytest.param(_instrumentation_from_a_function, id='capability-function'),
         pytest.param(WrapperCapability(Instrumentation()), id='wrapped'),
     ],
 )
