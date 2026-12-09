@@ -1,6 +1,8 @@
 """Model names to models: provider integrations loaded on demand, accounts, profiles, and `chain:` fallbacks."""
 
+import os
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
@@ -81,6 +83,23 @@ class ModelResolver:
 
             self._auth = CodexAuth(self.console, providers=self.codex_providers)
         return self._auth
+
+    async def revision(self) -> object:
+        """Changes when a name may build differently: saved settings or credentials changed, here or in another process."""
+        return await to_thread.run_sync(self._revision, abandon_on_cancel=True)
+
+    def _revision(self) -> object:
+        from pydantic_ai_pax.config.credential_store import credentials_path
+
+        paths = sorted(credentials_path(account='').parent.glob('credentials-*'))
+        if self.store is not None:
+            paths.append(self.store.path)
+        stats: list[tuple[str, int, int]] = []
+        for path in paths:
+            with suppress(OSError):
+                stat = path.stat()
+                stats.append((str(path), stat.st_mtime_ns, stat.st_size))
+        return tuple(stats), hash(frozenset(os.environ.items()))
 
     async def login(self, args: list[str], dialogs: Dialogs | None = None) -> str:
         """`/login`; `dialogs` asks wherever a menu was opened, such as the web UI, instead of the terminal."""

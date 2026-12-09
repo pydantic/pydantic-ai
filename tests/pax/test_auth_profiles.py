@@ -444,45 +444,6 @@ async def test_switching_between_single_models_keeps_the_stock_agent() -> None:
     assert session.agent is agent
 
 
-class _EnteredModel(TestModel):
-    entries = 0
-
-    async def __aenter__(self) -> '_EnteredModel':
-        self.entries += 1
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        self.entries -= 1
-
-
-async def test_session_reuses_and_closes_the_models_it_resolves() -> None:
-    built: list[_EnteredModel] = []
-    revision = [0]
-
-    def resolve(name: str) -> _EnteredModel:
-        built.append(_EnteredModel(call_tools=[], custom_output_text=name))
-        return built[-1]
-
-    session = Session(create_stock_agent(TestModel()), deps=None)
-    session.resolve_model = resolve
-    session.models_revision = lambda: revision[0]
-    session.model = 'a:x'
-    assert (await session.prompt('hello')).output == 'a:x'
-    assert (await session.prompt('hello')).output == 'a:x'
-    assert [model.entries for model in built] == [1]
-
-    session.model = 'a:y'
-    assert (await session.prompt('hello')).output == 'a:y'
-    assert [model.entries for model in built] == [0, 1]
-
-    revision[0] += 1
-    await session.prompt('hello')
-    assert [model.entries for model in built] == [0, 0, 1]
-
-    await session.close_models()
-    assert [model.entries for model in built] == [0, 0, 0]
-
-
 async def test_a_chain_does_not_hide_a_profile_that_is_not_signed_in(tmp_path: Path) -> None:
     models = resolver(tmp_path, {'pooled': ModelProvider(prefix='pooled', resolve=echo)})
     assert models.store is not None

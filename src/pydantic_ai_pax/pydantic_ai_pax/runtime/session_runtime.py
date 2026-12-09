@@ -373,7 +373,7 @@ def create_shell(
     models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
     session.resolve_model = models.resolve
     session.expand_model = models.expand
-    session.models_revision = lambda: store.revision
+    session.models_revision = models.revision
     session.saved_context_window = partial(saved_context_window, store)
     if session.model is None and agent.model is None:
         console.print('Add a model with /model add.', style=theme.color(theme.INFO))

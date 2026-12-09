@@ -421,6 +421,10 @@ class SessionModels(ResolveModelId[DepsT]):
         return CapabilityOrdering(position='outermost')
 
 
+async def _no_revision() -> None:
+    return None
+
+
 def _unwrapped(model: Model) -> Model:
     while isinstance(model, WrapperModel):
         model = model.wrapped
@@ -820,8 +824,8 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
-        self.models_revision: Callable[[], object] = lambda: None
-        """Changes when `resolve_model` may build a name differently, as after `/model settings`."""
+        self.models_revision: Callable[[], Awaitable[object]] = _no_revision
+        """Changes when `resolve_model` may build a name differently, as after `/model settings` or `/keys`."""
         self._resolved: dict[str, Model] = {}
         """The models `resolve_model` built, by name, entered on `_models_stack` and reused by each turn."""
         self._models_key: tuple[object, ...] = ()
@@ -1369,15 +1373,15 @@ class Session(Generic[DepsT, OutputT]):
         the next prompt closes, or `close_models` when delegated tasks may still run on them.
         """
         async with self._models_lock:
-            self._retire_stale_models()
+            await self._retire_stale_models()
             if (model := self._resolved.get(model_id)) is None:
                 if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
                     return None
                 self._resolved[model_id] = await self._models_stack.enter_async_context(model)
             return model
 
-    def _retire_stale_models(self) -> None:
-        if (key := (self.model, self.resolve_model, self.models_revision())) != self._models_key:
+    async def _retire_stale_models(self) -> None:
+        if (key := (self.model, self.resolve_model, await self.models_revision())) != self._models_key:
             self._models_key = key
             self._retire_models()
 
@@ -1563,7 +1567,8 @@ class Session(Generic[DepsT, OutputT]):
                         # The first save titles a new conversation. Inside the handlers below, so a
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
-                        self._retire_stale_models()
+                        async with self._models_lock:
+                            await self._retire_stale_models()
                         if self.delegations is None:
                             await self._close_retired_models()
                         models = await self._models()

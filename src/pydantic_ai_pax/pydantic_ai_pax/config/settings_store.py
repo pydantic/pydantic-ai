@@ -102,8 +102,6 @@ class SettingsStore:
     def __init__(self, path: Path | None = None) -> None:
         """Open or initialize a settings database at an explicit or user path."""
         self.path = path or config_dir() / 'config.db'
-        self.revision = 0
-        """Counts this store's writes, so a session rebuilds its models after a saved setting changes."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
@@ -168,8 +166,6 @@ class SettingsStore:
         try:
             with connection:
                 yield connection
-            if connection.total_changes:
-                self.revision += 1
         finally:
             connection.close()
 

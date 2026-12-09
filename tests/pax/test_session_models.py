@@ -1,0 +1,157 @@
+"""The models a Pax session resolves: built once, reused each turn, and closed when retired or the session ends.
+
+Not VCR tests: a cassette records the requests sent, not how many models were entered or closed.
+"""
+
+import io
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.sub_agents import DelegationTasks
+from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session_runtime import create_shell
+
+
+class _EnteredModel(TestModel):
+    entries = 0
+
+    async def __aenter__(self) -> '_EnteredModel':
+        self.entries += 1
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.entries -= 1
+
+
+class _Builder:
+    def __init__(self) -> None:
+        self.built: list[_EnteredModel] = []
+
+    def __call__(self, name: str) -> _EnteredModel:
+        self.built.append(_EnteredModel(call_tools=[], custom_output_text=name))
+        return self.built[-1]
+
+    @property
+    def entries(self) -> list[int]:
+        return [model.entries for model in self.built]
+
+
+def _session(build: _Builder) -> Session[None, str]:
+    session = Session(create_stock_agent(TestModel()), deps=None)
+    session.resolve_model = build
+    session.model = 'a:x'
+    return session
+
+
+def _shell(tmp_path: Path, build: _Builder):
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = build
+    return shell
+
+
+async def test_session_reuses_and_closes_the_models_it_resolves() -> None:
+    """One model per selected name, entered once; a switch, a new resolver or a revision retires it."""
+    build, revision = _Builder(), [0]
+    session = _session(build)
+
+    async def models_revision() -> int:
+        return revision[0]
+
+    session.models_revision = models_revision
+    assert (await session.prompt('hello')).output == 'a:x'
+    assert (await session.prompt('hello')).output == 'a:x'
+    assert build.entries == [1]
+
+    session.model = 'a:y'
+    assert (await session.prompt('hello')).output == 'a:y'
+    assert build.entries == [0, 1]
+
+    revision[0] += 1
+    await session.prompt('hello')
+    assert build.entries == [0, 0, 1]
+
+    other = _Builder()
+    session.resolve_model = other
+    await session.prompt('hello')
+    assert (build.entries, other.entries) == ([0, 0, 0], [1])
+
+    await session.close_models()
+    assert other.entries == [0]
+
+
+async def test_models_retired_while_tasks_may_run_close_with_the_session() -> None:
+    build = _Builder()
+    session = _session(build)
+    async with DelegationTasks().opened() as session.delegations:
+        await session.prompt('hello')
+        session.model = 'a:y'
+        await session.prompt('hello')
+        assert build.entries == [1, 1]  # A delegated task may still run on the first.
+    await session.close_models()
+    assert build.entries == [0, 0]
+
+
+async def test_saved_settings_keys_and_environment_rebuild_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = _Builder()
+    session = _session(build)
+    store = SettingsStore(tmp_path / 'config.db')
+    session.models_revision = ModelResolver(console=Console(file=io.StringIO()), store=store).revision
+    await session.prompt('hello')
+    await session.prompt('hello')
+    assert build.entries == [1]
+
+    save_key(name='KEY', value='old')
+    await session.prompt('hello')
+    save_key(name='KEY', value='rotated')
+    await session.prompt('hello')
+    assert build.entries == [0, 0, 1]
+
+    # Another process saving to the same database.
+    SettingsStore(store.path).save_model_settings('a:x', {'base_url': 'https://elsewhere'})
+    await session.prompt('hello')
+    monkeypatch.setenv('KEY', 'from-environment')
+    await session.prompt('hello')
+    assert build.entries == [0, 0, 0, 0, 1]
+
+
+async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
+    build = _Builder()
+    shell = _shell(tmp_path, build)
+    shell.session.model = 'a:x'
+    await shell.session.prompt('hello')
+    assert build.entries == [1]
+    await shell.close('exit')
+    assert build.entries == [0]
+
+
+async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:
+    build = _Builder()
+    shell = _shell(tmp_path, build)
+    await shell.commands.execute_async('/fork @a:x hello')
+    (record,) = shell.forks.records
+    await record.task
+    assert record.status == 'done'
+    assert build.entries == [0]
+    await shell.close('exit')
