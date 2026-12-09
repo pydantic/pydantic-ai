@@ -1,4 +1,4 @@
-"""CDP Browser capability -- a throwaway Chrome the model drives with raw Chrome DevTools Protocol commands.
+"""CDP Browser capability -- a Chrome the model drives with raw Chrome DevTools Protocol commands.
 
 The dated external-service assumptions this package relies on (launch, auto-attach, request interception,
 teardown) are recorded in the `_client` module docstring.

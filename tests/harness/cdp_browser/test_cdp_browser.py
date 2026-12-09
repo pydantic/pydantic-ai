@@ -1524,6 +1524,17 @@ class TestCDPBrowserProfile:
         assert profile.is_dir() and profile.stat().st_mode & 0o077 == 0
         assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
 
+    async def test_missing_parents_are_created_for_their_owner_only(self, chrome: FakeChrome, tmp_path: Path):
+        """Under a group-writable umask, parents created for the profile would otherwise fail `check_private`."""
+        umask = os.umask(0o002)
+        try:
+            await Agent(
+                calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'a' / 'b' / 'profile')]
+            ).run('hi')
+        finally:
+            os.umask(umask)
+        assert all((tmp_path / path).stat().st_mode & 0o077 == 0 for path in ('a', 'a/b', 'a/b/profile'))
+
     async def test_a_port_file_naming_no_valid_port_is_ignored(self, chrome: FakeChrome, tmp_path: Path):
         profile = claimed_profile(tmp_path / 'profile')
         (profile / 'DevToolsActivePort').write_text('99999\n/devtools/browser/gone\n')

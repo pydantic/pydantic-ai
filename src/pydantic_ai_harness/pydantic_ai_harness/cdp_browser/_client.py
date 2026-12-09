@@ -236,9 +236,9 @@ async def connect_or_launch_chrome(
         return
     # Created first, so a profile this run creates is checked too, and resolved once, so every check and read is on
     # the directory that was checked, even if a link to it is changed.
-    profile = anyio.Path(Path(user_data_dir).expanduser())
-    await profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-    profile = Path(await profile.resolve())
+    profile = Path(user_data_dir).expanduser()
+    await anyio.to_thread.run_sync(make_private_dirs, profile)
+    profile = Path(await anyio.Path(profile).resolve())
     stack = AsyncExitStack()
     async with PROFILE_LOCKS.setdefault(profile, anyio.Lock()):
         try:
@@ -305,6 +305,17 @@ def process_alive(pid: int) -> bool:
     except PermissionError:  # pragma: no cover
         return True
     return True
+
+
+def make_private_dirs(path: Path) -> None:
+    """Create `path` and its missing parents owner-only, whatever the umask, so `check_private` accepts them."""
+    missing: list[Path] = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for directory in reversed(missing):
+        with suppress(FileExistsError):
+            directory.mkdir(mode=0o700)
 
 
 def check_private(profile: Path) -> None:

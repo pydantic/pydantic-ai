@@ -1,6 +1,6 @@
 ---
 title: CDP Browser
-description: "Give a Pydantic AI agent a throwaway Chrome tab it drives with raw Chrome DevTools Protocol commands, best paired with Code Mode for scraping and page automation."
+description: "Give a Pydantic AI agent a Chrome tab it drives with raw Chrome DevTools Protocol commands, best paired with Code Mode for scraping and page automation."
 ---
 
 # CDP Browser

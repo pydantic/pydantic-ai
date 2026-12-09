@@ -463,7 +463,8 @@ Gotchas:
 ## CDPBrowser
 
 One tool, `browser_cdp(method, params, wait_for_event, timeout)`, sends a raw Chrome DevTools Protocol command to
-a throwaway Chrome tab. Pair it with `CodeMode`, so the model's code calls the tool in loops.
+a Chrome tab, throwaway unless `user_data_dir` keeps its profile. Pair it with `CodeMode`, so the model's code calls
+the tool in loops.
 
 ```bash
 uv add "pydantic-ai-harness[cdp-browser]"
