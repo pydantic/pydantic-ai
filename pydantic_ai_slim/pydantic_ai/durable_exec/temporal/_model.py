@@ -12,6 +12,7 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ModelMessage, ModelResponse, models
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai.agent import EventStreamHandler
@@ -127,11 +128,13 @@ class TemporalModel(WrapperModel):
                         model_for_request, owned=not self._is_registered_model(model_for_request)
                     ) as active_model:
                         messages = self._reprepare_messages(params, active_model)
-                        return await active_model.request(
+                        response = await active_model.request(
                             messages,
                             cast(ModelSettings | None, params.model_settings),
                             params.model_request_parameters,
                         )
+                        mark_context_window(response, active_model.model_name, active_model.context_window)
+                        return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -169,7 +172,9 @@ class TemporalModel(WrapperModel):
 
                             async for _ in streamed_response:
                                 pass
-                return streamed_response.get()
+                        response = streamed_response.get()
+                        mark_context_window(response, active_model.model_name, active_model.context_window)
+                return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -257,7 +262,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_activity,
                 args=[
                     _RequestParams(
-                        messages=messages,
+                        messages=self._durable_unit_messages(messages, model_settings),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
@@ -306,7 +311,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_stream_activity,
                 args=[
                     _RequestParams(
-                        messages=messages,
+                        messages=self._durable_unit_messages(messages, model_settings),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
@@ -469,6 +474,13 @@ class TemporalModel(WrapperModel):
     def _model_for_response(self, response: ModelResponse) -> models.Model:
         current = self._current_model()
         return self if isinstance(current, str) else current._model_for_response(response)
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        """The currently active model's; the whole history for an unregistered model ID, whose model the activity builds."""
+        current = self._current_model()
+        return messages if isinstance(current, str) else current._durable_unit_messages(messages, model_settings)
 
     @property
     def model_id(self) -> str:

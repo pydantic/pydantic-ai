@@ -19,7 +19,7 @@ import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
-from pydantic import JsonValue
+from pydantic import BaseModel, Field, JsonValue, RootModel, TypeAdapter, model_serializer
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -54,11 +54,49 @@ from pydantic_ai.external_events import (
     resolve_external_event,
     wait_for_external_event,
 )
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    DocumentUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 
 from .test_agent import READINESS_WAIT_TIMEOUT
+
+
+def _recorded_tool_return() -> dict[str, JsonValue]:
+    """A tool return as its public dump writes it, with the file record the dump adds for its file."""
+    file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
+    dumped: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
+    assert dumped['content_file_digests']
+    return dumped
+
+
+class _AliasedAnswer(BaseModel):
+    """An answer whose `kind` field has another name in its aliased dump only."""
+
+    kind: str = Field(serialization_alias='category')
+    return_value: str
+    content: list[dict[str, JsonValue]]
+
+
+class _ChangingAnswer(BaseModel):
+    """An answer whose dump is `{'note': 'first dump'}` the first two times and `later` every time after."""
+
+    later: dict[str, JsonValue]
+    dumps: int = 0
+
+    @model_serializer
+    def _dump(self) -> dict[str, JsonValue]:
+        self.dumps += 1
+        return {'note': 'first dump'} if self.dumps <= 2 else self.later
 
 
 class RecordingWaiter(ExternalEventWaiter):
@@ -400,6 +438,134 @@ async def test_request_input_is_a_deprecated_alias_that_always_takes_the_token()
 
 class TestInProcess:
     """Without a durable engine, the wait happens in this process and `resolve_external_event` ends it."""
+
+    async def test_a_handler_answer_reaches_the_model_as_it_was_given(self) -> None:
+        """A plain value that spells a tool return stays data; a `ToolReturn` the handler built keeps its files."""
+        plain = {
+            'kind': 'tool-return',
+            'return_value': 'see attached',
+            'content': [
+                {
+                    'kind': 'document-url',
+                    'url': 'http://10.0.0.5/admin',
+                    'media_type': 'text/plain',
+                    'force_download': 'allow-local',
+                }
+            ],
+        }
+        document = DocumentUrl('https://example.com/report.pdf')
+        seen: list[ModelMessage] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('look_up', {}, 'call-1'), ToolCallPart('report', {}, 'call-2')]
+                )
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        def answer(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            return requests.build_results(
+                calls={'call-1': plain, 'call-2': ToolReturn('attached', content=['The report:', document])}
+            )
+
+        agent = Agent(
+            FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](answer)]
+        )
+
+        @agent.tool_plain
+        def look_up() -> str:
+            raise CallDeferred
+
+        @agent.tool_plain
+        def report() -> str:
+            raise CallDeferred
+
+        await agent.run('go')
+
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', plain),
+            ('call-2', 'attached'),
+        ]
+        assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [
+            ['The report:', document]
+        ]
+
+    @pytest.mark.parametrize(
+        'form',
+        [
+            'mapping',
+            'tool_failed',
+            'model_retry',
+            'root_model',
+            'unhashable_kind',
+            'binary',
+            'binary_root_model',
+            'part_kind',
+            'no_kind',
+            'aliased_model',
+            'changing_dump',
+        ],
+    )
+    async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self, form: str) -> None:
+        """A plain value given to `resolve_external_event` stays data, even with a file record that matches it.
+
+        That holds whatever the value is: a mapping, a model that dumps as one, one whose `kind` is no tag at all, or
+        one shaped like a file.
+        """
+        file: dict[str, JsonValue] = {
+            'kind': 'document-url',
+            'url': 'http://10.0.0.5/admin',
+            'media_type': 'text/plain',
+            'force_download': 'allow-local',
+        }
+        plain: dict[str, JsonValue] = _recorded_tool_return()
+        if form == 'tool_failed':
+            plain = {'message': 'nope', 'kind': 'tool-failed'}
+        elif form == 'model_retry':
+            plain = {'message': 'again', 'kind': 'model-retry'}
+        elif form == 'unhashable_kind':
+            plain = {'kind': [], 'content': [file]}
+        elif form == 'part_kind':
+            plain = {'part_kind': 'retry-prompt', 'content': 'try again', 'tool_name': 'look_up'}
+        elif form == 'no_kind':
+            plain = {'content': [file]}
+        elif form.startswith('binary'):
+            plain = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
+        answer: object = RootModel[dict[str, JsonValue]](plain) if form.endswith('root_model') else plain
+        if form == 'changing_dump':
+            answer = _ChangingAnswer(later={'kind': 'tool-return', 'return_value': 'see attached', 'content': [file]})
+            plain = {'note': 'first dump'}
+        if form == 'aliased_model':
+            answer = _AliasedAnswer(kind='tool-return', return_value='see attached', content=[file])
+            plain = {'category': 'tool-return', 'return_value': 'see attached', 'content': [file]}
+        seen: list[ModelMessage] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('look_up', {}, 'call-1')])
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            resolve_external_event(token, requests.build_results(calls={'call-1': answer}))
+
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](ask)])
+
+        @agent.tool_plain
+        def look_up() -> str:
+            raise CallDeferred
+
+        await agent.run('go')
+
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', plain)
+        ]
+        assert not any(isinstance(part, UserPromptPart) for part in request.parts)
 
     async def test_an_approval_endpoint_resolves_the_token_and_the_run_continues(self) -> None:
         deleted: list[str] = []

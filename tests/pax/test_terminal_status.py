@@ -20,7 +20,6 @@ from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserRespons
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
@@ -132,7 +131,7 @@ async def test_no_reports_where_they_would_show_as_text(
 async def test_session_start_and_end() -> None:
     output = _Tty()
     plugin = loaded(output)
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     await plugin.dispatch(SessionEnd(reason='exit'))
     assert reports(output) == [IDLE, CLEAR]
 
