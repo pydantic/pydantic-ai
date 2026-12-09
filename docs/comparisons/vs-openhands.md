@@ -4,6 +4,13 @@ The OpenHands Software Agent SDK is a Python SDK for agents that work with code,
 
 Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/ai/harness/) for capabilities and complete agents, [Pax](../harness/pax.md) to run any of your agents in a coding terminal, [Pydantic Evals](../evals.md) for evaluation, [Pydantic Graph](../graph.md) for graph-based workflows, [Pydantic Logfire](https://pydantic.dev/logfire) for observability, and [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) itself for validation. The tables below cover the whole of it.
 
+**Pydantic AI is also batteries included.** [Pax](../harness/pax.md) is a complete coding agent you can run today,
+`uvx pydantic-ai-pax`, built on the Harness's [`Coder`](../harness/coder.md), which bundles file tools, a shell,
+[sub-agents](../harness/subagents.md) and context [compaction](../harness/compaction.md), with Pax adding per-action
+[permissions](../harness/permissions.md) and a [sandbox](../harness/pax.md#sandboxes) when you want commands off your
+machine. So the choice is not a ready-made agent against a toolkit: it is two ready-made agents, where ours is
+assembled from pieces you can read, replace or use one at a time.
+
 ## Framework
 
 | | OpenHands Software Agent SDK | Pydantic AI and [Harness SDK](https://pydantic.dev/docs/ai/harness/) |
@@ -11,11 +18,11 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 | Language | Python | Python |
 | License | MIT | MIT |
 | Model providers | Many, via LiteLLM | [Many](../models/overview.md) |
-| Extensibility | Tools, hooks, plugins | [Capabilities and toolsets](../extensibility.md); [100+ with the Harness SDK](https://pydantic.dev/docs/ai/harness/) |
+| Extensibility | Tools, hooks, plugins | [Capabilities and toolsets](../extensibility.md); [110+ with the Harness SDK](https://pydantic.dev/docs/ai/harness/) |
 | Harnesses | Coding agent, composed from its tools | Built-in [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) and [`Researcher`](https://pydantic.dev/docs/ai/harness/researcher/), or compose your own, and run any of them in [Pax](../harness/pax.md) |
 | Observability | OpenTelemetry | [OpenTelemetry](../logfire.md#using-opentelemetry), including [Pydantic Logfire](https://pydantic.dev/logfire) |
 | Enterprise support | With [OpenHands Enterprise](https://docs.openhands.dev/enterprise) | [For the framework itself](../enterprise-support.md), no platform required |
-| Durable execution | Conversation persistence only | [Nine integrations](../durable_execution/overview.md) |
+| Durable execution | Conversation persistence only | [Ten integrations](../durable_execution/overview.md) |
 | Interfaces | Agent server (REST, WebSocket, TypeScript client), CLI, ACP client | [Pax](../harness/pax.md) coding terminal (`pax --agent` runs yours), [legacy CLI](../cli.md) (`clai`), [web chat](../web.md), [AG-UI](../ui/ag-ui.md), [Vercel AI](../ui/vercel-ai.md), [ACP](https://pydantic.dev/docs/ai/harness/acp/) (experimental), [GitHub Agentic Workflows](https://pydantic.dev/docs/ai/harness/gh-aw/) |
 | Realtime voice | No | [Realtime](../realtime/overview.md) |
 | Evals | Coding benchmarks, in a separate repository | [Pydantic Evals](../evals.md) |

@@ -46,7 +46,7 @@ from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
 from .._run_context import check_realtime_durability, set_current_run_context
 from .._run_conversation import failed_run_conversation
-from ..capabilities import AgentCapability
+from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
 from ..conversation import Conversation
 from ..exceptions import RunCancelled
@@ -380,7 +380,15 @@ class _RunStreamEventsContext(Generic[OutputDataT], AbstractAsyncContextManager[
         traceback: TracebackType | None,
     ) -> None:
         if self._iterator is not None:
-            await self._iterator.aclose()
+            try:
+                await self._iterator.aclose()
+            except asyncio.CancelledError as exc:
+                # An external cancellation landing during teardown escapes the drain. It's the run's own
+                # `CancelledError`, already carrying the run state, unless the run's teardown turned its
+                # cancellation into another error: `asyncio.gather` then raises a fresh, bare one.
+                if RunCancelled.from_cancellation(exc) is None:
+                    self._iterator._attach_run_state(exc)  # pyright: ignore[reportPrivateUsage]
+                raise
             # An external cancellation of the consumer task keeps propagating as `CancelledError`;
             # ride the run state along on it, mirroring the translation funnel's behavior for
             # `run()`/`iter()`. Attached after `aclose()` so teardown-committed history is included.
@@ -395,16 +403,39 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
 
 @dataclass
 class _FinalResultCut:
-    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
+    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
+    When a handler can resolve deferred tool calls, a `FinalResultEvent` set off by a deferred tool call doesn't cut
+    the stream: the run goes on to the tool calls, so the handlers get the call first, as in `run()`. A durability
+    capability can keep the cut for a run its engine recorded while `run_stream()` ended there.
+    """
+
+    capability: AbstractCapability[Any]
+    run_context: RunContext[Any]
     final_result_event: _messages.FinalResultEvent | None = None
 
     async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
+        started_part: _messages.ModelResponsePart | None = None
         async for event in stream:
             yield event
-            if isinstance(event, _messages.FinalResultEvent):
+            if isinstance(event, _messages.PartStartEvent):
+                started_part = event.part
+            elif isinstance(event, _messages.FinalResultEvent):
+                # A deferred tool call is the only tool call part whose `FinalResultEvent` names no tool.
+                if (
+                    event.tool_name is None
+                    and isinstance(started_part, _messages.ToolCallPart)
+                    and await self._defers_to_handlers()
+                ):
+                    continue
                 self.final_result_event = event
                 break
+
+    async def _defers_to_handlers(self) -> bool:
+        capability, ctx = self.capability, self.run_context
+        if not capability._handles_deferred_tool_calls(ctx):  # pyright: ignore[reportPrivateUsage]
+            return False
+        return await capability._hands_streamed_deferred_calls_to_handlers(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
@@ -465,6 +496,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         """The root capability of the agent, containing all registered capabilities."""
         raise NotImplementedError
+
+    def _overridden(self) -> bool:
+        """Whether an `override` is active, which the agent's own attributes (`model`, `root_capability`) don't reflect."""
+        return False
 
     def _get_validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
         """Return the agent's private validation-context specification."""
@@ -650,6 +685,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
@@ -878,6 +914,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
@@ -1194,6 +1231,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
@@ -1286,7 +1324,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
                         # final result without hiding later events from capabilities: the rest of the stream still
                         # flows through them as it's consumed.
-                        cut = _FinalResultCut()
+                        cut = _FinalResultCut(cap, run_ctx)
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
                         await self._hand_events_to(event_stream_handler, run_ctx, truncated)
@@ -1509,6 +1547,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
                 that receives [`RunContext`][pydantic_ai.tools.RunContext] and returns settings.
@@ -1712,6 +1751,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
@@ -1940,6 +1980,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
@@ -2318,16 +2359,14 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
             # returns `None` only when no Python frame outside the agent called the entry point.
             return  # pragma: no cover
-        for name, item in parent_frame.f_locals.items():
-            if item is self:
-                self.name = name
-                return
-        if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+        found = next((name for name, item in parent_frame.f_locals.items() if item is self), None)
+        if found is None and parent_frame.f_locals != parent_frame.f_globals:
             # if we couldn't find the agent in locals and globals are a different dict, try globals
-            for name, item in parent_frame.f_globals.items():
-                if item is self:
-                    self.name = name
-                    return
+            found = next((name for name, item in parent_frame.f_globals.items() if item is self), None)
+        # Another thread's run can also name the agent while this one reads its caller's frame. Checking again keeps
+        # that name; the check and the assignment are not atomic, so only that last window remains.
+        if found is not None and self.name is None:
+            self.name = found
 
     def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
         """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
@@ -2471,6 +2510,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface.
 
+        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent with
+        no Pax plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session
+        follows Pax's own behaviour: its workspace trust prompt, saved sessions and `!` shell lines. `prog_name`,
+        `message_history`, `model_settings`, `model` and an active `override()` have no Pax equivalent: any of them, or
+        not having Pax, opens the deprecated `clai` chat instead.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2489,6 +2534,23 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             await agent.to_cli()
         ```
         """
+        if (
+            prog_name == 'pydantic-ai'
+            and message_history is None
+            and model_settings is None
+            and model is None
+            and not self._overridden()
+        ):
+            try:
+                from pydantic_ai_pax import chat
+                from pydantic_ai_pax.config import Settings
+            except ModuleNotFoundError as e:
+                if e.name != 'pydantic_ai_pax':
+                    raise
+            else:
+                settings = Settings(model=None, code_mode=False, session_namer=False)
+                return await chat(self, deps=deps, usage_limits=usage_limits, settings=settings, load_plugins=False)
+
         from rich.console import Console
 
         from pydantic_ai._cli import run_chat
@@ -2517,6 +2579,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface with the non-async interface.
 
+        Opens Pax or `clai` as [`to_cli`][pydantic_ai.agent.AbstractAgent.to_cli] does.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2530,7 +2594,6 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         agent = Agent('openai:gpt-5.2', instructions='You always respond in Italian.')
         agent.to_cli_sync()
-        agent.to_cli_sync(prog_name='assistant')
         ```
         """
         return _utils.run_until_complete(
@@ -2687,7 +2750,7 @@ class AgentRealtime(Generic[AgentDepsT]):
             # Current while the offer is answered, as while a session connects: a model can consult the
             # agent it belongs to (GPT-Live delegates to the agent's own model by default).
             with set_current_run_context(resolved.run_context):
-                if self._message_history and _accepts_message_history(resolved.model.answer_webrtc_offer):
+                if resolved.message_history and _accepts_message_history(resolved.model.answer_webrtc_offer):
                     return await resolved.model.answer_webrtc_offer(
                         sdp_offer,
                         instructions=resolved.session_instructions,

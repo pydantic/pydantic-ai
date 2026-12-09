@@ -10,7 +10,7 @@ Backed by [`MCPServerTool`][pydantic_ai.native_tools.MCPServerTool] on the nativ
 
 Without an explicit `id=`, the capability uses the server URL's hostname as its [`id`][pydantic_ai.capabilities.AbstractCapability.id], which also names its local toolset and [durable](../durable_execution/overview.md) operations. An IPv6 address is spelled with `-` in place of its `:`s. Only the hostname is used, because a URL's path or query can carry a credential. Two `MCP` capabilities for servers on the same host would get the same `id`, so the agent rejects them and asks for an explicit `id=` on each.
 
-```python {title="mcp.py" test="skip" lint="skip"}
+```python {title="mcp.py" test="skip - fragment: my_fastmcp_client is a placeholder" lint="skip"}
 from pydantic_ai.capabilities import MCP
 from pydantic_ai.native_tools import MCPServerTool
 
@@ -38,6 +38,8 @@ MCP(
     local=my_fastmcp_client,
 )
 ```
+
+`allowed_tools` filters the server's tools on both sides. When you set it and also pass a native tool, [set the same value on both](overview.md#restrictions-and-native).
 
 ## Tool names
 

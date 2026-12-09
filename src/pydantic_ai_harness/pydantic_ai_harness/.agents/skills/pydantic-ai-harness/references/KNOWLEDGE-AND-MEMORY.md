@@ -89,6 +89,10 @@ Gotchas:
   on the host while the agent works in a sandbox, pass
   `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/app/memory'))` (a backend, not the
   `LocalWorkspace` capability). With a read-only run workspace, write/delete tools are hidden.
+- Put a rule that changes between runs of a conversation in its own `@agent.instructions` function, not in
+  `instructions=`, so its current version comes after `Memory`'s guidance; ahead of it, some models keep
+  following the earlier version. Give it `on_change='append'`, the recommended mode for operator state that
+  changes partway through a conversation.
 - Writes use optimistic compare-and-swap plus an idempotency id derived from run and tool call;
   a stale write returns a conflict to the model instead of overwriting. Custom stores must
   implement `MemoryStore` mutations atomically.
@@ -234,9 +238,17 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
+
+To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
+`search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
+own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+(FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
+`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
+scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
@@ -292,8 +304,11 @@ conversation ends), `FileWorkLogStore(directory)` (one JSONL file per conversati
 (`append`, `read`, `locate`).
 
 Gotchas:
-- Not logged: deferred or approval-gated calls until they run, argument-validation failures, the
-  work log's own tool calls, user prompts, and files (a placeholder names the media type).
+- Also logged: native (provider-run) tool calls with their results, and output tool calls with
+  the output the model wrote (never an output function's return value).
+- Not logged: approval-gated calls until they run, external results passed in `DeferredToolResults`,
+  argument-validation failures, the work log's own tool calls, user prompts, files (a placeholder
+  names the media type), and history the run is given that this log never recorded.
 - It can't be loaded from an agent spec (`get_serialization_name()` returns `None`); build it in Python.
 - A search with a `query` scores only the newest `max_scanned_entries` entries that pass the
   filters, and its `unsearched_entries` counts the older ones skipped. Queries over 1,000

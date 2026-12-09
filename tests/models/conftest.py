@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import httpx2
 import pytest
 from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pytest_mock import MockerFixture
+
+from pydantic_ai.messages import ImageUrl
 
 from ..conftest import RequestCapture, try_import
 
@@ -18,6 +21,7 @@ if TYPE_CHECKING:
     from cassetter import Cassette
 
     from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from tests.cassette_utils import CassetteContext
@@ -216,6 +220,17 @@ def serve_text_files(monkeypatch: pytest.MonkeyPatch, sizes: dict[str, int]) -> 
     return in_flight
 
 
+def serve_images(monkeypatch: pytest.MonkeyPatch, *, force_download: bool = False) -> list[ImageUrl]:
+    """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png', force_download=force_download) for i in range(3)]
+
+
 class InfAsString(BaseModel):
     model_config = ConfigDict(ser_json_inf_nan='strings')
     value: float
@@ -261,6 +276,32 @@ def stream_bedrock_converse_mock(mocker: MockerFixture, client: Any) -> None:
         return {'stream': events(response), 'ResponseMetadata': response.get('ResponseMetadata', {})}
 
     mocker.patch.object(client, 'converse_stream', side_effect=converse_stream)
+
+
+@contextmanager
+def capture_bedrock_request_bodies(
+    model: BedrockConverseModel, operation: Literal['Converse', 'ConverseStream'] | None = None
+) -> Generator[list[dict[str, Any]]]:
+    """Record final request bodies of `operation`, or of either operation, unregistering after the request.
+
+    `request()` uses `ConverseStream` for a Claude model whose maximum output it sends as the default `maxTokens`.
+    """
+    captured: list[dict[str, Any]] = []
+
+    def capture(request: Any, **_: Any) -> None:
+        body = request.body.decode() if isinstance(request.body, bytes) else request.body
+        captured.append(json.loads(body))
+
+    events = [
+        f'before-send.bedrock-runtime.{op}' for op in ([operation] if operation else ['Converse', 'ConverseStream'])
+    ]
+    for event in events:
+        model.client.meta.events.register_last(event, capture)
+    try:
+        yield captured
+    finally:
+        for event in events:
+            model.client.meta.events.unregister(event, capture)
 
 
 @pytest.fixture(scope='function')

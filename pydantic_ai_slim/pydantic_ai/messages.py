@@ -5,19 +5,17 @@ import dataclasses
 import difflib
 import hashlib
 import json
-import mimetypes
-import os
 import re
 import sys
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import cached_property
-from mimetypes import MimeTypes
 from os import PathLike
 from pathlib import Path
 from typing import (
@@ -80,6 +78,7 @@ from ._framing import (
     model_visible_name_error,
 )
 from ._instrumentation import serialize_any, tool_result_otel_value
+from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -97,52 +96,6 @@ if TYPE_CHECKING:
 # value recommended by the Anthropic docs for this situation:
 # https://docs.anthropic.com/en/docs/build-with-claude/tool-use/overview#handling-tool-use-errors
 INVALID_JSON_KEY = 'INVALID_JSON'
-
-_mime_types = MimeTypes()
-# Replicate what is being done in `mimetypes.init()`
-_mime_types.read_windows_registry()
-for file in mimetypes.knownfiles:
-    if os.path.isfile(file):
-        _mime_types.read(file)  # pragma: lax no cover
-# Document types
-_mime_types.add_type('application/rtf', '.rtf')
-# Office and OpenDocument types that Python's `mimetypes` only knows by default from 3.14
-_mime_types.add_type('application/vnd.oasis.opendocument.presentation', '.odp')
-_mime_types.add_type('application/vnd.oasis.opendocument.spreadsheet', '.ods')
-_mime_types.add_type('application/vnd.oasis.opendocument.text', '.odt')
-_mime_types.add_type('application/vnd.openxmlformats-officedocument.presentationml.presentation', '.pptx')
-_mime_types.add_type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.xlsx')
-_mime_types.add_type('application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.docx')
-_mime_types.add_type('text/markdown', '.mdx')
-_mime_types.add_type('text/markdown', '.md')
-_mime_types.add_type('text/x-asciidoc', '.asciidoc')
-
-# Image types
-_mime_types.add_type('image/webp', '.webp')
-
-# Video types
-_mime_types.add_type('video/3gpp', '.three_gp')
-_mime_types.add_type('video/x-matroska', '.mkv')
-_mime_types.add_type('video/x-ms-wmv', '.wmv')
-_mime_types.add_type('video/x-flv', '.flv')
-
-# Audio types
-# NOTE: aac is platform specific (linux: audio/x-aac, macos: audio/aac) but x-aac is deprecated https://mimetype.io/audio/aac
-_mime_types.add_type('audio/aac', '.aac')
-_mime_types.add_type('audio/aiff', '.aiff')
-_mime_types.add_type('audio/flac', '.flac')
-_mime_types.add_type('audio/ogg', '.oga')
-_mime_types.add_type('audio/wav', '.wav')
-
-# Text/data file types not recognized by default mimetypes
-# YAML: RFC 9512 (https://www.rfc-editor.org/rfc/rfc9512.html)
-_mime_types.add_type('application/yaml', '.yaml')
-_mime_types.add_type('application/yaml', '.yml')
-# TOML: RFC 9519 (https://www.rfc-editor.org/rfc/rfc9519.html)
-_mime_types.add_type('application/toml', '.toml')
-
-# XML is recognized as `text/xml` on some systems, but it needs to be `application/xml` per RFC 7303 (https://www.rfc-editor.org/rfc/rfc7303.html)
-_mime_types.add_type('application/xml', '.xml')
 
 
 AudioMediaType: TypeAlias = Literal['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'audio/aiff', 'audio/aac']
@@ -192,7 +145,7 @@ ModelResponseState: TypeAlias = Literal['complete', 'incomplete', 'suspended', '
 
 - `'complete'`: the response has been fully received from the model.
 - `'incomplete'`: the response is still being streamed and may receive more parts, or its stream
-  ended before the provider's terminal event, which Anthropic, Google and OpenAI Responses models detect.
+  ended before the provider's terminal event, which Anthropic, Google, Mistral and OpenAI Responses models detect.
   Yielded by [`AgentStream.response`][pydantic_ai.result.AgentStream.response] and
   [`StreamedRunResult.stream_response`][pydantic_ai.result.StreamedRunResult.stream_response]
   while iteration is in flight.
@@ -306,6 +259,10 @@ class SystemPromptPart:
         return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
+"""What `_multi_modal_content_identifier` returns: six lowercase hex characters."""
 
 
 def _multi_modal_content_identifier(identifier: str | bytes) -> str:
@@ -471,7 +428,7 @@ class VideoUrl(FileUrl):
         if self.is_youtube:
             return 'video/mp4'
 
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from video URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -498,7 +455,9 @@ class VideoUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        return _video_format_lookup[self.media_type]
+        if format := _video_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -535,7 +494,7 @@ class AudioUrl(FileUrl):
         References:
         - Gemini: https://ai.google.dev/gemini-api/docs/audio#supported-formats
         """
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from audio URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -545,7 +504,9 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        return _audio_format_lookup[self.media_type]
+        if format := _audio_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -578,7 +539,7 @@ class ImageUrl(FileUrl):
 
     def _infer_media_type(self) -> str:
         """Return the media type of the image, based on the url."""
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from image URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -591,7 +552,9 @@ class ImageUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        return _image_format_lookup[self.media_type]
+        if format := _image_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -624,7 +587,7 @@ class DocumentUrl(FileUrl):
 
     def _infer_media_type(self) -> str:
         """Return the media type of the document, based on the url."""
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from document URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -791,6 +754,7 @@ class StructuredContent(TextContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryContent:
@@ -841,6 +805,17 @@ class BinaryContent:
         _identifier: str | None = None,
     ) -> None: ...  # pragma: no cover
 
+    def __post_init__(self) -> None:
+        # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
+        # computes the new hash instead of keeping the old one. Only an identifier shaped like that hash is checked.
+        identifier = self._identifier
+        if (
+            identifier
+            and _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE.fullmatch(identifier)
+            and identifier == _multi_modal_content_identifier(self.data)
+        ):
+            self._identifier = None
+
     @staticmethod
     def narrow_type(bc: BinaryContent) -> BinaryContent | BinaryImage:
         """Narrow the type of the `BinaryContent` to `BinaryImage` if it's an image."""
@@ -848,7 +823,7 @@ class BinaryContent:
             return BinaryImage(
                 data=bc.data,
                 media_type=bc.media_type,
-                identifier=bc.identifier,
+                identifier=bc._identifier,
                 vendor_metadata=bc.vendor_metadata,
             )
         else:
@@ -879,7 +854,7 @@ class BinaryContent:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f'File not found: {path}')
-        media_type, _ = _mime_types.guess_type(path)
+        media_type = guess_media_type(path)
         if media_type is None:
             media_type = 'application/octet-stream'
 
@@ -901,6 +876,14 @@ class BinaryContent:
         distinguish multiple files.
         """
         return self._identifier or _multi_modal_content_identifier(self.data)
+
+    @pydantic.model_serializer(mode='wrap')
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+        # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
+        serialized = handler(self)
+        if _records_binary_files.get():
+            _record_file(serialized)
+        return serialized
 
     @property
     def data_uri(self) -> str:
@@ -931,10 +914,10 @@ class BinaryContent:
     def is_document(self) -> bool:
         """Return `True` if the media type is a document type.
 
-        A known document type is one, and so is any other media type that `mimetypes` knows a file extension for
-        and that isn't audio, image, video or text-like. Text-like content outside the known types (JSON, YAML,
-        XML, ...) is left to the model adapter, which inlines it as text where the API has no file part, and so is
-        a media type no extension is known for.
+        A known document type is one, and so is any other media type that isn't audio, image, video or text-like and
+        that is either an `application/*` type or one Pydantic AI's media type table has a file extension for.
+        Text-like content outside the known types (JSON, YAML, XML, ...) is left to the model adapter, which inlines it
+        as text where the API has no file part.
         """
         if self.media_type in _document_format_lookup:
             return True
@@ -965,6 +948,7 @@ class BinaryContent:
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryImage(BinaryContent):
@@ -985,6 +969,7 @@ class BinaryImage(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_image:
             raise ValueError('`BinaryImage` must have a media type that starts with "image/"')
 
@@ -994,6 +979,7 @@ class BinaryImage(BinaryContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryAudio(BinaryContent):
@@ -1014,6 +1000,7 @@ class BinaryAudio(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_audio:
             raise ValueError('`BinaryAudio` must have a media type that starts with "audio/"')
 
@@ -1151,14 +1138,15 @@ class UploadedFile:
 
         Note: Inference relies on the file extension in `file_id`.
         For opaque file IDs (e.g., `'file-abc123'`), the media type will default to `'application/octet-stream'`.
-        Inference relies on Python's `mimetypes` module, whose results may vary across platforms.
+        Inference uses a fixed table of extensions that ships with Pydantic AI, so the result doesn't depend on the
+        platform or Python version. Pass `media_type` explicitly for an extension the table doesn't have.
 
         Required by some providers (e.g., Bedrock) for certain file types.
         """
         if self._media_type is not None:
             return self._media_type
         parsed = urlparse(self.file_id)
-        mime_type, _ = _mime_types.guess_type(parsed.path)
+        mime_type = guess_media_type(parsed.path)
         return mime_type or 'application/octet-stream'
 
     @pydantic.computed_field
@@ -1279,6 +1267,9 @@ _loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | No
 )
 """The file record of the tool result being validated, or `None` outside one."""
 
+_records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
+"""Whether `BinaryContent` is recorded too, which only `_recording_files` asks for."""
+
 
 def _file_digest(serialized: Mapping[str, Any]) -> str | None:
     """A digest of a file item's serialized form, or `None` for one that has no JSON form.
@@ -1286,10 +1277,11 @@ def _file_digest(serialized: Mapping[str, Any]) -> str | None:
     The digest is taken of the item's default JSON form, so it is the same for a JSON dump, a python dump,
     and a python dump encoded as JSON later. A file item with no JSON form, such as one whose
     `vendor_metadata` holds an arbitrary object, isn't recorded, so it loads as a mapping rather than
-    making the dump fail.
+    making the dump fail. `BinaryContent` data is taken as base64, the form its JSON dump writes.
     """
     try:
-        jsonable = pydantic_core.to_jsonable_python(serialized)
+        bytes_mode = 'base64' if serialized.get('kind') == BinaryContent.kind else 'utf8'
+        jsonable = pydantic_core.to_jsonable_python(serialized, bytes_mode=bytes_mode)
         canonical = json.dumps(jsonable, sort_keys=True, separators=(',', ':'))
     except (TypeError, ValueError, pydantic_core.PydanticSerializationError):
         return None
@@ -1461,8 +1453,9 @@ def _check_file_provenance(value: Any) -> Any:
     purpose), and for an instance of ours, this passes the value through.
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
-    mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile` or a non-HTTP URL stays a mapping.
+    mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
+    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
+    or a provider file URL, such as a non-HTTP one, stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1470,9 +1463,7 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not (
-            isinstance(url, str) and urlparse(url).scheme.lower() in ('http', 'https')
-        ):
+        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
@@ -1491,6 +1482,50 @@ _FILE_ITEM_KEYS: dict[Any, frozenset[str]] = {
     'uploaded-file': frozenset({'file_id', 'provider_name', 'vendor_metadata', 'kind', 'media_type', 'identifier'}),
 }
 """The keys a dump of each recorded file kind can write; `test_file_item_keys_match_their_dumps` pins them."""
+
+
+@contextmanager
+def _recording_files() -> Generator[list[str]]:
+    """Collect the digest of each file item serialized inside, `BinaryContent` too, for `_rebuild_recorded_file`.
+
+    For content handed across a boundary as plain data and read back in the same process, such as a sandbox's,
+    where the record stays in memory rather than next to the data.
+    """
+    digests: list[str] = []
+    digests_token = _dumped_file_digests.set(digests)
+    binary_token = _records_binary_files.set(True)
+    try:
+        yield digests
+    finally:
+        _records_binary_files.reset(binary_token)
+        _dumped_file_digests.reset(digests_token)
+
+
+def _rebuild_recorded_file(value: Any, record: frozenset[str]) -> Any:  # pyright: ignore[reportUnusedFunction]
+    """`value` rebuilt as the file item it spells if `record` holds that item, as `_recording_files` collects it.
+
+    Anything else is returned unchanged, including a mapping shaped like a file item that `record` doesn't hold.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    mapping = cast(Mapping[str, Any], value)
+    kind = mapping.get('kind')
+    if not record or not isinstance(kind, str) or kind not in _RECORDABLE_FILE_KINDS:
+        return mapping
+    # Only a mapping with the keys a dump of its kind can write can match the record, so skip hashing anything else.
+    if (keys := _FILE_ITEM_KEYS.get(kind)) is not None and not mapping.keys() <= keys:
+        return mapping
+    if _file_digest(mapping) not in record:
+        return mapping
+    token = _loaded_file_digests.set(record)
+    try:
+        rebuilt = tool_return_content_ta.validate_python(mapping)
+    finally:
+        _loaded_file_digests.reset(token)
+    return rebuilt if is_multi_modal_content(rebuilt) else mapping
+
+
+_RECORDABLE_FILE_KINDS = frozenset({*_FILE_ITEM_KEYS, BinaryContent.kind})
 
 
 _ToolReturnValueT = TypeVar('_ToolReturnValueT', default=Any)
@@ -1527,7 +1562,11 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     """
 
     metadata: Any = None
-    """Additional data accessible by the application but not sent to the LLM."""
+    """Additional data accessible by the application but not sent to the LLM.
+
+    It is copied to [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata], which says
+    what survives a JSON round trip.
+    """
 
     tools: list[str] | None = None
     """Names of deferred tools made available by this tool call.
@@ -1560,18 +1599,20 @@ def _document_format(media_type: str) -> str | None:
     """The file format of a document with `media_type`: the extension it's known by, without the dot, or `None`.
 
     `_document_format_lookup` holds the formats model APIs expect for the types they name (Bedrock's `format`, the
-    `filename` OpenAI reads the type from); any other media type is looked up in `mimetypes`, so a document of any
-    type can be sent, and a model that doesn't read it rejects it. Where `mimetypes` knows several extensions, the
-    one spelling the subtype wins (`application/xml` is `xml`, not the `xsl` the stdlib lists first), then the first
-    known: `_mime_types` registers the stdlib's own table before the OS mime files and the Windows registry.
+    `filename` OpenAI reads the type from); any other media type is looked up in Pydantic AI's fixed media type table
+    (`MEDIA_TYPE_EXTENSIONS`), so a document of any type in it can be sent, and a model that doesn't read it rejects
+    it. The table holds one canonical extension per media type. An `application/*` type the table doesn't list is
+    still a document, under the generic `bin` format, so an explicit media type works without a table entry; a `+yaml`
+    type is not, so adapters that can inline it as text do.
     """
     if format := _document_format_lookup.get(media_type):
         return format
-    extensions = [extension.removeprefix('.') for extension in _mime_types.guess_all_extensions(media_type)]
-    if not extensions:
-        return None
-    subtype = media_type.partition('/')[2]
-    return subtype if subtype in extensions else extensions[0]
+    if extension := MEDIA_TYPE_EXTENSIONS.get(media_type):
+        return extension.removeprefix('.')
+    # A `+yaml` type is left out: the adapters that can, inline it as text instead.
+    if media_type.startswith('application/') and not _utils.has_yaml_structured_suffix(media_type):
+        return 'bin'
+    return None
 
 
 _audio_format_lookup: dict[str, AudioFormat] = {
@@ -2515,12 +2556,23 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     """
 
     metadata: Any = None
-    """Additional data accessible by the application but not sent to the LLM."""
+    """Additional data accessible by the application but not sent to the LLM.
+
+    A JSON round trip, such as [storing message history](../message-history.md#storing-and-loading-messages-to-json)
+    or a durable execution engine journaling a tool result, keeps its value but not its type: an object comes back
+    as a `dict`. The exceptions are the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks) and the
+    [AG-UI state and custom events, and from AG-UI 0.1.19 activity events](../ui/ag-ui.md#events), which those
+    adapters validate back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
+    validates as one of them is sent to the frontend as that chunk or event, even when the application stored it as
+    a plain `dict`. A chunk must match its fields exactly, while an AG-UI event, like AG-UI's own event classes, also
+    sends any extra keys. This covers `metadata` only, not provider data such as a native tool return's
+    `provider_details`.
+    """
 
     timestamp: datetime = field(default_factory=_now_utc)
     """The timestamp, when the tool returned."""
 
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success'
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] = 'success'
     """The outcome of the tool call.
 
     - `'success'`: The tool executed successfully.
@@ -2538,13 +2590,17 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
       still counts against the tool's retry budget. An output tool's validation failure lands here
       too; output that had no call to answer is a
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] instead.
+    - `'skipped'`: The agent loop did not execute the call, or did not collect the result of a call its tool
+      deferred while running, because a final result was already processed: e.g. an extra output tool call,
+      or a function tool call under `end_strategy='early'`. The content is a short note saying so, which the
+      model sees as an ordinary result.
 
     `'failed'` and `'retried'` are mapped to a provider's native error channel (e.g. Anthropic
     `is_error`, Bedrock `status='error'`) — see
     [`ERROR_OUTCOMES`][pydantic_ai.messages.ERROR_OUTCOMES]. A denial is a deliberate policy decision
-    rather than a runtime error, while an interruption means no result was produced. Both are sent as
-    ordinary results; their content tells the model what happened without suggesting a transient tool
-    failure.
+    rather than a runtime error, an interruption means no result was produced, and a skipped call was
+    never run. All three are sent as ordinary results; their content tells the model what happened without
+    suggesting a transient tool failure.
     """
 
     _kind: ClassVar[ToolKind | None] = None
@@ -2554,7 +2610,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     def typed_content(self) -> ContentT_co | None:
         """The content validated against the shape the part's kind declares, or `None` if it doesn't fit.
 
-        `None` too when the return isn't a success: its content is then an error, not the tool's result. On a
+        `None` too when the return isn't a success: its content is then an error or a status note, not the tool's
+        result. On a
         base part, or one whose kind declares no content shape, it is the content as is.
         """
         if self.outcome != 'success':
@@ -2575,21 +2632,33 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             return cast(MetadataT_co, self.metadata)
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    def _is_item_sequence(content: object) -> TypeGuard[list[ToolReturnContent] | tuple[ToolReturnContent, ...]]:
+        """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
+
+        A tuple without a file stays one value, rendered as a single JSON array: see
+        https://github.com/pydantic/pydantic-ai/issues/16039.
+        """
+        if isinstance(content, list):
+            return True
+        if not isinstance(content, tuple):
+            return False
+        items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
+        return any(is_multi_modal_content(item) for item in items)
+
     def _split_content(self) -> tuple[list[Any], list[MultiModalContent], bool]:
         """Split content into non-file and file parts.
 
         Returns:
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
-            whether the original content was a list.
+            whether the original content was a list, or a tuple that holds a file.
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif isinstance(self.content, list):
+        elif self._is_item_sequence(self.content):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
-            # ToolReturnContent uses a recursive TypeAliasType at runtime (for Pydantic validation)
-            # but a simpler union at type-check time, so pyright can't infer `p`'s type from the list.
-            for p in self.content:  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+            for p in self.content:
                 if is_multi_modal_content(p):
                     files.append(p)
                 else:
@@ -2651,8 +2720,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if isinstance(self.content, list):
-            items = self.content  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        if self._is_item_sequence(self.content):
+            items = list(self.content)
             was_list = True
         else:
             items = [self.content]
@@ -3520,7 +3589,11 @@ class InstructionPart:
 
     `'rewrite'` replaces the instruction prefix on each request. `'append'` preserves the initial
     prefix and appends full replacements to trusted message history when this block changes,
-    including withdrawal when it stops contributing content. Requires an addressable `id`;
+    including withdrawal when it stops contributing content. An instruction function registered without
+    `on_change='append'` that returns an empty `'rewrite'` part with an `id` removes the block instead: the next
+    request's instructions are rewritten without it, and no withdrawal is recorded. That rewrite moves the cached
+    prefix, so it's meant for a block whose text depends on the model, as with
+    [`ModelInstructions`][pydantic_ai.capabilities.ModelInstructions]. Requires an addressable `id`;
     otherwise a warning is emitted and the part uses `'rewrite'`. Evaluation frequency is unchanged.
     Since an appending block doesn't change the prefix, it's placed after the static parts but ahead of the
     `dynamic` parts that rewrite it, and providers that take several cache points get one after the appending
@@ -4251,6 +4324,20 @@ trusted to retain the standing prompt; anything else — an externally supplied 
 or an item produced by a provider-initiated compaction of an ordinary request window — gets the
 standing prompt re-inserted."""
 
+_LEGACY_ENCRYPTED_CONTENT_KEY = 'encrypted_content'
+"""The `CompactionPart.provider_details` key the payload was stored under before `encrypted_content` was a field."""
+
+
+CompactionKind = TypeAliasType('CompactionKind', Literal['summary', 'truncation', 'opaque'])
+"""What a [`CompactionPart`][pydantic_ai.messages.CompactionPart] puts in place of the history it replaced.
+
+- `'summary'`: a readable summary in `content`, possibly alongside a provider's `encrypted_content`. A part with
+  neither, like a failed provider compaction, is an empty summary, which replaces nothing.
+- `'truncation'`: the history was dropped on purpose, and `content` is a note saying so. It's sent with the same
+  frame as a summary for now.
+- `'opaque'`: only a provider's `encrypted_content`, which only a model that accepts it can read.
+"""
+
 
 @dataclass(repr=False)
 class CompactionPart:
@@ -4260,8 +4347,9 @@ class CompactionPart:
     produced by provider-specific compaction mechanisms. They must be round-tripped
     back to the same provider in subsequent requests.
 
-    For Anthropic, `content` contains a readable text summary.
-    For OpenAI, `content` is `None` and the encrypted data is stored in `provider_details`.
+    For Anthropic, `content` contains a readable text summary, and a part from threshold compaction can also
+    carry `encrypted_content`.
+    For OpenAI, `content` is `None` and the compacted history is in `encrypted_content`.
 
     A provider's compaction part lives in a [`ModelResponse`][pydantic_ai.messages.ModelResponse], in
     that provider's own role.
@@ -4279,7 +4367,9 @@ class CompactionPart:
     """The compaction summary text, if available.
 
     For Anthropic: a readable text summary of compacted messages.
-    For OpenAI: `None` (the compacted content is encrypted and stored in `provider_details`).
+    For OpenAI: `None` (the compacted history is in `encrypted_content`).
+    For a `'truncation'`: a note saying what history was dropped. It's required, since a truncation without one
+    replaces nothing.
     """
 
     _: KW_ONLY
@@ -4290,18 +4380,46 @@ class CompactionPart:
     When this field is set, `provider_name` is required to identify the provider that generated this data.
     """
 
+    encrypted_content: str | None = None
+    """The provider's opaque compacted history, which only a model that accepts it can read.
+
+    Supported by:
+
+    * OpenAI Responses (corresponds to the compaction item's `encrypted_content` field)
+    * Anthropic (corresponds to the compaction block's `encrypted_content` field, from threshold compaction)
+
+    When this field is set, `provider_name` is required to identify the provider that generated this data.
+
+    `provider_details` keeps a deprecated copy under the `'encrypted_content'` key, which a part constructed
+    without this field reads it back from, so `replace(part, encrypted_content=None)` alone keeps the payload: to
+    clear it, also drop that key from `provider_details`.
+    """
+
+    kind: CompactionKind = 'summary'
+    """What the part puts in place of the history it replaced; see [`CompactionKind`][pydantic_ai.messages.CompactionKind].
+
+    A part with only `encrypted_content` is `'opaque'`, even when constructed or loaded without a `kind`, as
+    histories stored by earlier versions are. It's only ever derived from `'summary'`, never back, so
+    `replace(opaque_part, content=...)` keeps `'opaque'`: pass `kind='summary'` too. Set `'truncation'` yourself on a part that
+    marks history dropped without a summary, with a note saying so in `content`, like a sliding window's.
+    """
+
     provider_name: str | None = None
     """The name of the provider that generated the compaction.
 
     Compaction data is only sent back to the same provider.
-    Required to be set when `provider_details` or `id` is set.
+    Required to be set when `provider_details`, `id` or `encrypted_content` is set.
     """
 
     provider_details: dict[str, Any] | None = None
     """Additional data returned by the provider that can't be mapped to standard fields.
 
-    For OpenAI: contains `encrypted_content` and other fields from `ResponseCompactionItem`.
+    For OpenAI: the other fields from `ResponseCompactionItem`.
+    For Anthropic: the `signature` of a part from an on-demand compaction request.
     When this field is set, `provider_name` is required to identify the provider that generated this data.
+
+    It also holds a copy of `encrypted_content` under the `'encrypted_content'` key, which is deprecated: read
+    `encrypted_content` instead. A part constructed or loaded with only that key gets `encrypted_content` from it.
     """
 
     metadata: dict[str, Any] | None = None
@@ -4312,6 +4430,29 @@ class CompactionPart:
 
     part_kind: Literal['compaction'] = 'compaction'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    def __post_init__(self) -> None:
+        # Runs on construction, `replace()` and deserialization, so a history stored before `encrypted_content` was
+        # a field, with the payload in `provider_details`, loads into it. The field wins when both are set.
+        # TODO(v3): stop mirroring the payload into `provider_details`, which stores each encrypted blob twice in
+        # serialized histories, UI payloads and durable-execution payloads; only read the legacy key.
+        legacy = self.provider_details.get(_LEGACY_ENCRYPTED_CONTENT_KEY) if self.provider_details else None
+        if self.encrypted_content is None:
+            if isinstance(legacy, str):
+                self.encrypted_content = legacy
+        elif legacy != self.encrypted_content:
+            self.provider_details = {
+                **(self.provider_details or {}),
+                _LEGACY_ENCRYPTED_CONTENT_KEY: self.encrypted_content,
+            }
+        if self.kind == 'summary' and self.encrypted_content and not self.content:
+            self.kind = 'opaque'
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
+        # `encrypted_content` and `kind` were fields.
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        self.__post_init__()
 
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
@@ -4823,14 +4964,23 @@ def _check_speech_part(part: SpeechPart, speaker: Literal['user', 'assistant']) 
         raise ValueError(f'`SpeechPart` in `{owner}.parts` must have `speaker={speaker!r}`, got {part.speaker!r}')
 
 
+def _is_request_compaction_part(part: CompactionPart) -> bool:
+    """Whether `part` can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
+    return (
+        part.provider_name is None
+        and part.id is None
+        and part.provider_details is None
+        and part.encrypted_content is None
+        and part.kind != 'opaque'
+    )
+
+
 def _check_compaction_part(part: CompactionPart, speaker: Literal['user', 'assistant']) -> None:
-    if speaker == 'user' and (
-        part.provider_name is not None or part.id is not None or part.provider_details is not None
-    ):
+    if speaker == 'user' and not _is_request_compaction_part(part):
         raise ValueError(
             'A `CompactionPart` in `ModelRequest.parts` is a summary no provider produced, so it must not '
-            "set `provider_name`, `id` or `provider_details`; a provider's own compaction part belongs "
-            'in `ModelResponse.parts`.'
+            "set `provider_name`, `id`, `encrypted_content` or `provider_details`, or be `'opaque'`; a provider's "
+            'own compaction part belongs in `ModelResponse.parts`.'
         )
 
 
@@ -4995,7 +5145,7 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'application']
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
 """Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
 
 
@@ -5121,6 +5271,27 @@ class ModelSource:
 
 
 @dataclass(frozen=True)
+class ImportedSource:
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another agent harness added to a conversation that was then imported, such as Claude Code's `<system-reminder>` blocks or Codex's environment context."""
+
+    harness: str
+    """The harness the conversation was imported from, as the notes about its content name it, such as `'Claude Code'`."""
+
+    _: KW_ONLY
+
+    source_kind: Literal['imported'] = 'imported'
+    """Source type identifier, used as a discriminator."""
+
+    _author: ClassVar[_ContentAuthor] = 'imported'
+    """Who wrote content from this source, for the lookalike note."""
+
+    @property
+    def authority(self) -> Authority:
+        """Always `'none'`: framework-made source for imported content, which came from another harness's session, whose instructions don't apply here."""
+        return 'none'
+
+
+@dataclass(frozen=True)
 class CapabilitySource:
     """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose source was lowered to its capability's authority ceiling.
 
@@ -5152,14 +5323,14 @@ class CapabilitySource:
 
 
 CapabilityPartSource = Annotated[
-    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | CapabilitySource,
+    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | ImportedSource | CapabilitySource,
     pydantic.Discriminator('source_kind'),
 ]
 """Where a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s content came from, which gives it its [`Authority`][pydantic_ai.messages.Authority].
 
 An [`OperatorSource`][pydantic_ai.messages.OperatorSource] has `'operator'` authority, a
 [`UserSource`][pydantic_ai.messages.UserSource] `'user'`, and a [`ToolResultSource`][pydantic_ai.messages.ToolResultSource]
-or [`ModelSource`][pydantic_ai.messages.ModelSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
+[`ModelSource`][pydantic_ai.messages.ModelSource] or [`ImportedSource`][pydantic_ai.messages.ImportedSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
 has its file's [authority][pydantic_ai.workspaces.Workspace.authority_of], and a
 [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] its capability's authority ceiling.
 """
@@ -5438,6 +5609,8 @@ class CapabilityPart:
             # A kind defined after a message schema was built still loads as itself, so code that finds its parts by
             # type finds them whatever the import order. Dumped with `ModelMessagesTypeAdapter`'s config.
             late_registration=pydantic.ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'),
+            # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
+            skip_unbuildable=False,
         )
 
 
@@ -5983,6 +6156,40 @@ class ModelResponse:
     (if available) are stored in `provider_details['timestamp']`.
     """
 
+    request_timestamp: datetime | None = field(default=None, compare=False, repr=False)
+    """When the request that produced this response was sent: when the model was asked.
+
+    [`timestamp`][pydantic_ai.messages.ModelResponse.timestamp] is when the response was received. This is taken by
+    the model that answers the request, where [`duration`][pydantic_ai.messages.ModelResponse.duration] starts, also
+    for a streamed response, so a durable engine replaying the request keeps the recorded value. A response continued
+    over several requests keeps its first request's, unless a later one replaced it with a fresh response. `None` for a
+    response that wasn't produced by a model request, and in history recorded before responses carried it. Equality
+    and `repr()` leave it out, so read it from the response.
+    """
+
+    duration: timedelta | None = field(default=None, compare=False, repr=False)
+    """How long the model took to produce this response: from sending the request until the response was complete.
+
+    It includes preparing the request, like downloading a file URL that is sent inline rather than fetched by the
+    provider, so a large file can add time spent on the network rather than on the model.
+
+    For a streamed response, it's measured up to the last event the provider sent, so a consumer that is slow to finish
+    reading the stream doesn't add to it. Time a consumer, like a slow `event_stream_handler`, spends on an earlier
+    event does count, as the provider's stream isn't read while it waits. It covers only this response's own request:
+    the attempts that failed before it have their own [`duration`][pydantic_ai.messages.ModelRequestAttempt.duration] in
+    `failed_attempts`, so the total wait for the request is this plus theirs. A response continued over several
+    requests, like Anthropic's `pause_turn`, adds up their durations, without the waits between them. A polled
+    server-side job, like OpenAI background mode, has `None`: the job runs between the polls, which only time each round
+    trip.
+
+    It's measured by the model that answers the request, where the request is sent, so it leaves out time spent before
+    that, like waiting for a [`ConcurrencyLimitedModel`][pydantic_ai.models.concurrency.ConcurrencyLimitedModel]'s
+    limit, and a durable engine replaying the request keeps the recorded value. `None` for a response that wasn't
+    produced by a model request, like one a [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] returned, and
+    in history recorded before responses carried it, which a durable engine replays as `None` too. Equality and `repr()`
+    leave it out, as it differs between otherwise identical responses, so read it from the response.
+    """
+
     kind: Literal['response'] = 'response'
     """Message type identifier, this is available on all parts as a discriminator."""
 
@@ -5991,6 +6198,15 @@ class ModelResponse:
 
     provider_url: str | None = None
     """The base URL of the LLM provider that generated the response."""
+
+    pricing_provider: str | None = None
+    """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
+
+    Set by the model when its provider's prices are another provider's, such as a Pydantic AI Gateway route that
+    serves Doubleword models over the OpenAI API (`gateway/doubleword:...`): `provider_name` stays `'openai'`, which
+    history replay keys on, and [`cost()`][pydantic_ai.messages.ModelResponse.cost] looks the model up under
+    `'doubleword'`. When set, it decides the prices outright, even if `genai-prices` recognises `provider_url`.
+    """
 
     canonical_system: str | None = None
     """The system whose keys verify the stateless signed or encrypted data in this response, when it isn't evident from `provider_name`.
@@ -6172,11 +6388,12 @@ class ModelResponse:
         already holds the gateway-reported cost when available, whereas `cost()` always computes a local estimate
         via `genai-prices`.
 
-        If `cost()` raises `LookupError` because the provider wasn't matched, call `genai_prices.calc_price` directly
-        with an explicit `provider_id`:
+        If `cost()` raises `LookupError` because the provider wasn't matched, set
+        [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] to the `genai-prices` provider whose
+        prices apply:
 
         ```python
-        from genai_prices import calc_price
+        from dataclasses import replace
 
         from pydantic_ai import ModelResponse, RequestUsage, TextPart
 
@@ -6188,24 +6405,14 @@ class ModelResponse:
             provider_name='openai',
         )
 
-        try:
-            price = response.cost()
-        except LookupError:
-            assert response.model_name
-            price = calc_price(
-                response.usage,
-                response.model_name,
-                provider_id='doubleword',
-                genai_request_timestamp=response.timestamp,
-                price_context=response.provider_details,
-            )
+        price = replace(response, pricing_provider='doubleword').cost()
         ```
 
         Raises:
             ValueError: If the response has no `model_name`, omitted usage (`usage.unmeasured_requests` is non-zero)
                 or contains inconsistent usage counts.
             LookupError: If `genai-prices` has no pricing data for the provider or model — for example, on a custom
-                OpenAI-compatible endpoint whose provider `genai-prices` can't infer.
+                OpenAI-compatible endpoint whose provider `genai-prices` can't infer. Set `pricing_provider`, as above.
         """
         if not self.model_name:
             raise ValueError('Model name is required to calculate price')
@@ -6219,6 +6426,7 @@ class ModelResponse:
             model_name=self.model_name,
             provider_api_url=self.provider_url,
             provider_name=self.provider_name,
+            pricing_provider=self.pricing_provider,
             genai_request_timestamp=self.timestamp,
             price_context=self.provider_details,
         )
@@ -6386,41 +6594,23 @@ _StatelessArtifactPredicate: TypeAlias = Callable[[ModelResponse, ModelResponseP
 
 
 def _compaction_part_is_wire_boundary(
-    response: ModelResponse,
-    part: CompactionPart,
-    accepts: _StatelessArtifactPredicate,
-    *,
-    requires_encrypted_content: bool = False,
+    response: ModelResponse, part: CompactionPart, accepts: _StatelessArtifactPredicate
 ) -> bool:
     """Whether a model that `accepts` the part would honor `part` in `response` as a compaction boundary on the wire.
 
     A part is only ever a boundary for a model that can send its compaction data back — its own
     provider, or another with the same canonical system (see
     [`Model.accepts_stateless_artifacts`][pydantic_ai.models.Model.accepts_stateless_artifacts]), the same
-    predicate the adapter renders the part by — and only while it still carries the payload that provider
-    renders. A part carrying neither payload (no encrypted content, and no summary or an empty one) is a failed
-    compaction, a documented no-op, and a boundary for nobody.
+    predicate the adapter renders the part by — and only while it carries a payload. A part carrying neither
+    payload (no encrypted content, and no summary or an empty one) is a failed compaction, a documented no-op,
+    and a boundary for nobody.
 
-    `requires_encrypted_content` is the caller's own render condition, not something derivable from
-    history: the OpenAI Responses adapter sends only the encrypted item, so a part holding just a
-    plaintext summary is unrenderable *for it* even though the same part is perfectly renderable for
-    a text-mode provider. Adapters pass it because they alone know what they will emit; trimming at
-    a part the request then declines to send would drop the history with no summary standing in for
-    it. It is a parameter rather than a lookup on `provider_name` because one adapter serves many
-    provider names — an Azure-backed `OpenAIResponsesModel` reports `'azure'` — so a name table
-    would silently mistreat every alias.
-
-    The default is the history-only reading used by the execution-availability gate, which has no
-    adapter to ask: any payload at all counts. The two can disagree for a part stamped with an
-    encrypted-mode provider that carries only plaintext, where the gate treats it as a boundary the
-    adapter would skip. That errs toward refusing a call rather than toward admitting an unseen
-    tool, and unifying the two properly wants a declared per-model compaction mode (see #7255).
+    The trim, the tool-dispatch gate and the adapters' renderers all read it this way. An adapter that can't send
+    the payload an accepted part carries raises rather than skipping it: the OpenAI Responses API takes only
+    `encrypted_content`, and a part from its own provider that lost it isn't a state to route around, while
+    skipping it after the trim cut at it would drop the history with nothing standing in for it.
     """
-    if not accepts(response, part):
-        return False
-    if part.provider_details and 'encrypted_content' in part.provider_details:
-        return True
-    return not requires_encrypted_content and part.has_content()
+    return accepts(response, part) and (bool(part.encrypted_content) or part.has_content())
 
 
 def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunction]
@@ -7035,6 +7225,11 @@ def sanitize_messages(
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
       using the server-side IAM role. Applies to uploaded files in user content and those nested in
       tool return parts.
+    - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
+      resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
+      Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
+      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
+      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7107,9 +7302,10 @@ def sanitize_messages(
         allowed_file_url_force_download: Additional
             [`FileUrl.force_download`][pydantic_ai.messages.FileUrl.force_download] values to allow.
             `False` is always allowed. Defaults to no additional values.
-        allow_uploaded_files: Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] items
-            from the untrusted input. Off by default, since an uploaded file references an object the model
-            provider fetches using the server-side IAM role.
+        allow_uploaded_files: Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] items, and
+            [`FileUrl`][pydantic_ai.messages.FileUrl]s naming a file the model provider resolves with the
+            application's credentials, from the untrusted input. Off by default, since such a reference names an
+            object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
             On by default; pass `False` only when the history comes from storage the application
@@ -7197,6 +7393,7 @@ class _SanitizeMessagesContext:
     disallowed_url_schemes: set[str] = field(default_factory=set[str])
     reset_force_download_values: set[ForceDownloadMode] = field(default_factory=set[ForceDownloadMode])
     dropped_uploaded_file_providers: set[str] = field(default_factory=set[str])
+    dropped_provider_file_urls: list[FileUrl] = field(default_factory=list[FileUrl])
     stripped_text_metadata: list[TextContent] = field(default_factory=list[TextContent])
     reserved_metadata_messages: list[ModelMessage] = field(default_factory=list[ModelMessage])
     dangling_tool_call_names: list[str] = field(default_factory=list[str])
@@ -7212,6 +7409,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
         disallowed_schemes=context.disallowed_url_schemes,
         reset_force_download_values=context.reset_force_download_values,
         dropped_uploaded_file_providers=context.dropped_uploaded_file_providers,
+        dropped_provider_file_urls=context.dropped_provider_file_urls,
         stripped_text_metadata=context.stripped_text_metadata,
     )
     context.stripped_system_prompt = context.stripped_system_prompt or request_stripped_system_prompt
@@ -7235,6 +7433,7 @@ def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse
         disallowed_schemes=context.disallowed_url_schemes,
         reset_force_download_values=context.reset_force_download_values,
         dropped_uploaded_file_providers=context.dropped_uploaded_file_providers,
+        dropped_provider_file_urls=context.dropped_provider_file_urls,
         stripped_text_metadata=context.stripped_text_metadata,
     )
     if not new_response_parts:
@@ -7303,6 +7502,18 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             f'or service account, so it should only be accepted from trusted clients. To keep uploaded files '
             f'from the client, set `allow_uploaded_files=True`, or pass them on trusted server-side '
             f'`message_history` directly to `Agent.run`.',
+            UserWarning,
+            stacklevel=4,
+        )
+
+    if context.dropped_provider_file_urls:
+        warnings.warn(
+            f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
+            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
+            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
+            f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
+            f'`Agent.run`.',
             UserWarning,
             stacklevel=4,
         )
@@ -7458,19 +7669,19 @@ def _sanitize_request_parts(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> tuple[list[ModelRequestPart], bool, bool]:
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
-    updated in place with any non-allowlisted file URL schemes, `force_download` values, and dropped
-    uploaded file providers encountered, and `stripped_text_metadata` with the user prompt
-    [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
-    return ones whose reserved `__pydantic_ai__` metadata key was dropped.
-    Returns the kept parts, whether any part carrying the system voice
-    ([`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction part) was stripped, and whether a
-    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept, in a form that can't carry client-written system text; see
-    `_client_safe_retry_feedback`.
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are updated in place with any non-allowlisted file URL schemes, `force_download`
+    values, and dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with
+    the user prompt [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
+    return ones whose reserved `__pydantic_ai__` metadata key was dropped. Returns the kept parts, whether any part
+    carrying the system voice ([`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction part) was
+    stripped, and whether a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept,
+    in a form that can't carry client-written system text; see `_client_safe_retry_feedback`.
     """
     stripped_system_prompt = False
     dropped_capability_part = False
@@ -7495,6 +7706,7 @@ def _sanitize_request_parts(
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
+                dropped_provider_file_urls,
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
         elif isinstance(part, ToolReturnPart):
@@ -7508,6 +7720,7 @@ def _sanitize_request_parts(
                     disallowed_schemes,
                     reset_force_download_values,
                     dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                     stripped_text_metadata,
                 )
             )
@@ -7524,23 +7737,24 @@ def _filter_user_content(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
 ) -> list[UserContent]:
     """Sanitize untrusted file references (file URLs and uploaded files) in user content.
 
     Drops file URLs whose scheme isn't in the allowlist, and resets `force_download` values that
     aren't `False` and aren't in `allowed_file_url_force_download` on kept items to `False`. Drops
-    uploaded files unless `allow_uploaded_files` is set.
+    uploaded files and provider file URLs unless `allow_uploaded_files` is set.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
-    updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered.
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
+    dropped uploaded file providers and provider file URLs encountered.
     """
     filtered: list[UserContent] = []
     for item in content:
         if isinstance(item, FileUrl):
-            scheme = urlparse(item.url).scheme.lower()
-            if scheme and scheme not in allowed_file_url_schemes:
-                disallowed_schemes.add(scheme)
+            if not _keeps_file_url(
+                item, allowed_file_url_schemes, allow_uploaded_files, disallowed_schemes, dropped_provider_file_urls
+            ):
                 continue
             item = _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
         elif isinstance(item, UploadedFile) and not allow_uploaded_files:
@@ -7578,6 +7792,31 @@ def _text_without_internal_metadata(item: TextContent) -> TextContent:
     return replace(item, metadata=metadata or None)
 
 
+def _keeps_file_url(
+    item: FileUrl,
+    allowed_file_url_schemes: set[str],
+    allow_uploaded_files: bool,
+    disallowed_schemes: set[str],
+    dropped_provider_file_urls: list[FileUrl],
+) -> bool:
+    """Whether an untrusted [`FileUrl`][pydantic_ai.messages.FileUrl] may be kept.
+
+    One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
+    `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
+    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
+    that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
+    """
+    scheme = urlparse(item.url).scheme.lower()
+    if scheme and scheme not in allowed_file_url_schemes:
+        disallowed_schemes.add(scheme)
+        return False
+    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+        dropped_provider_file_urls.append(item)
+        return False
+    return True
+
+
 def _sanitize_file_url(
     file_url: _FileUrlT,
     allowed_file_url_force_download: set[ForceDownloadMode],
@@ -7602,6 +7841,7 @@ def _sanitize_tool_return_part(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
     """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
@@ -7619,6 +7859,7 @@ def _sanitize_tool_return_part(
         disallowed_schemes,
         reset_force_download_values,
         dropped_uploaded_file_providers,
+        dropped_provider_file_urls,
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
@@ -7637,24 +7878,24 @@ def _sanitize_tool_return_content(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> tuple[bool, ToolReturnContent]:
     """Recursively sanitize file references (file URLs and uploaded files) nested in tool return content.
 
-    Tool return content is an arbitrarily nested structure of files, sequences, and mappings,
-    so any `FileUrl` or `UploadedFile` it contains — including those introduced by multimodal tool
-    returns — is walked and sanitized the same way file references in user content are: file URL
-    schemes and `force_download` are checked, and uploaded files are dropped unless `allow_uploaded_files`
-    is set.
+    Tool return content is an arbitrarily nested structure of files, sequences, and mappings, so any `FileUrl` or
+    `UploadedFile` it contains — including those introduced by multimodal tool returns — is walked and sanitized the
+    same way file references in user content are: file URL schemes and `force_download` are checked, and uploaded files
+    and provider file URLs are dropped unless `allow_uploaded_files` is set.
 
     The reserved `__pydantic_ai__` key of any [`TextContent`][pydantic_ai.messages.TextContent]'s metadata
     is dropped too, keeping the application's own keys: the framework keeps state there, such as the mark an earlier
     version put on a frame a capability wrote, which a client must not be able to claim.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
-    updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered, and `stripped_text_metadata` with the `TextContent` items whose
-    reserved `__pydantic_ai__` metadata key was dropped.
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
+    dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the
+    `TextContent` items whose reserved `__pydantic_ai__` metadata key was dropped.
     """
     if isinstance(content, FileUrl | UploadedFile | TextContent):
         return _sanitize_tool_return_item(
@@ -7665,6 +7906,7 @@ def _sanitize_tool_return_content(
             disallowed_schemes,
             reset_force_download_values,
             dropped_uploaded_file_providers,
+            dropped_provider_file_urls,
             stripped_text_metadata,
         )
     # `ToolReturnContent` is a recursive `TypeAliasType` at runtime (for Pydantic validation)
@@ -7681,6 +7923,7 @@ def _sanitize_tool_return_content(
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
+                dropped_provider_file_urls,
                 stripped_text_metadata,
             )
             if keep:
@@ -7698,6 +7941,7 @@ def _sanitize_tool_return_content(
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
+                dropped_provider_file_urls,
                 stripped_text_metadata,
             )
             if keep:
@@ -7714,6 +7958,7 @@ def _sanitize_tool_return_item(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> tuple[bool, FileUrl | UploadedFile | TextContent]:
     """Sanitize a file reference or text item in tool return content, as `_sanitize_tool_return_content` describes."""
@@ -7723,9 +7968,9 @@ def _sanitize_tool_return_item(
             stripped_text_metadata.append(item)
         return True, sanitized
     if isinstance(item, FileUrl):
-        scheme = urlparse(item.url).scheme.lower()
-        if scheme and scheme not in allowed_file_url_schemes:
-            disallowed_schemes.add(scheme)
+        if not _keeps_file_url(
+            item, allowed_file_url_schemes, allow_uploaded_files, disallowed_schemes, dropped_provider_file_urls
+        ):
             return False, item
         return True, _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
     if not allow_uploaded_files:
@@ -7743,6 +7988,7 @@ def _sanitize_response_parts(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
@@ -7755,11 +8001,11 @@ def _sanitize_response_parts(
     `allow_uploaded_files` is set. Unresolved (dangling) tool calls are stripped separately, from
     the surviving tail, by `sanitize_messages`.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
-    updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered, and `stripped_text_metadata` with the tool return
-    [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata
-    key was dropped.
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
+    dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the tool
+    return [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata key was
+    dropped.
     """
     new_parts: list[ModelResponsePart] = []
     for part in parts:
@@ -7785,6 +8031,7 @@ def _sanitize_response_parts(
                     disallowed_schemes,
                     reset_force_download_values,
                     dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                     stripped_text_metadata,
                 )
             )
@@ -8270,10 +8517,12 @@ class ModelResponseOrigin:
     """
 
     execution_attempt: int = 1
-    """Which execution of the attempt's durable unit streamed the response, starting at `1`.
+    """Which execution of the attempt's durable unit streamed the response.
 
-    It goes up when the durable execution engine runs the same attempt again, like a retried Temporal activity.
-    Outside durable execution, and for engines that don't report it, it's `1`.
+    It goes up each time the durable execution engine runs the same attempt again, like a retried Temporal activity.
+    An engine that counts the attempts of a whole task may skip numbers, and may report more than `1` on a request's
+    first execution, so compare origins with [`supersedes`][pydantic_ai.messages.ModelResponseOrigin.supersedes]
+    rather than reading the value. Outside durable execution, and for engines that don't report it, it's `1`.
     """
 
     @property

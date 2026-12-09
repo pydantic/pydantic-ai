@@ -24,7 +24,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
@@ -65,6 +65,7 @@ _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
 
 
+@positional_args_deprecated('budgets', 'store', 'price', 'on_spend', 'on_unpriced', 'expose_tools', 'clock')
 @dataclass
 class SpendLimits(AbstractCapability[AgentDepsT]):
     """Accumulate spend per window and refuse a request once a window is exhausted.
@@ -105,6 +106,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     budgets: Sequence[Budget[AgentDepsT]] = ()
     """Windows to accumulate against, and which of them can refuse a request."""
 
+    _: KW_ONLY
     store: SpendStore | BatchSpendStore = field(default_factory=InMemorySpendStore)
     """Where counters live. The default holds them for the lifetime of the process.
 
@@ -162,7 +164,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     """
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'spend_limits'
 
     _warned_unpriced: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
@@ -736,8 +737,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         from different sources. This also distinguishes responses when a provider repeats an id.
 
         Provider details and metadata are deliberately excluded because providers may put
-        arbitrary non-serializable objects there. Timestamps and attempt durations are excluded
-        because core measures them on the local clock, and the response's run stamp is excluded
+        arbitrary non-serializable objects there. Timestamps and durations, the response's and its
+        attempts', are excluded because core measures them on the local clock, and the response's run stamp is excluded
         because core adds it only after this wrapper returns. Length-prefixing prevents boundary
         collisions.
         """
@@ -748,6 +749,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 for part in response.parts
             ],
             timestamp=datetime.min.replace(tzinfo=response.timestamp.tzinfo),
+            request_timestamp=None,
+            duration=None,
             failed_attempts=response.failed_attempts and [_stable_attempt(a) for a in response.failed_attempts],
             run_id=None,
             conversation_id=None,
