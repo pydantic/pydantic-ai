@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from douwebot_opencode_result import main, review_result
+from douwebot_opencode_result import main, rejection_reason, review_result
 
 _RESULT = '{"verdict":"APPROVE","comments":[],"discussion":""}'
 _STOP: dict[str, object] = {'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop'}}
@@ -153,5 +153,27 @@ def test_rejected_review_exits_with_its_reason(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(sys, 'argv', ['douwebot_opencode_result.py', str(_stream(tmp_path, 'Private finding.'))])
     with pytest.raises(SystemExit) as raised:
         main()
-    assert raised.value.code == 'OpenCode returned an invalid review: validation failed: json_invalid'
+    assert raised.value.code == (
+        'OpenCode returned an invalid review: validation failed: json_invalid (expected value at line 1 column 1)'
+    )
     assert output.read_text(encoding='utf-8') == ''
+
+
+@pytest.mark.parametrize(
+    ('parsed', 'reason'),
+    [
+        pytest.param(
+            'EOF while parsing a string at line 3 column 12',
+            'validation failed: json_invalid (EOF while parsing a string at line 3 column 12)',
+            id='position',
+        ),
+        pytest.param('unexpected "Private finding" at line 1 column 1', 'validation failed: json_invalid', id='quoted'),
+        pytest.param('Private finding', 'validation failed: json_invalid', id='no-position'),
+    ],
+)
+def test_json_parser_message_names_only_a_position(parsed: str, reason: str) -> None:
+    """The parser's message reaches the job log only when it is shaped like fixed text and a position."""
+    error = ValidationError.from_exception_data(
+        'ReviewResult', [{'type': 'json_invalid', 'loc': (), 'input': 'Private finding', 'ctx': {'error': parsed}}]
+    )
+    assert rejection_reason(error) == reason

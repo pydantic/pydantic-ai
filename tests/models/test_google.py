@@ -347,6 +347,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         args={'temperature': '30°C', 'date': '2022-01-01', 'city': 'London'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -375,6 +376,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -465,7 +467,7 @@ async def test_google_model_retry(allow_model_requests: None, google_provider: G
                     input_text_tokens=57,
                     details={'thoughts_tokens': 124, 'text_prompt_tokens': 57},
                     output_reasoning_tokens=124,
-                    cost=Decimal('0.00146125'),
+                    cost=Decimal('0.00056400'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -510,7 +512,7 @@ async def test_google_model_retry(allow_model_requests: None, google_provider: G
                     input_text_tokens=109,
                     details={'thoughts_tokens': 199, 'text_prompt_tokens': 109},
                     output_reasoning_tokens=199,
-                    cost=Decimal('0.00228625'),
+                    cost=Decimal('0.00088800'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -551,7 +553,7 @@ async def test_google_model_retry(allow_model_requests: None, google_provider: G
                     input_text_tokens=142,
                     details={'thoughts_tokens': 97, 'text_prompt_tokens': 142},
                     output_reasoning_tokens=97,
-                    cost=Decimal('0.0011575'),
+                    cost=Decimal('0.0004740'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1070,6 +1072,20 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'supports_json_mode'),
+    [('gemini-3.1-flash-image', True), ('gemini-nano-banana-2.1', False), ('gemini-nano-banana-3', False)],
+)
+def test_google_json_mode_support_by_image_model(model_name: str, supports_json_mode: bool):
+    """Nano Banana models don't honor JSON mode: 3 rejects it and 2.1 answers with an image.
+
+    A unit test, since with the flags off no JSON mode request is ever sent.
+    """
+    model = GoogleModel(model_name, provider=GoogleProvider(api_key='key'))
+    assert model.profile.get('supports_json_schema_output') is supports_json_mode
+    assert model.profile.get('supports_json_object_output') is supports_json_mode
+
+
+@pytest.mark.parametrize(
     'model_name,supports_penalties',
     [
         ('gemini-2.5-flash', True),
@@ -1083,6 +1099,8 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
         ('gemini-3.5-flash-lite', False),
         ('gemini-3.8-flash', False),
         ('gemini-4-argon', False),
+        ('gemini-nano-banana-2.1', False),
+        ('gemini-nano-banana-3', False),
         # An unrecognized name, like a tuned model's endpoint, keeps sending them.
         ('projects/p/locations/l/endpoints/123', True),
     ],
@@ -1148,10 +1166,13 @@ async def test_google_model_safety_settings(allow_model_requests: None, google_p
                 'model_name': 'gemini-1.5-flash',
                 'model_id': 'google:gemini-1.5-flash',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'google',
                 'provider_url': 'https://generativelanguage.googleapis.com/',
                 'canonical_system': 'google',
+                'pricing_provider': None,
                 'provider_details': {
                     'finish_reason': 'SAFETY',
                     'safety_ratings': [
@@ -1313,7 +1334,7 @@ Overall, today's weather in San Francisco is pleasant, with a mix of sun and clo
                     input_tool_tokens=119,
                     input_text_tool_tokens=119,
                     web_searches=1,
-                    cost=Decimal('0.03931'),
+                    cost=Decimal('0.0366545'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1406,7 +1427,7 @@ Tonight, the skies will remain cloudy with a continued chance of showers, and th
                     input_tool_tokens=286,
                     input_text_tool_tokens=286,
                     web_searches=1,
-                    cost=Decimal('0.03898875'),
+                    cost=Decimal('0.03663500'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1567,7 +1588,7 @@ Hourly forecasts show temperatures remaining in the low 70s during the afternoon
                     input_tool_tokens=102,
                     input_text_tool_tokens=102,
                     web_searches=1,
-                    cost=Decimal('0.04167875'),
+                    cost=Decimal('0.03753800'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1835,7 +1856,7 @@ There is a high chance of rain throughout the day, with some reports stating a 6
                     input_tool_tokens=319,
                     input_text_tool_tokens=319,
                     web_searches=1,
-                    cost=Decimal('0.04112'),
+                    cost=Decimal('0.03745475'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -2454,7 +2475,7 @@ async def test_google_model_thinking_part_from_other_model(
                     input_text_tokens=1106,
                     details={'thoughts_tokens': 1089, 'text_prompt_tokens': 1106},
                     output_reasoning_tokens=1089,
-                    cost=Decimal('0.0200525'),
+                    cost=Decimal('0.00783075'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -2519,7 +2540,7 @@ async def test_google_model_thinking_part_iter(allow_model_requests: None, googl
                     input_text_tokens=34,
                     details={'thoughts_tokens': 787, 'text_prompt_tokens': 34},
                     output_reasoning_tokens=787,
-                    cost=Decimal('0.0126025'),
+                    cost=Decimal('0.0047355'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -2859,7 +2880,11 @@ async def test_google_tool_config_any_with_tool_without_args(
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(
                     input_tokens=27,
                     output_tokens=5,
@@ -2886,6 +2911,7 @@ async def test_google_tool_config_any_with_tool_without_args(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3128,6 +3154,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -3156,6 +3183,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3215,7 +3243,7 @@ async def test_google_text_output_function(allow_model_requests: None, google_pr
                     input_text_tokens=49,
                     details={'thoughts_tokens': 136, 'text_prompt_tokens': 49},
                     output_reasoning_tokens=136,
-                    cost=Decimal('0.00154125'),
+                    cost=Decimal('0.00059175'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -3258,7 +3286,7 @@ async def test_google_text_output_function(allow_model_requests: None, google_pr
                     input_text_tokens=80,
                     details={'thoughts_tokens': 64, 'text_prompt_tokens': 80},
                     output_reasoning_tokens=64,
-                    cost=Decimal('0.00083'),
+                    cost=Decimal('0.00033375'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -3507,7 +3535,7 @@ async def test_google_prompted_output_with_tools(allow_model_requests: None, goo
                     input_text_tokens=125,
                     details={'thoughts_tokens': 395, 'text_prompt_tokens': 125},
                     output_reasoning_tokens=395,
-                    cost=Decimal('0.00422625'),
+                    cost=Decimal('0.00162000'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -3550,7 +3578,7 @@ async def test_google_prompted_output_with_tools(allow_model_requests: None, goo
                     input_text_tokens=156,
                     details={'thoughts_tokens': 121, 'text_prompt_tokens': 156},
                     output_reasoning_tokens=121,
-                    cost=Decimal('0.001535'),
+                    cost=Decimal('0.0006195'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -4918,7 +4946,7 @@ async def test_google_model_file_search_tool(allow_model_requests: None, google_
                         output_reasoning_tokens=257,
                         input_tool_tokens=288,
                         input_text_tool_tokens=288,
-                        cost=Decimal('0.00334875'),
+                        cost=Decimal('0.00134100'),
                     ),
                     model_name='gemini-2.5-pro',
                     model_id='google:gemini-2.5-pro',
@@ -5001,7 +5029,7 @@ Here are some key facts about the Eiffel Tower:
                         output_reasoning_tokens=980,
                         input_tool_tokens=1436,
                         input_text_tool_tokens=1436,
-                        cost=Decimal('0.0145825'),
+                        cost=Decimal('0.00588525'),
                     ),
                     model_name='gemini-2.5-pro',
                     model_id='google:gemini-2.5-pro',
@@ -5106,7 +5134,7 @@ async def test_google_model_file_search_tool_stream(allow_model_requests: None, 
                         output_reasoning_tokens=742,
                         input_tool_tokens=770,
                         input_text_tool_tokens=770,
-                        cost=Decimal('0.00877125'),
+                        cost=Decimal('0.00351000'),
                     ),
                     model_name='gemini-2.5-pro',
                     model_id='google:gemini-2.5-pro',
@@ -5822,6 +5850,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'thought_signature': IsStr()},
                     )
@@ -5852,6 +5881,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7040,7 +7070,7 @@ async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google
 
 
 async def test_google_prepends_empty_user_turn_when_first_content_is_model(google_provider: GoogleProvider):
-    """Test that an empty user turn is prepended when contents start with a model response.
+    """Test that an empty user turn is prepended when contents start with a model function call.
 
     This happens when there's a conversation history with a model response (containing tool calls)
     followed by tool results, but no initial user prompt. The Gemini API requires that function
@@ -7089,6 +7119,72 @@ async def test_google_prepends_empty_user_turn_when_first_content_is_model(googl
                     },
                 ],
             },
+        ]
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_leading_text_model_turn_sent_as_is(
+    allow_model_requests: None, google_provider: GoogleProvider, vcr: Cassette
+):
+    """Gemini accepts contents that start with a text model turn, so no empty user turn is prepended."""
+    agent = Agent(GoogleModel('gemini-3.8-flash', provider=google_provider))
+
+    result = await agent.run(
+        'What is its population? Answer in one sentence.',
+        message_history=[ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])],
+    )
+
+    assert single_request_body(vcr)['contents'] == snapshot(
+        [
+            {'parts': [{'text': 'Hi! I can tell you about Paris.'}], 'role': 'model'},
+            {'parts': [{'text': 'What is its population? Answer in one sentence.'}], 'role': 'user'},
+        ]
+    )
+    assert result.output == snapshot(
+        'The city of Paris has a population of approximately 2.1 million residents, expanding to over 12 million in its greater metropolitan area.'
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_cloud_leading_text_model_turn_sent_as_is(
+    allow_model_requests: None, vertex_provider: GoogleProvider, vcr: Cassette
+):
+    """Google Cloud also accepts contents that start with a text model turn, so no empty user turn is prepended."""
+    agent = Agent(GoogleModel('gemini-3.8-flash', provider=vertex_provider))
+
+    result = await agent.run(
+        'What is its population? Answer in one sentence.',
+        message_history=[ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])],
+    )
+
+    assert single_request_body(vcr)['contents'] == snapshot(
+        [
+            {'parts': [{'text': 'Hi! I can tell you about Paris.'}], 'role': 'model'},
+            {'parts': [{'text': 'What is its population? Answer in one sentence.'}], 'role': 'user'},
+        ]
+    )
+    assert result.output == snapshot(
+        'As of recent estimates, the city proper of Paris has a population of approximately 2.1 million people, with over 12 million living in its greater metropolitan area.'
+    )
+
+
+async def test_google_prepends_empty_user_turn_when_only_content_is_model(google_provider: GoogleProvider):
+    """A model turn with nothing after it still gets an empty user turn first.
+
+    Only a text model turn followed by more turns was verified to be accepted without it, and some models reject a
+    request whose only turn is a model turn, so the empty user turn stays for this case.
+    Unit test (not VCR): an agent run never sends a request that ends with a model turn.
+    """
+    m = GoogleModel('gemini-3.8-flash', provider=google_provider)
+
+    messages: list[ModelMessage] = [ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])]
+    _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert contents == snapshot(
+        [
+            {'role': 'user', 'parts': [{'text': ''}]},
+            {'role': 'model', 'parts': [{'text': 'Hi! I can tell you about Paris.'}]},
         ]
     )
 
@@ -7860,7 +7956,7 @@ async def test_google_model_armor_response_template_text_gets_blocked(
 
 
 _RESPONSE_BLOCK_MODEL_ARMOR_CONFIG: ModelArmorConfigDict = {
-    'response_template_name': 'projects/gen-lang-client-0498264908/locations/europe-west4/templates/pyai-response-template',
+    'response_template_name': f'projects/{os.getenv("GOOGLE_PROJECT", "pydantic-ai")}/locations/europe-west4/templates/pyai-response-template',
 }
 
 
