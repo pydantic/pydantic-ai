@@ -94,7 +94,7 @@ second has a default and the first is annotated `RunContext`; a first parameter 
 returns `bool` (`True` = allow) or a `GuardrailResult`: `allow()`, `block(message=None)`,
 `replace(value)`, `retry(message)`, `approve()`. Any other return value (a `'safe'` label, `None`, a
 `numpy.bool_`) raises `UserError`, since a truthy label read for truthiness would allow the value;
-return `bool(...)` instead.
+return an explicit check such as `label == 'safe'`, and `bool(...)` only for boolean scalars.
 
 | Verdict | `InputGuardrail` | `OutputGuardrail` | `StreamGuardrail` | `ToolGuardrail.guard` (args) | `ToolGuardrail.result_guard` |
 |---|---|---|---|---|---|
