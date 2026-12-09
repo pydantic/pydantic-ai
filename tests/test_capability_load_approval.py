@@ -1,4 +1,4 @@
-"""`defer_loading='require-approval'`: the model's load of a deferred capability needs the user's approval."""
+"""`defer_loading='require_approval'`: the model's load of a deferred capability needs the user's approval."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ from .conftest import iter_message_parts
 APPROVAL_SUFFIX = " (needs the user's approval to load)"
 
 
-def _browser(defer_loading: DeferLoading = 'require-approval') -> Capability[object]:
+def _browser(defer_loading: DeferLoading = 'require_approval') -> Capability[object]:
     def open_page(url: str) -> str:
         return f'opened {url}'
 
@@ -188,7 +188,7 @@ async def test_load_from_code_is_not_gated() -> None:
 
 async def test_catalog_line_says_loading_needs_approval() -> None:
     plain = Capability[object](id='plain', description='Plain.', defer_loading=True)
-    bare = Capability[object](id='bare', defer_loading='require-approval')
+    bare = Capability[object](id='bare', defer_loading='require_approval')
     instructions: list[str] = []
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -227,7 +227,7 @@ async def test_resume_from_history_keeps_an_approved_load() -> None:
 
 
 def _editing(shape: str) -> AbstractCapability[object]:
-    """A `'require-approval'` capability with the id `editing`, as a group, a wrapper, or a wrapper over a group."""
+    """A `'require_approval'` capability with the id `editing`, as a group, a wrapper, or a wrapper over a group."""
 
     def edit_document(doc_id: str) -> str:
         return f'edited {doc_id}'
@@ -235,20 +235,20 @@ def _editing(shape: str) -> AbstractCapability[object]:
     member = Capability[object](instructions='Editing instructions.', tools=[edit_document])
     if shape == 'group':
         return CombinedCapability[object](
-            [member], id='editing', description='Editing.', defer_loading='require-approval'
+            [member], id='editing', description='Editing.', defer_loading='require_approval'
         )
     if shape == 'wrapper':
         return PrefixTools[object](
-            wrapped=member, prefix='doc', id='editing', description='Editing.', defer_loading='require-approval'
+            wrapped=member, prefix='doc', id='editing', description='Editing.', defer_loading='require_approval'
         )
     # The wrapper adopts the group's `id` and `defer_loading`, and is registered for the pair.
-    group = CombinedCapability[object]([member], id='editing', description='Editing.', defer_loading='require-approval')
+    group = CombinedCapability[object]([member], id='editing', description='Editing.', defer_loading='require_approval')
     return PrefixTools[object](wrapped=group, prefix='doc')
 
 
 @pytest.mark.parametrize('shape', ['group', 'wrapper', 'wrapped_group'])
 async def test_require_approval_container_pauses_then_loads(shape: str) -> None:
-    """A `'require-approval'` group or wrapper is deferred as a whole, and its load waits for approval."""
+    """A `'require_approval'` group or wrapper is deferred as a whole, and its load waits for approval."""
     tool_name = 'edit_document' if shape == 'group' else 'doc_edit_document'
     visible_tools: list[list[str]] = []
 
@@ -287,11 +287,11 @@ async def test_require_approval_container_pauses_then_loads(shape: str) -> None:
 
 
 def test_require_approval_validation_matches_true() -> None:
-    """`'require-approval'` is rejected wherever `True` is.
+    """`'require_approval'` is rejected wherever `True` is.
 
     Not a VCR test: the errors are raised at construction, before any model request.
     """
-    for value in (True, 'require-approval'):
+    for value in (True, 'require_approval'):
         with pytest.raises(UserError, match='stable explicit `id` values'):
             Agent(FunctionModel(_model_requests_load), capabilities=[Capability[object](defer_loading=value)])
 
@@ -308,7 +308,7 @@ def test_require_approval_validation_matches_true() -> None:
 
 
 def test_misspelled_require_approval_is_rejected() -> None:
-    """A typo like `'require_approval'`, with an underscore, would leave the capability always on, so it's an error.
+    """A misspelling like `'require-approval'`, with a dash, would leave the capability always on, so it's an error.
 
     The server is native only, so no local MCP toolset is built, which would need the `mcp` package. Not a VCR test:
     the error is raised while the spec is turned into an agent, before any model request.
@@ -319,14 +319,14 @@ def test_misspelled_require_approval_is_rejected() -> None:
         'description': 'Search MCP server.',
         'native': True,
         'local': False,
-        'defer_loading': 'require_approval',
+        'defer_loading': 'require-approval',
     }
-    with pytest.raises(UserError, match="`defer_loading='require_approval'`, which isn't `True`, `False` or"):
+    with pytest.raises(UserError, match="`defer_loading='require-approval'`, which isn't `True`, `False` or"):
         Agent.from_spec({'model': 'test', 'capabilities': [{'MCP': mcp}]})
 
 
 def test_require_approval_round_trips_through_a_spec() -> None:
-    """`'require-approval'` survives `Agent.from_spec`. Not a VCR test: the spec is built before any model request."""
+    """`'require_approval'` survives `Agent.from_spec`. Not a VCR test: the spec is built before any model request."""
     pytest.importorskip('mcp', reason='mcp package not installed')
     agent = Agent.from_spec(
         {
@@ -337,11 +337,11 @@ def test_require_approval_round_trips_through_a_spec() -> None:
                         'url': 'https://mcp.example.com/sse',
                         'id': 'search-mcp',
                         'description': 'Search MCP server.',
-                        'defer_loading': 'require-approval',
+                        'defer_loading': 'require_approval',
                     }
                 }
             ],
         }
     )
     children = agent.root_capability.capabilities
-    assert next(c for c in children if isinstance(c, MCP)).defer_loading == 'require-approval'
+    assert next(c for c in children if isinstance(c, MCP)).defer_loading == 'require_approval'

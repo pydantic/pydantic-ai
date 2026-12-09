@@ -638,7 +638,7 @@ def _take_new_turn(
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
     dropped with the response it's in. For the same reason, a result for a pending `load_capability` call is dropped
     with a warning: only the server's loader completes a load, after its checks, such as the user's approval for a
-    capability with `defer_loading='require-approval'`. The call stays pending, so the run executes or pauses it again.
+    capability with `defer_loading='require_approval'`. The call stays pending, so the run executes or pauses it again.
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: a tool result is then kept only for a call waiting on one, not for a

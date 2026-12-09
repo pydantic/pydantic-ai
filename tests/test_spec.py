@@ -688,7 +688,7 @@ class TestBuildSchemaTypes:
                     'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                     'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                     'defer_loading': {
-                        'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                        'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                         'title': 'Defer Loading',
                     },
                 },
@@ -726,7 +726,7 @@ class TestBuildSchemaTypes:
                     'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                     'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                     'defer_loading': {
-                        'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                        'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                         'title': 'Defer Loading',
                     },
                     'rate': {'title': 'Rate'},
@@ -981,7 +981,7 @@ class TestBuildSchemaTypes:
                     'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                     'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                     'defer_loading': {
-                        'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                        'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                         'title': 'Defer Loading',
                     },
                     'summary': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}], 'title': 'Summary'},
@@ -1153,7 +1153,7 @@ class TestBuildSchemaTypes:
         """Subclasses in a module that imports nothing are described as if they declared the fields they inherit.
 
         `AbstractCapability.defer_loading`'s hint names `DeferLoading`, which resolves in the module declaring it. So
-        one subclass publishes forms that load with `defer_loading='require-approval'`, and one with a required
+        one subclass publishes forms that load with `defer_loading='require_approval'`, and one with a required
         callable publishes no entry, not a name-only entry that can't load. Not a VCR test: schema generation and
         `Agent.from_spec` run before any model request.
         """
@@ -1175,16 +1175,16 @@ class TestBuildSchemaTypes:
             warnings.simplefilter('error')
             schema = AgentSpec.model_json_schema_with_capabilities([labeled, keyed])
         assert schema['$defs']['spec_params_Labeled']['properties']['defer_loading'] == snapshot(
-            {'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}], 'title': 'Defer Loading'}
+            {'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}], 'title': 'Defer Loading'}
         )
         assert [key for key in schema['$defs'] if key.endswith('_Keyed')] == []
         validator = validator_for(schema)(schema)
-        entry: JsonValue = {'Labeled': {'id': 'labeled', 'defer_loading': 'require-approval', 'label': 'y'}}
+        entry: JsonValue = {'Labeled': {'id': 'labeled', 'defer_loading': 'require_approval', 'label': 'y'}}
         spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [entry]}
         assert list(validator.iter_errors(spec)) == []
         capabilities = Agent.from_spec(spec, custom_capability_types=[labeled]).root_capability.capabilities
         assert [(c.defer_loading, c.label) for c in capabilities if isinstance(c, labeled)] == [
-            ('require-approval', 'y')
+            ('require_approval', 'y')
         ]
         assert list(validator.iter_errors({'model': 'test', 'capabilities': ['Keyed']})) != []
 

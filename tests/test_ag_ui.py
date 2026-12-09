@@ -13409,7 +13409,7 @@ async def test_server_message_history_drops_client_supplied_capability_loads():
 async def test_server_message_history_drops_a_client_result_for_a_load_awaiting_approval():
     """With the history on the server, the client can't answer the model's `load_capability` call with a result.
 
-    The call waits on the user's approval for a `defer_loading='require-approval'` capability. A client-supplied
+    The call waits on the user's approval for a `defer_loading='require_approval'` capability. A client-supplied
     result would otherwise complete the load without it, so it's dropped, and the call still waits on the approval.
     """
     tools_seen: list[list[str]] = []
@@ -13425,7 +13425,7 @@ async def test_server_message_history_drops_a_client_result_for_a_load_awaiting_
         return 'refunded'  # pragma: no cover
 
     refunds = Capability[None](
-        id='refunds', description='Refunds.', tools=[refund_status], defer_loading='require-approval'
+        id='refunds', description='Refunds.', tools=[refund_status], defer_loading='require_approval'
     )
     agent = Agent(
         FunctionModel(stream_function=stream_function),

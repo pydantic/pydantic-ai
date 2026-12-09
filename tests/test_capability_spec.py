@@ -2806,7 +2806,7 @@ def test_model_json_schema_with_capabilities():
                     'properties': {
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
@@ -2875,7 +2875,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                     },
@@ -2889,7 +2889,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'retention': {
@@ -2907,7 +2907,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'fraction': {'anyOf': [{'type': 'number'}, {'type': 'null'}], 'title': 'Fraction'},
@@ -2923,7 +2923,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                     },
@@ -2942,7 +2942,7 @@ def test_model_json_schema_with_capabilities():
                     'properties': {
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
@@ -2975,7 +2975,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'working_dir': {
@@ -3008,7 +3008,7 @@ def test_model_json_schema_with_capabilities():
                     'properties': {
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
@@ -3110,7 +3110,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'instructions': {
@@ -3129,7 +3129,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'focus_as_system_prompt': {'title': 'Focus As System Prompt', 'type': 'boolean'},
@@ -3274,7 +3274,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                     },
@@ -3313,7 +3313,7 @@ def test_model_json_schema_with_capabilities():
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                     },
@@ -3456,7 +3456,7 @@ def test_model_json_schema_with_capabilities():
                     'properties': {
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'strategy': {
@@ -3568,7 +3568,7 @@ def test_model_json_schema_with_capabilities():
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {
-                            'anyOf': [{'type': 'boolean'}, {'const': 'require-approval', 'type': 'string'}],
+                            'anyOf': [{'type': 'boolean'}, {'const': 'require_approval', 'type': 'string'}],
                             'title': 'Defer Loading',
                         },
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},

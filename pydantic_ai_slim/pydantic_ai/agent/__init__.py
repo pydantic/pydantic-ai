@@ -6137,11 +6137,11 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
 
 
 def _validate_defer_loading(cap: AbstractCapability[Any]) -> None:
-    """Reject a `defer_loading` that isn't a bool or `'require-approval'`: a typo would leave the capability always on."""
-    if not isinstance(cap.defer_loading, bool) and cap.defer_loading != 'require-approval':
+    """Reject a `defer_loading` that isn't a bool or `'require_approval'`: a typo would leave the capability always on."""
+    if not isinstance(cap.defer_loading, bool) and cap.defer_loading != 'require_approval':
         raise exceptions.UserError(
             f"`{type(cap).__name__}` has `defer_loading={cap.defer_loading!r}`, which isn't `True`, `False` or "
-            "`'require-approval'`."
+            "`'require_approval'`."
         )
 
 
