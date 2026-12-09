@@ -1118,6 +1118,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
     ) -> schema.SetSessionModeResponse | None:
         raise acp.RequestError.method_not_found('session/set_mode')
 
+    # Keep `additional_directories` and `mcp_servers` ahead of `cursor_id` to preserve positional
+    # compatibility with `v2.80.0` (SDK 1.2 inserted `cursor_id` earlier, but dispatches by keyword
+    # and this method only raises `method_not_found`).
     async def fork_session(  # pyright: ignore[reportIncompatibleMethodOverride]
         self,
         session_id: str,
