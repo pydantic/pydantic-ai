@@ -6685,7 +6685,9 @@ def _record_capability_unloads(
     """
     if not has_per_step_capabilities(ctx.deps.capabilities.values()):
         return
-    unloaded = sorted(parse_loaded_capabilities(ctx.state.message_history) - ctx.deps.capabilities.keys())
+    # The whole history, not the post-compaction window: dispatch honors a load before a compaction marker that the
+    # provider answering doesn't recognize, so a capability the factory dropped must be unloaded for that one too.
+    unloaded = sorted(_parse_loaded_capabilities(ctx.state.message_history) - ctx.deps.capabilities.keys())
     if not unloaded:
         return
     part = _messages.CapabilityLoadDeltaPart(unloaded=unloaded)

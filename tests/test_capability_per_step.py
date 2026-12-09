@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CompactionPart,
     FunctionToolResultEvent,
     InstructionDeltaPart,
     LoadCapabilityCallPart,
@@ -1086,6 +1087,35 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                 conversation_id=IsStr(),
             ),
         ]
+    )
+
+
+async def test_capability_loaded_before_a_compaction_marker_is_unloaded_when_the_factory_drops_it() -> None:
+    """A load before a compaction marker can still be honored by a provider that doesn't recognize it, so it's unloaded."""
+
+    def capability_for_step(ctx: RunContext[Deps]) -> Capability[object] | None:
+        return make_refunds() if ctx.deps.refunds_enabled else None
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if responses(messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=Deps,
+        capabilities=[DynamicCapability(capability_for_step, per_run_step=True)],
+    )
+    first = await agent.run('Refund order A1', deps=Deps(refunds_enabled=True))
+    second = await agent.run(
+        message_history=[*first.all_messages(), ModelResponse(parts=[CompactionPart(content='Summary.')])],
+        deps=Deps(refunds_enabled=False),
+    )
+    assert any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded == ['refunds']
+        for message in second.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
     )
 
 

@@ -781,6 +781,8 @@ class Session:
     verified: bool = False
 
 
+KNOWN_CUSTOMERS = {'jane@example.com'}
+
 refunds = Capability[Session](
     id='refunds',
     description='Use for refund eligibility, refund status, or processing a refund.',
@@ -820,6 +822,8 @@ agent = Agent(
 @agent.tool
 def verify_customer(ctx: RunContext[Session], email: str) -> str:
     """Verify the customer's identity."""
+    if email not in KNOWN_CUSTOMERS:  # stands in for a check your server makes, not one the model can supply
+        return f'{email} could not be verified.'
     ctx.deps.verified = True
     return f'{email} is verified.'
 
