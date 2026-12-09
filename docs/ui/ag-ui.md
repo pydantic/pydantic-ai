@@ -122,7 +122,7 @@ agent = Agent('{{ openai:medium }}', instructions='Be fun!')
 
 app = FastAPI()
 
-store = InMemoryConversationStore()  # (2)!
+store = InMemoryConversationStore()  # (1)!
 
 
 def authenticated_user_id(request: Request) -> str:
@@ -132,19 +132,19 @@ def authenticated_user_id(request: Request) -> str:
 
 @app.post('/')
 async def run_agent(request: Request) -> Response:
-    user_id = authenticated_user_id(request)  # (3)!
+    user_id = authenticated_user_id(request)  # (2)!
     return await AGUIAdapter.dispatch_request(
         request,
         agent=agent,
-        conversation_store=store,  # (4)!
+        conversation_store=store,  # (3)!
         conversation_scope=user_id,
-    ) # (1)
+    )  # (4)!
 ```
 
-1. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app, and the `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting the frontend hold it.
-2. Use a database-backed store in production; see [Persistence](../persistence.md).
-3. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
-4. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](./overview.md#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+1. Use a database-backed store in production; see [Persistence](../persistence.md).
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
+3. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](./overview.md#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+4. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app, and the `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting the frontend hold it.
 
 Since `app` is an ASGI application, it can be used with any ASGI server:
 
