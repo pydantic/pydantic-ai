@@ -580,8 +580,8 @@ def _expands_within(value: Any, limit: int) -> bool:
     pending: list[tuple[Any, bool]] = [(value, False)]
     while pending:
         item, children_counted = pending.pop()
-        children = _template_children(item)
-        if children is None or (not children_counted and id(item) in sizes):
+        children = _children_to_count(item, sizes, children_counted)
+        if children is None:
             continue
         if children_counted:
             in_progress.discard(id(item))
@@ -595,6 +595,17 @@ def _expands_within(value: Any, limit: int) -> bool:
             pending.append((item, True))
             pending.extend((child, False) for child in children)
     return True
+
+
+def _children_to_count(item: Any, sizes: dict[int, int], children_counted: bool) -> Collection[Any] | None:
+    """The children of `item` that still need counting, or `None` for a scalar or an object already counted.
+
+    An object already counted is skipped before its children are copied: copying them costs its width for
+    every reference to it.
+    """
+    if not children_counted and id(item) in sizes:
+        return None
+    return _template_children(item)
 
 
 def _has_template(value: Any) -> bool:

@@ -1030,6 +1030,26 @@ def test_a_policy_refuses_arguments_that_expand_past_the_limit():
         _load_checked_greeting(spec)
 
 
+def test_a_policy_enumerates_a_shared_mapping_once_not_once_per_reference(monkeypatch: pytest.MonkeyPatch):
+    """Copying a wide mapping's keys and values for every reference would be quadratic in the spec's size."""
+    from pydantic_ai.agent import spec as spec_module
+
+    wide = {f'k{i}': i for i in range(50)}
+    enumerated: list[object] = []
+    original = spec_module._template_children  # pyright: ignore[reportPrivateUsage]
+
+    def counting(item: Any) -> Any:
+        if item is wide:
+            enumerated.append(item)
+        return original(item)
+
+    monkeypatch.setattr(spec_module, '_template_children', counting)
+
+    assert spec_module._expands_within([wide] * 40, 100_000)  # pyright: ignore[reportPrivateUsage]
+    # Once to push its children and once to add up their sizes, not once per reference.
+    assert len(enumerated) == 2
+
+
 def test_a_policy_refuses_arguments_that_refer_to_themselves():
     spec = _aliased_greeting_spec('loop: &loop [*loop]')
 
