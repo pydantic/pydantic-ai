@@ -5,6 +5,7 @@ import functools
 import json
 import shutil
 import sys
+import warnings
 from collections.abc import Generator, Sequence
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from pydantic import ImportString, TypeAdapter, ValidationError
 
 from .. import __version__, _display, _version_check, models, usage as _usage
 from .._run_context import AgentDepsT
+from .._warnings import PydanticAIDeprecationWarning
 from ..agent import AbstractAgent, Agent
 from ..exceptions import UserError
 from ..messages import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ModelMessage, ModelResponse
@@ -136,8 +138,14 @@ The current date and time is {datetime.now()} {tzname}.
 The user is running {sys.platform}."""
 
 
-def cli_exit(prog_name: str = 'clai'):  # pragma: no cover
-    """Run the CLI and exit."""
+def cli_exit(prog_name: str = 'clai'):
+    """Run the CLI and exit, after warning that `clai` is deprecated in favour of Pax."""
+    warnings.warn(
+        '`clai` (and `pai`) is deprecated in favour of Pax and will be removed in Pydantic AI v3: '
+        'install it with `uv tool install pydantic-ai-pax` and run `pax`.',
+        PydanticAIDeprecationWarning,
+        stacklevel=2,
+    )
     sys.exit(cli(prog_name=prog_name))
 
 

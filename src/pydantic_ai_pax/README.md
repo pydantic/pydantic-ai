@@ -663,10 +663,9 @@ in the reference for the details.
 ## Legacy CLI
 
 Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
-**New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
-two things: it serves the [Web Chat UI](https://pydantic.dev/docs/ai/guides/web/) with `clai web`, and it is what
-`agent.to_cli_sync()` opens from your own code. For a single question, use `pax "..."` or `pax -p ...`,
-which runs one prompt and prints only the answer.
+It is deprecated and will be removed in Pydantic AI v3. Pax replaces it: `pax --agent module:agent --web`
+serves your agent in the browser like `clai web`, `agent.to_cli_sync()` opens Pax when it is installed,
+and `pax "..."` or `pax -p ...` runs one prompt and prints only the answer.
 
 Run it without installing anything:
 
