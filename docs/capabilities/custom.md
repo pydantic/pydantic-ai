@@ -937,7 +937,7 @@ print(logger.nodes)
 
 You can also use `wrap_node_run` to modify graph progression — for example, limiting the number of model requests per run:
 
-```python {title="node_modification_example.py" test="skip" lint="skip"}
+```python {title="node_modification_example.py" test="skip - AgentNode[Any] raises at runtime, see #16646" lint="skip"}
 from dataclasses import dataclass
 from typing import Any
 
@@ -1033,7 +1033,7 @@ print([part.content for part in request.parts if isinstance(part, UserPromptPart
 #> ['Write to me at [email].']
 ```
 
-Return new message and part objects for what you change, as `dataclasses.replace` does here, rather than mutating the ones the history holds. [`ProcessHistory`](process-history.md) runs a history processor function as this hook. [Which hook to use for the history](../hooks.md#which-hook-when) compares it with compaction and request-only changes.
+Return new message and part objects for what you change, as `dataclasses.replace` does here, rather than mutating the ones the history holds. [`ProcessHistory`](process-history.md) runs a history processor function as this hook. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it once over the history it's seeded with, before it connects. [Which hook to use for the history](../hooks.md#which-hook-when) compares it with compaction and request-only changes.
 
 #### Changing what the model sees: steering messages and reminders {#steering-messages-and-reminders}
 
@@ -1353,7 +1353,7 @@ Error hooks use **raise-to-propagate, return-to-recover** semantics:
 
 With multiple capabilities, `on_*_error` hooks fire in **reverse** capability order (like `after_*`). The first capability to return a result **recovers** the error — remaining capabilities' error hooks are not called. If a handler re-raises or raises a new exception, the next capability in the chain sees that exception. [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] is the exception: it answers for the whole chain and propagates straight away, rather than being handed to the next capability as its error.
 
-```python {title="error_hooks_example.py" test="skip" lint="skip"}
+```python {title="error_hooks_example.py" lint="skip"}
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -1604,7 +1604,7 @@ Prefer this over raising from a hook. A `for_agent` that looks for a durability 
 
 [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] wraps another capability and delegates all methods to it — similar to [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] for toolsets. Subclass it to override specific methods while delegating the rest:
 
-```python {title="wrapper_capability_example.py" test="skip" lint="skip"}
+```python {title="wrapper_capability_example.py" lint="skip"}
 from dataclasses import dataclass
 from typing import Any
 
@@ -2057,7 +2057,7 @@ RateLimit = "my_package.capabilities:RateLimit"
 
 Override [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] when the constructor takes types that can't be represented in YAML/JSON. The spec fields should mirror the dataclass fields, but with serializable types:
 
-```python {title="from_spec_override_example.py" test="skip" lint="skip"}
+```python {title="from_spec_override_example.py" lint="skip"}
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any

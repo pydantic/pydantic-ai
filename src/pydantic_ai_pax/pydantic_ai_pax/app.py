@@ -18,6 +18,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.report_tool_errors import ReportToolErrors
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
@@ -31,9 +32,9 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
+from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -59,14 +60,16 @@ def create_agent(model: str | None = None) -> Agent[None, str]:
 def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str]:
     """Build the CLI-owned template; caller-supplied agents are never reconstructed.
 
-    It is named `clai2`, which its run spans carry and which Logfire Agent Control addresses it by.
+    It is named `pax`, which its run spans carry and which Logfire Agent Control addresses it by.
+    It binds harness `ReportToolErrors`, so an exception a plugin or MCP tool raises reaches the model
+    as a failed tool result instead of ending the turn.
     """
     return StockAgent(
         model,
         deps_type=type(None),
         output_type=str,
-        capabilities=[PaxDocs(), _resumed_docs],
-        name='clai2',
+        capabilities=[PaxDocs(), _resumed_docs, ReportToolErrors()],
+        name='pax',
     )
 
 
@@ -128,6 +131,8 @@ async def chat(
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
+    on_resumable_exit: Callable[[str, Path], None] | None = None,
+    agent_folder: Path | None = None,
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
@@ -152,6 +157,11 @@ async def chat(
     time: `/resume` of one the web UI has open shows that one, and the other stays live.
     `only_plugins` loads only those plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
     `/plugins add` load more. Nothing is saved for the plugins it leaves off.
+    `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
+    session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
+    `agent_folder` is where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root to; the
+    trust question is about that folder rather than the one `--worktree` or `--resume` moved to. `None` for the
+    stock agent and an agent you pass yourself.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -179,6 +189,7 @@ async def chat(
         background=background,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        agent_folder=agent_folder,
     )
     with (
         theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
@@ -201,6 +212,7 @@ async def chat(
         async with agent:
             while True:
                 reason: SessionEndReason = 'error'
+                completed = False
                 # The terminal shows this session, live again after a failed reload.
                 shell.join()
                 shell.process.live.focused = shell.live_session.id
@@ -246,6 +258,7 @@ async def chat(
                                 reason = await shell.run()
                             finally:
                                 workers.cancel_scope.cancel()
+                        completed = True
                     except BaseExceptionGroup as exc:
                         if len(exc.exceptions) == 1:
                             raise exc.exceptions[0] from None
@@ -253,7 +266,13 @@ async def chat(
                     finally:
                         served = terminal.served
                         last = await _close_home_shell(
-                            shell, terminal, reason=reason, transcript=transcript, console=console
+                            shell,
+                            terminal,
+                            reason=reason,
+                            completed=completed,
+                            transcript=transcript,
+                            console=console,
+                            on_resumable_exit=on_resumable_exit,
                         )
                 if not last.reload_requested:
                     break
@@ -286,6 +305,13 @@ async def chat(
                     fresh = True
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
+            _report_resumable(last, on_resumable_exit)
+
+
+def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
+    """Hand `report` the ID and directory of the conversation of `shell`, once saved: only then can it be resumed."""
+    if report is not None and (session_id := saved_id(shell.session)) is not None:
+        report(session_id, Path(shell.session.workspace))
 
 
 def _terminal_background(console: Console) -> TerminalBackground:
@@ -311,6 +337,7 @@ def _create_home_shell(
     background: TerminalBackground,
     only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
+    agent_folder: Path | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
     with (
@@ -338,6 +365,7 @@ def _create_home_shell(
             settings_for=settings_for,
             only_plugins=only_plugins,
             launch_plugins=launch_plugins,
+            agent_folder=agent_folder,
         )
 
 
@@ -355,11 +383,20 @@ async def _decide_trust(
     to ask, only its file names to say what answering No leaves untrusted.
     """
     trust = shell.session.trust
-    assert trust is not None, 'create_shell sets the trust of every session it builds'
-    if trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+    if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
         return
     target, detail = await to_thread.run_sync(
-        lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))
+        lambda: (
+            display_path(trust.scope.key),
+            prompt_detail(
+                trust,
+                trust_folder(
+                    shell.session.configured_capabilities,
+                    Path(shell.session.workspace),
+                    agent_folder=shell.session.agent_folder,
+                ),
+            ),
+        )
     )
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
@@ -421,16 +458,25 @@ async def _close_home_shell(
     terminal: Terminal[DepsT, OutputT],
     *,
     reason: SessionEndReason,
+    completed: bool,
     transcript: TranscriptBuffer,
     console: Console,
+    on_resumable_exit: Callable[[str, Path], None] | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Close `shell`, the session Pax started with, unless it closed already; return the session shown last."""
     # The session shown last restarts Pax: `/reload` and `/update` work in it.
     last = terminal.ended_in or shell
-    if not terminal.home_closed:
-        with transcript.capture(console):
-            # It ends for good when another session's reload or exit restarts or ends Pax.
-            await shell.close(reason if last is shell else 'exit')
+    closed = terminal.home_closed
+    try:
+        if not closed:
+            with transcript.capture(console):
+                # It ends for good when another session's reload or exit restarts or ends Pax.
+                await shell.close(reason if last is shell else 'exit')
+            closed = True
+    finally:
+        # An exception is ending Pax, so `chat` gets no further. A session can end with reason `'error'` without one.
+        if not (completed and closed):
+            _report_resumable(last, on_resumable_exit)
     return last
 
 
@@ -490,6 +536,7 @@ def _reload_shell(
             transcript=transcript,
             load_plugins=load_plugins,
             workspace=Path(shell.session.workspace),
+            agent_folder=shell.session.agent_folder,
             settings_for=shell.context.settings_for,
             # The launch's limit, with what `/plugins enable` and `/plugins add` allowed since.
             only_plugins=shell.process.plugins.only,
@@ -561,6 +608,7 @@ def _opener(
             headless=True,
             load_plugins=load_plugins,
             workspace=directory or launched_in,
+            agent_folder=shell.session.agent_folder,
             process=shell.process,
             signals=False,
             settings_for=settings,
