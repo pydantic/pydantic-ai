@@ -7,13 +7,14 @@ import warnings
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, assert_never
+from typing import Any, Literal, NotRequired, assert_never
 
 from genai_prices.types import PriceCalculation
 from opentelemetry.metrics import MeterProvider, get_meter_provider
 from opentelemetry.trace import Span, Tracer, TracerProvider, get_tracer_provider
 from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_json
+from typing_extensions import TypedDict
 
 from pydantic_ai._instrumentation import (
     DEFAULT_INSTRUMENTATION_VERSION,
@@ -84,10 +85,21 @@ def instrument_model(model: Model, instrument: InstrumentationSettings | bool) -
     return model
 
 
-def _instruction_identity(part: InstructionPart) -> dict[str, Any]:
+class _InstructionSourceIdentity(TypedDict):
+    kind: str
+    id: NotRequired[str]
+
+
+class _InstructionIdentity(TypedDict):
+    source: _InstructionSourceIdentity | None
+    name: str | None
+    dynamic: bool
+
+
+def _instruction_identity(part: InstructionPart) -> _InstructionIdentity:
     """Who contributed an instruction part, as `pydantic_ai.instructions` records it."""
     instruction_id = part.id
-    source: dict[str, str] | None = None
+    source: _InstructionSourceIdentity | None = None
     if instruction_id is not None:
         source = {'kind': instruction_id.source.kind}
         if isinstance(instruction_id.source, ToolsetInstructionSource | CapabilityInstructionSource):
