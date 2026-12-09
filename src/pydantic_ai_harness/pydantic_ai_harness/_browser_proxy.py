@@ -136,9 +136,9 @@ async def open_destination(
     """Connect to `host` if the policy allows it, or return `None`.
 
     A connection is asked about as a WebSocket, `data` to `ws://host:port/`, the one kind of connection whose whole
-    policy a listener applies; `PRIVATE_ADDRESS_BLOCK` reads the kind only to resolve every one and ignores the scheme. The lookup is made here
-    rather than in `refusal_reason` so the connection goes to the addresses the policy checked. A host that holds a
-    NUL or does not parse back to itself cannot be classified, so it is refused.
+    policy a listener applies; `PRIVATE_ADDRESS_BLOCK` reads the kind only to resolve every one and ignores the
+    scheme. The lookup is made here rather than in `refusal_reason` so the connection goes to the addresses the
+    policy checked. A host that holds a NUL or does not parse back to itself cannot be classified, so it is refused.
     """
     if '\0' in host:
         return None

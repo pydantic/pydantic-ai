@@ -490,9 +490,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`
   interception, including navigations page scripts start. With `block_private_addresses=True`, `http` and `https`
   connections go through a local proxy that applies the private-address block to the address it dials, so DNS
-  rebinding cannot reach a private address; the domain lists stay with the `Fetch` guard. The preloads or connections that a permitted server's `103 Early Hints` response
-  triggers are not covered, and neither is traffic other than HTTP requests and WebSockets: block it with an egress
-  firewall.
+  rebinding cannot reach a private address; the domain lists stay with the `Fetch` guard. The preloads or connections
+  that a permitted server's `103 Early Hints` response triggers are not covered, and neither is traffic other than
+  HTTP requests and WebSockets: block it with an egress firewall.
 - Under any policy, pages lose FedCM, the Reporting API, Network Error Logging, Web Payments and network prediction
   (prefetch, prerender, preconnect), whose requests the guard does not see. `<link rel="prefetch">` still loads, under
   the egress policy. `chrome-headless-shell` keeps network prediction on, so set `chrome_path` only to Chrome or

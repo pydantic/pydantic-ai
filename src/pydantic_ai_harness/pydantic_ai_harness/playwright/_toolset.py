@@ -1915,15 +1915,16 @@ class PlaywrightBrowserSession:
         """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
 
         `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
-        reaches the web only through it. `getproxies` reads the proxy variables, and on macOS and Windows the system
-        settings when no variable is set.
+        reaches the web only through it. `getproxies` reads the `http_proxy`, `https_proxy` and `all_proxy`
+        variables, and on macOS and Windows the system settings when none is set. Chromium ignores `socks_proxy`, so
+        that variable alone does not count.
 
         The proxy applies the private-address block to every address it dials, so a name that resolved to a public
         address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
         explicitly, so loopback and link-local hosts go through the proxy whatever
         `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
         """
-        if not self.policy.block_private_addresses or getproxies().keys() & {'http', 'https', 'all', 'socks'}:
+        if not self.policy.block_private_addresses or getproxies().keys() & {'http', 'https', 'all'}:
             return None
         if self._proxy is None:
             port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))

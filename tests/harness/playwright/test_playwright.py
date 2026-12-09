@@ -4970,6 +4970,8 @@ class TestEnforcedPolicyPageApis:
         )
         await agent.run('screenshot the page')
         assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
+        proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
+        assert cm.driver.chromium.proxies == [proxy]
 
 
 class _AdmitsEverything(EgressPolicy):
@@ -4998,6 +5000,17 @@ class TestConnectionProxy:
         async with PlaywrightBrowserSession() as session:
             await session.ensure_page()
         assert cm.driver.chromium.proxies == [None]
+
+    async def test_a_socks_proxy_variable_alone_does_not_count_as_a_proxy_that_is_set(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setenv('socks_proxy', 'socks5://proxy.example:1080')
+        async with PlaywrightBrowserSession() as session:
+            await session.ensure_page()
+        assert cm.driver.chromium.proxies == [
+            {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
+        ]
 
     @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
     async def test_a_launched_browser_gets_the_proxy_with_the_address_block(
