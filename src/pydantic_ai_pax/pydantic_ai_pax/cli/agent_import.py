@@ -11,7 +11,7 @@ import yaml
 from pydantic import ValidationError
 
 from pydantic_ai import Agent, AgentSpec
-from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.agent import AbstractAgent, ModelSpec
 from pydantic_ai.exceptions import UserError
 
 SPEC_SUFFIXES = ('.yaml', '.yml', '.json')
@@ -21,6 +21,19 @@ SPEC_SUFFIXES = ('.yaml', '.yml', '.json')
 def is_spec_file(path: str) -> bool:
     """Whether `path` names a YAML or JSON agent spec file rather than `MODULE:ATTR`."""
     return Path(path).suffix.lower() in SPEC_SUFFIXES
+
+
+def imported_from(path: str, folder: Path) -> bool:
+    """Whether the `MODULE:ATTR` agent `path` was imported from a file under `folder`, not from an installed package.
+
+    A `MODULE` that nothing installed provides is found in the directory Pax started in, so the same `--agent`
+    imports a different module, or fails, from another directory.
+    """
+    module = sys.modules.get(path.partition(':')[0]) if not is_spec_file(path) else None
+    if module is None or module.__file__ is None:
+        return False
+    file = Path(module.__file__).resolve()
+    return file.is_relative_to(folder) and not file.is_relative_to(Path(sys.prefix).resolve())
 
 
 def import_agent(path: str) -> tuple[AbstractAgent[None, object], str | None]:
@@ -87,6 +100,12 @@ def _from_spec_file(path: str) -> tuple[AbstractAgent[None, object], str | None]
         raise TypeError(
             f'--agent {path}: the agent needs deps ({", ".join(str(field) for field in fields)}); '
             'pass deps from Python with chat(agent, deps=...) instead'
+        )
+    if isinstance(spec.model, ModelSpec):
+        # Pax's model resolver takes a model name, so a configured provider would be dropped without a word.
+        raise TypeError(
+            f'--agent {path}: a model with a configured provider is not supported yet; '
+            "give the model by name, as 'provider:model', or pass the agent from Python with chat(agent)"
         )
     try:
         agent = Agent.from_spec(spec, defer_model_check=True)

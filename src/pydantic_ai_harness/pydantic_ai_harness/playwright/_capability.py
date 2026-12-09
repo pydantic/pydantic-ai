@@ -143,10 +143,12 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     `api.example.com`. It bounds top-level navigation and the requests a page's
     scripts use to move data (`fetch`, XHR, EventSource, WebSocket, `sendBeacon`);
     passive subresources and sub-frame documents are left alone, so a permitted
-    page keeps its CDN assets and its identity-provider frames. Enforced at two
-    layers: a network route guard aborts a refused request before it leaves, and
-    each tool re-checks the resulting URL and bounces to `about:blank` so
-    disallowed content never reaches the model.
+    page keeps its CDN assets and its identity-provider frames. Enforced at
+    three layers: a network route guard aborts a refused request before it
+    leaves, each tool re-checks the resulting URL and bounces to `about:blank`
+    so disallowed content never reaches the model, and browser-level CDP `Fetch`
+    interception checks redirect hops and worker HTTP requests the route guard
+    misses.
 
     For anything this does not express -- a denylist, apex-only matching, locking
     down every request type, a rule of your own -- pass an `EgressPolicy` as

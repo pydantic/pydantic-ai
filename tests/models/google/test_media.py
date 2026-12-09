@@ -21,13 +21,15 @@ from pydantic_ai import (
     BinaryContent,
     DocumentUrl,
     ImageUrl,
+    ModelRequest,
     TextContent,
     UserPromptPart,
     VideoUrl,
 )
 from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import UploadedFile
+from pydantic_ai.messages import UploadedFile, sanitize_messages
+from pydantic_ai.models import _open_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from ..._inline_snapshot import snapshot
 from ...conftest import try_import
@@ -328,6 +330,35 @@ async def test_uploaded_file_mapping_with_media_type(mapping_model: GoogleModel)
     assert content[0] == {'file_data': {'file_uri': file_uri, 'mime_type': 'application/pdf'}}
 
 
+@pytest.mark.parametrize(
+    'vertex,url',
+    [
+        pytest.param(False, 'https://generativelanguage.googleapis.com/v1beta/files/abc123', id='gemini-files'),
+        pytest.param(True, 'https://generativelanguage.googleapis.com/v1/files/abc123', id='vertex-files'),
+        pytest.param(True, 'files/abc123', id='vertex-bare-files-name'),
+        pytest.param(True, 'https://storage.googleapis.com/bucket/uploads/u1/report.pdf', id='vertex-storage'),
+    ],
+)
+async def test_client_file_url_naming_a_provider_file_maps_to_file_uri(
+    mapping_model: GoogleModel, vertex_mapping_model: GoogleModel, vertex: bool, url: str
+):
+    """The model maps these file URLs to `file_uri` for Google to resolve with the application's credentials, so
+    `sanitize_messages` drops them from client history."""
+    model = vertex_mapping_model if vertex else mapping_model
+    part = UserPromptPart(content=['Quote this.', DocumentUrl(url, media_type='application/pdf')])
+
+    content = await model._map_user_prompt(part)  # pyright: ignore[reportPrivateUsage]
+    assert content[1] == {'file_data': {'file_uri': url, 'mime_type': 'application/pdf'}}
+
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = sanitize_messages([ModelRequest(parts=[part])])
+    sanitized_part = sanitized[0].parts[0]
+    assert isinstance(sanitized_part, UserPromptPart)
+    assert await model._map_user_prompt(sanitized_part) == [  # pyright: ignore[reportPrivateUsage]
+        {'text': 'Quote this.'}
+    ]
+
+
 async def test_uploaded_file_wrong_provider(allow_model_requests: None, mapping_model: GoogleModel):
     """Test that UploadedFile with wrong provider raises an error in GoogleModel."""
     agent = Agent(mapping_model)
@@ -430,7 +461,7 @@ async def test_gcs_video_url_raises_error_on_google(mapping_model: GoogleModel):
 
     video = VideoUrl(url='gs://bucket/video.mp4')
 
-    with pytest.raises(ValueError, match='URL protocol "gs" is not allowed'):
+    with _open_request_download_budget(), pytest.raises(ValueError, match='URL protocol "gs" is not allowed'):
         await mapping_model._map_user_prompt(UserPromptPart(content=[video]))  # pyright: ignore[reportPrivateUsage]
 
 
@@ -446,7 +477,7 @@ async def test_gcs_video_url_raises_error_on_google(mapping_model: GoogleModel):
 async def test_http_video_url_downloads_on_google(mapping_model: GoogleModel, mocker: MockerFixture):
     """HTTP VideoUrls are downloaded on the Gemini API (google) with video_metadata preserved."""
     mock_download = mocker.patch(
-        'pydantic_ai.models.google.download_item',
+        'pydantic_ai.models.google._download_item',
         return_value={'data': b'fake video data', 'data_type': 'video/mp4'},
     )
 
