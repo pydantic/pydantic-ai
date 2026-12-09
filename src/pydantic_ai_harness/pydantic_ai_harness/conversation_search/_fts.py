@@ -1,7 +1,8 @@
 """`SqliteIndexedHistorySource`: search through an FTS5 index kept in the database a `SqliteStepStore` writes.
 
-The index stores each run's durable record, one row per message: the message, the words the search
-ranks, and the keys the inherited-history dedup compares. A search refreshes a run's rows when the
+The index stores no messages: one row per message of each run's durable record, holding the words the
+search ranks and the keys that identify the message. The messages around a match are reloaded from the
+store, so binary content is not copied into the index. A search refreshes a run's rows when the
 run's `complete` snapshots changed since they were indexed, so the write path needs no hook, and a
 database written before the index existed is indexed by its first search.
 
@@ -24,7 +25,7 @@ import anyio.to_thread
 
 from pydantic_ai import __version__ as pydantic_ai_version
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import InstructionDeltaPart, ModelMessage, ModelMessagesTypeAdapter, ModelRequest
+from pydantic_ai.messages import InstructionDeltaPart, ModelMessage, ModelRequest
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._version import harness_version
 from pydantic_ai_harness.conversation_search._source import HistoryMatch, SnapshotHistorySource, message_hash
@@ -55,7 +56,7 @@ _TABLES = (
     'snapshot_count INTEGER NOT NULL, format_version TEXT NOT NULL) WITHOUT ROWID',
     'CREATE TABLE IF NOT EXISTS conversation_search_messages ('
     'id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, '
-    'deltas TEXT NOT NULL, length INTEGER NOT NULL, words TEXT NOT NULL, message TEXT NOT NULL, '
+    'deltas TEXT NOT NULL, length INTEGER NOT NULL, words TEXT NOT NULL, '
     'UNIQUE (run_id, position))',
 )
 
@@ -117,8 +118,6 @@ class _IndexedMessage:
     """The words the search ranks, space separated."""
     length: int
     """How many `words` there are, for BM25 length normalization."""
-    message: str
-    """The message as JSON, so a match is returned from the same rows it was found in."""
 
 
 def _delta_keys(message: ModelMessage) -> str:
@@ -147,7 +146,6 @@ def _indexed(history: list[ModelMessage]) -> list[_IndexedMessage]:
                 deltas=_delta_keys(message),
                 words=' '.join(words),
                 length=len(words),
-                message=ModelMessagesTypeAdapter.dump_json([message]).decode(),
             )
         )
     return indexed
@@ -249,14 +247,11 @@ class _IndexReader:
             (json.dumps(dict(spans)), _match_expression(terms)),
         ).fetchall()
 
-    def window(self, run_id: str, start: int, end: int) -> list[ModelMessage]:
-        """The run's messages at positions `start` up to `end`, in order."""
-        rows = self._conn.execute(
-            'SELECT message FROM conversation_search_messages '
-            'WHERE run_id = ? AND position >= ? AND position < ? ORDER BY position',
-            (run_id, start, end),
-        )
-        return [message for (row,) in rows for message in ModelMessagesTypeAdapter.validate_json(row)]
+    def registrations(self, run_ids: Sequence[str]) -> dict[str, str]:
+        """Each still-registered run's registration."""
+        return {
+            run_id: registration for run_id, registration, _, _ in self._conn.execute(_CURRENT_STATE, (_ids(run_ids),))
+        }
 
 
 class _SqliteSearchIndex:
@@ -333,11 +328,8 @@ class _SqliteSearchIndex:
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
                 'INSERT INTO conversation_search_messages '
-                '(run_id, position, hash, deltas, words, length, message) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                [
-                    (run_id, position, m.hash, m.deltas, m.words, m.length, m.message)
-                    for position, m in enumerate(messages)
-                ],
+                '(run_id, position, hash, deltas, words, length) VALUES (?, ?, ?, ?, ?, ?)',
+                [(run_id, position, m.hash, m.deltas, m.words, m.length) for position, m in enumerate(messages)],
             )
             conn.execute(
                 'INSERT OR REPLACE INTO conversation_search_runs '
@@ -354,9 +346,20 @@ class _SqliteSearchIndex:
             return query(_IndexReader(conn))
 
 
+@dataclass(frozen=True, kw_only=True)
+class _Window:
+    """Where a match and its context sit, and what identifies them when the run is reloaded."""
+
+    run: RunRecord
+    registration: str
+    start: int
+    keys: list[tuple[str, str]]
+    """`(hash, delta keys)` of each message in the window."""
+
+
 def _matches(
     reader: _IndexReader, runs: list[RunRecord], terms: list[str], limit: int, context_lines: int
-) -> list[HistoryMatch]:
+) -> list[_Window]:
     """Rank the in-scope messages holding one of `terms` and return the windows around the best."""
     keys = reader.message_keys({run.run_id: run.conversation_id for run in runs})
     spans = _searchable_spans(keys)
@@ -373,10 +376,11 @@ def _matches(
         reader.total_length(spans) / n,
         Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
     )
-    matches: list[HistoryMatch] = []
+    registrations = reader.registrations(list(spans))
+    windows: list[_Window] = []
     shown: set[tuple[str, int]] = set()
     for index, _ in ranked:
-        if len(matches) == limit:
+        if len(windows) == limit:
             break
         run_id, position, _ = candidates[index]
         if (run_id, position) in shown:
@@ -385,15 +389,10 @@ def _matches(
         end = min(len(keys[run_id]), position + context_lines + 1)
         # A later match inside this window would repeat the same lines.
         shown.update((run_id, shown_position) for shown_position in range(start, end))
-        matches.append(
-            HistoryMatch(
-                messages=reader.window(run_id, start, end),
-                conversation_id=by_run[run_id].conversation_id,
-                run_id=run_id,
-                first_index=start,
-            )
+        windows.append(
+            _Window(run=by_run[run_id], registration=registrations[run_id], start=start, keys=keys[run_id][start:end])
         )
-    return matches
+    return windows
 
 
 class SqliteIndexedHistorySource:
@@ -440,7 +439,31 @@ class SqliteIndexedHistorySource:
         if not terms:
             return []
         await self._index.refresh([run.run_id for run in runs], self._load)
-        return await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
+        windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
+        return await self._reload(windows)
+
+    async def _reload(self, windows: list[_Window]) -> list[HistoryMatch]:
+        """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""
+        run_ids = list(dict.fromkeys(window.run.run_id for window in windows))
+        histories = {run_id: await self._history.run_history(run_id=run_id) for run_id in run_ids}
+        # Read after the histories, so a run id reused before or during the reload is caught.
+        registrations = await self._index.read(lambda reader: reader.registrations(run_ids))
+        matches: list[HistoryMatch] = []
+        for window in windows:
+            run_id = window.run.run_id
+            messages = histories[run_id][window.start : window.start + len(window.keys)]
+            keys = [(message_hash(message), _delta_keys(message)) for message in messages]
+            if keys != window.keys or registrations.get(run_id) != window.registration:
+                continue
+            matches.append(
+                HistoryMatch(
+                    messages=messages,
+                    conversation_id=window.run.conversation_id,
+                    run_id=run_id,
+                    first_index=window.start,
+                )
+            )
+        return matches
 
     async def _load(self, run_id: str) -> list[_IndexedMessage]:
         # Rendering a long run is CPU work, so it runs off the event loop.

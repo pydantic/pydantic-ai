@@ -76,7 +76,7 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 ## Indexed search
 
-A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading it, pass a `SearchableHistorySource` instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships one for a `SqliteStepStore`; for other storage, [write your own](#your-own-searchable-source).
+A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading and ranking all of it, pass a `SearchableHistorySource` instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships one for a `SqliteStepStore`; for other storage, [write your own](#your-own-searchable-source).
 
 ### SQLite step store
 
@@ -100,7 +100,7 @@ agent = Agent(
 
 - **Setup.** Construction raises a `UserError` unless the store is a `SqliteStepStore` itself (not a subclass) created with `database=` and the default `media_store` or `None`, and Python's SQLite has FTS5.
 - **Ranking.** BM25 with `k1=1.5` and `b=0.75` over every in-scope message, using the statistics of those messages alone, so other conversations cannot change the order. FTS5 query operators are not interpreted. The scope, `run_id` and inherited-history rules are the scan's.
-- **Index.** The first search indexes the in-scope runs; later searches re-index only runs whose `complete` snapshots changed. The index is the tables whose names start with `conversation_search_`, which hold a copy of each message. Deleting a run's row removes its messages.
+- **Index.** The first search indexes the in-scope runs; later searches re-index only runs whose `complete` snapshots changed. The index is the tables whose names start with `conversation_search_`, which hold the words of each message but no binary content. A search reloads the runs that have a match, and drops a match whose run changed in the meantime. Deleting a run's row removes its messages.
 - **Errors.** A SQLite error, such as `database is locked` after the 30-second busy timeout, propagates like any other tool error. So does a `ValueError` for an in-scope run id holding a NUL character.
 - **Deleting runs.** Once the index exists, deleting a run needs FTS5, so a process whose SQLite lacks it cannot delete runs from that database. FTS5 can keep words of a deleted message in its own tables until it merges them away.
 

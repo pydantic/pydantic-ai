@@ -6,6 +6,7 @@ over an `InMemoryStepStore` seeded identically.
 
 from __future__ import annotations
 
+import base64
 import re
 import sqlite3
 from dataclasses import replace
@@ -19,6 +20,7 @@ import pytest
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    BinaryContent,
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
@@ -366,13 +368,13 @@ class TestSqliteIndexedHistorySource:
                 raced.append(True)
                 # The other process indexes the run between this search's check and its write.
                 await _search(_toolset(SqliteStepStore(database=database)), 'moose')
-                await _write(database, "UPDATE conversation_search_messages SET hash = 'written-first'")
+                await _write(database, 'UPDATE conversation_search_messages SET length = 99')
             return await original(source, run_id=run_id)
 
         monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
 
         assert 'the MOOSE note' in await _search(_toolset(store), 'moose')
-        assert _rows(database, 'SELECT run_id, hash FROM conversation_search_messages') == [('r1', 'written-first')]
+        assert _rows(database, 'SELECT run_id, length FROM conversation_search_messages') == [('r1', 99)]
 
     async def test_instruction_change_keys_survive_a_core_repr_change(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -475,7 +477,7 @@ class TestSqliteIndexedHistorySource:
 
         rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
         assert 'secret' not in rendered
-        assert 'secret' in str(_rows(database, 'SELECT message FROM conversation_search_messages'))
+        assert 'secret' in str(_rows(database, 'SELECT words FROM conversation_search_messages'))
 
     async def test_a_run_reregistered_while_indexing_keeps_none_of_the_old_text(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -497,6 +499,64 @@ class TestSqliteIndexedHistorySource:
 
         rendered = await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c2')
         assert 'secret' not in rendered
+
+    async def test_a_window_shifted_by_pruning_after_ranking_is_dropped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', max_snapshots_per_run=1)
+        await _seed_run(store, 'r1', [_user('an opening'), _user('the TAPIR note')])
+        original = SnapshotHistorySource.run_history
+        calls: list[str] = []
+
+        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+            calls.append(run_id)
+            # The second load is the reload of the ranked window.
+            if len(calls) == 2:
+                await store.save_snapshot(
+                    ContinuableSnapshot(run_id='r1', step_index=1, messages=[_user('the TAPIR note')])
+                )
+            return await original(source, run_id=run_id)
+
+        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+
+        assert 'No matches' in await _search(_toolset(store, context_lines=0), 'tapir')
+        assert len(calls) == 2
+
+    async def test_a_window_of_a_run_id_reused_after_ranking_is_dropped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the TAPIR note')], conversation_id='c1', minute=1)
+        original = SnapshotHistorySource.run_history
+        calls: list[str] = []
+
+        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+            calls.append(run_id)
+            if len(calls) == 2:
+                # The same text under the same id, now another conversation's: only the registration differs.
+                await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+                await store.register_run(RunRecord(run_id='r1', conversation_id='c2', started_at=_started(2)))
+            return await original(source, run_id=run_id)
+
+        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+
+        rendered = await _search(_toolset(store, scope='conversation'), 'tapir', conversation_id='c1')
+
+        assert 'No matches' in rendered
+        assert len(calls) == 2
+
+    async def test_binary_content_is_not_copied_into_the_index(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        data = b'PELICANBYTES' * 8
+        prompt = UserPromptPart(content=['the PELICAN picture', BinaryContent(data=data, media_type='image/png')])
+        await _seed_run(store, 'r1', [ModelRequest(parts=[prompt])])
+
+        assert 'the PELICAN picture' in await _search(_toolset(store), 'pelican')
+        stored = str(_rows(database, 'SELECT * FROM conversation_search_messages'))
+        assert 'pelicanbytes' not in stored.lower()
+        assert base64.b64encode(data).decode() not in stored
 
     async def test_a_run_id_holding_a_nul_raises(self, tmp_path: Path) -> None:
         """Older SQLite cuts a JSON string at a NUL, which would let `other\x00x` select `other`'s rows."""
