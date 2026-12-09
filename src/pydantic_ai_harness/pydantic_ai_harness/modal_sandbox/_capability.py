@@ -143,6 +143,16 @@ def _removed_arguments_message(names: list[str]) -> str:
     )
 
 
+class _RunBackend(ModalSandboxBackend):
+    """The backend `ModalSandbox` builds for one run, which creates its sandbox under a name derived from the run."""
+
+    def __init__(self, *, create_name: str | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
+        # earlier attempt created instead of creating a second one.
+        self._create_name = create_name
+
+
 def _sandbox_id_ref(sandbox_id: object) -> WorkspaceRef | None:
     """The ref the deprecated `sandbox_id=` names.
 
@@ -374,7 +384,8 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         """Build a backend without performing Modal I/O."""
         if ref is not None and ref.provider != 'modal':
             return None
-        backend = ModalSandboxBackend(
+        return _RunBackend(
+            create_name=run_create_name('modal', self.id, ctx.run_id, ctx.conversation_id),
             ref=ref or self._sandbox_id_ref,
             image=self.image,
             app_name=self.app_name,
@@ -387,10 +398,6 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
             client=self.client,
             desktop=self.desktop,
         )
-        # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
-        # earlier attempt created instead of creating a second one.
-        backend._create_name = run_create_name('modal', self.id, ctx)  # pyright: ignore[reportPrivateUsage]
-        return backend
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         # The previous `ModalSandbox` registered its own tools, so `ModalSandbox(image=...)` on its

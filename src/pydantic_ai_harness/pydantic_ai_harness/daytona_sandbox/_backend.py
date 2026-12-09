@@ -157,6 +157,11 @@ def _in_deleted_state(sandbox: AsyncSandbox) -> bool:
     return sandbox.state in (daytona.SandboxState.DESTROYING, daytona.SandboxState.DESTROYED)
 
 
+def _in_idle_state(sandbox: AsyncSandbox) -> bool:
+    """Whether Daytona stopped, archived or paused `sandbox` while idle; starting it brings it back."""
+    return sandbox.state in (daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED)
+
+
 def _unavailable_message(sandbox_id: str) -> str:
     return (
         f'The Daytona sandbox {sandbox_id!r} no longer exists (it was deleted). '
@@ -225,7 +230,7 @@ async def _probe(sandbox: AsyncSandbox) -> WorkspaceUnavailableError | None:
         return None
     if _in_deleted_state(sandbox):
         return WorkspaceUnavailableError(_unavailable_message(sandbox.id))
-    if sandbox.state in (daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED):
+    if _in_idle_state(sandbox):
         return WorkspaceUnavailableError(
             f'The Daytona sandbox {sandbox.id!r} was stopped while idle; a later run that attaches to it '
             "starts it again. Pass `workspace='new'` to start a fresh sandbox."
@@ -579,8 +584,14 @@ class DaytonaSandboxBackend(
         if self._create_name is None:
             self._create_name = f'pydantic-ai-{uuid.uuid4().hex}'
         name = self._create_name
-        if (existing := await self._find_created(client, name)) is not None:
-            return existing
+        if (existing := await self._lookup(client, name)) is not None:
+            if not _in_deleted_state(existing):
+                return await self._resume(existing)
+            # Daytona is deleting the sandbox an earlier attempt created under this name, and it can't
+            # come back. Its name may stay taken until the deletion completes, which nothing bounds, so
+            # this attempt creates under a fresh name instead of conflicting or waiting. Only this
+            # attempt then loses recovery by the run's name in another worker.
+            self._create_name = name = f'pydantic-ai-{uuid.uuid4().hex}'
         env_vars = dict(self._env)
         if self._desktop_size is not None:
             width, height = self._desktop_size
@@ -621,13 +632,28 @@ class DaytonaSandboxBackend(
         )
 
     async def _find_created(self, client: AsyncDaytona, name: str) -> AsyncSandbox | None:
-        """The sandbox an earlier create under `name` made, once it has started; `None` if Daytona has none."""
+        """The sandbox an earlier create under `name` made, once it runs; `None` if Daytona has none or is deleting it."""
+        sandbox = await self._lookup(client, name)
+        if sandbox is None or _in_deleted_state(sandbox):
+            return None
+        return await self._resume(sandbox)
+
+    async def _lookup(self, client: AsyncDaytona, name: str) -> AsyncSandbox | None:
+        """The sandbox Daytona has under `name`, in whatever state, or `None`."""
         async with _mapped_errors('Could not start Daytona sandbox'):
             try:
-                sandbox = await client.get(name, request_timeout=_REQUEST_TIMEOUT)
+                return await client.get(name, request_timeout=_REQUEST_TIMEOUT)
             except daytona.DaytonaNotFoundError:
                 return None
-            if sandbox.state != daytona.SandboxState.STARTED:
+
+    async def _resume(self, sandbox: AsyncSandbox) -> AsyncSandbox:
+        """Bring a sandbox an earlier create made to the started state."""
+        async with _mapped_errors('Could not start Daytona sandbox'):
+            if _in_idle_state(sandbox):
+                # A retry can come long after the attempt that created it, once Daytona stopped it
+                # while idle; start it again, as attaching does.
+                await sandbox.start(timeout=_LIFECYCLE_TIMEOUT)
+            elif sandbox.state != daytona.SandboxState.STARTED:
                 # The SDK's `create` stops waiting for a slow start once the sandbox exists.
                 await sandbox.wait_for_sandbox_start(timeout=_LIFECYCLE_TIMEOUT)
         return sandbox

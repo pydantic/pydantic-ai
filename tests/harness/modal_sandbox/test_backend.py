@@ -870,7 +870,6 @@ class TestCreate:
         [
             ('InvalidError', 'Could not start Modal sandbox: failed'),
             ('NotFoundError', 'Could not start Modal sandbox: failed'),
-            ('AlreadyExistsError', 'Could not start Modal sandbox: failed'),
             ('ExecutionError', 'Could not start Modal sandbox: failed'),
             ('AuthError', 'Modal rejected the credentials'),
         ],
@@ -883,6 +882,15 @@ class TestCreate:
         with pytest.raises(WorkspaceUnavailableError, match=match) as exc:
             await started()
         assert type(exc.value) is WorkspaceUnavailableError
+
+    async def test_a_taken_name_that_cannot_be_reattached_is_left_for_a_retry(self, fake_modal: FakeModal) -> None:
+        # The backend names its sandboxes after the run, so another attempt of the run holds the name.
+        # Recovery found nothing to reattach to now; the next attempt reattaches or creates.
+        error = fake_modal.exception('AlreadyExistsError')('taken')
+        fake_modal.create_error = error
+        with pytest.raises(type(error)) as exc:
+            await started()
+        assert exc.value is error
 
     async def test_create_timeout_mentions_image_build_or_pull(
         self, fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch

@@ -9,13 +9,12 @@ import math
 import posixpath
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Any, TypeVar
+from typing import TypeVar
 
 import anyio
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
-from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
@@ -84,8 +83,10 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
 
 
-def run_create_name(provider: str, capability_id: str | None, ctx: RunContext[Any]) -> str | None:
-    """The name for the sandbox `ctx`'s run creates through a capability, or `None` outside a run.
+def run_create_name(
+    provider: str, capability_id: str | None, run_id: str | None, conversation_id: str | None
+) -> str | None:
+    """The name for the sandbox a run creates through a capability, or `None` without a `run_id`.
 
     A durable `ensure` that fails after the provider created the sandbox, but before its ref was
     journaled, is retried with a new backend built from the same run context, possibly in another
@@ -96,9 +97,9 @@ def run_create_name(provider: str, capability_id: str | None, ctx: RunContext[An
     get their own sandboxes. Runs given the same `run_id` and `conversation_id` share the sandbox, as a
     retry of the same run must. The IDs are hashed so the name fits the providers' name rules.
     """
-    if ctx.run_id is None:
+    if run_id is None:
         return None
-    key = json.dumps([provider, capability_id, ctx.conversation_id, ctx.run_id])
+    key = json.dumps([provider, capability_id, conversation_id, run_id])
     return f'pydantic-ai-{hashlib.sha256(key.encode()).hexdigest()[:32]}'
 
 

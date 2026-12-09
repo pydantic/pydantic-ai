@@ -17,6 +17,7 @@ import pydantic_ai_harness.modal_sandbox as modal_sandbox_package
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, PrefixTools
+from pydantic_ai.durable_exec import JSON_CODEC, DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -45,6 +46,7 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.modal_sandbox import ModalSandbox, ModalSandboxBackend, ModalSandboxNoToolsWarning
 
+from .._recording_durability import RecordingDurability
 from .._tool_calls import call_tools
 from .conftest import skip_or_fail_live_tier
 from .fake_modal import FakeModal
@@ -769,6 +771,21 @@ class _LostLookup:
         raise RuntimeError('worker lost')
 
 
+def _run_ctx(run_id: str) -> RunContext[None]:
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id='conversation-1')
+
+
+def _in_another_worker(ctx: RunContext[None]) -> RunContext[Any]:
+    """`ctx` as a durable unit in another worker gets it: serialized to JSON and restored."""
+    payload = JSON_CODEC.dump(dict[str, object], DurableRunContext.serialize_run_context(ctx))
+    return DurableRunContext.restore(
+        JSON_CODEC.load(dict[str, object], payload),
+        deps=None,
+        agent=None,
+        engine_spec=RecordingDurability.engine_spec,
+    )
+
+
 async def _crash_after_create(
     fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch, capability: ModalSandbox[None], ctx: RunContext[None]
 ) -> None:
@@ -782,16 +799,12 @@ async def _crash_after_create(
             await Workspace(crashed).working_dir()
 
 
-async def _ensure(capability: ModalSandbox[None], ctx: RunContext[None]) -> WorkspaceRef | None:
+async def _ensure(capability: ModalSandbox[None], ctx: RunContext[Any]) -> WorkspaceRef | None:
     """Run a durable `ensure` attempt as the unit does: a new backend from `get_workspace(ctx, ref=None)`."""
     backend = capability.get_workspace(ctx, ref=None)
     assert backend is not None
     await Workspace(backend).working_dir()
     return backend.ref
-
-
-def _run_ctx(run_id: str) -> RunContext[None]:
-    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id='conversation-1')
 
 
 async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_attempt_created(
@@ -805,13 +818,33 @@ async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_att
     await _crash_after_create(fake_modal, monkeypatch, capability, _run_ctx('run-1'))
     assert len(fake_modal.sandboxes) == 1
 
-    assert await _ensure(capability, _run_ctx('run-1')) == WorkspaceRef(
+    assert await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) == WorkspaceRef(
         provider='modal', id=fake_modal.sandboxes[0].object_id
     )
     assert len(fake_modal.sandboxes) == 1
 
-    await _ensure(capability, _run_ctx('run-2'))
+    await _ensure(capability, _in_another_worker(_run_ctx('run-2')))
     assert len(fake_modal.sandboxes) == 2
+
+
+async def test_a_retry_whose_lookup_also_fails_stays_retryable(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    capability = ModalSandbox[None]()
+    await _crash_after_create(fake_modal, monkeypatch, capability, _run_ctx('run-1'))
+
+    # Modal refuses the taken name, and the lookup that would reattach fails too: the error is left for
+    # the durable engine to retry, not turned into `WorkspaceUnavailableError`, which would end the run.
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        with pytest.raises(fake_modal.exception('AlreadyExistsError')):
+            await _ensure(capability, _in_another_worker(_run_ctx('run-1')))
+
+    assert await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) == WorkspaceRef(
+        provider='modal', id=fake_modal.sandboxes[0].object_id
+    )
+    assert len(fake_modal.sandboxes) == 1
 
 
 async def test_capabilities_with_different_ids_in_one_run_each_retry_into_their_own_sandbox(
@@ -823,6 +856,6 @@ async def test_capabilities_with_different_ids_in_one_run_each_retry_into_their_
         await _crash_after_create(fake_modal, monkeypatch, capability, _run_ctx('run-1'))
     assert len(fake_modal.sandboxes) == 2
 
-    refs = [await _ensure(capability, _run_ctx('run-1')) for capability in capabilities]
+    refs = [await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) for capability in capabilities]
     assert len(fake_modal.sandboxes) == 2
     assert refs == [WorkspaceRef(provider='modal', id=sandbox.object_id) for sandbox in fake_modal.sandboxes]

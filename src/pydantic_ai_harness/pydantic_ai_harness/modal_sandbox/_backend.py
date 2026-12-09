@@ -997,6 +997,13 @@ async def _failure(sandbox: modal.Sandbox, error: Exception, context: str, path:
 
 def _create_failure(error: Exception) -> WorkspaceUnavailableError | None:
     """Translate a failed sandbox create, or `None` to let it propagate."""
+    import modal
+
+    if isinstance(error, modal.exception.AlreadyExistsError):
+        # Sandboxes are named after the run, so an earlier attempt of this run holds the name, and
+        # the lookup that would reattach to it failed or timed out. Left unmapped, so a durable
+        # engine retries instead of ending the run.
+        return None
     message = f'Could not start Modal sandbox: {error}'
     mapped = _translate(error, context=message, unavailable=message)
     # SDK releases disagree on whether image build errors live in modal.exception.

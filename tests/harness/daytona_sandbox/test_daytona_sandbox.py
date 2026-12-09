@@ -13,6 +13,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.durable_exec import JSON_CODEC, DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -25,6 +26,7 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from .._recording_durability import RecordingDurability
 from .._tool_calls import call_tools
 from .fake_daytona import FakeDaytona
 
@@ -401,6 +403,21 @@ def test_auto_stop_interval_is_a_deprecated_form_of_idle_timeout() -> None:
         DaytonaSandbox[None](auto_stop_interval=30, idle_timeout=60)
 
 
+def _run_ctx(run_id: str) -> RunContext[None]:
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id='conversation-1')
+
+
+def _in_another_worker(ctx: RunContext[None]) -> RunContext[Any]:
+    """`ctx` as a durable unit in another worker gets it: serialized to JSON and restored."""
+    payload = JSON_CODEC.dump(dict[str, object], DurableRunContext.serialize_run_context(ctx))
+    return DurableRunContext.restore(
+        JSON_CODEC.load(dict[str, object], payload),
+        deps=None,
+        agent=None,
+        engine_spec=RecordingDurability.engine_spec,
+    )
+
+
 async def _crash_after_create(
     fake_daytona: FakeDaytona, capability: DaytonaSandbox[None], ctx: RunContext[None]
 ) -> None:
@@ -409,31 +426,31 @@ async def _crash_after_create(
     fake_daytona.create_started.clear()
     crashed = capability.get_workspace(ctx, ref=None)
     assert crashed is not None
-    attempt = asyncio.create_task(Workspace(crashed).working_dir())
-    # Hang guard only: an attempt that finds an existing sandbox by name never creates one.
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await fake_daytona.create_started.wait()
-    # The reply is lost, and so is the lookup by name that would recover it.
-    fake_daytona.lose_create_reply = True
-    fake_daytona.get_error = daytona.DaytonaConnectionError('worker lost')
-    gate.set()
-    with pytest.raises(daytona.DaytonaConnectionError, match=r'^create response lost$'):
-        await attempt
+
+    async def attempt() -> None:
+        with pytest.raises(daytona.DaytonaConnectionError, match=r'^create response lost$'):
+            await Workspace(crashed).working_dir()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(attempt)
+        # Hang guard only: an attempt that finds an existing sandbox by name never creates one.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await fake_daytona.create_started.wait()
+        # The reply is lost, and so is the lookup by name that would recover it.
+        fake_daytona.lose_create_reply = True
+        fake_daytona.get_error = daytona.DaytonaConnectionError('worker lost')
+        gate.set()
     fake_daytona.create_gate = None
     fake_daytona.lose_create_reply = False
     fake_daytona.get_error = None
 
 
-async def _ensure(capability: DaytonaSandbox[None], ctx: RunContext[None]) -> WorkspaceRef | None:
+async def _ensure(capability: DaytonaSandbox[None], ctx: RunContext[Any]) -> WorkspaceRef | None:
     """Run a durable `ensure` attempt as the unit does: a new backend from `get_workspace(ctx, ref=None)`."""
     backend = capability.get_workspace(ctx, ref=None)
     assert backend is not None
     await Workspace(backend).working_dir()
     return backend.ref
-
-
-def _run_ctx(run_id: str) -> RunContext[None]:
-    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id='conversation-1')
 
 
 async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_attempt_created(
@@ -446,13 +463,44 @@ async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_att
     await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
     assert len(fake_daytona.sandboxes) == 1
 
-    assert await _ensure(capability, _run_ctx('run-1')) == WorkspaceRef(
+    assert await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) == WorkspaceRef(
         provider='daytona', id=fake_daytona.sandboxes[0].id
     )
     assert len(fake_daytona.sandboxes) == 1
 
-    await _ensure(capability, _run_ctx('run-2'))
+    await _ensure(capability, _in_another_worker(_run_ctx('run-2')))
     assert len(fake_daytona.sandboxes) == 2
+
+
+@pytest.mark.parametrize('state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED])
+async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
+    fake_daytona: FakeDaytona, state: daytona.SandboxState
+) -> None:
+    capability = DaytonaSandbox[None]()
+    await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
+    [sandbox] = fake_daytona.sandboxes
+    # A retry can come long after the crash, once Daytona stopped the idle sandbox.
+    sandbox.state = state
+
+    assert await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) == WorkspaceRef(
+        provider='daytona', id=sandbox.id
+    )
+    assert fake_daytona.sandboxes == [sandbox]
+    assert sandbox.start_calls == [60.0]
+    assert sandbox.state == daytona.SandboxState.STARTED
+
+
+async def test_a_retry_creates_a_new_sandbox_when_the_crashed_one_is_being_deleted(fake_daytona: FakeDaytona) -> None:
+    capability = DaytonaSandbox[None]()
+    await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
+    [deleted] = fake_daytona.sandboxes
+    await deleted.delete()
+
+    ref = await _ensure(capability, _in_another_worker(_run_ctx('run-1')))
+    [_, created] = fake_daytona.sandboxes
+    assert ref == WorkspaceRef(provider='daytona', id=created.id)
+    # The deleted sandbox may hold the run's name until Daytona finishes deleting it.
+    assert created.name != deleted.name
 
 
 async def test_capabilities_with_different_ids_in_one_run_each_retry_into_their_own_sandbox(
@@ -463,6 +511,6 @@ async def test_capabilities_with_different_ids_in_one_run_each_retry_into_their_
         await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
     assert len(fake_daytona.sandboxes) == 2
 
-    refs = [await _ensure(capability, _run_ctx('run-1')) for capability in capabilities]
+    refs = [await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) for capability in capabilities]
     assert len(fake_daytona.sandboxes) == 2
     assert refs == [WorkspaceRef(provider='daytona', id=sandbox.id) for sandbox in fake_daytona.sandboxes]

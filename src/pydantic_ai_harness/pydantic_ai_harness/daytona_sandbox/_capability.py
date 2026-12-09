@@ -197,7 +197,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             return None
         return _SuppliedBackend(
             run_id=ctx.run_id,
-            create_name=run_create_name('daytona', self.id, ctx),
+            create_name=run_create_name('daytona', self.id, ctx.run_id, ctx.conversation_id),
             client=self.client,
             ref=ref,
             snapshot=self.snapshot,
