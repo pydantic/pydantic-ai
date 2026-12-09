@@ -10,6 +10,7 @@ import sys
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import Literal
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,6 +57,10 @@ class ChangedFile:
         return any(pattern.fullmatch(path) for path in (self.path, self.previous_path) if path)
 
 
+# The area lanes' ids. A new lane adds its id here and its entry to `AREA_LANES`; pyright then checks every gate key.
+AreaId = Literal['durable-exec']
+
+
 @dataclass(frozen=True, kw_only=True)
 class AreaLane:
     """An area of the codebase whose changes need a sign-off, enforced by the `area: <id>` status of PR Review Gates.
@@ -64,7 +69,7 @@ class AreaLane:
     sign-off covers its changes.
     """
 
-    id: str
+    id: AreaId
     """Names the status, `area: <id>`."""
 
 

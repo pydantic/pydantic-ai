@@ -16,7 +16,7 @@ from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
-from pr_review_checks import AREA_LANES, AreaLane
+from pr_review_checks import AREA_LANES, AreaId, AreaLane
 from publish_douwebot_review import (
     APPROVAL_BODY,
     DOUWEBOT_MARKER,
@@ -27,8 +27,8 @@ from publish_douwebot_review import (
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-# `douwebot`, `github-dir`, `dispositions`, or the id of an `AreaLane`.
-ReviewGate = str
+# A head-level gate, or the id of an `AreaLane`.
+ReviewGate = Literal['douwebot', 'github-dir', 'dispositions'] | AreaId
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
 
@@ -1321,7 +1321,8 @@ class ReviewGhCli(GhCli):
     def durable_exec_signoff(self, pull: ReviewPullRequest) -> DurableExecSignoff:
         """The `durable-exec-classify` job's verdict for this head; a missing, unreadable or stale one raises.
 
-        The classifier reads a manifest and GitHub data that no maintainer reviews, so it runs in a job that holds no token.
+        The classifier reads a manifest and GitHub data that no maintainer reviews, so it runs in a job with no environment,
+        no secret and only read permissions (its `GH_TOKEN` can read the pull request, nothing more).
         """
         try:
             result = DurableExecClassification.model_validate_json(self._durable_classification)
@@ -1356,7 +1357,13 @@ class ReviewGhCli(GhCli):
         if not count:
             return DurableExecSignoff(0, False, '')
         signoff = classify('--signed-off')
-        return DurableExecSignoff(count, signoff.returncode == 0, signoff.stdout.strip())
+        reason = signoff.stderr.strip()
+        # `--signed-off` exits 1 both for "no sign-off covers this fingerprint" and for "cannot fingerprint" (the head
+        # moved, a short file listing, a failed API read). The second is not a missing sign-off: fail the lane with the
+        # real reason instead of asking a reviewer to sign off again.
+        if signoff.returncode and reason.startswith('cannot fingerprint'):
+            raise GateError(f'`durable_exec_contract.py --signed-off` {reason}')
+        return DurableExecSignoff(count, signoff.returncode == 0, signoff.stdout.strip() or reason)
 
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None:
         """Latest-per-context commit statuses replace a previous failing verdict."""

@@ -3099,11 +3099,12 @@ def test_gh_cli_runs_the_classifier(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('GH_TOKEN', 'reader')
     monkeypatch.delenv('HOME', raising=False)
     answers = {'--touched': (0, '{"a.py": {"f": {}, "g": {}}}'), '--signed-off': (0, 'signed\n')}
+    errors: dict[str, str] = {}
 
     def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((command, kwargs.get('env')))
         code, out = answers[command[3]]
-        return subprocess.CompletedProcess(command, code, out, 'boom')
+        return subprocess.CompletedProcess(command, code, out, errors.get(command[3], 'boom'))
 
     monkeypatch.setattr(subprocess, 'run', run)
     github = review_gates.ReviewGhCli('o/r', 7, 'writer')
@@ -3120,7 +3121,15 @@ def test_gh_cli_runs_the_classifier(monkeypatch: pytest.MonkeyPatch):
     assert [command[3] for command, _ in calls] == ['--touched']
     answers['--touched'] = (0, '{"a.py": {"f": {}}}')
     answers['--signed-off'] = (1, '')
-    assert github.classify_durable_exec(pull) == review_gates.DurableExecSignoff(1, False, '')
+    errors['--signed-off'] = 'no sign-off covers fingerprint abc; the latest sign-off is none'
+    assert github.classify_durable_exec(pull) == review_gates.DurableExecSignoff(
+        1, False, 'no sign-off covers fingerprint abc; the latest sign-off is none'
+    )
+    # A head that moved or a failed read is not a missing sign-off: the lane fails with the real reason.
+    errors['--signed-off'] = 'cannot fingerprint: the pull request head is x, not y'
+    with pytest.raises(GateError, match='--signed-off` cannot fingerprint: the pull request head is x, not y'):
+        github.classify_durable_exec(pull)
+    del errors['--signed-off']
 
     answers['--touched'] = (1, '')
     with pytest.raises(GateError, match='--touched` failed: boom'):
