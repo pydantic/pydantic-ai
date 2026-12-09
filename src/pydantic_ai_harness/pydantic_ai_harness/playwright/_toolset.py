@@ -173,7 +173,7 @@ from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
-from urllib.request import getproxies
+from urllib.request import getproxies, getproxies_environment
 
 import anyio
 from opentelemetry import trace
@@ -1916,15 +1916,20 @@ class PlaywrightBrowserSession:
 
         `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
         reaches the web only through it. `getproxies` reads the `http_proxy`, `https_proxy` and `all_proxy`
-        variables, and on macOS and Windows the system settings when none is set. Chromium ignores `socks_proxy`, so
-        that variable alone does not count.
+        variables, and on macOS and Windows the system settings when none is set. A `socks_proxy` variable does not
+        count, since Chromium ignores it; a SOCKS entry in the system settings does.
 
         The proxy applies the private-address block to every address it dials, so a name that resolved to a public
         address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
         explicitly, so loopback and link-local hosts go through the proxy whatever
         `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
         """
-        if not self.policy.block_private_addresses or getproxies().keys() & {'http', 'https', 'all'}:
+        if not self.policy.block_private_addresses:
+            return None
+        proxies = set(getproxies())
+        if getproxies_environment():
+            proxies.discard('socks')
+        if proxies & {'http', 'https', 'all', 'socks'}:
             return None
         if self._proxy is None:
             port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))

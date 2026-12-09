@@ -4960,6 +4960,7 @@ class TestEnforcedPolicyPageApis:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage(), executable_missing=True)
+        monkeypatch.setattr(toolset_module, 'getproxies', dict)
 
         async def installed() -> None:
             return None
@@ -4997,6 +4998,15 @@ class TestConnectionProxy:
     ) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage())
         monkeypatch.setenv(variable, 'http://proxy.example:3128')
+        async with PlaywrightBrowserSession() as session:
+            await session.ensure_page()
+        assert cm.driver.chromium.proxies == [None]
+
+    async def test_a_socks_entry_in_the_system_settings_counts_as_a_proxy_that_is_set(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setattr(toolset_module, 'getproxies', lambda: {'socks': 'http://proxy.example:1080'})
         async with PlaywrightBrowserSession() as session:
             await session.ensure_page()
         assert cm.driver.chromium.proxies == [None]
