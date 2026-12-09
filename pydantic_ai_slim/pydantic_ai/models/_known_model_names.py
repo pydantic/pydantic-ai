@@ -253,6 +253,8 @@ KnownModelName = TypeAliasType(
         'meta:muse-spark-1.3',
         'meta:muse-spark-1.3-contributor',
         'meta:muse-wonder-1.0',
+        'meta:muse-ember-1.1',
+        'meta:muse-ember-1.0',
         'mistral:codestral-latest',
         'mistral:magistral-medium-latest',
         'mistral:magistral-small-latest',
