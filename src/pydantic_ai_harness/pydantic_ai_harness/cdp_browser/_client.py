@@ -84,6 +84,9 @@ STARTUP_TIMEOUT_SECONDS = 15.0
 SHUTDOWN_GRACE_SECONDS = 5.0
 """How long Chrome gets to exit after `Browser.close`, before its process group is killed."""
 
+PEER_WAIT_SECONDS = 30.0
+"""How long a launching run waits for the runs attached to its Chrome, which may be waiting on it, before closing it."""
+
 PROFILE_REMOVAL_ATTEMPTS = 20
 """How many times the profile directory removal is tried while Chrome's last child processes exit."""
 
@@ -307,18 +310,20 @@ async def connect_or_launch_chrome(
 
 
 async def _wait_for_peers(lock: anyio.Condition, launch: ProfileLaunch, client: CDPClient) -> None:
-    """Wait, holding `lock`, until `launch` has no peers or its Chrome is gone, when it can no longer serve them."""
+    """Wait, holding `lock`, until `launch` has no peers, its Chrome is gone, or `PEER_WAIT_SECONDS` have passed."""
 
     async def notify_when_closed() -> None:
         await client.wait_closed()
         async with lock:
             lock.notify_all()
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(notify_when_closed)
-        while launch.peers > 0 and not client.closed:
-            await lock.wait()
-        tg.cancel_scope.cancel()
+    # Bounded, since a peer's end may itself wait on the launching run, as with nested `'agent'` capabilities.
+    with anyio.move_on_after(PEER_WAIT_SECONDS):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(notify_when_closed)
+            while launch.peers > 0 and not client.closed:
+                await lock.wait()
+            tg.cancel_scope.cancel()
 
 
 async def _attach_or_launch(

@@ -1706,6 +1706,20 @@ class TestCDPBrowserProfile:
                 finally:
                     release.set()
 
+    async def test_a_launching_run_closes_chrome_under_a_peer_that_waits_on_it(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A peer closed only after the launcher, as by nested `async with`, cannot hold the launcher's close forever."""
+        monkeypatch.setattr(client_module, 'PEER_WAIT_SECONDS', 0.01)
+        profile = tmp_path / 'shared'
+        peer = CDPBrowser(user_data_dir=profile, session_scope='agent')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with peer:
+                async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    await Agent(calls_then_reply(), capabilities=[peer]).run('peer')
+                assert 'Browser.close' in commands(chrome, None)
+        assert len(chrome.launches) == 1
+
     async def test_agent_scoped_sessions_on_one_profile_share_its_chrome(self, chrome: FakeChrome, tmp_path: Path):
         """A second `'agent'`-scoped session on a kept profile opens a tab in the running Chrome, not a second Chrome."""
         profile = tmp_path / 'shared'
