@@ -727,6 +727,19 @@ class TestAdvisor:
             model='claude-opus-4-8', max_tokens=2048, provider_settings={'anthropic': {'caching': '1h'}}
         )
 
+    async def test_native_advisor_with_caching_false_sends_no_provider_settings(self) -> None:
+        seen: list[ModelRequestParameters] = []
+
+        def executor(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_request_parameters)
+            return ModelResponse(parts=[TextPart('done')])
+
+        model = _ProviderFunctionModel('anthropic', executor, supports_advisor=True)
+        agent = Agent(model, capabilities=[Advisor('anthropic:claude-opus-4-8', local=False, caching=False)])
+        await agent.run('Review this plan.')
+
+        assert seen[0].native_tools == [AdvisorTool(model='claude-opus-4-8')]
+
     async def test_merged_local_advisor_uses_settings_only_one_instance_states(self) -> None:
         advisor_settings: list[ModelSettings | None] = []
 
