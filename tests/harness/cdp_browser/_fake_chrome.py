@@ -139,6 +139,8 @@ class FakeChrome:
     """Whether each launch found a `DevToolsActivePort` already in its profile."""
     opened_tabs: list[str] = field(default_factory=list[str])
     """Tabs opened with `Target.createTarget`, attached after the first page when auto-attach turns on."""
+    auto_attached: list[ServerConnection] = field(default_factory=list[ServerConnection])
+    """Open connections that turned on browser-level auto-attach, which Chrome tells of each tab opened since."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     preferences: list[object] = field(default_factory=list[object])
     """The profile preferences each launch found, which are gone once the profile is removed."""
@@ -196,10 +198,14 @@ class FakeChrome:
         self._ws = ws
         self.connections.append(ws)
         CONNECTION.set(ws)
-        async with anyio.create_task_group() as tg:
-            async for raw in ws:
-                message: dict[str, object] = json.loads(raw)
-                tg.start_soon(self._answer, message)
+        try:
+            async with anyio.create_task_group() as tg:
+                async for raw in ws:
+                    message: dict[str, object] = json.loads(raw)
+                    tg.start_soon(self._answer, message)
+        finally:
+            if ws in self.auto_attached:
+                self.auto_attached.remove(ws)
 
     async def send_raw(self, message: object, ws: ServerConnection | None = None) -> None:
         await (ws or self.ws).send(json.dumps(message))
@@ -218,13 +224,14 @@ class FakeChrome:
             reply['sessionId'] = message['sessionId']
         await self.send_raw(reply)
 
-    async def _attach(self, info: dict[str, object], parent: str | None) -> None:
+    async def _attach(self, info: dict[str, object], parent: str | None, ws: ServerConnection | None = None) -> None:
         session_id = info['sessionId']
         target_info = {k: v for k, v in info.items() if k != 'sessionId'}
         await self._event(
             'Target.attachedToTarget',
             {'sessionId': session_id, 'targetInfo': target_info, 'waitingForDebugger': True},
             parent,
+            ws,
         )
 
     async def pause(self, request: dict[str, object], ws: ServerConnection | None = None) -> str:
@@ -269,6 +276,7 @@ class FakeChrome:
             if session_id is None and self.close_after_auto_attach:
                 await self.ws.close()
             elif session_id is None:
+                self.auto_attached.append(self.ws)
                 for event in self.browser_events:
                     await self.send_raw(event)
                 if self.attach_page:
@@ -318,6 +326,10 @@ class FakeChrome:
             target_id = f'TAB-{len(self.opened_tabs) + 1}'
             self.opened_tabs.append(target_id)
             await self._reply(message, {'targetId': target_id})
+            for ws in self.auto_attached:
+                await self._attach(
+                    {'sessionId': f'session-{target_id}', 'targetId': target_id, 'type': 'page'}, None, ws
+                )
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
         elif method == 'Runtime.callFunctionOn':

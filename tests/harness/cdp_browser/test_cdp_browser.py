@@ -11,6 +11,7 @@ there is no provider request for a cassette to record. The agents run on `Functi
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -1565,7 +1566,7 @@ class TestCDPBrowserProfile:
         assert len(chrome.launches) == 1
 
     async def test_a_linked_profile_is_used_by_its_target(self, chrome: FakeChrome, tmp_path: Path):
-        """The link is read once, so changing it during the run cannot move the run off the directory it checked."""
+        """Chrome is launched on the link's target, the directory the run checked."""
         (tmp_path / 'real').mkdir(mode=0o700)
         (tmp_path / 'link').symlink_to(tmp_path / 'real')
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'link')]).run('hi')
@@ -1598,11 +1599,13 @@ class TestCDPBrowserProfile:
             # The first run has ended and waits for this one before it closes Chrome.
             await anyio.wait_all_tasks_blocked()
             assert 'Browser.close' not in commands(chrome, None)
-            # It still answers what its sessions pause, such as this run's navigation.
-            navigation = {'url': 'https://example.com/', 'resourceType': 'Document', 'frameId': 'TAB-2'}
+            # Chrome attached this run's tab to the first run too, which guards it and answers what it pauses.
+            assert commands(chrome, 'session-TAB-2').count('Fetch.enable') == 2
+            navigation = {'resourceType': 'Document', 'frameId': 'TAB-2', 'sessionId': 'session-TAB-2'}
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                verdict = await chrome.pause({**navigation, 'sessionId': 'session-TAB-2'}, chrome.connections[0])
-            assert verdict == 'continue'
+                allowed = await chrome.pause({**navigation, 'url': 'https://example.com/'}, chrome.connections[0])
+                refused = await chrome.pause({**navigation, 'url': 'http://10.0.0.1/'}, chrome.connections[0])
+            assert (allowed, refused) == ('continue', 'fail')
             return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
 
         async def run_second() -> None:
@@ -2053,7 +2056,10 @@ class TestCDPBrowserProfile:
         profile = tmp_path / 'profile'
         capability = CDPBrowser(user_data_dir=profile, extra_args=['--oauth2-client-secret=hunter2'])
         await Agent(calls_then_reply(), capabilities=[capability]).run('hi')
-        assert 'hunter2' not in (profile / 'pydantic-ai-cdp-browser.json').read_text()
+        record = (profile / 'pydantic-ai-cdp-browser.json').read_text()
+        assert 'hunter2' not in record
+        digest = hashlib.sha256(json.dumps(['--oauth2-client-secret=hunter2']).encode()).hexdigest()
+        assert json.loads(json.loads(record)['owner'])['extra_args'] == digest
 
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
         with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-features, --proxy-server'):
