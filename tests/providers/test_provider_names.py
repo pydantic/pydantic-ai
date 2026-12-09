@@ -25,7 +25,6 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
-    from pydantic_ai.providers.github import GitHubProvider  # pyright: ignore[reportDeprecated]
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -69,7 +68,6 @@ with try_import() as imports_successful:
         ('fireworks', FireworksProvider, 'FIREWORKS_API_KEY'),
         ('together', TogetherProvider, 'TOGETHER_API_KEY'),
         ('heroku', HerokuProvider, 'HEROKU_INFERENCE_KEY'),
-        ('github', GitHubProvider, 'GITHUB_API_KEY'),  # pyright: ignore[reportDeprecated]
         ('github-copilot', GitHubCopilotProvider, 'GITHUB_COPILOT_API_KEY'),
         ('ollama', OllamaProvider, 'OLLAMA_BASE_URL'),
         ('litellm', LiteLLMProvider, None),
@@ -91,7 +89,6 @@ with try_import() as imports_successful:
         CrusoeProvider,
         DeepSeekProvider,
         FireworksProvider,
-        GitHubProvider,  # pyright: ignore[reportDeprecated]
         MetaProvider,
         NebiusProvider,
         OpenRouterProvider,
@@ -121,7 +118,6 @@ def empty_env():
         yield
 
 
-@pytest.mark.filterwarnings('ignore:`GitHubProvider` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning')
 @pytest.mark.parametrize(('provider', 'provider_cls', 'exception_has'), test_infer_provider_params)
 def test_infer_provider(
     provider: str, provider_cls: type[Provider[Any]], exception_has: str | None, monkeypatch: pytest.MonkeyPatch
@@ -151,7 +147,6 @@ def test_infer_provider_class(provider: str, provider_cls: type[Provider[Any]], 
     assert infer_provider_class(provider) == provider_cls
 
 
-@pytest.mark.filterwarnings('ignore:`GitHubProvider` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning')
 @pytest.mark.parametrize('provider_cls', default_url_providers)
 def test_provider_base_url_replaces_the_default(
     provider_cls: type[
@@ -159,7 +154,6 @@ def test_provider_base_url_replaces_the_default(
         | CrusoeProvider
         | DeepSeekProvider
         | FireworksProvider
-        | GitHubProvider  # pyright: ignore[reportDeprecated]
         | MetaProvider
         | NebiusProvider
         | OpenRouterProvider

@@ -60,8 +60,6 @@
 
 ::: pydantic_ai.providers.heroku.HerokuProvider
 
-::: pydantic_ai.providers.github.GitHubProvider
-
 ::: pydantic_ai.providers.github_copilot.GitHubCopilotProvider
 
 ::: pydantic_ai.providers.github_copilot.GitHubCopilotOAuthFlow
