@@ -39,10 +39,13 @@ def _ctx() -> RunContext[None]:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
-async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona) -> None:
+@pytest.mark.parametrize(('idle_timeout', 'auto_stop_interval'), [(1800, 30), (0, 0)])
+async def test_capability_is_lazy_and_forwards_options(
+    fake_daytona: FakeDaytona, idle_timeout: int, auto_stop_interval: int
+) -> None:
     capability = DaytonaSandbox(
         snapshot='python',
-        idle_timeout=1800,
+        idle_timeout=idle_timeout,
         working_dir='/work',
         env={'A': 'b'},
         secrets={'GH_TOKEN': 'github-token'},
@@ -59,7 +62,7 @@ async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona
         params.env_vars,
         params.secrets,
         params.network_block_all,
-    ) == ('python', 30, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
+    ) == ('python', auto_stop_interval, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
 
 
 @pytest.mark.parametrize(
