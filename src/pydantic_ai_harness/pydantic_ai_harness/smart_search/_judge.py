@@ -23,6 +23,7 @@ from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits
+from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search._chunks import Chunk
 
 REQUEST_TIMEOUT_SECONDS = 30
@@ -98,12 +99,6 @@ def judgment_allowance(ctx: RunContext[Any]) -> int | None:
         return None
     left = limits.request_limit - ctx.usage.requests - 1
     return max(0, (left + 1) // 2)
-
-
-def has_request_room(ctx: RunContext[Any]) -> bool:
-    """Whether the run's `request_limit` leaves room for one more judgment and still one for the model's next turn."""
-    limits = ctx.usage_limits
-    return limits is None or limits.request_limit is None or ctx.usage.requests + 1 < limits.request_limit
 
 
 async def judge(

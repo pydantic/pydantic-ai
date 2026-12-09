@@ -858,6 +858,9 @@ class TestGoogleThinkingTranslation:
             ('gemini-4-hydrogen', 'high', 'HIGH'),
             ('gemini-4-hydrogen', 'xhigh', 'XHIGH'),
             ('gemini-4-hydrogen', 'max', 'XHIGH'),
+            ('gemini-4-neon', 'high', 'HIGH'),
+            ('gemini-4-neon', 'xhigh', 'XHIGH'),
+            ('gemini-4-neon', 'max', 'XHIGH'),
         ],
     )
     def test_thinking_xhigh_reaches_only_models_that_list_it(
