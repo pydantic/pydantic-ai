@@ -9,6 +9,7 @@ from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import CompactionPart
 
 from ...cassette_utils import classify_prefix_pair
+from ...conftest import try_import
 from ...function_model_prefix import (
     RequestRecorder,
     _content_blocks,  # pyright: ignore[reportPrivateUsage]
@@ -16,6 +17,11 @@ from ...function_model_prefix import (
     render_anthropic_bodies,
 )
 from .test_stored_summaries import _Chat  # pyright: ignore[reportPrivateUsage]
+
+with try_import() as anthropic_imports:
+    import anthropic  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
+pytestmark = pytest.mark.skipif(not anthropic_imports(), reason='the prefix is compared as an Anthropic request')
 
 
 async def test_a_reloaded_summary_continues_the_last_request_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
