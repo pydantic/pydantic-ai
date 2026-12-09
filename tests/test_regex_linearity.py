@@ -21,12 +21,12 @@ import pytest
 from inline_snapshot import snapshot
 
 import pydantic_ai
-from pydantic_ai._framing import (  # pyright: ignore[reportPrivateUsage]
-    _BUILTIN_TAGS,
-    _VOICE_TAG_OPENERS,
-    _long_combining_runs,
-    _lookalike_frame,
-    _tag_openers,
+from pydantic_ai._framing import (
+    _BUILTIN_TAGS,  # pyright: ignore[reportPrivateUsage]
+    _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
+    _long_combining_runs,  # pyright: ignore[reportPrivateUsage]
+    _lookalike_frame,  # pyright: ignore[reportPrivateUsage]
+    _tag_openers,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai._griffe import _docstring_style_patterns  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._special_tokens import _JOINER_IN_TEXT, _SPECIAL_TOKEN_START, _TOKEN_TAIL_PREFIX  # pyright: ignore[reportPrivateUsage]
