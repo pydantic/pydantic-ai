@@ -4986,7 +4986,14 @@ async def test_openai_execution_client_chained_round_trip(
 
     result = await agent.run('What is the current exchange rate from USD to EUR?')
 
-    assert result.output
+    called_tools = [
+        part.tool_name
+        for message in result.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    assert 'get_exchange_rate' in called_tools
     second_request = request_capture.body('/responses', 1)
     assert second_request.get('previous_response_id')
     assert [item['type'] for item in cast(list[dict[str, str]], second_request['input'])] == ['tool_search_output']
