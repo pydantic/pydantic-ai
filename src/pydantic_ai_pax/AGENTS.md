@@ -146,7 +146,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
   `submit_prompt`, `append_to_draft`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
-  commands, and runs set it); its other attributes are the loading session's.
+  commands, and runs set it); its other attributes are the loading session's,
+  then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
+  `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the
+  rest act on the oldest live session, until a session loads it (`ProcessPlugins.claim`).
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
   `LiveSession`/`LiveSessions` protocols are public: `PLUGINS.md`'s "Several live
@@ -572,6 +575,15 @@ uv run --no-sync ruff check .
 PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run --no-sync pyright src/pydantic_ai_pax tests/pax
 uv run --no-sync pytest -p no:cacheprovider tests/pax
 ```
+
+## Screenshots in PRs
+
+A Pax PR that changes anything you can see shows it in a screenshot in the PR description. That covers the
+terminal UI, the web UI, a menu, a status or footer field, and a plugin's own panels, renderers, or messages.
+A plugin with any visual part counts too. Reviewers judge a UI change by looking at it, not by reading the diff.
+Show the change itself: the new field, the menu state, the before and after when the PR changes something
+existing. How to capture and publish it: `scripts/screenshots/README.md`. A PR with no visible change says so in
+one line instead ("No visible change.").
 
 ## Docs parity
 

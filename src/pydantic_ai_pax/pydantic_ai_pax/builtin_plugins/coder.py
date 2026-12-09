@@ -67,8 +67,10 @@ from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-DEFAULT_SKILL_FOLDERS = ('.agents/skills', '.claude/skills', '~/.agents/skills', '~/.claude/skills')
-"""Project skills before personal ones, `.agents` before `.claude`: the first skill with a name wins."""
+DEFAULT_SKILL_FOLDERS = ('~/.agents/skills', '~/.claude/skills', '.agents/skills', '.claude/skills')
+"""Personal skills before project ones, `.agents` before `.claude`: the first skill with a name wins.
+
+A repository, possibly untrusted, cannot shadow a skill of your own, as in Claude Code."""
 
 SKILL_FOLDERS_FEATURE = 'coder-skill-folders'
 """Builds without it would reject a saved `skill_folders`, so they drop the setting instead."""
@@ -659,8 +661,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def render_task(self, event: TaskProgress) -> RenderableType | None:
         if not self.settings.cache_notices or not isinstance(event.event, CacheBustDetectedEvent):
             return None
-        self._cache_notice = cache_footer_label(event.event, subagent=True)
-        return cache_notice_row(event.event, subagent=f'{event.task.agent} [{event.task.id[:8]}]')
+        self._cache_notice = cache_footer_label(event.event, sub_agent=True)
+        return cache_notice_row(event.event, sub_agent=f'{event.task.agent} [{event.task.id[:8]}]')
 
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
