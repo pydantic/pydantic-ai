@@ -38,6 +38,7 @@ from ..conftest import RequestCapture, try_import
 with try_import() as imports_successful:
     from pydantic_ai.models import infer_model
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -497,3 +498,34 @@ async def test_mid_conversation_system_prompt_rendering(allow_model_requests: No
     else:
         rendered = {'instructions': body.get('instructions'), 'input': body['input']}
     assert rendered == case.expected
+
+
+@pytest.mark.vcr(ignore_hosts=['nim.example'])
+async def test_single_system_message_host_gets_the_announcement_merged_with_the_instructions(
+    allow_model_requests: None,
+):
+    """A host that takes one leading system message gets the announcement and the instructions in that one.
+
+    The announcement and the instructions both lead the request, and
+    `openai_chat_supports_multiple_system_messages=False` merges the leading system messages, so the request
+    carries a single `system` message ahead of the `<system>` turn.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_completion(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = OpenAIChatModel(
+            'mistralai/mistral-large-4-1t-a52b',
+            provider=compatible_provider(client),
+            profile=OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False),
+        )
+        await Agent(model, instructions=INSTRUCTIONS, tools=[ping]).run(message_history=message_history())
+
+    [body] = bodies
+    messages = body['messages']
+    assert isinstance(messages, list)
+    assert [m['role'] for m in messages if isinstance(m, dict)] == ['system', 'user', 'assistant', 'tool', 'user']
+    assert messages[0] == {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{INSTRUCTIONS}'}
