@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anyio import to_thread
@@ -104,6 +105,8 @@ class ModelResolver:
         paths = sorted(credentials_path(account='').parent.glob('credentials-*'))
         if self.store is not None:
             paths.append(self.store.path)
+        # Clients load their CA bundle when built, so an edited bundle rebuilds them.
+        paths += [Path(bundle) for var in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE') if (bundle := os.environ.get(var))]
         stats: list[tuple[str, int, int]] = []
         for path in paths:
             with suppress(OSError):

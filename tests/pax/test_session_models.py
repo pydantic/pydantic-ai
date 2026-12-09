@@ -190,6 +190,14 @@ async def test_plugins_settings_keys_and_environment_rebuild_the_model(
     await session.prompt('hello')
     assert build.entries == [0, 0, 0, 0, 1]
 
+    # A CA bundle edited in place.
+    (bundle := tmp_path / 'ca.pem').write_text('old')
+    monkeypatch.setenv('SSL_CERT_FILE', str(bundle))
+    await session.prompt('hello')
+    bundle.write_text('one CA fewer')
+    await session.prompt('hello')
+    assert build.entries == [0, 0, 0, 0, 0, 0, 1]
+
     # A plugin reload replacing a provider, and `/set` changing a setting.
     resolver.plugins = lambda: {'a': ModelProvider(prefix='a', resolve=build)}
     assert (resolver.from_plugin('a@work:x'), resolver.from_plugin('b:x'), resolver.from_plugin('x')) == (
@@ -200,7 +208,7 @@ async def test_plugins_settings_keys_and_environment_rebuild_the_model(
     await session.prompt('hello')
     resolver.settings = lambda: Settings(model='a:x')
     await session.prompt('hello')
-    assert build.entries == [0, 0, 0, 0, 0, 0, 1]
+    assert build.entries == [0, 0, 0, 0, 0, 0, 0, 0, 1]
 
 
 async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
