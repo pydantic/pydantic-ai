@@ -6,6 +6,7 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
     from .absurd import AbsurdDurability
+    from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
         CompactOnRequest,
         DeduplicateFileReads,
         FallbackCompaction,
+        InContextCompaction,
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
     from .file_system import READ_ONLY_TOOL_NAMES, FileSystem
+    from .firecrawl import FirecrawlSearch
     from .github import GitHub
     from .goal import Goal, GoalVerifier
     from .google_workspace import GoogleWorkspace
@@ -136,6 +139,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'AbsurdDurability',
+    'AdaptiveReasoning',
     'Advisor',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
@@ -188,6 +192,7 @@ __all__ = [
     'ExaSearch',
     'FallbackCompaction',
     'FileSystem',
+    'FirecrawlSearch',
     'GitHub',
     'Goal',
     'GoalVerifier',
@@ -197,6 +202,7 @@ __all__ = [
     'GuardrailResult',
     'HarnessDeprecationWarning',
     'IPythonCodeMode',
+    'InContextCompaction',
     'InputBlocked',
     'InputGuardrail',
     'InputGuardrailFunc',
@@ -292,6 +298,7 @@ __all__ = [
 
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
+    'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
@@ -344,6 +351,7 @@ _LAZY_EXPORTS = {
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
     'FileSystem': 'file_system',
+    'FirecrawlSearch': 'firecrawl',
     'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',
@@ -351,6 +359,7 @@ _LAZY_EXPORTS = {
     'Grain': 'grain',
     'GuardrailError': 'guardrails',
     'GuardrailResult': 'guardrails',
+    'InContextCompaction': 'compaction',
     'InputBlocked': 'guardrails',
     'InputGuardrail': 'guardrails',
     'InputGuardrailFunc': 'guardrails',
