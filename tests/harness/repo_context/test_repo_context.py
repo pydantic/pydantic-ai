@@ -617,7 +617,7 @@ Instruction files (`AGENTS.md`, `CLAUDE.md`) apply to the directory they are in 
         _write(repo / 'AGENTS.md', 'repo root')
         _write(repo / 'packages' / 'AGENTS.md', 'packages')
         _write(repo / 'packages' / 'foo' / 'AGENTS.md', 'foo package')
-        cap = RepoContext[object](walk_up='repo_root', nested_traversal=False)
+        cap = RepoContext[object](nested_traversal=False)
         ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(repo / 'packages' / 'foo')))
         await cap.before_run(ctx)
         assert _render_capability_instructions(cap, ctx) == snapshot("""\
