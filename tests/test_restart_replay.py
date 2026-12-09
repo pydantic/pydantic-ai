@@ -37,7 +37,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
@@ -45,6 +45,7 @@ from .function_model_prefix import COMPACTION_REWRITES_HISTORY, INSTRUCTIONS_CHA
 from .restart_replay import (
     AgentFactory,
     Reference,
+    SentRequest,
     Turn,
     assert_restart_reproduces_every_request,
     cuts_at_every_message,
@@ -165,8 +166,9 @@ def _tool_search_agent(model: FunctionModel) -> Agent[Any, Any]:
         """Look up the weather for a city."""
         return f'{city}: sunny'
 
+    # The scenario only searches for weather, so this tool is there for the search to pass over.
     @tools.tool_plain(defer_loading=True)
-    def stock_price(ticker: str) -> str:  # pragma: no cover - only there for the search to pass over
+    def stock_price(ticker: str) -> str:  # pragma: no cover
         """Look up a stock price."""
         return f'{ticker}: 42'
 
@@ -377,7 +379,7 @@ SCENARIOS = [
             pytest.mark.xfail(
                 strict=True,
                 reason='`RunContext.run_step` starts again at 1 when a run restarts mid-conversation, '
-                'so instructions built from it change',
+                'so instructions built from it change, see https://github.com/pydantic/pydantic-ai/issues/16817',
             ),
         ],
     ),
@@ -468,6 +470,27 @@ async def test_a_restart_that_differs_names_the_cut_and_shows_a_diff():
     assert "turn 1 ('Hello.'), request 1: from the history before it with the turn input:" in message
     assert '-  "instructions": "Agent number 1.",' in message
     assert '+  "instructions": "Agent number 2.",' in message
+
+
+def test_comparison_only_ignores_the_fields_a_run_stamps_afresh():
+    """A `timestamp` or `run_id` in a tool schema or in the data of a part is part of the request the model sees."""
+
+    def request(*, schema_key: str, content_key: str, run_id: str = 'run-a') -> SentRequest:
+        schema = {'type': 'object', 'properties': {schema_key: {'type': 'string'}}}
+        return SentRequest(
+            messages=[
+                ModelRequest(parts=[ToolReturnPart('lookup', {content_key: 1}, tool_call_id='c1')], run_id=run_id)
+            ],
+            function_tools=[ToolDefinition(name='lookup', parameters_json_schema=schema)],
+            output_tools=[],
+            instructions=None,
+        )
+
+    base = request(schema_key='timestamp', content_key='run_id')
+    assert base.comparable() == request(schema_key='timestamp', content_key='run_id').comparable()
+    assert base.comparable() != request(schema_key='other', content_key='run_id').comparable()
+    assert base.comparable() != request(schema_key='timestamp', content_key='other').comparable()
+    assert base.comparable() == request(schema_key='timestamp', content_key='run_id', run_id='run-b').comparable()
 
 
 async def test_cuts_at_every_message_restart_with_a_custom_check():

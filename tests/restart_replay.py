@@ -1,9 +1,8 @@
 """Restart a conversation from every boundary in its history, and check the model is told the same thing.
 
-The invariant this checks is "Message history invariant: restart from any point" in
-`pydantic_ai_slim/pydantic_ai/AGENTS.md`: everything a run tells the model comes from its message history plus state
-stored with it, never from memory only the original process had. A fresh agent restarted from any prefix of the
-history has to send the request the original run sent at that point.
+The invariant this checks: everything a run tells the model comes from its message history plus state stored with
+it, never from memory only the original process had. A fresh agent restarted from any prefix of the history has to
+send the request the original run sent at that point.
 
 `assert_restart_reproduces_every_request` does the whole check. It runs a reference conversation, a list of `Turn`s,
 on one agent built by `make_agent`, the way an application reuses its agent across runs. A `FunctionModel` answers
@@ -73,7 +72,8 @@ MODEL_NAME = 'restart-replay'
 """The name of every model the helper builds, so the reference and the restarts stamp responses alike."""
 
 _VOLATILE_KEYS = frozenset({'timestamp', 'run_id', 'conversation_id'})
-"""Fields a run stamps afresh, which the model isn't told: a run with no history starts a new conversation."""
+"""Fields a run stamps afresh on each message and part, which the model isn't told: a run with no history starts a new
+conversation. Only those message and part fields are replaced, never a tool's schema or the data in a part."""
 
 _TOOL_DEFINITIONS = TypeAdapter(list[ToolDefinition])
 
@@ -115,14 +115,12 @@ class SentRequest:
 
     def comparable(self) -> JsonValue:
         """The request as JSON, with the fields every run stamps afresh replaced by placeholders."""
-        return _without_volatile(
-            {
-                'instructions': self.instructions,
-                'function_tools': _TOOL_DEFINITIONS.dump_python(self.function_tools, mode='json'),
-                'output_tools': _TOOL_DEFINITIONS.dump_python(self.output_tools, mode='json'),
-                'messages': ModelMessagesTypeAdapter.dump_python(self.messages, mode='json'),
-            }
-        )
+        return {
+            'instructions': self.instructions,
+            'function_tools': _TOOL_DEFINITIONS.dump_python(self.function_tools, mode='json'),
+            'output_tools': _TOOL_DEFINITIONS.dump_python(self.output_tools, mode='json'),
+            'messages': _without_volatile(ModelMessagesTypeAdapter.dump_python(self.messages, mode='json')),
+        }
 
 
 @dataclass
@@ -155,12 +153,21 @@ class Reference:
         return self.histories[-1]
 
 
-def _without_volatile(value: JsonValue) -> JsonValue:
-    if isinstance(value, dict):
-        return {key: f'<{key}>' if key in _VOLATILE_KEYS else _without_volatile(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_without_volatile(item) for item in value]
-    return value
+def _without_volatile(messages: list[JsonValue]) -> list[JsonValue]:
+    """Replace the fields a run stamps afresh on each message and part, and leave the data in the parts alone."""
+
+    def stamped(item: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return {key: f'<{key}>' if key in _VOLATILE_KEYS else value for key, value in item.items()}
+
+    result: list[JsonValue] = []
+    for message in messages:
+        assert isinstance(message, dict)
+        message = stamped(message)
+        parts = message['parts']
+        assert isinstance(parts, list)
+        message['parts'] = [stamped(part) for part in parts if isinstance(part, dict)]
+        result.append(message)
+    return result
 
 
 def _turns(turns: Sequence[Turn | str]) -> list[Turn]:
@@ -197,8 +204,7 @@ async def record_reference(make_agent: AgentFactory, respond: FunctionDef, turns
                 sent_before = len(reference.requests)
                 node = await run.next(node)
                 sent = reference.requests[sent_before:]
-                if not sent:  # pragma: no cover - a request node that didn't ask the model
-                    continue
+                assert sent, f'turn {turn_index}: a request node did not ask the model'
                 request_index += 1
                 where = f'turn {turn_index} ({turn.prompt!r}), request {request_index}'
                 first = request_index == 1
