@@ -373,6 +373,36 @@ async def test_model_settings_offers_to_add_model(tmp_path: Path, confirmation: 
     assert context.settings.model == original and reopened.load().model == original and applied == []
 
 
+async def test_model_settings_rejects_missing_sdk_before_prompting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, 'typesafe_sdk', None)
+    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.typesafe', raising=False)
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    name = 'typesafe:jev-latest'
+    with pytest.raises(ValueError, match='not installed') as direct:
+        await model_command(context, [name], console=QUIET)
+    script = Script(lists=[MenuResult(cancelled=True)], choices=[pick(True)], texts=[])
+    with pytest.raises(ValueError) as settings:
+        await model_command(context, ['settings', name], console=QUIET, runners=script.runners)
+    assert str(settings.value) == str(direct.value)
+    assert script.opened == []
+    assert name not in context.store.models()
+    assert context.settings.model == original and context.store.load().model == original and applied == []
+
+
+async def test_model_settings_rejects_unsaved_chain_before_prompting(tmp_path: Path) -> None:
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    script = Script(lists=[MenuResult(cancelled=True)], choices=[pick(True)], texts=[])
+    with pytest.raises(ValueError, match='No chain named'):
+        await model_command(context, ['settings', 'chain:missing'], console=QUIET, runners=script.runners)
+    assert script.opened == []
+    assert 'chain:missing' not in context.store.models() and context.store.chains() == {}
+    assert context.settings.model == original and context.store.load().model == original and applied == []
+
+
 @pytest.mark.parametrize('result', [MenuResult(cancelled=True), MenuResult(), pick(0)])
 async def test_saved_model_picker_cancel(tmp_path: Path, result: MenuResult) -> None:
 

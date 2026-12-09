@@ -514,6 +514,9 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
     if name not in configurable_models(context):
+        if (chain := chain_name(name)) is not None:
+            raise ValueError(f'No chain named `{chain}`. Create one with `/model chains`.')
+        await to_thread.run_sync(context.validate, 'model', name)
         if not await TerminalDialogs(runners).confirm(
             title=f'Create {name}?',
             yes='Create model',

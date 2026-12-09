@@ -944,6 +944,7 @@ The currently configured model is kept in the list when upgrading.
 If `NAME` is neither saved nor the configured decision model, `/model settings NAME` asks **Create model** or **Cancel**.
 Creating it saves it to your model list and opens its settings without changing the active model.
 **Cancel** or Esc leaves the model list unchanged.
+A missing provider SDK or unknown fallback chain is reported before the prompt opens.
 
 To remove a model you no longer use, highlight it and press **Ctrl+D** or
 **Delete**, then confirm **Delete model**. This removes it from the saved list and
