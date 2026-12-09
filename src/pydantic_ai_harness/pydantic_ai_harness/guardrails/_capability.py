@@ -63,7 +63,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
-from pydantic_ai_harness._message_text import capability_part_text
+from pydantic_ai_harness._message_text import capability_part_text, user_prompt_texts
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
 from pydantic_ai_harness._warn import positional_args_deprecated
@@ -240,7 +240,12 @@ def _prompt_text(content: str | Sequence[UserContent]) -> str:
     completion = get_background_completion(content)
     if completion is not None:
         return completion.content
-    return content if isinstance(content, str) else str(content)
+    if isinstance(content, str):
+        return content
+    texts = user_prompt_texts(UserPromptPart(content))
+    # The text the model is sent, not a Python repr of the items (which would escape line breaks and carry
+    # application-only `TextContent.metadata`). A prompt with no text items has nothing else to show a guard.
+    return ' '.join(texts) if texts else str(content)
 
 
 def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
@@ -288,7 +293,7 @@ def _screening_key(part: _Screened) -> _ScreeningKey:
     )
 
 
-def _entering_parts(messages: Sequence[ModelMessage]) -> list[_Screened]:
+def _entering_parts(messages: Sequence[ModelMessage], held: set[int], known: set[int]) -> list[_Screened]:
     """The parts at `'user'` authority that go to the model in the request being sent, and any the client sent earlier.
 
     The request being sent is every request after the history's last response. Its user prompts, the user's speech
@@ -296,15 +301,23 @@ def _entering_parts(messages: Sequence[ModelMessage]) -> list[_Screened]:
     authority, such as a message a person queued for the run, are the user's words. A system prompt a client sent that
     `sanitize_messages` lowered to `'user'` is too, wherever it sits in the history it came with. Operator and system
     text, and data below `'user'` such as tool results, a sub-agent's report or other harness data, are not.
+
+    A part the run's history holds (`held` has the identities of those it does) that the guard has not seen before
+    (`known`) is new wherever it sits: a synthetic reply queued between two messages puts a message queued for the run
+    before the last response. A copy an outer capability made is not in the history, so is not made new by this.
     """
     last_response = max((i for i, message in enumerate(messages) if isinstance(message, ModelResponse)), default=-1)
     found: list[_Screened] = []
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
-            pending = index > last_response
-            if pending:
+            in_request = index > last_response
+            if in_request:
                 _refuse_unscreenable(message.parts)
-            found.extend(part for part in message.parts if _enters_as_user(part, pending=pending))
+            found.extend(
+                part
+                for part in message.parts
+                if _enters_as_user(part, pending=in_request or (id(part) in held and id(part) not in known))
+            )
     return found
 
 
@@ -464,6 +477,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     _parallel_verdict: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey], init=False, repr=False)
     _prompt_texts: set[tuple[datetime, str]] = field(default_factory=set[tuple[datetime, str]], init=False, repr=False)
+    _seen_history: dict[int, ModelRequestPart] | None = field(default=None, init=False, repr=False)
     _replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str], init=False, repr=False)
 
     @classmethod
@@ -616,10 +630,15 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         holds it. A `block` ends the request as for the prompt, and a `replace` is written over the part and the copies
         of it that the request or the history holds, found once for the request.
         """
-        held = {id(part) for message in ctx.messages for part in message.parts}
+        history = {id(part): part for message in ctx.messages for part in message.parts}
+        held = set(history)
+        # What the run held before this request is not new, except what was added since the guard last looked: the
+        # history the run started with is the client's, and screened only as far as it enters at `'user'` authority.
+        known = held if self._seen_history is None else set(self._seen_history)
+        self._seen_history = history
         entering = [
             (part, _screening_key(part))
-            for part in _entering_parts(request_context.messages)
+            for part in _entering_parts(request_context.messages, held, known)
             if not self._is_prompt_copy(part, held)
         ]
         for part, key in entering:

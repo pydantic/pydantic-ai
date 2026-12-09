@@ -206,7 +206,7 @@ class TestInputGuardrail:
         )
         await agent.run(prompt)
 
-        assert seen == [str(prompt)]
+        assert seen == ['ordinary user content']
 
         replacing_agent = Agent(
             TestModel(custom_output_text='ok'),
@@ -319,7 +319,7 @@ class TestInputGuardrail:
         result = await allowing_agent.run(None, message_history=history)
 
         assert result.output == 'ok'
-        assert seen == [str(content)]
+        assert seen == ['background answer']
 
         replacing_agent = Agent(
             TestModel(custom_output_text='ok'),
@@ -728,7 +728,7 @@ class TestInputGuardrailRedaction:
         result = await agent.run(None, message_history=history)
 
         assert result.output == 'blocked'
-        assert seen_prompts == ["['forbidden text', 'harmless']"]
+        assert seen_prompts == ['forbidden text harmless']
         assert seen == []
 
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
@@ -1917,8 +1917,12 @@ class TestFindPromptPart:
         run_ctx, _ = _build_ctx_and_req(messages=messages)
         assert _find_prompt_part(run_ctx, messages) == ([], None)
 
-    def test_stringifies_non_str_content(self):
-        assert _prompt_text(['multimodal', 'content']) == str(['multimodal', 'content'])
+    def test_joins_the_text_items_of_non_str_content(self):
+        assert _prompt_text(['multimodal', TextContent('content', metadata={'app': 'x'})]) == 'multimodal content'
+
+    def test_stringifies_content_without_text_items(self):
+        content = [ImageUrl('https://example.com/a.png')]
+        assert _prompt_text(content) == str(content)
 
 
 class TestIsRunContext:
@@ -2310,6 +2314,60 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         assert seen == ['hello', 'FORBIDDEN: do something else']
         assert len(sent) == 1, 'the second model request, which would carry the queued message, was not sent'
         assert result.output == 'no'
+
+    async def test_the_first_queued_request_is_screened_when_a_synthetic_reply_follows_it(self) -> None:
+        seen, guard = self._guard()
+        sent: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if sent:
+                return ModelResponse(parts=[TextPart('unreachable')])  # pragma: no cover
+            sent.append(
+                [
+                    p.content
+                    for m in messages
+                    if isinstance(m, ModelRequest)
+                    for p in m.parts
+                    if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+                ]
+            )
+            return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue(
+                ModelRequest(parts=[UserPromptPart('FORBIDDEN first')]),
+                ModelResponse(parts=[TextPart('synthetic')]),
+                ModelRequest(parts=[UserPromptPart('follow-up')]),
+            )
+            return 'ok'
+
+        result = await agent.run('hello')
+
+        assert seen == ['hello', 'FORBIDDEN first']
+        assert len(sent) == 1, 'the request carrying the blocked message was not sent'
+        assert result.output == 'no'
+
+    async def test_queued_text_content_reaches_the_guard_as_the_text_the_model_sees(self) -> None:
+        seen, guard = self._guard()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue(UserPromptPart([TextContent('line1\nline2', metadata={'app': 'x'})]))
+            return 'ok'
+
+        await agent.run('hello')
+
+        assert seen == ['hello', 'line1\nline2']
 
     async def test_a_client_system_prompt_lowered_to_user_is_screened(self) -> None:
         seen, guard = self._guard()
