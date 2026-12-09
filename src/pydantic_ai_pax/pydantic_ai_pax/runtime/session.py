@@ -853,6 +853,8 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
+        self.folder_trust: WorkspaceTrust | None = None
+        """The saved trust in `workspace` for what Pax derives from it, such as a `/sandbox` copy, when `trust` is `None`."""
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
         """Active user-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
@@ -1500,7 +1502,8 @@ class Session(Generic[DepsT, OutputT]):
 
     def _set_folder_authority(self) -> Authority:
         """Set the folder and level `folder_authority` reports for the run, and return the level."""
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        trust = self.trust or self.folder_trust
+        authority: Authority = 'operator' if trust is None else trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
         return authority
 

@@ -262,7 +262,7 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
 
 
 def _agent_folder(args: argparse.Namespace) -> Path | None:
-    """Where `--agent` is imported, which a `LocalWorkspace('.')` it builds pins its root to before `--worktree` or `--resume` moves Pax."""
+    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--worktree` or `--resume` moves Pax."""
     return None if args.agent is None else Path.cwd().resolve()
 
 

@@ -295,13 +295,15 @@ def _attach_trust(
 ) -> None:
     """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`.
 
-    A session whose agent, or a caller's plugins, chose its own workspace folder (see `needs_folder_trust`) gets none: its workspace keeps
-    the authority the agent declared, nobody is asked, and nothing says the folder is untrusted.
+    A session whose agent, or a caller's plugins, chose its own workspace folder (see `needs_folder_trust`) gets
+    none: its workspace keeps the authority the agent declared, nobody is asked, and nothing says the folder is
+    untrusted. What Pax derives from the session's folder still gets the folder's saved decision.
     """
     session.resolve_trust = process.resolve_trust
     if not needs_folder_trust(
         session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
     ):
+        session.folder_trust = process.trust_for(Path(session.workspace))
         return
     session.trust = process.trust_for(
         trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder),
@@ -1333,6 +1335,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.folder_trust = self.session.folder_trust
         child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model

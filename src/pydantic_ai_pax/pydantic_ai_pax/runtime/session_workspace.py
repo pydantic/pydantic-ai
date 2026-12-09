@@ -85,10 +85,12 @@ class SessionWorkspace(Generic[DepsT, OutputT]):
         # one the session moves to.
         folder = trust_folder(self.session.configured_capabilities, directory, agent_folder=self.session.agent_folder)
         trust = None if self.session.trust is None else await self.session.resolve_trust(folder)
+        folder_trust = None if self.session.folder_trust is None else await self.session.resolve_trust(directory)
         settings = self.settings(project)
         self.session.workspace = self.status.workspace = str(directory)
         # The new directory gets its own decision, as if Pax had started there; it is never asked here.
         self.session.trust = trust
+        self.session.folder_trust = folder_trust
         self.context.use_project(project, settings)
         await self.loader.restart(project=project.plugins)
 

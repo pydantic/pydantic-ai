@@ -24,7 +24,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import Session, folder_authority
+from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -158,6 +158,9 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
     shell, probe = agent_shell(launch, store, LocalWorkspace(pinned))
     try:
         assert shell.session.trust is None
+        # What Pax derives from the launch directory, such as a `/sandbox` copy of it, keeps your decision there.
+        with shell.session.shell_line_scope():
+            assert run_folder_authority() == 'none'
         await _decide_trust(shell, console=terminal, ask=never)
         await shell.session.prompt('go')
         assert probe.seen == ['operator']
@@ -177,8 +180,11 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
             status=shell.status,
             settings=lambda _: Settings(model=None),
         )
+        store.set_workspace_trust(elsewhere.resolve(), trusted=True)
         await workspace.move(str(elsewhere))
         assert shell.session.trust is None
+        with shell.session.shell_line_scope():
+            assert run_folder_authority() == 'operator'
     finally:
         await shell.close('exit')
 

@@ -82,7 +82,8 @@ def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bo
 
     A root through a link into the checkout is looked at where it leads now, so retargeting the link to a folder in
     the checkout doesn't skip the question, nor does a link in the checkout that leads out of it. Links wholly
-    outside it, such as a symlinked ancestor of the checkout, don't count. A root named directly, other than the launch directory, is the agent code's choice.
+    outside it, such as a symlinked ancestor of the checkout, don't count. A root named directly, other than the
+    launch directory, is the agent code's choice.
     """
     if workspace.authority != 'operator':
         return False
