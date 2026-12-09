@@ -166,8 +166,6 @@ class V2WireClient:
         async with asyncio.timeout(timeout):
             while self._idle_count < count:
                 self._idle_event.clear()
-                if self._idle_count >= count:
-                    break
                 await self._idle_event.wait()
         idles = [u for u in self.updates if isinstance(u, v2_schema.IdleSessionStateUpdate)]
         return idles[count - 1]

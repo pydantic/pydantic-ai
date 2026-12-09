@@ -58,7 +58,7 @@ def v2_prompt_blocks_to_user_content(blocks: Sequence[V2PromptContentBlock]) -> 
                 content.append(_v2_resource_link_text(block))
             case v2_schema.SkillContentBlock():
                 content.append(f'/{block.name}')
-            case v2_schema.OtherContentBlock():
+            case _:
                 content.append(json.dumps(block.model_dump(mode='json', by_alias=True, exclude_none=True)))
     return content
 
@@ -159,7 +159,7 @@ def _v1_content_block_to_v2(
             if block.title is not None:
                 return v2_schema.ResourceContentBlock(name=block.name, uri=AnyUrl(block.uri), title=block.title)
             return v2_schema.ResourceContentBlock(name=block.name, uri=AnyUrl(block.uri))
-        case v1_schema.EmbeddedResourceContentBlock():
+        case _:
             resource = block.resource
             if isinstance(resource, v1_schema.TextResourceContents):
                 v2_res: v2_schema.TextResourceContents | v2_schema.BlobResourceContents = (
@@ -196,7 +196,7 @@ def v1_presentation_to_v2_content(content: Sequence[ToolCallContent], cwd: str) 
                 out.append(diff_item)
             case v1_schema.TerminalToolCallContent():
                 out.append(v2_schema.TerminalToolCallContent(terminal_id=item.terminal_id))
-            case v1_schema.ToolCallContentSession():
+            case _:
                 out.append(v2_schema.SessionToolCallContent(session_id=item.session_id))
     return out
 
@@ -277,6 +277,6 @@ def v2_mcp_servers_to_v1(servers: Sequence[V2McpServer]) -> list[McpServer]:
                 )
             case v2_schema.AcpMcpServer():
                 converted.append(v1_schema.AcpMcpServer(type='acp', name=server.name, server_id=server.server_id))
-            case v2_schema.OtherMcpServer():
+            case _:
                 raise acp.RequestError.invalid_params({'reason': f'unsupported MCP server transport {server.type!r}'})
     return converted

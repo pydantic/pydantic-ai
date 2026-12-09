@@ -868,7 +868,8 @@ async def test_pax_acp_speaks_v2_over_stdio(tmp_path: Path) -> None:
                 notifications.append(update)  # pyright: ignore[reportUnknownArgumentType]
                 if update.get('sessionUpdate') == 'state_update' and update.get('state') == 'idle':  # pyright: ignore[reportUnknownMemberType]
                     idle_seen = True
-            elif msg.get('id') == 3:
+            else:
+                assert msg.get('id') == 3
                 assert 'messageId' in msg['result']  # type: ignore[operator]
                 receipt_seen = True
         assert any(u.get('sessionUpdate') == 'state_update' and u.get('state') == 'running' for u in notifications)

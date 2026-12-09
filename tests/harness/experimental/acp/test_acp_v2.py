@@ -17,8 +17,8 @@ from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
-from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Toolset
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext, UsageLimitExceeded
+from pydantic_ai.capabilities import AbstractCapability, Hooks, Toolset
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
     BinaryContent,
@@ -38,7 +38,8 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import (
     ACPSession,
@@ -156,6 +157,26 @@ class TestV2LifecycleAndStreaming:
         assert res3.capabilities.session.prompt is None
         assert res3.capabilities.session.mcp is None
 
+        image_only_adapter = PydanticAIACPv2Agent(
+            Agent(TestModel()),
+            prompt_capabilities=v1_schema.PromptCapabilities(image=True),
+        )
+        res4 = await image_only_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        assert res4.capabilities is not None and res4.capabilities.session is not None
+        assert res4.capabilities.session.prompt is not None
+        assert res4.capabilities.session.prompt.image is not None
+        assert res4.capabilities.session.prompt.embedded_context is None
+
+        audio_only_adapter = PydanticAIACPv2Agent(
+            Agent(TestModel()),
+            prompt_capabilities=v1_schema.PromptCapabilities(audio=True),
+        )
+        res5 = await audio_only_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        assert res5.capabilities is not None and res5.capabilities.session is not None
+        assert res5.capabilities.session.prompt is not None
+        assert res5.capabilities.session.prompt.image is None
+        assert res5.capabilities.session.prompt.audio is not None
+
     async def test_prompt_receipt_streams_text_thinking_and_idle_usage(self) -> None:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaThinkingCalls]:
             yield {0: DeltaThinkingPart(content='pondering ')}
@@ -239,10 +260,9 @@ class TestV2LifecycleAndStreaming:
         seen_prompts: list[str | Sequence[UserContent]] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            for msg in messages:
-                for part in msg.parts:
-                    if isinstance(part, UserPromptPart):
-                        seen_prompts.append(part.content)
+            first_part = messages[-1].parts[0]
+            assert isinstance(first_part, UserPromptPart)
+            seen_prompts.append(first_part.content)
             yield 'ok'
 
         adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
@@ -376,6 +396,9 @@ class TestV2ToolsAndTerminalStreaming:
                 json_args=json.dumps({'x': 'a' * 20_000}),
                 tool_call_id='c-retry',
             ),
+            DeltaToolCall(name='none_tool', json_args='{}', tool_call_id='c-none'),
+            DeltaToolCall(name='long_tool', json_args='{}', tool_call_id='c-long'),
+            DeltaToolCall(name='bare_exec', json_args='{}', tool_call_id='c-bare'),
         ]
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -383,6 +406,13 @@ class TestV2ToolsAndTerminalStreaming:
                 yield 'done'
                 return
             yield dict(enumerate(calls))
+            # Stream an edit outside cwd across two argument deltas to cover `ToolCallPartDelta` and relative-path fallback.
+            yield {
+                len(calls): DeltaToolCall(
+                    name='edit_file', json_args='{"path": "/outside/other.py", ', tool_call_id='c-outside'
+                )
+            }
+            yield {len(calls): DeltaToolCall(json_args='"old_text": "1", "new_text": "2"}', tool_call_id='c-outside')}
 
         agent = Agent(FunctionModel(stream_function=stream))
 
@@ -396,13 +426,27 @@ class TestV2ToolsAndTerminalStreaming:
 
         @agent.tool_plain
         def custom_rich() -> str:
-            return 'c' * 20_000
+            return 'unused'  # pragma: no cover
 
         @agent.tool_plain
         def retry_tool(x: str) -> str:
             raise ModelRetry('try again')
 
+        @agent.tool_plain
+        def none_tool() -> None:
+            return None
+
+        @agent.tool_plain
+        def long_tool() -> str:
+            return 'c' * 20_000
+
+        @agent.tool_plain
+        def bare_exec() -> str:
+            return 'ran'
+
         def presenter(call: ToolCallPart) -> ToolCallPresentation | None:
+            if call.tool_name == 'bare_exec':
+                return ToolCallPresentation(title='Bare Exec', kind='execute')
             if call.tool_name == 'custom_rich':
                 return ToolCallPresentation(
                     title='Custom Rich',
@@ -694,24 +738,52 @@ class TestV2ApprovalsAndCancellation:
     async def test_command_and_tool_call_permission_subjects_and_always_policies(self) -> None:
         executed: list[str] = []
 
+        turn_num = 0
+
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            nonlocal turn_num
             if _last_has_tool_return(messages):
                 yield 'finished'
                 return
-            yield {
-                0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-sh'),
-                1: DeltaToolCall(
-                    name='run_command',
-                    json_args=json.dumps({'command': 'echo bg', 'mode': 'background'}),
-                    tool_call_id='c-sh-bg',
-                ),
-                2: DeltaToolCall(name='delete_file', json_args=json.dumps({'path': 'a.txt'}), tool_call_id='c-del'),
-                3: DeltaToolCall(
-                    name='ssh_exec',
-                    json_args=json.dumps({'host': 'prod', 'command': 'ls'}),
-                    tool_call_id='c-ssh',
-                ),
-            }
+            turn_num += 1
+            if turn_num == 1:
+                yield {
+                    0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-sh'),
+                    1: DeltaToolCall(
+                        name='run_command',
+                        json_args=json.dumps({'command': 'echo bg', 'mode': 'background'}),
+                        tool_call_id='c-sh-bg',
+                    ),
+                    2: DeltaToolCall(name='delete_file', json_args=json.dumps({'path': 'a.txt'}), tool_call_id='c-del'),
+                    3: DeltaToolCall(
+                        name='ssh_exec',
+                        json_args=json.dumps({'host': 'prod', 'command': 'ls'}),
+                        tool_call_id='c-ssh',
+                    ),
+                    4: DeltaToolCall(
+                        name='edit_file',
+                        json_args=json.dumps({'path': '/ws/a.py', 'old_text': '1', 'new_text': '2'}),
+                        tool_call_id='c-ed',
+                    ),
+                    5: DeltaToolCall(
+                        name='no_args',
+                        json_args=None,
+                        tool_call_id='c-noargs',
+                    ),
+                }
+            else:
+                # Turn 2 only calls remembered tools so `asked_client` stays False (no permission RPCs).
+                yield {
+                    0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-sh2'),
+                    1: DeltaToolCall(
+                        name='run_command',
+                        json_args=json.dumps({'command': 'echo bg', 'mode': 'background'}),
+                        tool_call_id='c-sh-bg2',
+                    ),
+                    2: DeltaToolCall(
+                        name='delete_file', json_args=json.dumps({'path': 'a.txt'}), tool_call_id='c-del2'
+                    ),
+                }
 
         agent = Agent(FunctionModel(stream_function=stream))
 
@@ -727,15 +799,24 @@ class TestV2ApprovalsAndCancellation:
 
         @agent.tool_plain(requires_approval=True)
         def delete_file(path: str) -> str:
-            executed.append(f'del:{path}')
-            return 'deleted'
+            raise AssertionError('rejected tool must not run')  # pragma: no cover
 
         @agent.tool_plain(requires_approval=True)
         def ssh_exec(host: str, command: str) -> str:
             executed.append(f'ssh:{host}:{command}')
             return 'ok'
 
-        decisions = iter(['allow_always', 'allow_always', 'reject_always', 'allow_once'])
+        @agent.tool_plain(requires_approval=True)
+        def edit_file(path: str, old_text: str, new_text: str) -> str:
+            executed.append(f'edit:{path}')
+            return 'ok'
+
+        @agent.tool_plain(requires_approval=True)
+        def no_args() -> str:
+            executed.append('no_args')
+            return 'ok'
+
+        decisions = iter(['allow_always', 'allow_always', 'reject_always', 'allow_once', 'allow_once', 'allow_once'])
 
         def decide(req: v2_schema.RequestPermissionRequest) -> v2_schema.RequestPermissionResponse:
             return v2_schema.RequestPermissionResponse(
@@ -751,13 +832,12 @@ class TestV2ApprovalsAndCancellation:
             idle1 = await client.wait_for_idle(count=1)
             assert idle1.stop_reason == 'end_turn'
 
-            # Second turn uses remembered always_allow / always_reject; ssh_exec asks again.
-            decisions = iter(['reject_once'])
+            # Second turn uses remembered always_allow / always_reject without asking the client.
             await conn.prompt(session_id=session.session_id, prompt=[_v2_text('turn 2')])
             idle2 = await client.wait_for_idle(count=2)
             assert idle2.stop_reason == 'end_turn'
 
-        assert len(client.permission_requests) == 5
+        assert len(client.permission_requests) == 6
         assert isinstance(client.permission_requests[0].subject, v2_schema.CommandPermissionSubjectVariant)
         assert client.permission_requests[0].subject.command == 'echo ok'
         # Extra arguments or unrecognized execute tools use ToolCallPermissionSubjectVariant so no args are dropped.
@@ -772,11 +852,18 @@ class TestV2ApprovalsAndCancellation:
         assert isinstance(client.permission_requests[3].subject, v2_schema.ToolCallPermissionSubjectVariant)
         assert client.permission_requests[3].subject.tool_call.name == 'ssh_exec'
         assert client.permission_requests[3].subject.tool_call.raw_input == {'host': 'prod', 'command': 'ls'}
+        assert isinstance(client.permission_requests[4].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert client.permission_requests[4].subject.tool_call.content is not None
+        assert client.permission_requests[4].subject.tool_call.locations is not None
+        assert isinstance(client.permission_requests[5].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert client.permission_requests[5].subject.tool_call.raw_input is None
         assert sorted(executed) == sorted(
             [
                 'shell:echo ok',
                 'run:echo bg:background',
                 'ssh:prod:ls',
+                'edit:/ws/a.py',
+                'no_args',
                 'shell:echo ok',
                 'run:echo bg:background',
             ]
@@ -827,7 +914,7 @@ class TestV2ApprovalsAndCancellation:
         adapter3 = PydanticAIACPv2Agent(
             Agent(TestModel()),
             session_config=lambda _s: ACPSessionConfig(
-                deps=None, capabilities=[Toolset(DynamicToolset(lambda _ctx: dyn_tools))]
+                deps=None, capabilities=[Hooks(), Toolset(DynamicToolset(lambda _ctx: dyn_tools))]
             ),
         )
         approve_client = V2WireClient()
@@ -880,12 +967,24 @@ class TestV2ApprovalsAndCancellation:
             tool_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
             assert tool_updates[-1].status == 'cancelled'
 
-            # Start another slow turn and tear down via close_session / aclose (including under cancellation).
+            # Start another slow turn plus a queued turn (cancelled before running and while waiting on lock).
             started.clear()
             await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('two-queued')])
             await adapter.close_session(session_id=sid)
             assert adapter.session_history(sid) is None
+
+            # Also verify a queued turn that already entered `async with state.lock:` cancels cleanly.
+            started.clear()
+            wire_adapter = PydanticAIACPv2Agent(agent)
+            async with wire_v2_agent(wire_adapter, V2WireClient(on_update=on_update)) as (conn, _c):
+                await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+                s_wire = (await conn.new_session(cwd='/ws')).session_id
+                await conn.prompt(session_id=s_wire, prompt=[_v2_text('wire-one')])
+                await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                await conn.prompt(session_id=s_wire, prompt=[_v2_text('wire-queued')])
+                await conn.close_session(session_id=s_wire)
 
             sid2 = (await adapter.new_session(cwd='/ws')).session_id
             started.clear()
@@ -895,6 +994,42 @@ class TestV2ApprovalsAndCancellation:
                 scope.cancel()
                 await adapter.aclose()
             assert adapter.session_history(sid2) is None
+
+    async def test_external_deferred_tools_and_usage_limit_with_outstanding_terminal(self) -> None:
+        # External tool execution is unsupported and surfaces as an ACP error idle state.
+        ext_toolset = ExternalToolset(tool_defs=[ToolDefinition(name='ext_op', description='external')])
+        ext_adapter = PydanticAIACPv2Agent(Agent(TestModel(), toolsets=[ext_toolset]))
+        ext_client = V2WireClient()
+        ext_sid = await _start_v2(ext_adapter, ext_client)
+        await ext_adapter.prompt(session_id=ext_sid, prompt=[_v2_text('call ext')])
+        ext_idle = await ext_client.wait_for_idle()
+        assert ext_idle.stop_reason == 'error'
+        assert ext_idle.error is not None and ext_idle.error.code == -32603
+
+        # UsageLimitExceeded mid-tool records both terminal exit_status=None and tool status='failed'.
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool
+        async def shell(ctx: RunContext[None], command: str) -> str:
+            await ctx.emit(CommandStartedEvent(command=command, pid=99))
+            raise UsageLimitExceeded('limit hit mid-command')
+
+        store = InMemorySessionStore()
+        lim_agent = Agent(TestModel(), deps_type=type(None), capabilities=[_ToolCapability(toolset)])
+        lim_adapter = PydanticAIACPv2Agent(lim_agent, session_store=store)
+        lim_client = V2WireClient()
+        lim_sid = await _start_v2(lim_adapter, lim_client)
+        await lim_adapter.prompt(session_id=lim_sid, prompt=[_v2_text('run')])
+        lim_idle = await lim_client.wait_for_idle()
+        assert lim_idle.stop_reason == 'max_turn_requests'
+        stored = await store.load(lim_sid)
+        assert stored is not None
+        assert any(
+            isinstance(u, v2_schema.SessionTerminalUpdate)
+            and u.exit_status == v2_schema.TerminalExitStatus(exit_code=None)
+            for u in stored.v2_updates
+        )
+        assert any(isinstance(u, v2_schema.SessionToolCallUpdate) and u.status == 'failed' for u in stored.v2_updates)
 
 
 class TestV2ModelsAndPersistence:
@@ -977,6 +1112,14 @@ class TestV2ModelsAndPersistence:
             session = await conn.new_session(cwd='/ws')
             await conn.prompt(session_id=session.session_id, prompt=[_v2_text('hello')])
             await client.wait_for_idle()
+
+        # Resume on a fresh adapter without models (no prior resident session, no config_options).
+        fresh_adapter = PydanticAIACPv2Agent(agent, session_store=store)
+        fresh_client = V2WireClient()
+        async with wire_v2_agent(fresh_adapter, fresh_client) as (conn, _c):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            fresh_res = await conn.resume_session(session_id=session.session_id, cwd='/ws')
+            assert fresh_res.config_options is None
 
         # Resume without replay_from restores history and model without sending replay updates.
         reopened_no_replay = V2WireClient()

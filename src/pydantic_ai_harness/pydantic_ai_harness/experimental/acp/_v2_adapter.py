@@ -485,8 +485,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             return
         state.cancel_requested = True
         for task in list(state.queued_turns):
-            if not task.done():
-                task.cancel()
+            task.cancel()
 
     async def close_session(self, session_id: str, **kwargs: object) -> v2_schema.CloseSessionResponse:
         """Cancel any in-flight or queued turns and discard all state for the session."""
@@ -565,7 +564,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         """Serialize foreground turns for a session and guarantee an `idle` state transition."""
         try:
             async with state.lock:
-                if self._sessions.get(state.session_id) is not state:
+                # Defensive guard if `close_session`/`aclose` popped `state` while this task was waking from `state.lock`.
+                if self._sessions.get(state.session_id) is not state:  # pragma: no cover
                     return
                 state.cancel_requested = False
                 state.active_turn = asyncio.current_task()
@@ -648,7 +648,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         except UsageLimitExceeded as exc:
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, record=True)
-            if captured:
+            # `capture_run_messages()` records the prompt before any request or tool limit can fire.
+            if captured:  # pragma: no branch
                 _add_interrupted_pass_usage(usage, captured, history)
                 history = _committable_history(captured, turn.started)
             stop_reason = _usage_limit_stop_reason(exc)
