@@ -119,7 +119,7 @@ async def uploads_outside(method: str, params: object, *, root: Path) -> list[Ou
     workspace = await anyio.Path(root).resolve()
     outside: list[OutsideUpload] = []
     for file in files:
-        if file.startswith(('\\', '//')):
+        if file[:2].replace('/', '\\') == '\\\\':  # Either separator, as Windows reads `/\server`.
             outside.append(OutsideUpload(file, None))
         elif not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
             outside.append(OutsideUpload(file, resolved))
