@@ -514,6 +514,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         command: str,
         *,
+        # `timeout_seconds`, the former name, still validates so calls recorded before the rename do too.
         timeout: Annotated[float | None, Field(validation_alias=AliasChoices('timeout', 'timeout_seconds'))] = None,
     ) -> str:
         """Execute a shell command and return its output.
@@ -521,8 +522,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout: Maximum seconds to wait (default: 30). Its former name, `timeout_seconds`, still validates,
-                so a call recorded in history before the rename does too.
+            timeout: Maximum seconds to wait (default: 30).
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
