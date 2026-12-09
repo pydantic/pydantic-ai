@@ -3750,7 +3750,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not item.encrypted_content:
             # The trim cut the history at this part, so skipping it would send nothing in place of that history.
             raise UserError(
-                f'A `CompactionPart` from {item.provider_name!r} has a summary but no `encrypted_content`, '
+                'A `CompactionPart` has a summary but no `encrypted_content`, '
                 'which is all the OpenAI Responses API can take in place of the history it compacted.'
             )
         context.openai_messages.append(

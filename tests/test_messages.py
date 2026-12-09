@@ -4484,7 +4484,7 @@ def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
         pytest.param(CompactionPart('note', kind='truncation'), 'truncation', id='truncation-note'),
     ],
 )
-def test_compaction_part_kind(part: CompactionPart, kind: str):
+def test_compaction_part_kind(part: CompactionPart, kind: CompactionKind):
     """Without an explicit `kind`, a part is `'opaque'` when it only has encrypted content; a truncation is explicit."""
     assert part.kind == kind
     messages: list[ModelMessage] = [ModelResponse(parts=[part])]

@@ -17677,7 +17677,7 @@ async def test_openai_responses_compaction_without_encrypted_content_raises(allo
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    with pytest.raises(UserError, match="from 'openai' has a summary but no `encrypted_content`"):
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
         await model._map_messages(  # pyright: ignore[reportPrivateUsage]
             messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
         )
@@ -17736,7 +17736,7 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    with pytest.raises(UserError, match="from 'azure' has a summary but no `encrypted_content`"):
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
         await model._map_messages(  # pyright: ignore[reportPrivateUsage]
             messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
         )
