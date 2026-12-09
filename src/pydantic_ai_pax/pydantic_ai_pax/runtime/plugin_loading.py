@@ -75,7 +75,7 @@ class _Owned(Generic[DepsT]):
                 stop.set()
                 if not ready.done():
                     task.cancel()
-                await _settled(task)
+                await cls._settled(task)
                 raise error
             finally:
                 del error
@@ -85,28 +85,28 @@ class _Owned(Generic[DepsT]):
 
     async def close(self) -> None:
         self._stop.set()
-        await _settled(self._task)
+        await self._settled(self._task)
         self._task.result()
 
-
-async def _settled(task: asyncio.Task[None]) -> None:
-    """Wait for `task` to finish without cancelling it, then re-raise a cancellation that arrived meanwhile."""
-    cancelled: asyncio.CancelledError | None = None
-    try:
-        while not task.done():
-            try:
-                # Shielded so a cancelled `anyio` scope doesn't re-cancel each wait; a task cancel still lands here.
-                with CancelScope(shield=True):
-                    await asyncio.wait([task])
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-        # Read the outcome so asyncio logs nothing and the task drops its traceback; `close` re-raises it.
-        with suppress(asyncio.CancelledError):
-            task.exception()
-        if cancelled is not None:
-            raise cancelled
-    finally:
-        del cancelled  # Breaks the frame <-> traceback cycle.
+    @staticmethod
+    async def _settled(task: asyncio.Task[None]) -> None:
+        """Wait for `task` to finish without cancelling it, then re-raise a cancellation that arrived meanwhile."""
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            while not task.done():
+                try:
+                    # Shielded so a cancelled `anyio` scope doesn't re-cancel each wait; a task cancel still lands here.
+                    with CancelScope(shield=True):
+                        await asyncio.wait([task])
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            # Read the outcome so asyncio logs nothing and the task drops its traceback; `close` re-raises it.
+            with suppress(asyncio.CancelledError):
+                task.exception()
+            if cancelled is not None:
+                raise cancelled
+        finally:
+            del cancelled  # Breaks the frame <-> traceback cycle.
 
 
 @dataclass
@@ -136,14 +136,23 @@ class _Served(AbstractToolset[DepsT]):
         serving = self.serving()
         withdrawn = [kept for kept in self._active if not any(kept[0] is toolset for toolset in serving)]
         self._active = [kept for kept in self._active if kept not in withdrawn]
-        await _exit_all(withdrawn)
+        await self._exit_all(withdrawn)
         self._active = [(toolset, entered, await step.for_run_step(ctx)) for toolset, entered, step in self._active]
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
         active, self._active = self._active, []
-        await _exit_all(active)
+        await self._exit_all(active)
         return None
+
+    @staticmethod
+    async def _exit_all(
+        active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]],
+    ) -> None:
+        """Exit each entered toolset, latest first, even if an earlier exit raises."""
+        async with AsyncExitStack() as stack:
+            for _, owned, _ in active:
+                stack.push_async_callback(owned.close)
 
     def _combined(self) -> CombinedToolset[DepsT]:
         return CombinedToolset[DepsT]([step for _, _, step in self._active])
@@ -210,7 +219,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     def get_instructions(self) -> InstructionPart:
         return InstructionPart(
             f'When the user asks for a new tool, you can write a Pax plugin file into {self.plugins.plugins_dir} '
-            f'and call {LOAD_TOOL} with its name; loading asks the user first unless permissions are full, '
+            f'and call {LOAD_TOOL} with its name; loading asks the user first unless permissions are full '
+            'and plan mode is off, '
             'and its tools are callable from your next step.',
             name='guide',
             on_change='append',
@@ -240,13 +250,20 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return args
 
     def _approve(self, ctx: RunContext[DepsT], path: Path) -> None:
-        """Hold the call for the host-code question unless access is full or the user approved this hold of `path`.
+        """Hold the call for the host-code question unless the user approved this hold of `path`.
+
+        Full access skips it: every bound `Permissions` in `full` mode, and no active plan mode.
 
         Only a hold of ours counts, so an approval another rule asked for can't stand in for it.
         """
         held = self._held.setdefault(ctx.run_id or '', {})
         call_id = ctx.tool_call_id or ''
-        if _full_access(ctx) or (ctx.tool_call_approved and held.get(call_id) == path):
+        if ctx.tool_call_approved and held.get(call_id) == path:
+            return
+        bound = [] if ctx.root_capability is None else list(parts(ctx.root_capability))
+        modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
+        planning = any(isinstance(part, PlanModeGuard) and part.is_active(ctx) for part in bound)
+        if modes and all(mode == 'full' for mode in modes) and not planning:
             return
         held[call_id] = path
         raise require_tool_approval(
@@ -310,8 +327,10 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         )
         if not toolsets:
             return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
+        # One per run, so the factory result stays the same and each served toolset is prepared only once.
+        served = self._served.setdefault(run, _Served[DepsT](partial(self._serving, run)))
         try:
-            await self._served_for(run).enter(loaded[name][1], ctx)
+            await served.enter(loaded[name][1], ctx)
         except Exception as exc:  # noqa: BLE001 -- a plugin's toolset can raise anything as it starts.
             # Not served: the run goes on, and the model can fix the file.
             del loaded[name]
@@ -370,29 +389,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         run = ctx.run_id or ''
         return self._served.get(run)
 
-    def _served_for(self, run: str) -> _Served[DepsT]:
-        # One per run, so the factory result stays the same and each served toolset is prepared only once.
-        return self._served.setdefault(run, _Served[DepsT](partial(self._serving, run)))
-
     def _serving(self, run: str) -> list[AbstractToolset[DepsT]]:
         return [tools for _, tools in self._loaded_in_run.get(run, {}).values() if tools.loaded()]
-
-
-async def _exit_all(
-    active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]],
-) -> None:
-    """Exit each entered toolset, latest first, even if an earlier exit raises."""
-    async with AsyncExitStack() as stack:
-        for _, owned, _ in active:
-            stack.push_async_callback(owned.close)
-
-
-def _full_access(ctx: RunContext[DepsT]) -> bool:
-    """Whether the run binds `Permissions`, every one in `full` mode, and no active plan mode."""
-    bound = [] if ctx.root_capability is None else list(parts(ctx.root_capability))
-    modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
-    planning = any(isinstance(part, PlanModeGuard) and part.is_active(ctx) for part in bound)
-    return bool(modes) and all(mode == 'full' for mode in modes) and not planning
 
 
 def _drop_in(path: Path, folder: Path) -> bool:
