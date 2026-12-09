@@ -3073,6 +3073,7 @@ class TestDisplayTerminalOutput:
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-ok'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'false'}), tool_call_id='c-err'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'limit'}), tool_call_id='c-limit'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'sigterm'}), tool_call_id='c-neg'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'prose'}), tool_call_id='c-prose'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'timeout'}), tool_call_id='c-timeout'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'true'}), tool_call_id='c-empty'),
@@ -3088,6 +3089,8 @@ class TestDisplayTerminalOutput:
                 return '[exit code: 0]\nboom\n[exit code: 2]'
             if command == 'limit':
                 return '[exit code: 153]\n[Command failed with max_file_bytes=1024; file writes may have reached the per-file limit.]'
+            if command == 'sigterm':
+                return '[stdout]\nkilled\n[exit code: -15]\n[job directory not removed: permission denied]'
             if command == 'prose':
                 return '[exit code: 2] details'
             if command == 'timeout':
@@ -3138,6 +3141,13 @@ class TestDisplayTerminalOutput:
                 'data': '[exit code: 153]\n[Command failed with max_file_bytes=1024; file writes may have reached the per-file limit.]',
             },
             'terminal_exit': {'terminal_id': 'c-limit', 'exit_code': 153},
+        }
+        assert done['c-neg'].field_meta == {
+            'terminal_output': {
+                'terminal_id': 'c-neg',
+                'data': '[stdout]\nkilled\n[exit code: -15]\n[job directory not removed: permission denied]',
+            },
+            'terminal_exit': {'terminal_id': 'c-neg', 'exit_code': -15},
         }
         assert done['c-prose'].field_meta == {
             'terminal_output': {'terminal_id': 'c-prose', 'data': '[exit code: 2] details'},
