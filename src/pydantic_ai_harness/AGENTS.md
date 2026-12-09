@@ -110,6 +110,19 @@ escaping only a frame's own closing tag leaves its opener and the `<system>` voi
 structure. Tag names are lowercase snake_case. See
 <https://pydantic.dev/docs/ai/capabilities/custom/#framing-data-in-prompt-text>.
 
+## Host access
+
+Reviewers enforce this: a capability that reads or writes files, runs commands, or starts processes does so
+through `ctx.workspace`, or through a backend or store the user passes to it explicitly. It never calls
+`open()`, `pathlib`, `subprocess` or `os` on the host. The workspace capability alone sets where the agent
+works, its working directory and its limits, so every capability follows them, and adding a capability to an
+app that serves many users can't start touching the server's filesystem or open a path to running code on
+it. The exceptions are capabilities whose job is to provide the workspace, such as core's `LocalWorkspace`,
+and a `working_dir=` option that adds one explicitly, as on `FileSystem`, `Shell` and `Coder`. Never make a
+local workspace the default when the run has none. See
+<https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability> and
+<https://pydantic.dev/docs/ai/capabilities/custom/#files-and-commands-go-through-the-workspace>.
+
 ## Coding standards
 
 - Python 3.11+ (Pyright and Ruff targets)

@@ -62,6 +62,8 @@ a sandbox. A run without a workspace fails at its start.
 `env`, `read_only` or `authority`, or to use a sandbox: a run that has another workspace as well fails at its
 start rather than picking one.
 
+[Why the workspace is a separate capability](https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 With a read-only workspace (`LocalWorkspace(..., read_only=True)`), only the
 read tools are offered. `list_files` and `grep` run `rg` inside the workspace;
 where it can't run commands, they walk its files instead, as `find_files` and
