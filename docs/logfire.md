@@ -364,8 +364,8 @@ Instructions are recorded under `gen_ai.system_instructions` as one text part pe
 
 ```json
 [
-  {"source": {"kind": "capability", "id": "planning"}, "name": "plan", "dynamic": true},
-  {"source": {"kind": "agent"}, "name": null, "dynamic": false}
+  {"source": {"kind": "agent"}, "name": null, "dynamic": false},
+  {"source": {"kind": "capability", "id": "planning"}, "name": "plan", "dynamic": true}
 ]
 ```
 
