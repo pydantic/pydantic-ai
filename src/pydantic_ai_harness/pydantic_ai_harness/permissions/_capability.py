@@ -441,17 +441,18 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return True
         if not self.protected_paths:
             return False
+        durable = in_durable_context(ctx)
         if action == 'write':
             locations = await write_locations(ctx.workspace, text)
         else:
             # Inside a durable run, expanding `~` or a variable from this process's environment could decide
             # differently on replay: such a command counts as protected.
-            found = await command_locations(ctx.workspace, text, posix=posix, expand=not in_durable_context(ctx))
+            found = await command_locations(ctx.workspace, text, posix=posix, expand=not durable)
             if found is None:
                 return True
             locations = found
         pattern = action == 'command'
-        return matches_any(locations, self.protected_paths, posix=posix, pattern=pattern)
+        return matches_any(locations, self.protected_paths, posix=posix, pattern=pattern, home=not durable)
 
     def _mode_asks(
         self,

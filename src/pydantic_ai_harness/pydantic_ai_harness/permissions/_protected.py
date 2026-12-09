@@ -113,7 +113,9 @@ class _Char(NamedTuple):
     """Whether this part may stand for a `.` that starts a name, which a shell's pattern matches only explicitly."""
 
 
-def matches_any(locations: Sequence[str], globs: Sequence[str], *, posix: bool, pattern: bool = False) -> bool:
+def matches_any(
+    locations: Sequence[str], globs: Sequence[str], *, posix: bool, pattern: bool = False, home: bool = True
+) -> bool:
     """Whether `matches` holds for one of `locations`; with `pattern`, also when over `_PATTERN_LIMIT` hold a wildcard.
 
     A command's words are up to its length limit in number, so those with wildcards, which cost a walk per glob, are
@@ -121,10 +123,10 @@ def matches_any(locations: Sequence[str], globs: Sequence[str], *, posix: bool, 
     """
     if pattern and sum(any(char in location for char in '*?[(') for location in locations) > _PATTERN_LIMIT:
         return True
-    return any(matches(location, globs, posix=posix, pattern=pattern) for location in locations)
+    return any(matches(location, globs, posix=posix, pattern=pattern, home=home) for location in locations)
 
 
-def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool = False) -> bool:
+def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool = False, home: bool = True) -> bool:
     """Whether `location`, or a folder it is in, matches one of `globs`, or a relative glob matches its end.
 
     Paths are compared case-insensitively, as macOS and Windows file systems do by default, and on Windows with
@@ -132,7 +134,8 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
 
     With `pattern`, as for a command's word, `location` is a pattern the shell expands, read by `_shell_pattern`: it
     matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`, and the folder holding a
-    protected path matches too, as a copy into it may land on that path.
+    protected path matches too, as a copy into it may land on that path, except the home folder unless `home` is off,
+    as inside a durable run, where this process's home may differ on replay.
     """
     if _too_long(location, pattern=pattern):
         return True
@@ -147,21 +150,21 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     # Only a relative glob also matches the end of a path.
     forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*', posix=posix) for glob in folded]
     if pattern:
-        forms += _parent_forms(folded, posix=posix)
+        forms += _parent_forms(folded, posix=posix, home=home)
     return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
 
 
-def _parent_forms(folded: list[str], *, posix: bool) -> list[tuple[str, ...]]:
+def _parent_forms(folded: list[str], *, posix: bool, home: bool) -> list[tuple[str, ...]]:
     """The folders holding `folded`, as a command naming one, as `cp x .git/` does, may put a file there.
 
-    Not the home folder, which so many commands name that asking about each would make `auto` unusable;
-    `_into_home` checks what lands there instead.
+    With `home`, not the home folder, which so many commands name that asking about each would make `auto`
+    unusable; `_into_home` checks what lands there instead.
     """
-    home = _home(posix=posix)
+    skipped = _home(posix=posix) if home else None
     return [
         _forms(parent, parent, posix=posix)
         for glob in folded
-        if (parent := glob.rpartition('/')[0].rstrip('/')) and not fnmatchcase(home, parent)
+        if (parent := glob.rpartition('/')[0].rstrip('/')) and not (skipped and fnmatchcase(skipped, parent))
     ]
 
 
@@ -414,7 +417,9 @@ async def command_locations(
         return None
     expanded = _expanded(words, cwd, posix=posix, expand=expand)
     locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
-    return None if locations is None else locations + _into_home(locations, paths, posix=posix)
+    if locations is None or not expand:
+        return locations
+    return locations + _into_home(locations, paths, posix=posix)
 
 
 def _into_home(locations: list[str], paths: WorkspacePaths, *, posix: bool) -> list[str]:
@@ -646,9 +651,12 @@ def _tokens(command: str, *, posix: bool, grouping: bool = False) -> list[str]:
         lexer.commenters = ''
         return [token if posix else _QUOTES.sub('', token) for token in lexer]
     except ValueError:
-        # Quotes that don't balance: every way of reading the words counts.
+        # Quotes that don't balance: every way of reading the words counts, with POSIX escapes, as `.pa\x`, too.
         split = _GROUPING_FALLBACK_SPLIT if grouping else _FALLBACK_SPLIT
-        return [*split.split(command), *split.split(_QUOTES.sub('', command))]
+        readings = [command, _QUOTES.sub('', command)]
+        if posix:
+            readings += [reading.replace('\\', '') for reading in readings]
+        return [word for reading in readings for word in split.split(reading)]
 
 
 def _scripts(words: list[str]) -> list[str]:

@@ -1412,6 +1412,16 @@ class TestDurableRunsDoNotExpandFromTheProcess:
             decisions.append(await _held(_command(command), paths=self.CONFIG, durable=True))
         assert decisions == [[command], [command]]
 
+    @pytest.mark.parametrize('command', ['cp x /home/me', 'cp /home/me/staging/.gitconfig /home/me'])
+    async def test_naming_the_home_folder_asks_whatever_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, command: str
+    ) -> None:
+        decisions: list[list[str]] = []
+        for home in ('/home/me', '/home/elsewhere'):
+            monkeypatch.setenv('HOME', home)
+            decisions.append(await _held(_command(command), paths=['/home/me/.gitconfig'], durable=True))
+        assert decisions == [[command], [command]]
+
     async def test_with_only_protected_commands_a_word_to_expand_runs(self) -> None:
         """No `protected_paths` to match, so a `~` word needs no expanding, even in a durable run."""
         command = _command('echo x > ~/notes.txt')
@@ -1520,8 +1530,10 @@ class TestProtectedCommandWords:
     async def test_posix_spellings(self, command: str) -> None:
         assert await _held(_command(command), paths=['/home/u/my dir/.pax/*']) == [command]
 
-    async def test_unbalanced_quotes_count_every_reading(self) -> None:
-        command = 'echo "x > /home/u/my dir/.pax/settings.json'
+    @pytest.mark.parametrize(
+        'command', ['echo "x > /home/u/my dir/.pax/settings.json', "printf x > .pa\\x/settings.json # '"]
+    )
+    async def test_unbalanced_quotes_count_every_reading(self, command: str) -> None:
         assert await _held(_command(command)) == [command]
 
     @pytest.mark.parametrize(
