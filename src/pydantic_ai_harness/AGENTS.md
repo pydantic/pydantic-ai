@@ -35,6 +35,9 @@ Before implementing or reviewing a capability change:
 
 1. Read `src/pydantic_ai_harness/agent_docs/index.md`.
 2. Read the linked `src/pydantic_ai_harness/agent_docs/` guide for the task.
+   For changes to a conversation store or to what reads stored history (`conversation_store/`,
+   `conversation_search/`, `memory/` or `step_persistence/` under `pydantic_ai_harness/`), also
+   read core's `agent_docs/conversation-storage.md`.
 3. Read the public Pydantic AI docs for every integration point you touch:
    - capabilities: <https://pydantic.dev/docs/ai/capabilities/overview/>
    - hooks: <https://pydantic.dev/docs/ai/core-concepts/hooks/>

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -152,7 +152,7 @@ class Planning(AbstractCapability[AgentDepsT]):
     trimming within a group is better paired with a `guidance` string of your own.
     """
 
-    descriptions: dict[str, str] | None = None
+    descriptions: Mapping[str, str] | None = None
     """Optional per-tool description overrides, keyed by tool name. Unknown names raise `ValueError`."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
