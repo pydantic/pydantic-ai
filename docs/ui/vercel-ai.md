@@ -27,16 +27,30 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 agent = Agent('{{ openai:medium }}')
 
 app = FastAPI()
 
+store = InMemoryConversationStore()  # (1)!
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    return await VercelAIAdapter.dispatch_request(request, agent=agent)
+    user_id = 'user-123'  # (2)!
+    return await VercelAIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,
+        conversation_scope=user_id,
+    )
 ```
+
+1. Use a database-backed store in production; see [Persistence](../persistence.md).
+2. The user your own authentication identified.
+
+The `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting `useChat` hold it; see [why](./overview.md#keeping-the-history-on-the-server).
 
 ### Advanced Usage
 
@@ -240,7 +254,7 @@ When streaming, the timestamp is also emitted as a Vercel AI `message-metadata` 
 
 ## Trust model
 
-Vercel AI's request `messages` array is fully client-controlled, and the protocol round-trips approval responses and tool results through the message history. The [`VercelAIAdapter`][pydantic_ai.ui.vercel_ai.VercelAIAdapter] applies defaults to strip untrusted parts before the agent runs — see [Trust model for client-submitted messages](./overview.md#trust-model-for-client-submitted-messages) in the UI adapter overview, which covers system prompts, file URL schemes, uploaded files ([`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files]), workspace references ([`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs]), and unresolved tool calls. Those defaults don't make client-submitted history authentic — see [Trust boundary for client-supplied history](../message-history.md#trust-boundary-for-client-supplied-history).
+Vercel AI's request `messages` array is fully client-controlled (one more reason to [keep the history on the server](#keeping-the-history-on-the-server)), and the protocol round-trips approval responses and tool results through the message history. The [`VercelAIAdapter`][pydantic_ai.ui.vercel_ai.VercelAIAdapter] applies defaults to strip untrusted parts before the agent runs — see [Trust model for client-submitted messages](./overview.md#trust-model-for-client-submitted-messages) in the UI adapter overview, which covers system prompts, file URL schemes, uploaded files ([`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files]), workspace references ([`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs]), and unresolved tool calls. Those defaults don't make client-submitted history authentic — see [Trust boundary for client-supplied history](../message-history.md#trust-boundary-for-client-supplied-history).
 
 ## Keeping the history on the server
 

@@ -115,19 +115,30 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
 agent = Agent('{{ openai:medium }}', instructions='Be fun!')
 
 app = FastAPI()
 
+store = InMemoryConversationStore()  # (2)!
+
 
 @app.post('/')
 async def run_agent(request: Request) -> Response:
-    return await AGUIAdapter.dispatch_request(request, agent=agent) # (1)
+    user_id = 'user-123'  # (3)!
+    return await AGUIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,
+        conversation_scope=user_id,
+    ) # (1)
 ```
 
-1. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app.
+1. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app, and the `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting the frontend hold it.
+2. Use a database-backed store in production; see [Persistence](../persistence.md).
+3. The user your own authentication identified.
 
 Since `app` is an ASGI application, it can be used with any ASGI server:
 
@@ -557,7 +568,7 @@ The model then sees a different conversation than it did on the earlier run, and
 
 To keep these records, [keep the history on the server](#keeping-the-history-on-the-server): persist the agent's messages keyed by the thread ID, pass them to the adapter as `message_history`, and set `manage_message_history='server'`, so that only the client's new turn is used. The records then never depend on the client. Or have the adapter load and save the conversation for you through a [conversation store](./overview.md#saving-to-a-conversation-store).
 
-If the frontend must hold the history, it can send the records back itself. This middleware puts the `pydantic_ai_*` activity messages from `agent.messages` back into each request, in their original positions:
+If the frontend must hold the history, which we recommend against, it can send the records back itself. This middleware puts the `pydantic_ai_*` activity messages from `agent.messages` back into each request, in their original positions:
 
 ```ts
 import { HttpAgent } from '@ag-ui/client';
