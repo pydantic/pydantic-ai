@@ -41,6 +41,7 @@ from .messages import (
     MultiModalContent,
     PartDeltaEvent,
     PartStartEvent,
+    StatePart,
     TextContent,
     TextPart,
     TextPartDelta,
@@ -523,6 +524,11 @@ def _break_framed_capability_part(part: CapabilityPart) -> CapabilityPart:
     content = _break_content(stored)
     if content is not stored:
         new_part = replace(part, content=content)
+    if isinstance(new_part, StatePart) and new_part.change is not None:
+        # A statement can be sent as its change to the earlier value rather than as that value.
+        change = break_special_tokens(new_part.change)
+        if change != new_part.change:
+            new_part = replace(new_part, change=change)
     attributes = {
         name: broken
         for name, value in part._rendered_attributes().items()  # pyright: ignore[reportPrivateUsage]

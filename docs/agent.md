@@ -1834,6 +1834,9 @@ Note that returning an empty string will result in no instruction message added.
 
 Instructions can also come from [capabilities](capabilities/overview.md) via [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [toolsets](toolsets.md#building-a-custom-toolset) via [`get_instructions()`][pydantic_ai.toolsets.AbstractToolset.get_instructions], or from [template strings](agent-spec.md#template-strings) rendered against the agent's dependencies.
 
+!!! tip "Values go in state, not instructions"
+    A value your code reads at run time rather than writes itself, such as the user's name, the state of a UI or a document's contents, belongs in [state](capabilities/custom.md#state), even when it doesn't change. Register it with [`@agent.state`][pydantic_ai.agent.Agent.state] (`@agent.state(authority='user') def current_user(ctx) -> str: ...`) rather than writing it into an instructions function. Instructions say how the agent should behave; state reaches the model in the conversation, at the authority you give it, and is recorded as a change when it changes. Anything the user wrote or controls, such as their name, is `'user'`.
+
 !!! tip "Instructions that change during a conversation"
     By default, an instruction whose text changes rewrites the instruction prefix, so the provider can't reuse the cached conversation behind it. For operator-controlled state that changes as the conversation goes on, such as a todo list, memory, or the app section a user is in, opt into `on_change='append'` so each change is appended to the history instead. See [Appending instruction changes](#appending-instruction-changes), and [keep untrusted text out of instructions](#untrusted-instruction-text).
 
@@ -2123,7 +2126,7 @@ print(instructions_sent(TestModel()))
 
 #### Keep untrusted text out of instructions {#untrusted-instruction-text}
 
-Instructions carry operator authority, and appended changes are sent as system messages on models that support them, so the model treats their text as your instruction. Build instructions only from state you control: fixed strings, counts, values from a fixed set, or routing your application resolved. Never put tool arguments, tool output, user input, or retrieved content in them, even in append mode, where escaping closing tags only stops the text from breaking out of its element, not from being obeyed. Send untrusted values to the model in user messages or tool results instead.
+Instructions carry operator authority, and appended changes are sent as system messages on models that support them, so the model treats their text as your instruction. Build instructions only from state you control: fixed strings, counts, values from a fixed set, or routing your application resolved. Never put tool arguments, tool output, user input, or retrieved content in them, even in append mode, where escaping closing tags only stops the text from breaking out of its element, not from being obeyed. Send untrusted values to the model in user messages, tool results or [state](capabilities/custom.md#state) at `'user'` or `'none'` authority instead.
 
 ## Reflection and self-correction
 

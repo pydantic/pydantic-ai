@@ -44,6 +44,7 @@ from .citations import Citations
 from .combined import CombinedCapability
 from .compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from .content_filter import RaiseContentFilterError
+from .context_state import ContextState
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
 from .file_understanding import FileUnderstanding
@@ -190,6 +191,7 @@ __all__ = [
     'WrapperCapability',
     'XSearch',
     'CombinedCapability',
+    'ContextState',
     'CompactionModelRequest',
     'CompactionRequest',
     'CompactionResult',

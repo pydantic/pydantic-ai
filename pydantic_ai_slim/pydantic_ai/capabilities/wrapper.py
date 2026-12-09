@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._on_event import collect_on_event_methods, marked_listens_to
+from ._ordering import collect_leaves
 from .abstract import (
     AbstractCapability,
     AgentModel,
@@ -47,6 +48,7 @@ from .abstract import (
     WrapToolValidateHandler,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -306,6 +308,27 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+        return self.wrapped.get_state(ctx._attributed_to(self.wrapped))  # pyright: ignore[reportPrivateUsage]
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        # A subclass that overrides `get_state` decides what the wrapper says. Otherwise the wrapped tree's state passes
+        # through, at no more authority than the wrapper has. A wrapper that defers loading keeps the wrapped tree's state
+        # back until it's loaded.
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not WrapperCapability.get_state:
+            # What it says can be the wrapped tree's state, so it's stated at no more authority than any capability in
+            # that tree has, as a container's override is.
+            authority = self._effective_authority
+            for leaf in collect_leaves(self.wrapped):
+                authority = _lower_authority(authority, leaf._effective_authority)
+            return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, authority)]  # pyright: ignore[reportPrivateUsage]
+        return [
+            replace(source, authority=_lower_authority(source.authority, self._effective_authority))
+            for source in await self.wrapped._collect_state(ctx)
+        ]
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         if type(self).get_instructions is not WrapperCapability.get_instructions:

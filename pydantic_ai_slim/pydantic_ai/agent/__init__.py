@@ -122,6 +122,7 @@ from ..capabilities.abstract import (
     select_workspace,
 )
 from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
+from ..capabilities.context_state import ContextState, StateFunc, add_state_function
 from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
@@ -1132,6 +1133,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instructions, tools or model settings, and while it holds no listeners `listens_to()` is
         # False and the dispatch gate skips it entirely.
         self._event_hooks: Hooks[AgentDepsT] = Hooks()
+        # State registered with `@agent.state`, by key. Like the listeners, it joins each run's capabilities in
+        # `_base_run_capability`, so it survives an overridden root capability as `@agent.instructions` do.
+        self._state: dict[str, ContextState[AgentDepsT]] = {}
 
         self._root_capability = CombinedCapability(capabilities)
         _validate_capability_ids(self._root_capability.capabilities)
@@ -3119,6 +3123,56 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return decorator if func is None else decorator(func)
 
+    def state(
+        self, *, authority: _messages.Authority, key: str | None = None
+    ) -> Callable[[StateFunc[AgentDepsT]], StateFunc[AgentDepsT]]:
+        """Decorator to register a function that returns the current value of a piece of state the model sees.
+
+        Values go in state, not in instructions: a value your code reads at run time rather than writes itself, such as
+        the user's name, a UI's state or a document's contents, belongs in state even when it doesn't change. The
+        instructions say how the agent behaves, and stay the same while what they're about changes. The function is
+        called before each model request, and Pydantic AI records
+        what changed in the message history as [`StatePart`][pydantic_ai.messages.StatePart]s, as
+        [`ContextState`][pydantic_ai.capabilities.ContextState], which this builds, describes: a value that didn't
+        change adds nothing, and a change is appended rather than rewriting what the model saw before.
+
+        Optionally takes [`RunContext`][pydantic_ai.tools.RunContext] as its only argument, and can be sync or async.
+        It returns text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or any value Pydantic can
+        serialize to JSON; `None` or an empty value withdraws the key. Under
+        [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so
+        it must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly.
+
+        Example:
+        ```python
+        from pydantic_ai import Agent, RunContext
+
+        agent = Agent('test', deps_type=str)
+
+        @agent.state(authority='user')
+        def current_user(ctx: RunContext[str]) -> str:
+            return ctx.deps
+        ```
+
+        Args:
+            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
+                anything the user wrote or controls, such as their name or a UI's state, `'none'` for state a server or
+                tool reported, and `'operator'` only for state your own code decides, which goes out as a `<system>`
+                block in the user turn with system authority. Required, as on
+                [`ContextState`][pydantic_ai.capabilities.ContextState.authority].
+            key: The key the state is stated under, shown to the model. Defaults to the function's name.
+
+        Raises:
+            UserError: If a state function for the same key is already registered on this agent.
+        """
+
+        def decorator(func: StateFunc[AgentDepsT]) -> StateFunc[AgentDepsT]:
+            add_state_function(self._state, func, key=key, authority=authority)
+            return func
+
+        return decorator
+
     async def system_prompt_parts(
         self,
         *,
@@ -3934,12 +3988,15 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
         override_cap = self._override_root_capability.get()
         base = self._effective_root_capability()
+        # Wrapped here rather than in `_root_capability` so an override of it cannot drop the state or the
+        # listeners; `ContextState` and `Hooks` need no `for_agent` pass. `CombinedCapability` re-sorts, so they
+        # join after the agent's own capabilities but still yield to one that asks for `position='innermost'` —
+        # see `on_event`'s docstring.
+        agent_level: list[AbstractCapability[AgentDepsT]] = [*self._state.values()]
         if self._event_hooks.has_on_event:
-            # Wrapped here rather than in `_root_capability` so an override of it cannot drop the
-            # listeners; `Hooks` binds to itself, so it needs no `for_agent` pass. `CombinedCapability`
-            # re-sorts, so this joins after the agent's own capabilities but still yields to one that
-            # asks for `position='innermost'` — see `on_event`'s docstring.
-            base = CombinedCapability([base, self._event_hooks])
+            agent_level.append(self._event_hooks)
+        if agent_level:
+            base = CombinedCapability([base, *agent_level])
         return base, override_cap is not None
 
     def _bind_override_capabilities(

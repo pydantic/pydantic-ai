@@ -19,7 +19,13 @@ from pydantic_ai._instructions import (
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
-from pydantic_ai.messages import AgentStreamEvent, Authority, ModelResponse, ToolCallPart
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    Authority,
+    ModelResponse,
+    ToolCallPart,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -45,6 +51,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
 
@@ -81,8 +88,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     """
 
     capabilities: Sequence[AbstractCapability[AgentDepsT]]
-    # Combined capabilities are flattened for hook/tool ordering, but public instruction overrides
-    # belong to the container itself and therefore need a composition view that retains it.
+    # Combined capabilities are flattened for hook/tool ordering, but public instruction and state
+    # overrides belong to the container itself and therefore need a composition view that retains it.
     _instruction_sources: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
     # The hook dispatch order. `capabilities` is the tree (plain groupings merged in, each deferred
     # group kept as one object) that walking and rebuilding use; here a deferred group's children
@@ -101,6 +108,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 isinstance(capability, CombinedCapability)
                 and not is_deferred_group(capability)
                 and type(capability).get_instructions is CombinedCapability.get_instructions
+                and type(capability).get_state is CombinedCapability.get_state
             ):
                 # Its own view, not its `capabilities`: those have already been flattened, so any
                 # container *it* retained would be splatted back out and its override lost. Every
@@ -355,6 +363,32 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sourced.instruction for sourced in self._collect_child_instructions()
         ]
         return instructions or None
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+        merged: dict[str, Any] = {}
+        # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
+        for capability in self._ordered_instruction_sources():
+            if capability._states_now(ctx):
+                merged.update(capability.get_state(ctx._attributed_to(capability)) or {})  # pyright: ignore[reportPrivateUsage]
+        return merged or None
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not CombinedCapability.get_state:
+            # A subclass that overrides `get_state` decides what this container says, as one that overrides
+            # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
+            # than any child has, as a wrapper's is.
+            authority = self._effective_authority
+            for capability in self._dispatch:
+                authority = _lower_authority(authority, capability._effective_authority)
+            return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, authority)]  # pyright: ignore[reportPrivateUsage]
+        # The composition view, which keeps a nested container that took `get_state` over.
+        return [
+            source
+            for capability in self._ordered_instruction_sources()
+            for source in await capability._collect_state(ctx)
+        ]
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:
         """The composition view, in the order the ordering pass settled the leaves into.
