@@ -22,7 +22,7 @@ try:
 
     from ..mcp_app_scenario import mcp_app_model, mcp_app_toolset
 except ImportError:  # pragma: lax no cover
-    pytest.skip('temporal or fastmcp not installed', allow_module_level=True)
+    pytest.skip('temporal not installed', allow_module_level=True)
 
 if sys.version_info >= (3, 14):  # pragma: lax no cover
     pytest.skip(
