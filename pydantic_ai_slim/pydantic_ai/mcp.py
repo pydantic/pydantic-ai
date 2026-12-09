@@ -926,7 +926,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """Log level requested from the server via `logging/setLevel` after initialization.
 
     This is supported by FastMCP 3, and by FastMCP 4 on legacy protocol sessions; a modern session
-    warns and leaves it unapplied, as does a server that doesn't handle `logging/setLevel`. `None` (default) leaves the server's default log level alone.
+    warns and leaves it unapplied, as does a server that doesn't handle `logging/setLevel`.
+    `None` (default) leaves the server's default log level alone.
     Combine with `log_handler` to receive log messages.
     """
 

@@ -21,7 +21,8 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     The command above installs FastMCP 4, which `MCPToolset` supports alongside FastMCP 3. By
     default FastMCP 4 connects with the 2026-07-28 MCP protocol, which has no request for setting
     a server's log level, so `log_level` isn't applied: `MCPToolset` warns, and you can filter by
-    level in `log_handler` instead. That protocol also changes how a server asks for
+    level in `log_handler` instead. `log_level` is also skipped with a warning when a legacy-protocol
+    server doesn't handle `logging/setLevel`. That protocol also changes how a server asks for
     [sampling](#mcp-sampling) and [elicitation](#elicitation); see
     [how the server asks](#how-the-server-asks).
 
