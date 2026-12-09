@@ -288,12 +288,20 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
             if not self._open():
-                # A Chrome whose window was closed between runs is replaced rather than left failing every call.
+                exited = self._exit_stack is not None
+                if exited and self.session_scope == 'run':
+                    raise ConnectionError('Chrome DevTools connection closed')
+                # In `'agent'` scope a Chrome that exited is replaced rather than left failing every later run.
                 await self._close_browser()
                 try:
                     await self._start()
                 except (OSError, RuntimeError) as e:
                     raise ModelRetry(f'Could not start Chrome: {e}') from None
+                if exited:
+                    raise ModelRetry(
+                        'Chrome exited and was relaunched: the previous page, history and sign-ins are gone, '
+                        'so navigate again'
+                    )
             assert self._tab is not None
             return self._tab
 

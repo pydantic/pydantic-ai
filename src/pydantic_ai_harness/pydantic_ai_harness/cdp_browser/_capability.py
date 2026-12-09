@@ -122,10 +122,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     `'run'` (the default) launches one per run and closes it when the run ends. `'agent'` keeps one Chrome, and its tab,
     signed-in sites and page state, across every run of the agent, concurrent ones included (their commands run one at a
-    time), until `aclose()` is called (or the capability's `async with` block ends). A Chrome that exits between runs,
-    such as a window someone closed, is replaced by the next call. After `aclose()` the capability is closed for good,
-    as `BrowserUse`'s is: a later run raises rather than start a Chrome nothing would close, and runs already in
-    progress keep the browser until the last of them ends.
+    time), until `aclose()` is called (or the capability's `async with` block ends). A Chrome that exits, such as a
+    window someone closed, is replaced by the next call, which asks the model to retry (in `'run'` scope, calls after
+    Chrome exits fail). After `aclose()` the capability is closed for good, as `BrowserUse`'s is: a later run raises
+    rather than start a Chrome nothing would close, and runs already in progress keep the browser until the last of
+    them ends.
     """
 
     id: str | None = 'cdp_browser'

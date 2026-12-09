@@ -598,11 +598,27 @@ class TestCDPBrowser:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await chrome.processes[0].wait()
             assert chrome.killed_groups == [chrome.processes[0].pid]
-            result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('again')
-            assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+            title = evaluate('document.title')
+            result = await Agent(calls_then_reply(title, title), capabilities=[browser]).run('again')
+            assert tool_returns(result.all_messages()) == [
+                'Chrome exited and was relaunched: the previous page, history and sign-ins are gone, so navigate again',
+                {'result': {'type': 'string', 'value': 'Example Domain'}},
+            ]
             assert len(chrome.launches) == 2
         # The reaped first Chrome's PID is never signalled again: another process may hold it by then.
         assert chrome.signalled_groups == [chrome.processes[0].pid, chrome.processes[1].pid]
+
+    async def test_run_scope_does_not_replace_a_browser_that_exited(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Within one run, a Chrome that exited keeps failing rather than coming back blank."""
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
+        async with CDPBrowserToolset[None]() as toolset:
+            with pytest.raises(ConnectionError):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': 'disconnect'})
+            with pytest.raises(ConnectionError, match='Chrome DevTools connection closed'):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': 'document.title'})
+        assert len(chrome.launches) == 1
 
     @pytest.mark.parametrize(
         ('allowed_domains', 'block_private_addresses'),

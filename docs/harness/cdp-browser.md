@@ -258,10 +258,10 @@ write field values. An uninstrumented run leaves them untraced regardless of `Ag
 
 - `'run'` (the default): each run launches its own Chrome and closes it when the run ends.
 - `'agent'`: every run of the agent, concurrent ones included, shares one Chrome and its tab, sign-ins and page state,
-  one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits
-  between runs, such as a window someone closed, is relaunched by the next call. Closing is final, as for `BrowserUse`:
-  a run started later raises, even if none had started Chrome, and runs already in progress keep Chrome until the last
-  of them ends.
+  one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits,
+  such as a window someone closed, is relaunched by the next call, which asks the model to retry since its page is
+  gone. (In `'run'` scope, calls after Chrome exits fail.) Closing is final, as for `BrowserUse`: a run started later
+  raises, even if none had started Chrome, and runs already in progress keep Chrome until the last of them ends.
 
 ```python {test="skip - drives a local Chrome browser"}
 from pydantic_ai import Agent
