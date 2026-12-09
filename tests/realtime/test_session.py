@@ -12325,6 +12325,28 @@ async def test_tools_answered_alone_get_a_reply_per_result(alone: frozenset[str]
         events.cancel()
 
 
+async def test_provider_cancelled_call_keeps_the_replies_of_results_answered_alone() -> None:
+    """Results answered alone each get their own reply: a sibling call the provider cancels doesn't void it."""
+
+    class _AnsweredAlone(_ToolBatchConnection):
+        @property
+        def _tools_answered_alone(self) -> frozenset[str]:
+            return frozenset({'fast', 'slow'})
+
+    conn = _AnsweredAlone()
+    conn.close_response.set()
+    conn.after_close = [ToolCallCancelled(tool_call_ids=['c2'])]
+    session = RealtimeSession(conn, _slow_until(asyncio.Event()))
+    async with session:
+        events = asyncio.create_task(drain_events(session))
+        await _until(lambda: bool(conn.results()) and 'c2' not in session._pending_tool_calls)  # pyright: ignore[reportPrivateUsage]
+        assert conn.results() == [ToolResult(tool_call_id='c1', output='fast result')]
+        assert session._core.result_asks_reply('c1')  # pyright: ignore[reportPrivateUsage]
+        assert session._core.requests_ahead() > 0  # pyright: ignore[reportPrivateUsage]
+        await session.close()
+        events.cancel()
+
+
 async def test_provider_cancelled_call_leaves_no_reply_owed() -> None:
     """A call the provider cancels (a barge-in) means its batch won't be answered: no reply is owed or waited for.
 
