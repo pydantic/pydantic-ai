@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, RunContext, _display
+from pydantic_ai import Agent, AgentCapability, RunContext, _display
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.durable_exec import DurableRunContext
@@ -25,10 +25,10 @@ with try_import() as logfire_imports_successful:
 pytestmark = pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 
 
-class Inner(AbstractCapability[Any]):
+class Inner(AbstractCapability[None]):
     """Runs an internal agent in `before_run`, as the capabilities that call a second model do."""
 
-    async def before_run(self, ctx: RunContext[Any]) -> None:
+    async def before_run(self, ctx: RunContext[None]) -> None:
         await Agent(TestModel(custom_output_text='inner'), name='inner').run(
             'inner prompt', capabilities=parent_instrumentation(ctx)
         )
@@ -64,7 +64,7 @@ def _instrumentation_from_a_function(ctx: RunContext[None]) -> Instrumentation:
     ],
 )
 async def test_internal_run_follows_instrumentation_the_parent_resolves(
-    capfire: CaptureLogfire, instrumentation: Any
+    capfire: CaptureLogfire, instrumentation: AgentCapability[None]
 ) -> None:
     """An `Instrumentation` a capability function returns, or one a wrapper holds, instruments the parent run too."""
     await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi', capabilities=[instrumentation])
