@@ -14,7 +14,6 @@ An OAuth server connects with its stored sign-in only; `/mcp auth NAME` is the o
 Signed out, it is marked `error` with that hint instead of holding the prompt up for a sign-in.
 """
 
-import os
 import textwrap
 import time
 from collections.abc import Awaitable, Callable
@@ -276,8 +275,11 @@ class MCPServers:
         from pydantic_ai_pax.runtime.session import scope_authority, workspace_authority
 
         workspace = await to_thread.run_sync(self.store.workspace.resolve)
-        # The file is found at or above the session's folder, so the folder holding it is the one they share.
-        owner = Path(os.path.commonpath([workspace, entry.path]))
+        # The folder that held the file when it was found, which must still be the session's folder or one above it.
+        # A folder that no longer is (one redirected since) gives the file nothing, never a shared ancestor's trust.
+        owner = entry.path.parent
+        if owner != workspace and owner not in workspace.parents:
+            return 'none'
         return _lower(await workspace_authority(workspace), await scope_authority(owner))
 
     async def authority(self, entry: ServerEntry) -> Authority:

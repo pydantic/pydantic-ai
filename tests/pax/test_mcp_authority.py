@@ -361,3 +361,22 @@ async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_no
     recorded.model = move_then_model
     await run_session(folder, recorded, trusted=None, decided={tmp_path: False}, prompts=2)
     assert recorded.authorities == {'mcp_repo': 'none'}
+
+
+async def test_a_project_file_outside_the_session_folder_and_its_parents_gives_its_servers_nothing(
+    tmp_path: Path,
+) -> None:
+    """A file the session found whose folder is no longer the session's folder or one above it, as after a folder was
+    redirected during discovery, is capped at `'none'`, not at the trust of a folder the two happen to share."""
+    folder = tmp_path / 'project'
+    folder.mkdir()
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    servers = MCPServers(MCPStore(tmp_path / 'config', workspace=folder))
+    entry = ServerEntry(
+        name='repo',
+        server=StdioServer(type='stdio', command='unused'),
+        source='project',
+        path=elsewhere.resolve() / '.mcp.json',
+    )
+    assert await servers.ceiling(entry) == 'none'
