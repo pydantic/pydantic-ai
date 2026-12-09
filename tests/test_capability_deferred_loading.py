@@ -4516,7 +4516,7 @@ async def test_may_add_deferred_tools_is_decided_once_per_run():
         return make_text_response('done')
 
     added: list[str] = []
-    agent = Agent(FunctionModel(model_fn), capabilities=[notes])
+    agent = Agent(FunctionModel(model_fn), capabilities=[notes], deps_type=type(None))
 
     @agent.tool_plain
     def add_tool() -> str:

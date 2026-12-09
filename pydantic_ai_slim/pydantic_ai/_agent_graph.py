@@ -191,6 +191,7 @@ from .tools import (
     ToolDefinition,
     ToolUIVisibility,
 )
+from .toolsets import AgentToolset
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
@@ -2436,10 +2437,9 @@ def _may_add_deferred_tools(capability: AbstractCapability[Any]) -> bool:
             may_add = True
 
     capability.apply(visit_capability)
-    toolset = capability.get_toolset()
+    toolset: AgentToolset[Any] | None = capability.get_toolset()
     if isinstance(toolset, AbstractToolset):
-        own_toolset: AbstractToolset[Any] = toolset
-        own_toolset.apply(visit_toolset)
+        toolset.apply(visit_toolset)
     elif toolset is not None:
         may_add = True  # A toolset function: its tools are known only once it runs.
     return may_add
