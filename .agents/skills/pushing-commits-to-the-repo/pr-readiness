@@ -55,7 +55,9 @@ REVIEW_CHECKS = 'PR Review Checks'
 # The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
 # an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
 STATUS_APPS: dict[int, str] = {6050624: 'pydantic-ai-review-gates', 15368: 'github-actions'}
-CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f\x9b]')
+# Every control character but tab, newlines included: one printed item must stay one line, so untrusted text
+# such as a file name can't add a line of its own, like a forged verdict.
+CONTROL = re.compile(r'[\x00-\x08\x0a-\x1f\x7f\x85\x9b\u2028\u2029]')
 # Bots whose top-level comments are reports, not findings.
 NOISE_AUTHORS = re.compile(r'codspeed|codecov|netlify|vercel|cloudflare', re.IGNORECASE)
 RED = frozenset({'FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR'})
@@ -299,7 +301,7 @@ def first_line(body: str | None) -> str:
 
 def safe(text: object) -> str:
     """Text for the terminal: control characters escaped, so untrusted text can't rewrite what is shown."""
-    return CONTROL.sub(lambda match: f'\\x{ord(match[0]):02x}', str(text))
+    return CONTROL.sub(lambda match: ascii(match[0])[1:-1], str(text))
 
 
 def login(node: dict[str, Any]) -> str:

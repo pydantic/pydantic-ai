@@ -433,6 +433,8 @@ def test_body_parsing_is_linear_and_output_escapes_control_characters():
     assert pr_readiness.visible_text('\n' * 65_000 + 'x') == 'x'
     assert len(pr_readiness.visible_text('y' * 200_000)) == pr_readiness.MAX_BODY
     assert pr_readiness.safe('ok\x1b[2Jgone\x07') == 'ok\\x1b[2Jgone\\x07'
+    # A file name can hold a newline; printed, it must not start a line of its own.
+    assert pr_readiness.safe('evil\n#7 READY\r\u2028') == 'evil\\n#7 READY\\r\\u2028'
 
 
 def test_a_failed_read_is_unknown(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
