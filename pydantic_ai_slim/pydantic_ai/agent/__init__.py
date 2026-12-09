@@ -195,7 +195,7 @@ from .abstract import (
     _RealtimeSessionLifecycle,  # pyright: ignore[reportPrivateUsage]
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from .spec import AgentSpec, CapabilityNamespace, get_capability_registry
+from .spec import AgentSpec, CapabilityNamespace, ModelSpec, get_capability_registry, model_from_spec
 from .wrapper import WrapperAgent
 
 if TYPE_CHECKING:
@@ -204,6 +204,7 @@ if TYPE_CHECKING:
     from pydantic_graph import Graph, GraphRunContext
 
     from .. import result as _result
+    from ..providers import Provider
     from ..realtime import (
         AudioRetention,
         KnownRealtimeModelName,
@@ -233,6 +234,7 @@ __all__ = (
     'EventStreamProcessor',
     'InstrumentationSettings',
     'ModelRequestNode',
+    'ModelSpec',
     'ParallelExecutionMode',
     'UserPromptNode',
     'WrapperAgent',
@@ -613,7 +615,7 @@ class _ResolvedSpec:
 
     capability: CombinedCapability[Any] | None
     instructions: list[_instructions.AgentInstruction[Any]]
-    model: str | None
+    model: str | ModelSpec | None
     model_settings: ModelSettings | None
     metadata: dict[str, Any] | None
     name: str | None
@@ -650,9 +652,7 @@ def _merge_spec_run_arguments(
     """Merge a run's `spec=` contributions under its own `model`, instructions, model settings and metadata."""
     if resolved is None:
         return model, instructions, model_settings, metadata
-    # Model: spec as fallback (run param > spec > agent)
-    if model is None and resolved.model is not None:
-        model = resolved.model
+    # Model: the caller resolves a spec's model itself, since a model spec is built (see `Agent._run_spec_model`).
     # Instructions: spec instructions are additional
     if resolved.instructions:
         extra = resolved.instructions
@@ -790,6 +790,11 @@ def _select_pre_run_workspace(
     return selected, pre_run_root
 
 
+def _workspace_ref(workspace: Workspace | None) -> WorkspaceRef | None:
+    """The `ref` of a selected workspace, `None` for no workspace or one that has none yet."""
+    return workspace.ref if workspace is not None else None
+
+
 def _select_post_for_run_workspace(
     initial_ctx: RunContext[AgentDepsT],
     resolved_caps: _ResolvedRunCapabilities[AgentDepsT],
@@ -798,6 +803,7 @@ def _select_post_for_run_workspace(
     explicit: WorkspaceBackend | None,
     offered_ref: WorkspaceRef | None,
     selected: Workspace | None,
+    selected_ref: WorkspaceRef | None,
     pre_run_root: AbstractCapability[AgentDepsT],
     history_ref: WorkspaceRef | None,
     model_layers_unchanged: bool,
@@ -806,7 +812,10 @@ def _select_post_for_run_workspace(
 
     A workspace capability that exists only after `for_run` (one a `for_run` returns, or a capability function's
     the run couldn't call first) is asked now, setting the workspace on `initial_ctx`. One selected before
-    `for_run` is final: `for_run` may have used it.
+    `for_run` is final: `for_run` may have used it. `selected_ref` is the selection's ref before `for_run`: a
+    backend gets its ref when it attaches, which `for_run` may have caused. The workspace asked for again here
+    is as new as the selection was then, unless it is the same backend, which has the selection's ref now, so
+    either ref is the same workspace.
     """
     run_capability = resolved_caps.run_capability
     if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
@@ -817,9 +826,10 @@ def _select_post_for_run_workspace(
                 initial_ctx.workspace = run_capability._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
                     initial_ctx, selected, explicit=False
                 )
-        elif candidate is None or (workspace_layers(candidate), candidate.ref) != (
-            workspace_layers(selected),
-            selected.ref,
+        elif (
+            candidate is None
+            or workspace_layers(candidate) != workspace_layers(selected)
+            or candidate.ref not in (selected_ref, selected.ref)
         ):
             raise exceptions.UserError(
                 "A capability's `for_run` changed the workspace this run selected before `for_run`. The "
@@ -975,6 +985,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     _event_stream_handler: EventStreamHandler[AgentDepsT] | None = dataclasses.field(repr=False)
 
     _concurrency_limiter: _concurrency.AbstractConcurrencyLimiter | None = dataclasses.field(repr=False)
+    _max_tool_concurrency: _concurrency.AnyConcurrencyLimit = dataclasses.field(repr=False)
 
     _entered_count: int = dataclasses.field(repr=False)
     _exit_stack: AsyncExitStack | None = dataclasses.field(repr=False)
@@ -1012,6 +1023,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
     ) -> None: ...
 
@@ -1036,6 +1048,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
     ) -> None: ...
 
@@ -1059,6 +1072,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
     ) -> None:
         """Create an agent.
@@ -1124,6 +1138,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 a [`ConcurrencyLimiter`][pydantic_ai.ConcurrencyLimiter] for sharing limits across
                 multiple agents, or None (default) for no limiting. When the limit is reached, additional calls
                 to `run()` or `iter()` will wait until a slot becomes available.
+            max_tool_concurrency: Optional limit on concurrent tool calls within each agent run.
+                Accepts the same values as `max_concurrency`, including a [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit]
+                for backpressure or an [`AbstractConcurrencyLimiter`][pydantic_ai.AbstractConcurrencyLimiter]
+                to share a custom limiter across runs or agents. Integer and `ConcurrencyLimit` values create
+                an independent limiter for each run. Defaults to `None` for no limiting.
             capabilities: Optional list of [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) to configure the agent with,
                 including functions which take a run context and return a capability.
                 See [`CapabilityFunc`][pydantic_ai.capabilities.CapabilityFunc] for more information.
@@ -1230,6 +1249,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._event_stream_handler = None
 
         self._concurrency_limiter = _concurrency.normalize_to_limiter(max_concurrency)
+        # Unlike `max_concurrency`, an `int` or `ConcurrencyLimit` is normalized once *per run* (in `iter()`)
+        # so every run gets its own tool budget; only an explicitly passed limiter is shared across runs.
+        # Normalize eagerly here as well and discard the result, so an invalid value raises at construction
+        # time rather than at the first run.
+        if not isinstance(max_tool_concurrency, _concurrency.AbstractConcurrencyLimiter):
+            _concurrency.normalize_to_limiter(max_tool_concurrency)
+        self._max_tool_concurrency = max_tool_concurrency
 
         self._override_name: ContextVar[_utils.Option[str]] = ContextVar('_override_name', default=None)
         self._override_deps: ContextVar[_utils.Option[AgentDepsT]] = ContextVar('_override_deps', default=None)
@@ -1328,6 +1354,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1343,6 +1370,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, str]: ...
 
@@ -1355,6 +1383,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1370,6 +1399,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, str]: ...
 
@@ -1381,6 +1411,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1397,6 +1428,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, RunOutputDataT]: ...
 
@@ -1409,6 +1441,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1425,6 +1458,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, RunOutputDataT]: ...
 
@@ -1436,6 +1470,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1452,6 +1487,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[Any, Any]:
         """Construct an Agent from a spec dict or `AgentSpec`.
@@ -1471,7 +1507,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             capability_namespace: Where the spec's capability names resolve to classes, beyond the
                 built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
                 See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
-            model: Override the model from the spec.
+            custom_provider_types: Additional provider classes to make available for a
+                [model spec](../agent-spec.md#models-with-a-configured-provider)'s `provider`
+                beyond the built-in providers.
+            model: Override the model from the spec. When given, the spec's model is not built.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
             system_prompt: Static system prompts.
@@ -1490,6 +1529,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_timeout: Default timeout for tool execution, overrides spec `tool_timeout` if provided.
 
             max_concurrency: Limit on concurrent agent runs.
+            max_tool_concurrency: Limit on concurrent tool calls within each agent run.
             capabilities: Additional capabilities merged with those from the spec.
 
         Returns:
@@ -1515,7 +1555,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if capabilities:
             all_capabilities.extend(capabilities)
 
-        effective_model = model or validated_spec.model
+        effective_model = model or (
+            model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
+        )
 
         agent = Agent(
             model=effective_model,
@@ -1538,6 +1580,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             metadata=metadata if metadata is not None else validated_spec.metadata,
             tool_timeout=tool_timeout if tool_timeout is not None else validated_spec.tool_timeout,
             max_concurrency=max_concurrency,
+            max_tool_concurrency=max_tool_concurrency,
             capabilities=all_capabilities,
         )
         return agent
@@ -1551,6 +1594,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1566,6 +1610,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, str]: ...
 
@@ -1579,6 +1624,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1594,6 +1640,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, str]: ...
 
@@ -1606,6 +1653,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1622,6 +1670,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, RunOutputDataT]: ...
 
@@ -1635,6 +1684,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1651,6 +1701,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, RunOutputDataT]: ...
 
@@ -1663,6 +1714,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1679,6 +1731,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[Any, Any]:
         """Construct an Agent from a YAML or JSON spec file.
@@ -1697,6 +1750,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
             capability_namespace=capability_namespace,
+            custom_provider_types=custom_provider_types,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -1713,6 +1767,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             metadata=metadata,
             tool_timeout=tool_timeout,
             max_concurrency=max_concurrency,
+            max_tool_concurrency=max_tool_concurrency,
             capabilities=capabilities,
         )
         return agent
@@ -2101,6 +2156,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Resolve spec contributions (additive at run time)
         resolved = self._resolve_spec(spec)
+        # Models this run built from a name or a run-time spec's model spec, which it enters so their HTTP clients
+        # close when it ends.
+        run_built_models: list[models.Model] = []
+        # Model: spec as fallback (override > run param > spec > agent). A model spec is only built when it's used.
+        model = self._run_spec_model(model, resolved, run_built_models)
         model, instructions, model_settings, metadata = _merge_spec_run_arguments(
             resolved, model=model, instructions=instructions, model_settings=model_settings, metadata=metadata
         )
@@ -2123,9 +2183,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
         )
         resolved_models_by_selection: dict[tuple[int, str], models.Model] = {}
-        # Models this run built from a name, which it enters so their HTTP clients close when it ends.
-        run_built_models: list[models.Model] = []
-
         model_is_explicit, model_contribution, default_model_id, default_model = await self._bootstrap_model(
             model,
             capability=bootstrap_capability,
@@ -2309,6 +2366,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         selected_workspace, called = await _select_capability_function_workspace(
             initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
+        # Before `for_run` can attach it: the check after `for_run` compares against a selection that hasn't.
+        selected_ref = _workspace_ref(selected_workspace)
         with called_factories(called), recording_resolutions(capability_resolutions):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
@@ -2346,6 +2405,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             explicit=explicit_workspace,
             offered_ref=offered_ref,
             selected=selected_workspace,
+            selected_ref=selected_ref,
             pre_run_root=pre_run_root,
             history_ref=historical_workspace_ref,
             model_layers_unchanged=model_layers_unchanged,
@@ -2370,7 +2430,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         toolset = await toolset.for_run(initial_ctx)
         tool_manager = ToolManager[AgentDepsT](
-            toolset, root_capability=run_capability, default_max_retries=effective_tool_retries_resolved
+            toolset,
+            root_capability=run_capability,
+            default_max_retries=effective_tool_retries_resolved,
+            _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
         )
 
         # Build instructions with per-run capability contributions
@@ -2381,8 +2444,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         async def get_instructions(
             run_context: RunContext[AgentDepsT],
-        ) -> list[_messages.InstructionPart] | None:
-            return await _instructions.resolve_sourced_instructions(sourced_instructions, run_context) or None
+        ) -> tuple[list[_messages.InstructionPart] | None, frozenset[_messages.InstructionId]]:
+            parts, removed = await _instructions.resolve_sourced_instructions_and_removals(
+                sourced_instructions, run_context
+            )
+            return parts or None, removed
 
         # The deferred capabilities the model has already loaded in prior steps; the graph
         # refreshes this from history before each model request, so the seed only matters
@@ -2982,10 +3048,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
             name = self._spec_default(name, resolved.name)
-            # Pyright takes `T` from this annotation. Taken from `model`'s type instead, `T` would hold every
-            # `KnownModelName` literal, which adds seconds to each type check of this module.
-            spec_model: models.Model | str | _utils.Unset = self._spec_default(model, resolved.model)
-            model = spec_model
+            model = self._spec_default_model(model, resolved.model)
             instructions = self._spec_default(instructions, resolved.instructions or None)
             model_settings = self._spec_default(model_settings, resolved.model_settings)
             metadata = self._spec_default(metadata, resolved.metadata)
@@ -3034,6 +3097,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def _spec_default(value: T | _utils.Unset, spec_value: T | None) -> T | _utils.Unset:
         """`value` when it is set, else the spec's value when the spec has one, else unset."""
         return spec_value if not _utils.is_set(value) and spec_value is not None else value
+
+    @staticmethod
+    def _spec_default_model(
+        model: models.Model | str | _utils.Unset, spec_model: str | ModelSpec | None
+    ) -> models.Model | str | _utils.Unset:
+        """`model` when it is set, else the spec's model when the spec has one, else unset.
+
+        A model spec is only built when no model was passed, since building it reads environment variables.
+        """
+        return model_from_spec(spec_model) if not _utils.is_set(model) and spec_model is not None else model
 
     @staticmethod
     def _set_override(var: ContextVar[_utils.Option[T]], value: T | _utils.Unset) -> Callable[[], None]:
@@ -3617,8 +3690,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3805,8 +3878,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -4059,6 +4132,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if (spec := durable_container_spec([root, *extra_capabilities])) is not None:
             reject_durable_unsupported(extra_capabilities, spec, where='run')
         return [capability._keep_authority(capability.for_agent(self)) for capability in extra_capabilities]  # pyright: ignore[reportPrivateUsage]
+
+    def _run_spec_model(
+        self,
+        model: models.Model | str | None,
+        resolved: _ResolvedSpec | None,
+        run_built_models: list[models.Model],
+    ) -> models.Model | str | None:
+        """The run's `model`, or when it has none, a run-time spec's `model` unless a model override, which wins, is active.
+
+        A model spec is only built when it's used, and is added to `run_built_models` so the run closes its HTTP client.
+        """
+        if model is not None or resolved is None or resolved.model is None or self._override_model.get() is not None:
+            return model
+        spec_model = model_from_spec(resolved.model)
+        if isinstance(spec_model, models.Model):
+            run_built_models.append(spec_model)
+        return spec_model
 
     async def _resolve_model_selection(
         self,
@@ -4785,7 +4875,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     return
             await session_stack.enter_async_context(toolset)
             tool_manager = await ToolManager[AgentDepsT](
-                toolset, root_capability=run_capability, default_max_retries=max_tool_retries
+                toolset,
+                root_capability=run_capability,
+                default_max_retries=max_tool_retries,
+                _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
             tool_defs = tool_manager.tool_defs
 
