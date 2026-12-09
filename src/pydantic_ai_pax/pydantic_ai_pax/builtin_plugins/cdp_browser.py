@@ -21,7 +21,7 @@ from pydantic_ai_harness.cdp_browser import (
     uploads_outside,
 )
 from pydantic_ai_harness.cdp_browser._client import find_chrome
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
+from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
 from pydantic_ai_pax.ui.menus.field_menu import first_error
@@ -112,8 +112,25 @@ def _check_chrome_available(chrome_path: str | None) -> None:
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check.
 
-    Uploads are allowed; one from outside the workspace is held for approval in every permission mode.
+    One Chrome serves every prompt of the session, delegated tasks included, one command at a time, and closes when
+    the session ends or the plugin unloads. Uploads are allowed; one from outside the workspace is held for approval
+    in every permission mode.
     """
+
+    def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:
+        super().__init__(host, settings)
+        self._browser = CDPBrowser[DepsT](
+            id=CAPABILITY_ID,
+            description=_DESCRIPTION,
+            defer_loading=True,
+            session_scope='agent',
+            headless=settings.headless,
+            chrome_path=settings.chrome_path,
+            chrome_sandbox=settings.chrome_sandbox,
+            allowed_domains=settings.allowed_domains,
+            block_private_addresses=settings.block_private_addresses,
+            allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS),
+        )
 
     def _permission_mode(self) -> str:
         return host_permission_mode(self.host.setting)
@@ -134,19 +151,8 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         ]
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        settings = self.settings
         return (
-            CDPBrowser[DepsT](
-                id=CAPABILITY_ID,
-                description=_DESCRIPTION,
-                defer_loading=True,
-                headless=settings.headless,
-                chrome_path=settings.chrome_path,
-                chrome_sandbox=settings.chrome_sandbox,
-                allowed_domains=settings.allowed_domains,
-                block_private_addresses=settings.block_private_addresses,
-                allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS),
-            ),
+            self._browser,
             BrowserGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
@@ -157,6 +163,9 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(source=CDPBrowserSource(self.host))
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        await self._browser.aclose()
 
 
 _BOOL_CHOICES = ('true', 'false')
