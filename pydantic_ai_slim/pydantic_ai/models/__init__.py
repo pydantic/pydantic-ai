@@ -4215,10 +4215,10 @@ def _unknown_model_message(model: str, model_name: str) -> str:
 def _check_known_provider(model: str, provider_name: str, model_name: str) -> None:
     try:
         infer_provider_class(provider_name)
-    except ValueError:
+    except ValueError as e:
         # A removed provider's error says why it's gone, which "Unknown model" would hide.
         if provider_name == 'github':
-            raise
+            raise UserError(str(e)) from None
         raise UserError(_unknown_model_message(model, model_name)) from None
 
 
