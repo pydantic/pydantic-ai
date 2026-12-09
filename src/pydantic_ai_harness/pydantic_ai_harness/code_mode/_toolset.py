@@ -20,7 +20,6 @@ from typing_extensions import TypedDict, TypeIs
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
@@ -66,6 +65,7 @@ from pydantic_ai_harness._code_tools import (
     schema_arg_names,
     signatures_and_conflicts,
 )
+from pydantic_ai_harness._durable import durable_engine_spec, in_durable_context
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
     MontyRunState,
@@ -221,20 +221,6 @@ def downgrade_read_write_mounts(mount: CodeModeMount) -> CodeModeMount:
     return _downgrade_mount(mount)
 
 
-def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
-def in_durable_execution(ctx: RunContext[object]) -> bool:
-    """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return bool(_active_durability(ctx))
-
-
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
     """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
 
@@ -242,17 +228,10 @@ def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseE
     error the model can't fix, such as an engine refusing to wait for an external event, fails the run as
     it does for a direct tool call, rather than reaching the model as a retry a `try/except` can hide.
     """
-    capabilities = _active_durability(ctx)
-    if not capabilities:
+    spec = durable_engine_spec(ctx)
+    if spec is None:
         return ()
-    return (
-        UserError,
-        *(
-            error_type
-            for capability in capabilities
-            for error_type in capability.engine_spec.nondeterminism_error_types
-        ),
-    )
+    return (UserError, *spec.nondeterminism_error_types)
 
 
 def _refuse_storeless_server(unbounded: DurabilityEngineSpec | None) -> None:
@@ -1527,7 +1506,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         A durable workflow replays its code, so store I/O there would need to be deterministic.
         """
-        return None if in_durable_execution(ctx) else self._repl
+        return None if in_durable_context(ctx) else self._repl
 
     def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """The id `capability` is registered under this run, so `run_code` is attributed to it."""
@@ -1548,7 +1527,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         capability = self.capability
         if (
             not isinstance(capability, CodeMode)
-            or not in_durable_execution(ctx)
+            or not in_durable_context(ctx)
             or durable_operation_dispatch(ctx, capability, 'monty_turn') is None
         ):
             return None
@@ -1601,7 +1580,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if self._turn_operation(ctx) is None:
             blockers.append(
                 'give `CodeMode` an `id` and add it to the agent directly, not from a `DynamicCapability`'
-                if in_durable_execution(ctx)
+                if in_durable_context(ctx)
                 else f'add {spec.engine_name} durability to the agent that runs `CodeMode`'
             )
         if blockers:
@@ -1755,7 +1734,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         sequential_tools = {name for name, td in callable_defs.items() if td.sequential}
 
         speculation = self.speculation
-        if speculation is not None and not in_durable_execution(ctx):
+        if speculation is not None and not in_durable_context(ctx):
             # The code is complete here, so every literal eligible call not already in flight
             # launches now; the snippet's sequential awaits then collect from tasks that are all
             # already running instead of blocking one another.
@@ -1774,7 +1753,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # runs as an activity (see `_refuse_unbounded_snippets`), so only Temporal calls Monty through a portal.
         replays = in_temporal_workflow() or in_durable_task_orchestration()
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
+        limits = replay_safe_limits(configured, replayed=replays or in_durable_context(ctx))
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=in_temporal_workflow()):
             # The type checker would reject the names the restored state defines.

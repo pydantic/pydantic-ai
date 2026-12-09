@@ -11,12 +11,11 @@ from typing import TYPE_CHECKING, Any, Generic
 import anyio
 from pydantic import BaseModel
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
+from pydantic_ai_harness._durable import durable_engine_spec
 from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness.planning._events import (
     PlanCompletedEvent,
@@ -463,17 +462,8 @@ class _RecordedPlanStore(Generic[AgentDepsT]):
 
 def _runs_function_tools_in_workflow_code(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether this run is in durable workflow code under an engine that doesn't wrap function tools in units."""
-    if not ctx.in_durable_context or ctx.root_capability is None:
-        return False
-    in_workflow_code = False
-
-    def check(capability: AbstractCapability[AgentDepsT]) -> None:
-        nonlocal in_workflow_code
-        if isinstance(capability, BaseDurabilityCapability):
-            in_workflow_code = 'function' not in capability.engine_spec.wrapped_toolset_kinds
-
-    ctx.root_capability.apply(check)
-    return in_workflow_code
+    spec = durable_engine_spec(ctx)
+    return spec is not None and 'function' not in spec.wrapped_toolset_kinds
 
 
 class PlanningToolset(FunctionToolset[AgentDepsT]):

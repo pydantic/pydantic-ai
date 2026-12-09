@@ -683,8 +683,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
-    def _run_durability(self) -> BaseDurabilityCapability[object] | None:
-        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+    def durability(self) -> BaseDurabilityCapability[object] | None:
+        """The durability capability this run executes with, like `TemporalDurability`, or `None` if it has none.
+
+        Found in the run's own capabilities, so one passed to `run(capabilities=...)` counts too, and through any
+        wrapper around it. Its [`in_durable_context`][pydantic_ai.durable_exec.BaseDurabilityCapability.in_durable_context]
+        says whether this code runs inside its durable container, and its
+        [`engine_spec`][pydantic_ai.durable_exec.BaseDurabilityCapability.engine_spec] how its engine runs code, so a
+        capability can adapt to the engine without checking its name.
+        """
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
@@ -1573,7 +1580,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):
             raise queue.in_flight_error()
-        if (durability := self._run_durability) is not None and durability.in_durable_context:
+        if (durability := self.durability) is not None and durability.in_durable_context:
             if durability.engine_spec._steps_identified_by_start_order:  # pyright: ignore[reportPrivateUsage]
                 engine, unit = durability.engine_name, durability.durable_unit_noun
                 raise UserError(

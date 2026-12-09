@@ -1250,10 +1250,10 @@ class TestCodeMode:
     ) -> None:
         """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
 
-        def in_durable_execution(ctx: object) -> bool:
+        def in_durable_context(ctx: object) -> bool:
             return True
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_context', in_durable_context)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},

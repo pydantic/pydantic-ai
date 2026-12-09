@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
@@ -50,42 +50,14 @@ def raise_retry(result: T | RetryRequest) -> T:
     return result
 
 
-@runtime_checkable
-class _Durability(Protocol):
-    """The part of the durable-execution capabilities' shared base this check needs."""
-
-    in_durable_context: bool
-
-
-@runtime_checkable
-class _DurabilityEngine(_Durability, Protocol):
-    """A durable-execution capability with the spec of the engine it runs on."""
-
-    engine_spec: DurabilityEngineSpec
-
-
-def _is_durable_container(capability: object) -> bool:
-    return (
-        any(base.__module__.startswith('pydantic_ai.durable_exec') for base in type(capability).__mro__)
-        and isinstance(capability, _Durability)
-        and capability.in_durable_context
-    )
-
-
 # `_monty_exec.in_temporal_workflow` asks Temporal directly, because only Temporal needs Monty
 # called through a portal. This one covers every engine.
 def in_durable_context(ctx: RunContext[Any]) -> bool:
-    """Whether this run executes inside a durable workflow or flow, without importing the optional extras."""
-    return any(_is_durable_container(capability) for capability in ctx.capabilities.values())
+    """Whether this code runs inside the durable workflow or flow of the run's durability capability."""
+    return durable_engine_spec(ctx) is not None
 
 
 def durable_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
-    """The engine spec of the durable workflow or flow this run executes in, or `None` outside one."""
-    return next(
-        (
-            capability.engine_spec
-            for capability in ctx.capabilities.values()
-            if isinstance(capability, _DurabilityEngine) and _is_durable_container(capability)
-        ),
-        None,
-    )
+    """The engine spec of the durable workflow or flow this code runs in, or `None` outside one."""
+    durability = ctx.durability
+    return durability.engine_spec if durability is not None and durability.in_durable_context else None

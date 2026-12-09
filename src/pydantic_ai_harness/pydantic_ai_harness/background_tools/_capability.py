@@ -25,7 +25,6 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -48,6 +47,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
+from pydantic_ai_harness._durable import durable_engine_spec
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -82,16 +82,8 @@ def _runs_tools_sequentially(ctx: RunContext[Any]) -> bool:
 
 def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
     """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
-    return next(
-        (
-            capability.engine_name
-            for capability in ctx.capabilities.values()
-            if isinstance(capability, BaseDurabilityCapability)
-            and capability.in_durable_context
-            and capability.engine_spec.control_flow_error_types
-        ),
-        None,
-    )
+    spec = durable_engine_spec(ctx)
+    return spec.engine_name if spec is not None and spec.control_flow_error_types else None
 
 
 def _instructions(ctx: RunContext[Any]) -> str | None:

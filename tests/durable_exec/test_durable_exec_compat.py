@@ -1454,6 +1454,33 @@ async def test_in_flight_follows_an_engine_passed_per_run() -> None:
     ]
 
 
+async def test_run_context_durability_is_the_engine_on_the_agent_or_the_run() -> None:
+    """`ctx.durability` is the run's durability capability, from the agent or passed per run, and `None` without one.
+
+    Not a VCR test: the outcome comes from which stub engine a run hook finds, before any model request, so no provider
+    exchange takes part.
+    """
+    seen: list[str | None] = []
+
+    class ReadsDurability(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            durability = ctx.durability
+            seen.append(None if durability is None else durability.engine_name)
+
+    agent = Agent(TestModel(), name='durability_lookup', deps_type=type(None), capabilities=[ReadsDurability()])
+    await agent.run('go')
+    await agent.run('go', capabilities=[JournalDurability()])
+    on_agent = Agent(
+        TestModel(),
+        name='durability_on_agent',
+        deps_type=type(None),
+        capabilities=[ReadsDurability(), _StartOrderJournalDurability()],
+    )
+    await on_agent.run('go')
+
+    assert seen == [None, 'Journal compatibility stub', 'Start-order journal stub']
+
+
 _NON_USER_CONTENT_ITEMS = [
     pytest.param({'kind': 'image-url', 'url': 'https://example.com/a.png'}, id='image-url'),
     pytest.param(
