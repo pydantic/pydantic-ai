@@ -173,7 +173,9 @@ code there, and instruction files and skills reach the model as the repository's
 (agent folders still reach it as yours either way, for now). Pax remembers the answer for the
 whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
-in the reference.
+in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
+submodules, no authority; `workspace.untrusted_paths` adds your own
+([details](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#code-in-a-trusted-folder-that-is-not-yours)).
 
 ## Plugins
 

@@ -693,6 +693,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(

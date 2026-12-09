@@ -415,7 +415,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, pages lose WebRTC, WebTransport, `WebSocketStream` and FedCM, whose traffic no guard sees; workers, isolated sandboxed iframes and documents loaded before attachment keep some of them.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, and browser-generated reports and payment manifests stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,

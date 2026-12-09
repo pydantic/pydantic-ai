@@ -434,6 +434,14 @@ class JoinedSessions:
 _OPENS_NONE = 'This Pax opens no other live sessions.'
 
 
+@dataclass
+class HostBinding(Generic[DepsT]):
+    """The session a process-scoped plugin's host acts for outside a handled one; `leave` and `claim` move it."""
+
+    session: 'SessionPlugins[DepsT]'
+    holding: bool = True
+
+
 class ProcessPlugins(Generic[DepsT]):
     """What every live session's plugins share: declarations, the change lock, imports, and process-scoped plugins.
 
@@ -470,6 +478,9 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions: list[SessionPlugins[DepsT]] = []
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
+        # The session each process-scoped plugin's host acts for outside a handled one: the loading session,
+        # then, once that one leaves, the oldest live session that holds the plugin, else a detached stand-in.
+        self._bound: dict[str, HostBinding[DepsT]] = {}
         self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
         # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
@@ -678,14 +689,38 @@ class ProcessPlugins(Generic[DepsT]):
             self.live.changed(session.live_session)
 
     def leave(self, session: 'SessionPlugins[DepsT]') -> None:
-        """Stop counting `session` among the live ones."""
-        if session in self._sessions:
-            self._sessions = [joined for joined in self._sessions if joined is not session]
-            self.live.changed(session.live_session)
+        """Stop counting `session` among the live ones, handing the process-scoped plugin hosts bound to it on."""
+        if session not in self._sessions:
+            return
+        self._sessions = [joined for joined in self._sessions if joined is not session]
+        if self._sessions:
+            for name, binding in self._bound.items():
+                # A plugin still starting stays with its loading session, which finishes or drops it.
+                if binding.session is session and (loaded := self._shared.get(name)) is not None:
+                    self._hand_on(name, binding, loaded)
+        self.live.changed(session.live_session)
+
+    def _hand_on(self, name: str, binding: HostBinding[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
+        """Bind `name` to the oldest live session holding it, else the oldest live one, and move its host there."""
+        holder = next((joined for joined in self._sessions if joined.holds(name, loaded)), None)
+        binding.session, binding.holding = holder or self._sessions[0], holder is not None
+        binding.session.adopt(loaded, holding=binding.holding)
+
+    def claim(self, name: str, session: 'SessionPlugins[DepsT]') -> None:
+        """Move `name`'s host to `session`, which now holds it, if it is bound to a session that doesn't."""
+        binding, loaded = self._bound.get(name), self._shared.get(name)
+        if binding is not None and loaded is not None and not binding.session.holds(name, loaded):
+            binding.session, binding.holding = session, True
+            session.adopt(loaded, holding=True)
 
     def loading(self, name: str) -> Lock:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""
         return self._loading.setdefault(name, Lock())
+
+    def bind(self, name: str, session: 'SessionPlugins[DepsT]') -> HostBinding[DepsT]:
+        """Bind the process-scoped plugin `name` to `session`, which is loading it, until the plugin is dropped."""
+        self._bound[name] = binding = HostBinding(session)
+        return binding
 
     def here(self, origin: 'SessionPlugins[DepsT]') -> 'SessionPlugins[DepsT]':
         """The session being handled now, if it is live here; else `origin`, the one that loaded a plugin.
@@ -737,6 +772,8 @@ class ProcessPlugins(Generic[DepsT]):
         """Drop a process-scoped plugin that failed to start; no other session joined it, as `loading` held them."""
         if loaded is not None and self._shared.get(name) is loaded:
             del self._shared[name]
+        if name not in self._shared:
+            self._bound.pop(name, None)
 
     async def share(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
         """Join a process-scoped plugin `origin` just loaded to every other live session."""
@@ -747,6 +784,7 @@ class ProcessPlugins(Generic[DepsT]):
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
+        del self._bound[name]
         holders = [session for session in self._sessions if session.holds(name, loaded)]
         for session in holders:
             session.detach(name, loaded)
@@ -777,6 +815,7 @@ class ProcessPlugins(Generic[DepsT]):
         """
         for name in reversed(list(self._shared)):
             loaded = self._shared.pop(name)
+            del self._bound[name]
             for session in self._sessions:
                 session.detach(name, loaded)
             if not origin.retire(name, loaded, reason=reason):
