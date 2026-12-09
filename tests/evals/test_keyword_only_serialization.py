@@ -4,13 +4,16 @@ import json
 import re
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import pytest
 import yaml
 from pydantic import JsonValue
 
 from ..conftest import try_import
+
+if TYPE_CHECKING:
+    from decimal import Decimal
 
 with try_import() as imports_successful:
     from jsonschema.validators import validator_for
@@ -477,6 +480,26 @@ def test_init_false_field_taken_through_kwargs_declared_first(tmp_path: Path):
     assert yaml.safe_load(path.read_text())['evaluators'] == [{'InitFalseTakenByKwargs': {'minimum': 4}}]
     loaded = Dataset[str, str, str].from_file(path, custom_evaluator_types=[InitFalseTakenByKwargs])
     assert loaded.evaluators == [evaluator]
+
+
+def test_kwargs_init_skips_unresolvable_class_var():
+    """A `ClassVar` of a class whose `__init__` takes `**kwargs` is left out of the schema without being evaluated."""
+
+    @dataclass
+    class KwargsWithClassVar(Evaluator[str, str, str]):
+        rate: ClassVar[Decimal]
+        minimum: int
+
+        def __init__(self, **kwargs: int) -> None:  # pragma: no cover
+            self.minimum = kwargs['minimum']
+
+        def evaluate(self, ctx: EvaluatorContext[str, str, str]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[str, str, str].model_json_schema_with_evaluators([KwargsWithClassVar])
+    assert schema['$defs']['short_spec_KwargsWithClassVar']['properties'] == {
+        'KwargsWithClassVar': {'title': 'Kwargswithclassvar', 'type': 'integer'}
+    }
 
 
 def test_init_false_field_with_init_var(tmp_path: Path):

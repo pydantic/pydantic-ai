@@ -975,7 +975,7 @@ def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
             self.__dict__[f.name] = f.default_factory()
 
 
-def own_annotations(cls: type) -> dict[str, Any]:
+def own_annotations(cls: Callable[..., object]) -> dict[str, Any]:
     """The annotations written on `cls` itself, without forcing lazy (PEP 649) evaluation.
 
     On Python 3.14+ annotations are evaluated lazily, so a field referencing a class defined later in
