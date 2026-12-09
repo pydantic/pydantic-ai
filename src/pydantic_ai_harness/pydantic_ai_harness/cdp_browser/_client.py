@@ -282,10 +282,11 @@ async def _attach_or_launch(
             stack.push_async_exit(attach)
             record = await _launch_record(profile, ws_url)
             if record is not None and not _launcher_alive(record):
+                pids = ', '.join(map(str, await browser_pids(client)))
                 raise RuntimeError(
-                    f'Chrome (PID {", ".join(map(str, await browser_pids(client)))}) on {profile} was started by a CDPBrowser process that '
-                    'has ended (on Windows, by any other CDPBrowser process), and is not used without the egress '
-                    'controls that process held: stop it, or use another user_data_dir.'
+                    f'Chrome (PID {pids}) on {profile} was started by a CDPBrowser process that has ended (on Windows, '
+                    'by any other CDPBrowser process), and is not used without the egress controls that process held: '
+                    'stop it, or use another user_data_dir.'
                 )
             if record is None or record.get('owner') != owner:
                 raise RuntimeError(
@@ -482,7 +483,7 @@ def write_replacing(path: Path, text: str) -> None:
 
 
 async def _launch_record(profile: Path, ws_url: str) -> dict[str, object] | None:
-    """The record a launch on `profile` wrote for the Chrome at `ws_url`, or `None` if that Chrome's launch wrote none."""
+    """The record a launch on `profile` wrote for the Chrome at `ws_url`, or `None` if its launch wrote none."""
     try:
         record = json.loads(await anyio.Path(profile / OWNER_FILE).read_text())
     except (OSError, ValueError):
@@ -491,7 +492,7 @@ async def _launch_record(profile: Path, ws_url: str) -> dict[str, object] | None
 
 
 def _launcher_alive(record: Mapping[str, object]) -> bool:
-    """Whether the process that launched a recorded Chrome still runs: its egress proxies and download denial live there."""
+    """Whether a recorded Chrome's launcher still runs: its egress proxies and download denial live there."""
     launcher = record.get('launcher')
     return isinstance(launcher, int) and process_alive(launcher)
 
