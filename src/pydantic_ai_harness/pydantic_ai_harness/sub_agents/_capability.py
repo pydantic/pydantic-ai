@@ -64,6 +64,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     SubAgentToolset,
     WorkspaceResolver,
     at_max_depth,
+    charge_delegation,
 )
 
 if TYPE_CHECKING:
@@ -402,8 +403,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
     """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
 
-    Charged in `wrap_tool_execute`, which runs in workflow code under durable execution, so a durable engine rebuilds
-    the counts when it replays the run, and none are left on a worker."""
+    Charged in `before_tool_execute` and refunded in `wrap_tool_execute`, which run in workflow code under durable
+    execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
 
     _created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = field(
         default_factory=dict[str, 'dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]'],
@@ -642,11 +643,30 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        """Charge a delegation against its sub-agent's `max_calls` before it runs, refusing one over budget."""
+        """Run a delegation that `before_tool_execute` charges against its sub-agent's `max_calls`.
+
+        A delegation that never started gives its slot back.
+        """
         toolset = None if self._delegation_off else self._run_toolset if self._per_run else self._toolset
         if toolset is None:
             return await handler(args)
-        return await toolset._run_charged(ctx, tool_def, args, self._calls, partial(handler, args))  # pyright: ignore[reportPrivateUsage]
+        return await toolset._run_charged(ctx, call, tool_def, args, self._calls, partial(handler, args))  # pyright: ignore[reportPrivateUsage]
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Charge a delegation against its sub-agent's `max_calls`, refusing one over budget.
+
+        Here rather than in `wrap_tool_execute`, so a capability ordered before this one that stops the call in its
+        own `before_tool_execute` doesn't use a slot.
+        """
+        charge_delegation(ctx, call, self._calls)
+        return args
 
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:

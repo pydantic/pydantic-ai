@@ -21,7 +21,6 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     ValidatedToolArgs,
     WrapperCapability,
-    WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -45,7 +44,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
@@ -1224,7 +1223,7 @@ steer: decide\
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
         # Two delegations issued in a single parent model step run concurrently; the charge
-        # `SubAgents.wrap_tool_execute` takes before its first await must still cap them at max_calls=1.
+        # `SubAgents.before_tool_execute` takes before its first await must still cap them at max_calls=1.
         step = {'n': 0}
 
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1331,25 +1330,31 @@ steer: decide\
 
         @dataclass
         class Replay(AbstractCapability[object]):
-            """Record the delegate tool's results, then return them in place of running it, as a durable replay does."""
+            """Record the agent's tool results, then return them in place of running a tool, as a durable replay does.
+
+            The capabilities' hooks run again on the replay, as they do in workflow code; only the tool call doesn't.
+            """
 
             recorded: dict[str, object] = field(default_factory=dict[str, object])
             replaying: bool = False
             replayed: list[str] = field(default_factory=list[str])
 
-            async def wrap_tool_execute(
-                self,
-                ctx: RunContext[object],
-                *,
-                call: ToolCallPart,
-                tool_def: ToolDefinition,
-                args: ValidatedToolArgs,
-                handler: WrapToolExecuteHandler,
-            ) -> object:
-                if self.replaying:
-                    self.replayed.append(call.tool_call_id)
-                    return self.recorded[call.tool_call_id]
-                self.recorded[call.tool_call_id] = result = await handler(args)
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+                return _Recorded(toolset, self)
+
+        @dataclass
+        class _Recorded(WrapperToolset[object]):
+            replay: Replay
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+            ) -> Any:
+                if self.replay.replaying:
+                    self.replay.replayed.append(ctx.tool_call_id or '')
+                    return self.replay.recorded[ctx.tool_call_id or '']
+                self.replay.recorded[ctx.tool_call_id or ''] = result = await super().call_tool(
+                    name, tool_args, ctx, tool
+                )
                 return result
 
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
@@ -1368,7 +1373,6 @@ steer: decide\
         replay = Replay()
         parent: Agent[object, str] = Agent(
             FunctionModel(parent_fn),
-            # `Replay` runs inside `SubAgents`, where a durable engine runs the tool's unit.
             capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), replay],
         )
         original = await parent.run('go')
@@ -1383,7 +1387,12 @@ steer: decide\
         # The third call is refused over budget before it reaches the tool's unit, on the replay as in the original.
         assert replay.replayed == ['c0', 'c1']
 
-    async def test_a_delegation_another_capability_skips_does_not_use_a_max_calls_slot(self) -> None:
+    @pytest.mark.parametrize('skip_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_another_capability_skips_does_not_use_a_max_calls_slot(
+        self, skip_before_sub_agents: bool
+    ) -> None:
+        """Ordered after `SubAgents`, the skip gives back the slot it charged; ordered before, none was charged."""
+
         @dataclass
         class SkipFirst(AbstractCapability[object]):
             skipped: bool = False
@@ -1397,12 +1406,57 @@ steer: decide\
                 return args
 
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
         parent: Agent[object, str] = Agent(
             _delegate_n_then_finish('worker', 2),
-            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), SkipFirst()],
+            capabilities=[SkipFirst(), sub_agents] if skip_before_sub_agents else [sub_agents, SkipFirst()],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == ['skipped', 'W']
+
+    @pytest.mark.parametrize('retry_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_another_capability_retries_uses_a_max_calls_slot_only_when_ordered_after(
+        self, retry_before_sub_agents: bool
+    ) -> None:
+        """`SubAgents` charges the slot in its own `before_tool_execute`.
+
+        A `ModelRetry` from a capability's `before_tool_execute` ordered before it stops the call before the charge, so
+        the model's corrected call runs. One from a capability ordered after it comes after the charge, and keeps the
+        slot, as the docs say; a hook there that wants to stop the call without using a slot raises `SkipToolExecution`.
+        """
+
+        @dataclass
+        class RetryFirst(AbstractCapability[object]):
+            retried: bool = False
+
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if not self.retried:
+                    self.retried = True
+                    raise ModelRetry('say it differently')
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[RetryFirst(), sub_agents] if retry_before_sub_agents else [sub_agents, RetryFirst()],
+        )
+        result = await parent.run('go')
+        retries = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert retries == ['say it differently']
+        returns = _delegate_returns(result)
+        if retry_before_sub_agents:
+            assert returns == ['W']
+        else:
+            assert len(returns) == 1
+            assert "Delegate budget for 'worker' is exhausted" in returns[0]
 
     async def test_a_delegation_that_raises_a_retry_after_it_started_keeps_its_max_calls_slot(self) -> None:
         def flaky(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
