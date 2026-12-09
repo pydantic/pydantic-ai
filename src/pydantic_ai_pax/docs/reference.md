@@ -941,7 +941,7 @@ The currently configured model is kept in the list when upgrading.
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
 
-If `NAME` has not been added, `/model settings NAME` asks **Create model** or **Cancel**.
+If `NAME` is neither saved nor the configured decision model, `/model settings NAME` asks **Create model** or **Cancel**.
 Creating it saves it to your model list and opens its settings without changing the active model.
 **Cancel** or Esc leaves the model list unchanged.
 
