@@ -807,6 +807,9 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
     # on the event loop; the import loads `jsonschema_specifications`' bundled schema files from disk once.
     ('jsonschema_specifications/_core.py', '_schemas'),
+    # `stackone-defender` reads the model's calibration file once per process, in `PromptDefense()`'s
+    # synchronous constructor.
+    ('stackone_defender/classifiers/tier2_classifier.py', '_read_calibration_defaults'),
 )
 
 
