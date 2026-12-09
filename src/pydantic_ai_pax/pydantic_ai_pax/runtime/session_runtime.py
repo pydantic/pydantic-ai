@@ -297,9 +297,18 @@ def _attach_trust(
 
     A session whose agent, or a caller's plugins, chose its own workspace folder (see `needs_folder_trust`) gets
     none: its workspace keeps the authority the agent declared, nobody is asked, and nothing says the folder is
-    untrusted. What Pax derives from the session's folder still gets the folder's saved decision.
+    untrusted. What Pax derives from the session's folder still gets the folder's saved decision, which `/trust`
+    shows and changes.
     """
     session.resolve_trust = process.resolve_trust
+    commands.register(
+        Command(
+            name='trust',
+            description="Show whether you trust this session's folder, or change it: /trust [yes|no]",
+            handler=lambda args: _trust_command(session, process, args),
+            complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
+        )
+    )
     if not needs_folder_trust(
         session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
     ):
@@ -320,19 +329,13 @@ def _attach_trust(
         if session.trust is None or scope_key(session.workspace) != session.trust.scope.key
         else session.trust.level
     )
-    commands.register(
-        Command(
-            name='trust',
-            description="Show whether you trust this session's folder, or change it: /trust [yes|no]",
-            handler=lambda args: _trust_command(session, process, args),
-            complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
-        )
-    )
 
 
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
-    """`/trust` for `session`, which `_attach_trust` registers it on only when it gave the session a trust decision."""
-    assert session.trust is not None, '`/trust` exists only on sessions that have a trust decision'
+    """`/trust` for `session`: its folder's decision, or for a pinned-root session, the one its derived workspaces get."""
+    if session.trust is None:
+        assert session.folder_trust is not None, '`_attach_trust` gives every session one or the other'
+        return await process.run_trust_command(session.folder_trust, Path(session.workspace), args)
     folder = trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder)
     return await process.run_trust_command(session.trust, folder, args)
 
@@ -725,6 +728,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(

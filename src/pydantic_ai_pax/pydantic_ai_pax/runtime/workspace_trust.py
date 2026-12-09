@@ -73,7 +73,7 @@ def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[Lo
             inner = inner.wrapped
         if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
             # Keyed by the registered capability's `id`, which a wrapper may set apart from its workspace's.
-            found[outer if outer.id is None else outer.id] = inner
+            found[id(outer) if outer.id is None else outer.id] = inner
     return list(found.values())
 
 

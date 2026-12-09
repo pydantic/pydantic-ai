@@ -166,9 +166,15 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
         assert probe.seen == ['operator']
         assert 'trusted' not in shell.status.text()
         assert undecided_notice(shell.session.trust) is None
-        with pytest.raises(ValueError, match='Unknown command'):
-            await shell.commands.execute_async('/trust')
         assert terminal.file.getvalue() == ''  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+        # `/trust` changes that decision, for the derived workspaces only.
+        await shell.commands.execute_async('/trust yes')
+        assert store.workspace_trust(launch.resolve()) is True
+        with shell.session.shell_line_scope():
+            assert run_folder_authority() == 'operator'
+        await shell.session.prompt('again')
+        assert probe.seen == ['operator', 'operator']
+        assert 'trusted' not in shell.status.text()
 
         # Moving the session elsewhere doesn't bring folder trust in either.
         elsewhere = tmp_path / 'elsewhere'
@@ -390,6 +396,9 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert needs_folder_trust([LocalWorkspace(pinned, id='a'), LocalWorkspace('.', id='b')], launch)
     # Sharing an `id`, the last replaces the others, as core runs only it.
     assert not needs_folder_trust([LocalWorkspace('.'), LocalWorkspace(pinned)], launch)
+    # Without an `id`, each workspace stays apart, as in core.
+    assert needs_folder_trust([LocalWorkspace(pinned, id=None), LocalWorkspace('.', id=None)], launch)
+    assert not needs_folder_trust([LocalWorkspace(pinned, id=None), LocalWorkspace(pinned, id=None)], launch)
     # A wrapper's own `id` keeps its workspace apart from the others, as in core.
     assert needs_folder_trust([WrapperCapability(LocalWorkspace('.'), id='mine'), LocalWorkspace(pinned)], launch)
     assert not needs_folder_trust(
