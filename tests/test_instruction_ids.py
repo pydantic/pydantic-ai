@@ -1438,7 +1438,7 @@ async def test_instruction_parts_follow_the_capability_ordering():
     """Blocks come out in the order the ordering pass settled the capabilities into, not registration order.
 
     A capability that asks to be `outermost` wraps the others' hooks, and its instructions have
-    always led the prompt to match — `DeferredCapabilityLoader` puts its catalog block first this
+    always led the prompt to match — `CapabilityLoader` puts its catalog block first this
     way despite being appended last.
     """
 

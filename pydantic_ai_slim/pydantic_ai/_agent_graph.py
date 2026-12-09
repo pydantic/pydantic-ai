@@ -75,7 +75,7 @@ from pydantic_ai._utils import (
     now_utc,
 )
 from pydantic_ai._uuid import uuid7
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._deferred_capability_loader import CapabilityLoader
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.models import (
@@ -108,7 +108,13 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state, keep_lowered_instructions
+from ._capability_loads import (
+    capability_load_noun,
+    capability_load_tool_name,
+    deferred_capability_ids,
+    keep_loaded_state,
+    keep_lowered_instructions,
+)
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -1313,7 +1319,12 @@ def _keep_capability_loads(
     would otherwise go without them (#16742).
     """
     messages = keep_loaded_state(
-        original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
+        original,
+        compacted,
+        kept_from=kept_from,
+        deferred_ids=deferred_capability_ids(run_context),
+        load_tool_name=capability_load_tool_name(run_context),
+        noun=capability_load_noun(run_context),
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
     if messages is not compacted:
@@ -2390,7 +2401,7 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     Called after the instructions are rendered, which is when the loader resolves the catalog for the step, so both
     read the same resolution.
     """
-    loader = next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
+    loader = next((cap for cap in run_context.capabilities.values() if isinstance(cap, CapabilityLoader)), None)
     return [] if loader is None else await loader.catalog(run_context)
 
 

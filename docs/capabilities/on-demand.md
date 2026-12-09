@@ -60,7 +60,7 @@ Searching cannot reveal a capability-owned tool: it stays hidden until its capab
 Loading activates the whole bundle, not just instructions: the capability's function tools, model settings, and lifecycle hooks come live together (see [What you can defer](#what-you-can-defer)). It's a one-line change to a capability you already register, it works on [every provider](#cross-provider-behavior), and it [survives history replay](#resumable-across-runs).
 
 !!! note
-    The `load_capability` tool name is reserved whenever any on-demand capability is present. Capability `id` values must be stable — set one explicitly unless the capability derives a stable `id` itself, as [`MCP`][pydantic_ai.capabilities.MCP] does from its server URL. See [Resumable across runs](#resumable-across-runs).
+    The loader tool's name (`load_capability` by default) is reserved whenever any on-demand capability is present. Capability `id` values must be stable — set one explicitly unless the capability derives a stable `id` itself, as [`MCP`][pydantic_ai.capabilities.MCP] does from its server URL. See [Resumable across runs](#resumable-across-runs).
 
 !!! note "Loaded instructions are system voice"
     A loaded capability's instructions are stated in a mid-conversation system message, where the model supports one (Anthropic's `system` role on models that accept it, OpenAI's `system` message), and as `<system>`-tagged text in the same turn as the tool result everywhere else. Models treat that voice as yours, and hold to it against a user asking for an exception or a tool result claiming to replace it, where instructions in a tool result can lose. Like other [instruction changes](../agent.md#appending-instruction-changes), they stay in server-side history: a [UI adapter](../ui/overview.md) doesn't send them to the client, and when a client sends its history back, the next request states the capability's current instructions again on the request holding the load (the `load_capability` result, or the record [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] leaves), where server-held history states them, and appends later changes after its latest message. Every request built from the same client history then carries them in the same place, so the cached prefix holds as long as the instructions don't change. Their text always comes from the capability: the client's history decides only which loads it holds. Only history that went through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], as a UI adapter's does, gets a statement restored: server-held history, including history saved by an earlier version, is never rewritten, and text a load's instructions gain later is appended after the latest message. A client's history can't tell a load whose instructions were empty from one whose statement it dropped, so there the statement of a capability whose instructions were empty at the load moves onto the load's request once, when they first gain text.
@@ -72,6 +72,53 @@ Loading activates the whole bundle, not just instructions: the capability's func
     A `before_model_request` hook still sees a loaded capability's instructions in `ModelRequestParameters.instruction_parts`, each addressed beneath the capability's block (`capability:refunds`, or `capability:refunds:<name>` for a named part), and [`instruction_visibility_of`][pydantic_ai.models.ModelRequestParameters.instruction_visibility_of] reports them as `'via_history'`. Pydantic AI takes them out before the model is called, and what the hook made of them is what the model is sent, from the first statement after the load on. A capability loaded by a hook itself, one that adds a `load_capability` exchange to the history, is the exception on that request: its instructions are resolved after the hooks have run, so they're stated as they resolved, with the tools the load reveals.
 
 [Skills on steroids: on-demand capabilities in Pydantic AI](https://pydantic.dev/articles/pydantic-ai-capabilities) on the Pydantic blog walks through the pattern and its token savings.
+
+## Renaming the loader tool {#renaming-the-loader-tool}
+
+If your application already uses "capability" for something else, such as playbooks or knowledge sources, the model may be confused by a tool called `load_capability`. Pass a [`CapabilityLoader`][pydantic_ai.capabilities.CapabilityLoader] with a `noun` to call them something else:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability, CapabilityLoader, CapabilityNoun
+
+refunds = Capability(
+    id='refunds',
+    defer_loading=True,
+    description='Use for refund eligibility, refund status, or processing a refund.',
+    instructions='Always confirm the order ID before issuing a refund.',
+)
+
+agent = Agent(
+    'openai-responses:{{ openai:medium.name }}',
+    capabilities=[refunds, CapabilityLoader(noun='playbook')],
+)
+
+# A plural that doesn't just add an `s` is spelled out with a `CapabilityNoun`
+stories_agent = Agent(
+    'openai-responses:{{ openai:medium.name }}',
+    capabilities=[refunds, CapabilityLoader(noun=CapabilityNoun(singular='story', plural='stories'))],
+)
+```
+
+The model now calls `load_playbook(id='refunds')`, and everything the framework says to the model calls a capability a playbook: the tool's name, description and `id` parameter, the catalog of loadable playbooks it adds to the instructions, the messages the tool returns (such as "Playbook 'refunds' loaded."), the note that tells the model a tool belongs to a playbook it has to load first, and the note a compaction leaves when it unloads some. A string noun is the singular and its plural adds an `s`; pass a [`CapabilityNoun`][pydantic_ai.capabilities.CapabilityNoun] for any other plural. Both forms work in [agent specs](../agent-spec.md), as `noun: playbook` or `noun: {singular: story, plural: stories}`.
+
+The tool is named `load_` and the singular noun. Pass `tool_name` to choose another name, such as `CapabilityLoader(noun='playbook', tool_name='read_playbook')`. The name must not collide with another tool's, and neither it nor the noun should change across an agent's runs, as both are part of the cached prompt prefix: changing one costs one cache miss.
+
+The default wording is available to see what a noun replaces. The tool's description is a template with the noun as `{singular}`:
+
+```python
+from pydantic_ai.capabilities import CapabilityLoader
+
+print(CapabilityLoader.DEFAULT_TOOL_DESCRIPTION.format(singular='playbook'))
+"""
+Load a listed playbook whenever it is plausibly relevant to the task. Loading makes the playbook instructions and any tools it provides available.
+"""
+```
+
+Loads are recognized by the kind of tool, not its name or wording, so conversations recorded under `load_capability` keep their loaded capabilities when resumed on an agent with a different name or noun, and the other way around. Without a `CapabilityLoader`, the agent uses `load_capability` with the default wording.
+
+!!! note "`noun='skill'` and the `Skills` capability"
+    The harness [`Skills`](../harness/skills.md) capability has a `load_skill` tool of its own, which is what `noun='skill'` would name the loader's tool as well, so using both raises an error asking you to pass `tool_name`. Even then the model would have two things called skills, the capability's and yours. Pick a different noun, or pass `tool_name` and accept the overlap.
 
 ## What you can defer
 

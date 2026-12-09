@@ -113,6 +113,7 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
+        capabilities: dict[str, Any] = dataclasses.field(default_factory=dict[str, Any])
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None

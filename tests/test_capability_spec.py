@@ -36,6 +36,7 @@ from pydantic_ai.agent.spec import (
     _package_installed,  # pyright: ignore[reportPrivateUsage]
     _provider_client_types,  # pyright: ignore[reportPrivateUsage]
     _provider_spec_target,  # pyright: ignore[reportPrivateUsage]
+    load_capability_from_nested_spec,
 )
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
@@ -43,6 +44,7 @@ from pydantic_ai.capabilities import (
     BatchModelRequests,
     Caching,
     Capability,
+    CapabilityLoader,
     Citations,
     CompactionThreshold,
     FileUnderstanding,
@@ -154,6 +156,7 @@ def test_capability_types() -> None:
             'NativeTool': NativeTool,
             'BatchModelRequests': BatchModelRequests,
             'Caching': Caching,
+            'CapabilityLoader': CapabilityLoader,
             'Citations': Citations,
             'CompactionThreshold': CompactionThreshold,
             'RaiseContentFilterError': RaiseContentFilterError,
@@ -274,6 +277,21 @@ def test_agent_from_spec_no_capabilities():
     """Test Agent.from_spec with no capabilities."""
     agent = Agent.from_spec({'model': 'test'})
     assert isinstance(agent.model, TestModel)
+
+
+def test_the_noun_round_trips_through_an_agent_spec() -> None:
+    """`CapabilityLoader`'s `noun` and `tool_name` load from a spec.
+
+    Unit (not VCR): the claim is the spec's round trip, not a model exchange.
+    """
+    by_string = load_capability_from_nested_spec({'CapabilityLoader': {'noun': 'playbook'}})
+    by_dict = load_capability_from_nested_spec(
+        {'CapabilityLoader': {'noun': {'singular': 'story', 'plural': 'stories'}, 'tool_name': 'read_story'}}
+    )
+
+    assert isinstance(by_string, CapabilityLoader) and isinstance(by_dict, CapabilityLoader)
+    assert (by_string.noun, by_string.tool_name) == ('playbook', None)
+    assert (by_dict.noun, by_dict.tool_name) == ({'singular': 'story', 'plural': 'stories'}, 'read_story')
 
 
 def test_agent_from_spec_image_generation():
@@ -1575,6 +1593,16 @@ def test_model_json_schema_with_capabilities():
                     'title': 'CacheConfig',
                     'type': 'object',
                 },
+                'CapabilityNoun': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'singular': {'title': 'Singular', 'type': 'string'},
+                        'plural': {'title': 'Plural', 'type': 'string'},
+                    },
+                    'required': ['singular', 'plural'],
+                    'title': 'CapabilityNoun',
+                    'type': 'object',
+                },
                 'CodeExecutionTool': {
                     'properties': {
                         'kind': {'default': 'code_execution', 'title': 'Kind', 'type': 'string'},
@@ -2696,6 +2724,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_FileUnderstanding',
                     'type': 'object',
                 },
+                'spec_CapabilityLoader': {
+                    'additionalProperties': False,
+                    'properties': {'CapabilityLoader': {'$ref': '#/$defs/spec_params_CapabilityLoader'}},
+                    'required': ['CapabilityLoader'],
+                    'title': 'spec_CapabilityLoader',
+                    'type': 'object',
+                },
                 'spec_Caching': {
                     'additionalProperties': False,
                     'properties': {'Caching': {'$ref': '#/$defs/spec_params_Caching'}},
@@ -2898,6 +2933,18 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['fallback_subagent_model'],
                     'title': 'spec_params_FileUnderstanding',
+                    'type': 'object',
+                },
+                'spec_params_CapabilityLoader': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'tool_name': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Tool Name'},
+                        'noun': {'anyOf': [{'type': 'string'}, {'$ref': '#/$defs/CapabilityNoun'}], 'title': 'Noun'},
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_CapabilityLoader',
                     'type': 'object',
                 },
                 'spec_params_Caching': {
@@ -3403,6 +3450,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_BatchModelRequests'},
                                 {'const': 'Caching', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_Caching'},
+                                {'const': 'CapabilityLoader', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_CapabilityLoader'},
                                 {'const': 'Citations', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_Citations'},
                                 {'const': 'CompactionThreshold', 'type': 'string'},
@@ -3694,6 +3743,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_BatchModelRequests'},
                             {'const': 'Caching', 'type': 'string'},
                             {'$ref': '#/$defs/spec_Caching'},
+                            {'const': 'CapabilityLoader', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_CapabilityLoader'},
                             {'const': 'Citations', 'type': 'string'},
                             {'$ref': '#/$defs/spec_Citations'},
                             {'const': 'CompactionThreshold', 'type': 'string'},

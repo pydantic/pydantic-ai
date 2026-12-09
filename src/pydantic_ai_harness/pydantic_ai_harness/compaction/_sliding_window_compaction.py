@@ -6,7 +6,12 @@ from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
+from pydantic_ai._capability_loads import (
+    capability_load_noun,
+    capability_load_tool_name,
+    deferred_capability_ids,
+    keep_loaded_state,
+)
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -181,6 +186,8 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             trimmed,
             kept_from=kept_from,
             deferred_ids=deferred_capability_ids(ctx),
+            load_tool_name=capability_load_tool_name(ctx),
+            noun=capability_load_noun(ctx),
             preserve=self.preserve_loaded_capabilities,
         )
 
