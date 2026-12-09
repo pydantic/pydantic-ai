@@ -9120,8 +9120,8 @@ async def test_a_fresh_reconnect_doesnt_announce_when_announcements_are_off() ->
     async with agent.realtime(FakeRealtimeModel(conn, settings={'framing_announcement': 'never'})).session() as session:
         await session.send(LOOKALIKE)
         async for event in session:
-            if isinstance(event, RealtimeSessionReconnectEvent):
-                await session.send(LOOKALIKE)
+            assert isinstance(event, RealtimeSessionReconnectEvent)
+            await session.send(LOOKALIKE)
 
     assert [type(item) for item in conn.sent] == [NoteContext, str, NoteContext, str]
 
