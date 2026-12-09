@@ -20,6 +20,26 @@ happens. Use the model you like: sign in with your ChatGPT or GitHub Copilot
 subscription, or bring an API key for OpenAI, Anthropic, or another provider Pydantic AI
 supports.
 
+Pax is batteries included, and most of what it ships is the Harness's
+[`Coder`](coder.md), already composed:
+
+- [`FileSystem`](filesystem.md) for reading, writing and editing files, with
+  [`Shell`](shell.md) for running commands
+- [`SubAgents`](subagents.md) so the agent can delegate a task and keep its own context clear
+- [`RepoContext`](repo-context.md) and [`AnnounceWorkingDirectory`](announce-working-directory.md) so it knows
+  the repository it is working in
+- [`ClearToolResults`](compaction.md) to keep a long session inside the context window
+- [`ToolOutputLimits`](tool-output-limits.md) and [`RepairToolArguments`](repair-tool-arguments.md) for the
+  rough edges of real tool use
+
+Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
+model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
+actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
+approval step when you compose an agent yourself. And Pax works in the directory you started it in until
+you run [`/sandbox`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
+on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
+
+
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
@@ -118,19 +138,19 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
 | <kbd>Ctrl</kbd>+<kbd>J</kbd> | Insert a newline, including when Shift+Enter arrives as plain Enter. On Windows it steers. |
-| <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft. |
-| <kbd>F4</kbd> | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode. |
+| <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft (configurable in `/input`). |
+| <kbd>F4</kbd> | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode (configurable in `/input`). |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Queued messages and steering the model has not read yet are not saved: Pax lists them as it quits. |
 
-Run `/input` to configure send, steer, and newline keys and choose Mac, PC, or neutral
+Run `/input` to configure send, steer, newline, question, and queue keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
 closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
 stay unchanged unless you remap them. Mac hints use Return and Option.
 
-F4 then `m` switches new busy prompts between **after turn** (the default) and
+F4 (configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
 **next checkpoint**, after current tool work and before the next feasible model
 request. With older queued entries or a saved edit, choose **Steer/promote** at the
 next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
@@ -152,7 +172,9 @@ code there, and instruction files and skills reach the model as the repository's
 (agent folders still reach it as yours either way, for now). Pax remembers the answer for the
 whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
-in the reference.
+in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
+submodules, no authority; `workspace.untrusted_paths` adds your own
+([details](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#code-in-a-trusted-folder-that-is-not-yours)).
 
 ## Plugins
 
@@ -178,6 +200,7 @@ These are on from the start:
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
 - `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
+- `plugin_loading`: `load_plugin`, so the model can write a drop-in plugin and use its tools in the same run (asks first unless `/permissions full` with plan mode off)
 - `diffs`: `/diffs`, a Git diff browser with review checkpoints and line notes for the prompt draft
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
@@ -186,8 +209,9 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`, and
-`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)).
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
+`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
+and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -226,7 +250,10 @@ show it under the row, or `/set display.tool_output true` to always print a prev
 model always gets the full output. Consecutive file reads, searches, and listings share one
 line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
 call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
-instead, such as `● shell 4, grep 2`. That style prints no result rows.
+instead, such as `● shell 4, grep 2`. That style prints no result rows. To keep your prompt
+visible above the final reply on multi-step turns, `/set display.transcript compact` folds
+thinking, intermediate text, tool calls, and file diffs into a bounded process summary that
+<kbd>Ctrl</kbd>+<kbd>O</kbd> expands in full.
 
 ### Questions from the model
 
@@ -235,7 +262,7 @@ an answer with the arrow keys and <kbd>Enter</kbd>, or press its number. **Other
 your own answer. <kbd>Esc</kbd> declines; the model is told, and carries on with a choice it states.
 
 To keep typing while questions and approvals wait, set `input.questions` to `composer` in `/input`.
-Press <kbd>F2</kbd> to review a waiting question's choices; <kbd>F2</kbd> returns to your draft. Sending
+Press <kbd>F2</kbd> (configurable in `/input`) to review a waiting question's choices; <kbd>F2</kbd> returns to your draft. Sending
 your draft while a question waits offers **Answer this question** or **Queue follow-up**, with a
 remember-my-choice option. It never approves tools: approvals require explicitly focusing their choices.
 
@@ -360,6 +387,11 @@ runs your command inside the sandbox rather than on your machine.
 The sandbox stands in for the launch directory for that conversation, and `/sandbox delete`
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
+
+The sandbox's files take the folder trust of the folder you ran `/sandbox` from: in an untrusted
+folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
+its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
+conversation, including resumes and forks; `/trust no` lowers it, and a new `/sandbox` picks up the new decision.
 
 The sandbox gets your branch, its unpushed commits and your uncommitted changes, untracked files
 included. Your own checkout is not changed: the uncommitted files go into a commit made with a
@@ -577,6 +609,12 @@ keychain, they are saved unencrypted in a file only you can read. A
 repository can also pin settings for everyone who works in it with a
 `.pax/settings.json` file. See [files](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#files)
 and [project settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#project-settings)
+in the reference.
+
+Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, a
+project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
+them, and before it runs `pax config set` or `pax plugins enable`. This is a best-effort check, not a
+sandbox: see [permissions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 in the reference.
 
 ### Updating

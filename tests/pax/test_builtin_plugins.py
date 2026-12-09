@@ -47,6 +47,7 @@ CURATED = {
     'refinement',
     'system_one',
     'detect_loops',
+    'plugin_loading',
     'planning',
     'persistence',
     'timers',
@@ -69,6 +70,7 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'browser',
     'web',
     'web_search',
     'sandbox',
@@ -76,6 +78,8 @@ CURATED = {
 }
 OPT_IN = {
     'aoe',
+    'browser',
+    'cdp_browser',
     'day_ai',
     'github',
     'google_workspace',
