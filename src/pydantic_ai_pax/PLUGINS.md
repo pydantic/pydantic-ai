@@ -2814,12 +2814,11 @@ closes when the turn ends, so each turn starts on a blank page with no cookies,
 and the browser is signed in to nothing of yours. Downloads are refused, and no
 tool puts a file into a page.
 
-**Where it can go.** Every request the browser makes is checked before it leaves.
-Private, loopback, link-local and other reserved addresses are refused, including
-the cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
-also when a hostname resolves to one; so are `file:` URLs. That keeps a page, or a
-model steered by one, from reaching services on this machine or its network, and it
-also means the browser cannot open a local development server. `allowed_domains`
+**Where it can go.** The browser checks the requests Playwright routes to it, and
+refuses private, loopback, link-local and other reserved addresses, including the
+cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
+also when a hostname resolves to one; so are `file:` URLs. This also means the
+browser cannot open a local development server. `allowed_domains`
 narrows it further, to the sites you list and their subdomains:
 
 ```text
@@ -2855,7 +2854,9 @@ Reporting API reports outside `allowed_domains`, see
 [#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
 `block_private_addresses` (set `false` to reach a local dev server; that lifts
 the check for every private address, cloud metadata included, so pair it with
-`allowed_domains`; `file:` URLs remain refused either way), and
+`allowed_domains`; `file:` URLs remain refused either way, so pages still lose
+WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, speculation rules
+and worker WebSockets, which the guard cannot check), and
 `chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
 cannot start and pages are trusted, as it removes the isolation around a
 compromised renderer), keeping Pax's approval hold, deferred loading, and
