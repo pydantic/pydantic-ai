@@ -57,7 +57,8 @@ def classify_tool_args_validation_failure(error: ValidationError) -> ToolArgsVal
         'extra_forbidden': 'unknown_keys_only',
         'missing': 'missing_required',
     }
-    kinds = {kind_by_error_type.get(err['type'], 'type_mismatch_only') for err in errors}
+    type_mismatch: ToolArgsValidationFailureKind = 'type_mismatch_only'
+    kinds = {kind_by_error_type.get(err['type'], type_mismatch) for err in errors}
     if len(kinds) != 1:
         return ToolArgsValidationFailure(kind='mixed')
     [kind] = kinds
