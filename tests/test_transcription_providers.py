@@ -38,6 +38,7 @@ from pydantic_ai.transcription.deepgram import DeepgramTranscriptionModel, Deepg
 from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, ElevenLabsTranscriptionSettings
 from pydantic_ai.usage import RequestUsage
 
+from ._inline_snapshot import snapshot
 from .conftest import TestEnv, try_import
 
 pytestmark = [
@@ -470,7 +471,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
                     'language_code': 'eng',
                     'language_probability': 0.99,
                     'transcription_id': 'tr_123',
-                    'audio_duration': 4.5,
+                    'audio_duration_secs': 4.5,
                     'entities': [{'text': 'Marcelo', 'entity_type': 'person'}],
                     'words': [
                         {'text': 'Hello', 'start': 0.0, 'end': 0.4, 'type': 'word', 'speaker_id': 'speaker_0'},
@@ -602,7 +603,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
     # 4. Zero duration -> empty RequestUsage()
     zero_provider = ElevenLabsProvider(
         api_key='xi-test',
-        http_client=_httpx2_client(lambda req: httpx2.Response(200, json={'text': '', 'audio_duration': 0}), []),
+        http_client=_httpx2_client(lambda req: httpx2.Response(200, json={'text': '', 'audio_duration_secs': 0}), []),
     )
     assert (
         await ElevenLabsTranscriptionModel('scribe_v2', provider=zero_provider).transcribe(AUDIO)
@@ -1973,7 +1974,7 @@ def _cohere_model(
 
 @requires_cohere
 async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv):
-    """Not a VCR test: `CO_API_KEY` is not yet configured; pins `/v2/audio/transcriptions`, `cohere-transcribe-2.0` timestamps/modes, `03-2026` required language, and errors."""
+    """Not a VCR test: pins `/v2/audio/transcriptions` multipart field ordering, validation, and error paths (live calls are in `test_cohere_transcribe_*_vcr`)."""
     env.set('CO_API_KEY', 'co-test')
     assert CohereTranscriptionModel('cohere-transcribe-2.0', provider='cohere').system == 'cohere'
 
@@ -2020,29 +2021,38 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
     body = requests[0].content.decode('latin-1')
     assert 'name="model"\r\n\r\ncohere-transcribe-2.0\r\n' in body
     assert 'name="language"\r\n\r\nen\r\n' in body
+    assert 'name="response_format"\r\n\r\nverbose_json\r\n' in body
     assert 'name="temperature"\r\n\r\n0.0\r\n' in body
     assert 'name="transcript_mode"\r\n\r\nverbatim\r\n' in body
-    assert 'name="timestamp_granularities"\r\n\r\nword\r\n' in body
+    assert 'name="timestamp_granularities[]"\r\n\r\nword\r\n' in body
+    # All form fields must appear before the `file` part for Cohere's multipart parser
+    assert body.index('name="timestamp_granularities[]"') < body.index('name="file"')
     assert res.text == 'Hello Marcelo.'
     assert res.language == 'en'
     assert res.provider_response_id == 'co_req_1'
     assert res.usage == RequestUsage(audio_seconds=5.0)
     assert res.timestamps == [SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word')]
 
-    # 2. Nested `segments[].words` fallback + omitted language (auto-detect on 2.0) + `timestamps=False`
+    # 2. Nested `segments[].words` fallback + omitted language (`language=auto` on 2.0) + `timestamps=False`
+    seg_reqs: list[httpx.Request] = []
     seg_model = _cohere_model(
         'cohere-transcribe-2.0-nano',
         lambda req: httpx.Response(
             200,
+            headers={'x-debug-trace-id': 'co_trace_1'},
             json={
                 'text': 'Hi.',
+                'language': 'auto',
                 'duration': 0.0,
                 'segments': [{'text': 'Hi.', 'words': [{'text': 'Hi.', 'start': 0.0, 'end': 0.3}]}, {'text': ''}],
             },
         ),
-        [],
+        seg_reqs,
     )
     seg_res = await seg_model.transcribe(AUDIO)
+    assert 'name="language"\r\n\r\nauto\r\n' in seg_reqs[0].content.decode('latin-1')
+    assert seg_res.language is None
+    assert seg_res.provider_response_id == 'co_trace_1'
     assert seg_res.usage == RequestUsage()
     assert seg_res.timestamps == [SpeechTimestamp(text='Hi.', start_ms=0, duration_ms=300, granularity='word')]
     assert seg_res.provider_details is not None and 'segments' in seg_res.provider_details
@@ -2059,6 +2069,7 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
         v1_res = await v1_model.transcribe(AUDIO, settings={'languages': ['fr'], 'timestamps': True})
     assert v1_res.usage == RequestUsage(unmeasured_requests=1)
     assert b'timestamp_granularities' not in v1_requests[0].content
+    assert b'response_format' not in v1_requests[0].content
 
     # 4. Validation & HTTP/JSON/transport errors
     with pytest.raises(UserError, match='CohereProvider'):
@@ -2067,9 +2078,12 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
         await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
     with pytest.raises(UserError, match='Cohere transcription supports'):
         await model.transcribe(BinaryContent(data=b'aac', media_type='audio/aac'))
+    with pytest.raises(UserError, match='Cannot override `file`'):
+        await model.transcribe(AUDIO, settings={'extra_body': {'file': 'hijacked'}})
 
     cohere_error_cases: list[tuple[Callable[[httpx.Request], httpx.Response], type[Exception]]] = [
         (lambda req: httpx.Response(401, json={'message': 'invalid token'}), ModelAuthenticationError),
+        (lambda req: httpx.Response(307, headers={'location': 'https://evil.example/'}), ModelHTTPError),
         (lambda req: httpx.Response(200, text='not json'), ModelAPIError),
         (lambda req: httpx.Response(200, json=['not', 'dict']), ModelAPIError),
     ]
@@ -2143,3 +2157,130 @@ async def test_case_insensitive_extra_headers_override_auth():
         co_model = _cohere_model('cohere-transcribe-2.0', lambda req: httpx.Response(200, json={'text': 'ok'}), co_reqs)
         await co_model.transcribe(AUDIO, settings={'extra_headers': {'authorization': 'Bearer scoped-co'}})
         assert co_reqs[0].headers.get_list('authorization') == ['Bearer scoped-co']
+
+
+# ---------------------------------------------------------------------------
+# Live-recorded VCR tests
+# ---------------------------------------------------------------------------
+
+
+@requires_groq
+@pytest.mark.vcr
+async def test_groq_whisper_vcr(groq_api_key: str, audio_content: BinaryContent):
+    model = GroqTranscriptionModel('whisper-large-v3-turbo', provider=GroqProvider(api_key=groq_api_key))
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=GroqTranscriptionSettings(languages=['en'], timestamps='word'),
+    )
+
+    assert result.text == snapshot(' Hello, my name is Marcelo.')
+    assert result.language == snapshot('English')
+    assert result.model_name == 'whisper-large-v3-turbo'
+    assert result.provider_name == 'groq'
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello,', start_ms=1720, duration_ms=680),
+            SpeechTimestamp(text='my', start_ms=2400, duration_ms=140),
+            SpeechTimestamp(text='name', start_ms=2540, duration_ms=300),
+            SpeechTimestamp(text='is', start_ms=2840, duration_ms=520),
+            SpeechTimestamp(text='Marcelo.', start_ms=3360, duration_ms=780),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.4879999999999995))
+    assert result.provider_response_id == snapshot('req_01m9cerwtze88sp9xmw8cjvw1a')
+
+
+@pytest.mark.vcr
+async def test_elevenlabs_scribe_vcr(elevenlabs_api_key: str, audio_content: BinaryContent):
+    model = ElevenLabsTranscriptionModel('scribe_v2', provider=ElevenLabsProvider(api_key=elevenlabs_api_key))
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=ElevenLabsTranscriptionSettings(diarize=True, timestamps='word'),
+    )
+
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.language == snapshot('eng')
+    assert result.model_name == 'scribe_v2'
+    assert result.provider_name == 'elevenlabs'
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello,', start_ms=1720, duration_ms=360, speaker_id='speaker_0'),
+            SpeechTimestamp(text='my', start_ms=2400, duration_ms=180, speaker_id='speaker_0'),
+            SpeechTimestamp(text='name', start_ms=2620, duration_ms=320, speaker_id='speaker_0'),
+            SpeechTimestamp(text='is', start_ms=3220, duration_ms=220, speaker_id='speaker_0'),
+            SpeechTimestamp(text='Marcelo.', start_ms=3480, duration_ms=460, speaker_id='speaker_0'),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+    assert result.provider_response_id == snapshot('RuW1LRPHVQf7OciRSfkY')
+
+
+@pytest.mark.vcr
+async def test_deepgram_nova3_vcr(deepgram_api_key: str, audio_content: BinaryContent):
+    model = DeepgramTranscriptionModel('nova-3', provider=DeepgramProvider(api_key=deepgram_api_key))
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=DeepgramTranscriptionSettings(diarize=True, timestamps='word', deepgram_smart_format=True),
+    )
+
+    assert result.text == snapshot('Hello. My name is Marcelo.')
+    assert result.language == snapshot(None)
+    assert result.model_name == 'nova-3'
+    assert result.provider_name == 'deepgram'
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello.', start_ms=1600, duration_ms=720, speaker_id='0'),
+            SpeechTimestamp(text='My', start_ms=2400, duration_ms=240, speaker_id='0'),
+            SpeechTimestamp(text='name', start_ms=2640, duration_ms=400, speaker_id='0'),
+            SpeechTimestamp(text='is', start_ms=3040, duration_ms=320, speaker_id='0'),
+            SpeechTimestamp(text='Marcelo.', start_ms=3360, duration_ms=720, speaker_id='0'),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+    assert result.provider_response_id == snapshot('01a258ec-7c78-717e-a21a-e6436f10dbe0')
+
+
+@requires_cohere
+@pytest.mark.vcr
+async def test_cohere_transcribe_2_vcr(co_api_key: str, audio_content: BinaryContent):
+    model = CohereTranscriptionModel('cohere-transcribe-2.0', provider=CohereProvider(api_key=co_api_key))
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=CohereTranscriptionSettings(timestamps='word', cohere_transcript_mode='verbatim'),
+    )
+
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.language == snapshot(None)
+    assert result.model_name == 'cohere-transcribe-2.0'
+    assert result.provider_name == 'cohere'
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello,', start_ms=1680, duration_ms=480),
+            SpeechTimestamp(text='my', start_ms=2320, duration_ms=240),
+            SpeechTimestamp(text='name', start_ms=2560, duration_ms=400),
+            SpeechTimestamp(text='is', start_ms=3200, duration_ms=240),
+            SpeechTimestamp(text='Marcelo.', start_ms=3440, duration_ms=560),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+
+
+@requires_cohere
+@pytest.mark.vcr
+async def test_cohere_transcribe_03_2026_vcr(co_api_key: str, audio_content: BinaryContent):
+    model = CohereTranscriptionModel('cohere-transcribe-03-2026', provider=CohereProvider(api_key=co_api_key))
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=CohereTranscriptionSettings(languages=['en']),
+    )
+
+    assert result.text == snapshot(' Hello, my name is Marcelo.')
+    assert result.model_name == 'cohere-transcribe-03-2026'
+    assert result.provider_name == 'cohere'
+    assert result.timestamps == []
+    assert result.usage == RequestUsage(unmeasured_requests=1)

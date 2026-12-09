@@ -186,7 +186,7 @@ class CohereTranscriptionModel(TranscriptionModel):
                 self.model_name, str(e), e, timeout=isinstance(e, httpx.TimeoutException)
             ) from e
 
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             raise _model_errors.transport_status_error(self.model_name, response)
 
         try:
@@ -197,7 +197,8 @@ class CohereTranscriptionModel(TranscriptionModel):
             raise ModelAPIError(
                 model_name=self.model_name, message=f'Expected a JSON object response, got: {payload!r}'
             )
-        return cast(dict[str, Any], payload), response.headers.get('x-request-id')
+        request_id = response.headers.get('x-request-id') or response.headers.get('x-debug-trace-id')
+        return cast(dict[str, Any], payload), request_id
 
     def _map_response(
         self,
@@ -222,7 +223,7 @@ class CohereTranscriptionModel(TranscriptionModel):
 
         return TranscriptionResult(
             str(payload.get('text') or ''),
-            language=language if isinstance(language, str) and language else None,
+            language=language if isinstance(language, str) and language and language != 'auto' else None,
             timestamps=timestamps,
             usage=usage,
             model_name=self.model_name,
@@ -248,12 +249,34 @@ async def _build_multipart(
             f'Cohere transcription supports FLAC, MP3, MPEG, MPGA, Ogg, and WAV audio, got media type {media_type!r}'
         )
 
+    # Cohere's multipart parser requires all form fields to appear before the `file` part.
     multipart: list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]] = [
-        ('file', (f'audio.{extension}', data, base_media_type)),
         ('model', (None, model_name)),
     ]
     _append_fields(multipart, model_name, settings, profile)
+    multipart.append(('file', (f'audio.{extension}', data, base_media_type)))
     return multipart
+
+
+def _resolve_language(model_name: str, settings: CohereTranscriptionSettings) -> str:
+    languages = settings.get('languages')
+    if languages:
+        if len(languages) > 1:
+            warn_dropped_languages(model_name, stacklevel=5)
+        return languages[0]
+    if model_name == 'cohere-transcribe-03-2026':
+        raise UserError("Cohere model 'cohere-transcribe-03-2026' requires `languages` (e.g. `['en']`).")
+    return 'auto'
+
+
+def _extract_extra_body(settings: CohereTranscriptionSettings) -> dict[str, Any] | None:
+    extra_body = settings.get('extra_body')
+    if not isinstance(extra_body, dict):
+        return None
+    extra_dict = cast(dict[str, Any], extra_body)
+    if 'file' in extra_dict:
+        raise UserError('Cannot override `file` via `extra_body`; pass audio via the `audio` argument.')
+    return extra_dict
 
 
 def _append_fields(
@@ -262,23 +285,20 @@ def _append_fields(
     settings: CohereTranscriptionSettings,
     profile: TranscriptionModelProfile,
 ) -> None:
-    languages = settings.get('languages')
-    if languages:
-        if len(languages) > 1:
-            warn_dropped_languages(model_name, stacklevel=4)
-        multipart.append(('language', (None, languages[0])))
-    elif model_name == 'cohere-transcribe-03-2026':
-        raise UserError("Cohere model 'cohere-transcribe-03-2026' requires `languages` (e.g. `['en']`).")
+    multipart.append(('language', (None, _resolve_language(model_name, settings))))
+    extra_dict = _extract_extra_body(settings)
 
+    if profile.get('supports_timestamps') and (not extra_dict or 'response_format' not in extra_dict):
+        multipart.append(('response_format', (None, 'verbose_json')))
     if (temperature := settings.get('cohere_temperature')) is not None:
         multipart.append(('temperature', (None, str(temperature))))
     if (mode := settings.get('cohere_transcript_mode')) is not None:
         multipart.append(('transcript_mode', (None, mode)))
     if settings.get('timestamps') in (True, 'word') and profile.get('supports_timestamps'):
-        multipart.append(('timestamp_granularities', (None, 'word')))
+        multipart.append(('timestamp_granularities[]', (None, 'word')))
 
-    if isinstance(extra_body := settings.get('extra_body'), dict):
-        for key, value in cast(dict[str, Any], extra_body).items():
+    if extra_dict:
+        for key, value in extra_dict.items():
             multipart.append((key, (None, json.dumps(value) if isinstance(value, (dict, list)) else str(value))))
 
 

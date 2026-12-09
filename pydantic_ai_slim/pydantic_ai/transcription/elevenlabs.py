@@ -216,7 +216,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         provider_details = _collect_provider_details(
             payload, language_code, language_probability, transcripts, audio_events
         )
-        usage = _map_usage(payload.get('audio_duration'))
+        usage = _map_usage(payload.get('audio_duration_secs'))
         response_id = payload.get('transcription_id') or request_id
         return TranscriptionResult(
             text,
