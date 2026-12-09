@@ -285,6 +285,8 @@ def test_auto_suspend_timeout_is_a_deprecated_name_for_idle_timeout() -> None:
         match=r'`BoxdSandbox\(auto_suspend_timeout=\.\.\.\)` has been renamed to `BoxdSandbox\(idle_timeout=\.\.\.\)`',
     ):
         assert BoxdSandbox[None](auto_suspend_timeout=30).idle_timeout == 30
+    with pytest.warns(HarnessDeprecationWarning):
+        assert BoxdSandbox[None].from_spec(auto_suspend_timeout=30).idle_timeout == 30
     with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
         BoxdSandbox[None](auto_suspend_timeout=30, idle_timeout=60)
     with pytest.raises(UserError, match='auto_suspend_timeout must be an integer of at least 0'):
