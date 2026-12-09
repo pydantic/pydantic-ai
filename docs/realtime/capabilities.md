@@ -151,7 +151,8 @@ differences:
 - On [ElevenLabs Agents](elevenlabs.md#elevenlabs-agents), the change is a contextual update, which the agent
   takes as background information rather than as a change to its prompt.
 - On [Fish Audio Agents](fishaudio.md), Fish Audio has no non-responding context verb, so mid-session
-  instruction changes raise [`UserError`][pydantic_ai.exceptions.UserError].
+  instruction changes warn once and keep the instructions the session opened with (explicit
+  `send(..., respond=False)` still raises [`UserError`][pydantic_ai.exceptions.UserError]).
 
 ## Seeded history is not processed
 

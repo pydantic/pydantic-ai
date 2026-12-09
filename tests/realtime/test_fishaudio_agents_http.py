@@ -9,14 +9,23 @@ LiveKit room joins at `_open_transport`; `test_fishaudio_agents_live_webrtc_sess
 the REST calls and the real LiveKit WebRTC transport stream (via `tests/realtime/livekit_cassettes.py`)
 into `cassettes/test_fishaudio_agents_http_and_http/` and replays both offline.
 
-To re-record from a clean agent with no attached tools (`overrides_allowed` including
-`system_prompt`, published at v1+):
+To re-record the three REST tests sequentially against a clean, published agent (`FISHAUDIO_TEST_AGENT_ID`)
+with no attached tools and `overrides_allowed` including `system_prompt` (the three tests chain through
+remote version bumps and an in-place tool `PATCH`, so start from a fresh toolless agent):
 
 ```bash
-FISHAUDIO_TEST_AGENT_ID=<agent_id> uv run pytest --record-mode=rewrite \
+FISHAUDIO_TEST_AGENT_ID=<rest_agent_id> uv run pytest --record-mode=rewrite -p no:randomly \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_create_and_publish \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_error_preflight_and_session \
-    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure \
+    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure
+```
+
+To re-record the end-to-end LiveKit WebRTC session against a dedicated agent
+(`FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID`) with `overrides_allowed` including `system_prompt` and
+`first_message`, and the `get_weather` client tool attached and published:
+
+```bash
+FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID=<webrtc_agent_id> uv run pytest --record-mode=rewrite \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_live_webrtc_session
 ```
 """
@@ -73,10 +82,10 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='livekit not installed'),
 ]
 
-# Purpose-built test agent id used when recording the HTTP cassettes; not a secret, and pins
-# the recorded REST paths for offline replay.
+# Purpose-built test agent ids used when recording the HTTP and LiveKit cassettes; not secrets,
+# and pin the recorded REST paths for offline replay.
 AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'ebeb52dd22d34ea3b046ced8017a2975')
-LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'a24d80f69d044e9e87a2cfd3304bd337')
+LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID', 'a24d80f69d044e9e87a2cfd3304bd337')
 LIVEKIT_CASSETTES_DIR = Path(__file__).parent / 'cassettes' / 'test_fishaudio_agents_http_and_http'
 
 

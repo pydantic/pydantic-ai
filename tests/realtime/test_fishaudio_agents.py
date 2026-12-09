@@ -339,6 +339,8 @@ def _make_model(
 
 
 # --- Profile & constructor tests ------------------------------------------------------------------
+# Not VCR: pure local profile defaults, constructor validation, and pre-request guards that never
+# reach the network (or pin internal sample-rate/override wiring a cassette matcher cannot check).
 
 
 async def test_profile_flags_are_honest() -> None:
@@ -359,6 +361,7 @@ async def test_profile_flags_are_honest() -> None:
             'supported_native_tools': frozenset(),
             'supports_appending_voice_instructions': False,
             'supports_async_tool_calls': False,
+            'supports_context_input': False,
             'supports_image_input': False,
             'supports_interruption': True,
             'supports_manual_turn_control': False,
@@ -427,6 +430,8 @@ def test_model_rejects_foreign_provider() -> None:
 
 
 # --- Preflight, settings, overrides, transport validation ----------------------------------------
+# Not VCR: pins pre-request override/setting guards, exact outbound REST payload shapes (which VCR
+# matchers do not assert on), and malformed/non-TLS server responses no live Fish Audio session emits.
 
 
 @pytest.mark.parametrize(
@@ -670,6 +675,8 @@ async def test_unsupported_settings_warnings() -> None:
 
 
 # --- Tool sync & draft/publish safety -------------------------------------------------------------
+# Not VCR: exercises multi-agent shared-tool cloning, orphan adoption, draft config_hash drift,
+# 409 publish conflicts, and pagination/cursor-loop guards that require synthetic workspace states.
 
 
 async def test_tool_sync_error_mode_reports_all_mismatches() -> None:
@@ -1073,6 +1080,9 @@ async def test_pagination_page_limit_raises_on_runaway_cursors(
 
 
 # --- Live session protocol tests ------------------------------------------------------------------
+# Not VCR: deterministically pins wire-codec state transitions (barge-in, straggler/abandoned segments,
+# tool-call batching, malformed frames, reconnects, and error/hangup races) that a live WebRTC call
+# cannot trigger reliably on demand; end-to-end live WebRTC is recorded in `test_fishaudio_agents_http.py`.
 
 
 async def test_spoken_conversation_audio_transcripts_and_state_orderings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1588,6 +1598,9 @@ async def test_explicit_interrupt_and_transcript_tail_timeout(monkeypatch: pytes
 
 
 # --- LiveKit SDK wrapper test doubles & tests -----------------------------------------------------
+# Not VCR: directly exercises `_LiveKitRoomTransport` against a fake LiveKit SDK room to cover FFI
+# errors, track subscribe/unsubscribe races, reconnect roster drops, readiness timeouts, and background
+# pump crashes that cannot be reproduced deterministically against a live WebRTC server.
 
 
 class _FakeAudioFrame:
@@ -2419,6 +2432,9 @@ async def test_livekit_transport_shielded_close_and_late_callbacks_ignored(
 
 
 # --- Focused schema, settings, tool-sync, turn-boundary, and transport regression tests -----------
+# Not VCR: regression tests pinning exact internal schema normalization, span scrubbing, cassette
+# recorder/replayer round-trips, and defensive bounds (60 KB tool cap, 300-deep nesting, runaway
+# pagination, fixed-opener/unspoken-reply grace windows) that live sessions do not reliably trigger.
 
 
 def test_schema_comparison_normalizes_combinators_and_preserves_const_null() -> None:
@@ -4019,3 +4035,53 @@ async def test_create_session_validation_errors_end_created_session(
         async with Agent().realtime(model).session():
             pass  # pragma: no cover
     assert ('POST', '/v1/agent/sessions/sess_rejected_1/end') in [(m, p) for m, p, *_ in rest.requests]
+
+
+async def test_dynamic_instruction_change_mid_session_warns_once_and_keeps_call_alive() -> None:
+    """Mid-session dynamic instruction changes warn once and keep the Fish Audio call alive, while `respond=False` still raises."""
+    counter = 0
+    agent = Agent()
+
+    @agent.instructions(name='clock')
+    def _dynamic_clock() -> str:
+        return f'Step {counter}'
+
+    rest = FakeFishRest(overrides_allowed=['system_prompt'])
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+
+    with pytest.warns(UserWarning, match='cannot accept mid-session context updates') as recorded_warnings:
+        async with agent.realtime(model).session() as session:
+            # First reply finishes while `counter` changes from 0 -> 1; the next send awaits the
+            # background instruction refresh, which warns once and skips instead of failing the call.
+            counter = 1
+            transport.push(_AgentStateEvent('speaking'))
+            transport.push(_TranscriptionEvent('agent_1', 'seg-1', 'First.', True, False, True, True))
+            transport.push(_AgentStateEvent('listening'))
+            await session.wait_for_reply()
+            await session.send('next')
+
+            # Second reply finishes while `counter` changes from 1 -> 2 (must not warn a second time).
+            counter = 2
+            transport.push(_AgentStateEvent('speaking'))
+            transport.push(_TranscriptionEvent('agent_1', 'seg-2', 'Second.', True, False, True, True))
+            transport.push(_AgentStateEvent('listening'))
+            await session.wait_for_reply()
+            await session.send('third')
+
+            # Explicit `respond=False` from caller still raises `UserError`.
+            with pytest.raises(UserError, match='does not support non-responding context'):
+                await session.send('silent note', respond=False)
+
+            transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+            _ = [ev async for ev in session]
+
+            # History must not claim undelivered instruction changes were sent to Fish Audio.
+            assert not any(
+                part.part_kind == 'instruction-delta'
+                for msg in session.all_messages()
+                if msg.kind == 'request'
+                for part in msg.parts
+            )
+
+    assert len(recorded_warnings) == 1

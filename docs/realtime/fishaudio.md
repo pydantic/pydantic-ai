@@ -303,8 +303,9 @@ Look up the session's transcript, duration, and tool-call record afterwards via
   and Pydantic AI finalizes that reply as a normal completed `ModelResponse` without emitting a
   synthetic `RealtimeResponseInterruptedEvent`.
 - **Context, mid-session system prompts, and dynamic instructions**: Fish Audio's `client-event` channel
-  has no non-responding `contextual_update` verb, so `send(text, respond=False)` and mid-session dynamic
-  instruction changes raise a [`UserError`][pydantic_ai.exceptions.UserError]. Mid-session
+  has no non-responding `contextual_update` verb, so explicit `send(text, respond=False)` raises a
+  [`UserError`][pydantic_ai.exceptions.UserError], and mid-session dynamic instruction changes warn once
+  and keep the instructions the session opened with rather than ending the live call. Mid-session
   [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] inputs are framed in `<system>...</system>`
   tags and sent as ordinary `user.message` text. Callers can send the same tags, so do not use them
   as proof of identity or permissions; enforce caller verification and tool authorization in

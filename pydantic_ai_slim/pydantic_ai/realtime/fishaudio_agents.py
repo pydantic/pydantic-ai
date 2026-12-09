@@ -652,17 +652,20 @@ class _LiveKitRoomTransport:
             return True
         if self._disconnected_event.is_set():
             raise _LiveKitTransportError('LiveKit room disconnected before the Fish Audio agent became ready.')
-        event_task = asyncio.create_task(event.wait())
-        disc_task = asyncio.create_task(self._disconnected_event.wait())
-        try:
-            done, _ = await asyncio.wait(
-                (event_task, disc_task), timeout=max(0.0, timeout), return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            await _utils.cancel_and_drain(event_task, disc_task)
+
+        with anyio.move_on_after(max(0.0, timeout)):
+            async with anyio.create_task_group() as tg:
+
+                async def _wait(target: anyio.Event) -> None:
+                    await target.wait()
+                    tg.cancel_scope.cancel()
+
+                tg.start_soon(_wait, event)
+                tg.start_soon(_wait, self._disconnected_event)
+
         if self._disconnected_event.is_set() and not event.is_set():
             raise _LiveKitTransportError('LiveKit room disconnected before the Fish Audio agent became ready.')
-        return event.is_set() and bool(done)
+        return event.is_set()
 
     async def _wait_for_agent_ready(self, *, deadline: float) -> None:
         """Wait for the Fish Audio agent participant to join and publish `fish.agent.ready`.

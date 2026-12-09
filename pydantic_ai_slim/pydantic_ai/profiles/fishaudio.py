@@ -34,6 +34,9 @@ def fishaudio_agents_realtime_model_profile(model_name: str) -> RealtimeModelPro
         # `client-event` has no mid-session system prompt channel; mid-session system prompts are sent
         # `<system>`-tagged as `user.message`.
         'supports_system_messages': False,
+        # `client-event` has no non-responding context verb (`send(..., respond=False)` raises),
+        # so mid-session instruction refreshes warn once and keep the opening instructions.
+        'supports_context_input': False,
         # Fish Audio Agents connects over LiveKit WebRTC directly rather than OpenAI/Azure's
         # browser-SDP-offer + control-plane sideband API.
         'supports_webrtc': False,

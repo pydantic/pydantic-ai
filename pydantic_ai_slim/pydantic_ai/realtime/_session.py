@@ -306,6 +306,7 @@ _FULL_PROFILE = RealtimeModelProfile(
     supports_interruption=True,
     supports_output_truncation=True,
     supports_session_seeding=True,
+    supports_context_input=True,
     supports_tool_updates=True,
     supported_native_tools=SUPPORTED_NATIVE_TOOLS,
     audio_input_sample_rate=DEFAULT_AUDIO_SAMPLE_RATE,
@@ -865,6 +866,7 @@ class RealtimeSession:
         self._instruction_refresh_lock = Lock()
         self._instruction_refresh: asyncio.Task[None] | None = None
         self._warned_unaddressable_instructions = False
+        self._warned_undelivered_instructions = False
         self._metadata = metadata
         self._agent_description = agent_description
         # All OTel span state and construction lives on the helper; the session hands it the static
@@ -1177,6 +1179,8 @@ class RealtimeSession:
                 )
             if not statements and not update.parts:
                 return
+            if self._skip_undelivered_instruction_change():
+                return
             request = self._new_request([*statements, *update.parts])
             text = self._render_instruction_change(history, request)
             instruction_frame: RealtimeInput = (
@@ -1186,6 +1190,21 @@ class RealtimeSession:
             )
             await self._send_frame(instruction_frame, request=request)
             self._instruction_changes.append(request)
+
+    def _skip_undelivered_instruction_change(self) -> bool:
+        """Warn once and skip a mid-session instruction refresh when the model has no context-only channel."""
+        if self._profile.get('supports_context_input', True) or self._profile.get('supports_system_messages', False):
+            return False
+        if not self._warned_undelivered_instructions:
+            self._warned_undelivered_instructions = True
+            warnings.warn(
+                'Instructions changed during a realtime session, but this model cannot accept mid-session '
+                'context updates without triggering a response, so the model keeps the instructions the '
+                'session opened with.',
+                UserWarning,
+                stacklevel=1,
+            )
+        return True
 
     async def __aenter__(self) -> RealtimeSession:
         if self._entered or self._closed:
