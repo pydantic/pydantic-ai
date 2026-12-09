@@ -122,6 +122,23 @@ The catalog the model sees renders each output type as a `TypedDict`, so it know
 
 Sub-agent runs cannot pause for [tool approval](../deferred-tools.md) or a [pending model response](../batch.md#ending-a-run-while-it-waits). The catalog omits [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] and [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse]; a sub-agent run that ends with either raises `RuntimeError` in the script. Pending requests are cancelled best effort; a batch is cancelled only when no other request in it is waiting.
 
+### Choosing the shape per call
+
+A sub-agent wrapped in `WorkflowAgent(agent, allow_output_schema=True)` lets the script choose the shape of a single call's result: pass `output_schema`, a JSON schema with `"type": "object"`, and that call returns a `dict` in that shape instead of the sub-agent's own output. This lets the orchestrating model define the format a later step consumes:
+
+```python
+finding = await researcher(task="Who first described the effect?", output_schema={
+    "type": "object",
+    "properties": {"claim": {"type": "string"}, "source_url": {"type": "string"}},
+    "required": ["claim", "source_url"],
+})
+finding["source_url"]
+```
+
+The schema replaces the sub-agent's `output_type` for that run, as [`StructuredDict(schema, validate=True)`](../output.md#structured-dict): it is sent to the model as the output tool's schema, and an output that does not match it goes back to the sub-agent's model as a retry, within the sub-agent's output retry budget. The sub-agent's own output type, and any validation it does, is bypassed for that call, which is why it is opt-in per sub-agent. The `dynamic-workflow` extra installs `jsonschema`, which the validation uses.
+
+The schema is model output that is processed on the host, so nested objects are written inline and it can use only the keywords `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`, `allOf`, `oneOf`, the numeric, length, item and property bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`, `maxItems`, `minProperties`, `maxProperties`), and the annotations `format`, `title`, `description`, `default` and `examples`. A schema that is not an object schema, that uses any other keyword (such as `$ref`, `$defs`, `pattern` or `uniqueItems`), that holds more than 1,000 values, exceeds 64,000 bytes, nests more than 32 levels deep, has more than 16 `anyOf`, `allOf` and `oneOf` options in total, has more than 64 `enum` entries in total, or has more than 64 `properties`/`required` entries under `items`, fails the call before it counts against `max_agent_calls` (up to 8 rejected schemas per `run_workflow` call; on the 9th, further `output_schema` calls in that script raise `RuntimeError` and end the call with an error result without spending `max_agent_calls`). A sub-agent with [output validators](../output.md#output-validator-functions) cannot take a per-run output type, so a call to it with `output_schema` raises a `RuntimeError` in the script.
+
 ## How results come back
 
 The value of the script's last expression becomes the tool result, so the script does not need to `print()` it.
