@@ -1474,7 +1474,7 @@ class TestIncludeSelf:
             agents=[SubAgent(Agent(TestModel(), name='second'))], agent_folders=['agents']
         ).for_run(ctx)
 
-        merged = SubAgents.combine([first, second])
+        merged = SubAgents[None].combine([first, second])
 
         assert isinstance(merged, SubAgents)
         assert merged._run_toolset is not None  # pyright: ignore[reportPrivateUsage]
