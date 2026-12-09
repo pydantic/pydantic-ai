@@ -165,20 +165,21 @@ async def test_disabled_by_default_it_adds_nothing(tmp_path: Path) -> None:
     await plugins.close('exit')
 
 
-async def test_without_the_extra_enabling_names_the_install_command_and_the_launch_goes_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def not_installed(name: str) -> None:
-        return None
-
-    monkeypatch.setattr(browser_module, 'find_spec', not_installed)
+def test_install_command_runs_pax_interpreter_quoted(monkeypatch: pytest.MonkeyPatch) -> None:
     # Pax's own interpreter, which has the Playwright whose Chromium build the browser uses.
     command = install_chromium_command()
     assert sys.executable in command and command.endswith(' -E -P -m playwright install chromium')
     # Quoted, so an interpreter under a path with a space still runs.
     monkeypatch.setattr(sys, 'executable', '/opt/my py/python')
     assert shlex.split(install_chromium_command())[0] == '/opt/my py/python'
-    monkeypatch.undo()
+
+
+async def test_without_the_extra_enabling_names_the_install_command_and_the_launch_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def not_installed(name: str) -> None:
+        return None
+
     monkeypatch.setattr(browser_module, 'find_spec', not_installed)
     install = (
         f"Install Pax with it: uv tool install 'pydantic-ai-pax[playwright]', then run {install_chromium_command()}."
