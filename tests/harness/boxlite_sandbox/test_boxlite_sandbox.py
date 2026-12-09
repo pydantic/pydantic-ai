@@ -27,6 +27,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness.boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
 from pydantic_ai_harness.coder import Coder
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 
 from .._tool_calls import call_tools
@@ -47,7 +48,7 @@ class _Abort(BaseException):
 
 async def _command_started(fake_boxlite: FakeBoxLite) -> None:
     """Wait until the command has started: creating the box runs one process, its `mkdir`, and the command a second."""
-    with anyio.fail_after(5):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         while len(fake_boxlite.spawned) < 2:
             await asyncio.sleep(0.01)
 
@@ -682,12 +683,12 @@ async def test_a_deletion_ending_a_command_is_unavailable(fake_boxlite: FakeBoxL
     await backend.get_sandbox()
     assert backend.ref is not None
     # Outlives the wait below, so only the deletion ends it.
-    command = asyncio.create_task(backend.run(['sleep', '30']))
+    command = asyncio.create_task(backend.run(['sleep', str(2 * READINESS_WAIT_TIMEOUT)]))
     await _command_started(fake_boxlite)
     script = fake_boxlite.spawned[-1]
     fake_boxlite.remove_gate = gate = asyncio.Event()
     deletion = asyncio.create_task(BoxLiteSandbox[None]().destroy(backend.ref))
-    with anyio.fail_after(5):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await asyncio.to_thread(script.wait)
         # Ended by the deletion, the command waits for it rather than checking a box being removed, which
         # would fail as `stopped during the command`. It may already be waiting at the first check.

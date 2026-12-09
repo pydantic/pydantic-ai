@@ -72,7 +72,7 @@ tools that work in whatever workspace the run has.
 `LocalWorkspace` runs the model's commands on your machine, as you. To run them somewhere isolated, swap
 it for a sandbox. Your tools, such as the `execute` tool above or `Coder` here, now run there:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs an E2B API key" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
@@ -110,6 +110,7 @@ up](#cleaning-up) shows how to handle that.
 | [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
+| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
 | [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
 | [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
 
@@ -487,11 +488,12 @@ Anything you wrap around a workspace for one run would be dropped, so:
 [`WindowsWorkspace`][pydantic_ai.capabilities.WindowsWorkspace]. It takes the same options and isolates
 nothing either.
 
-- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise.
+- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise. Either way, errors reach
+  `stderr` as text.
 - Commands get only the variables Windows tools need to start, plus `env`.
 - A timeout or cancellation ends the processes a command started.
 
-```python {test="skip"}
+```python {test="skip - runs only on Windows"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WindowsWorkspace
 

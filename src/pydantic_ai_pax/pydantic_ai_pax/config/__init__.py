@@ -1,6 +1,7 @@
 """Validated settings, independent of persistence and terminal code."""
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -25,6 +26,7 @@ from pydantic_ai_pax.config.input_bindings import (
 from pydantic_ai_pax.config.theme_names import names
 
 _WORKTREE_COMMAND_PLACEHOLDER = re.compile(r'{[A-Za-z_]\w*}')
+_PROVIDER = re.compile(r'[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)?')
 _STORED_FOOTER_FIELDS: TypeAdapter[list[str]] = TypeAdapter(list[str])
 
 UpdateChannel = Literal['stable', 'main']
@@ -61,6 +63,15 @@ DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.codex/AGENTS.md',
 )
 """User-global instruction files loaded before repository instructions by default."""
+DEFAULT_UNTRUSTED_PATHS: tuple[str, ...] = (
+    'node_modules',
+    'vendor',
+    'third_party',
+    '.venv',
+    'venv',
+    'site-packages',
+)
+"""Workspace paths, besides git submodules, whose files have `'none'` authority even in a trusted folder."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -84,6 +95,72 @@ def _validate_worktree_remove_command(argv: list[str]) -> None:
     unknown = {token for token in argv if _WORKTREE_COMMAND_PLACEHOLDER.fullmatch(token) and token not in placeholders}
     if unknown:
         raise ValueError(f'Unknown worktree command placeholders: {", ".join(sorted(unknown))}')
+
+
+class AccountSettings(BaseModel):
+    """An account the settings list: `PROVIDER` or `PROVIDER@PROFILE`, as model names write it.
+
+    Keys a newer Pax adds, such as usage thresholds, are ignored.
+    """
+
+    model_config = ConfigDict(extra='ignore', frozen=True, strict=True)
+    account: str
+    label: str | None = Field(default=None, min_length=1)
+    settings: dict[str, JsonValue] = Field(default_factory=dict[str, JsonValue])
+    """`/model settings` for every model on this account, beneath each model's own."""
+
+    @field_validator('account')
+    @classmethod
+    def _one_account(cls, value: str) -> str:
+        from pydantic_ai_pax.models import LOGIN_ALIASES
+        from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, split_profile
+
+        provider, profile = split_profile(value)
+        provider = LOGIN_ALIASES.get(provider, provider)
+        if not _PROVIDER.fullmatch(provider) or profile == ALL:
+            raise ValueError(f'{value!r}: name one account, as PROVIDER or PROVIDER@PROFILE.')
+        return account(provider, None if profile == DEFAULT else profile)
+
+    @field_validator('label')
+    @classmethod
+    def _printable(cls, value: str | None) -> str | None:
+        if value is not None and not value.isprintable():
+            raise ValueError('An account label must be printable text.')
+        return value
+
+    @field_validator('settings')
+    @classmethod
+    def _model_settings(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if local := sorted({'base_url', 'api_key', 'custom_params'} & value.keys()):
+            raise ValueError(f'Set {", ".join(local)} in /model settings, which stay on this machine.')
+        if value:
+            from pydantic_ai_pax.models.model_settings import ModelSettingsForm
+
+            ModelSettingsForm.model_validate(value, extra='ignore')
+        return value
+
+    @property
+    def provider(self) -> str:
+        """The model prefix it runs."""
+        return self.account.partition('@')[0]
+
+    @property
+    def profile(self) -> str | None:
+        """`None` for the provider's default account."""
+        return self.account.partition('@')[2] or None
+
+
+def _validate_chains(chains: dict[str, list[str]]) -> dict[str, list[str]]:
+    from pydantic_ai_pax.models.profiles import check_name, parse_model
+
+    for name, models in chains.items():
+        check_name(name, kind='Chain name')
+        if len(models) < 2:
+            raise ValueError(f'chain:{name} needs at least two models.')
+        for model in models:
+            if model.startswith('chain:') or not parse_model(model).provider or not model.isprintable():
+                raise ValueError(f'chain:{name}: {model!r} must be a PROVIDER[@PROFILE]:MODEL, not a chain.')
+    return chains
 
 
 class Settings(BaseModel):
@@ -122,7 +199,12 @@ class Settings(BaseModel):
         ),
     )
     request_limit: int = Field(
-        default=10000, gt=0, description='Most model requests one prompt may make before the turn stops.'
+        default=10000,
+        gt=0,
+        description=(
+            'Most model requests one prompt may make. The last one answers with what the model has '
+            'instead of failing the turn.'
+        ),
     )
     tool_retries: int = Field(
         default=3, ge=0, description='Default retries per tool call. Explicit tool retry limits take precedence.'
@@ -132,6 +214,21 @@ class Settings(BaseModel):
         description=(
             'A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, '
             'as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone.'
+        ),
+    )
+    accounts: list[AccountSettings] = Field(
+        default=[],
+        description=(
+            'JSON list of accounts, each {"account": "PROVIDER[@PROFILE]"} with an optional "label" and "settings" '
+            '(/model settings for every model on it). They come first in /accounts, in this order; a provider '
+            'listed here pools only its listed accounts in @* and accounts.pool.'
+        ),
+    )
+    chains: Annotated[dict[str, list[str]], AfterValidator(_validate_chains)] = Field(
+        default={},
+        description=(
+            'JSON object of fallback chains, each NAME to its PROVIDER[@PROFILE]:MODEL list in order, run as '
+            'chain:NAME. One here replaces a /model chains chain of the same name.'
         ),
     )
     code_mode: bool = Field(
@@ -180,6 +277,14 @@ class Settings(BaseModel):
             'instructions when repo_context global_files is on. Use [] to turn them off.'
         ),
     )
+    workspace_untrusted_paths: list[str] = Field(
+        default=[],
+        description=(
+            'User-only JSON list of workspace paths, such as vendored code, whose files have no authority in a '
+            'trusted folder, added to node_modules, vendor, third_party, .venv, venv, site-packages and every git '
+            'submodule, which always apply.'
+        ),
+    )
     session_namer: bool = Field(
         default=True,
         description=(
@@ -199,11 +304,11 @@ class Settings(BaseModel):
     )
     decision_model: str | None = Field(
         default=None,
-        pattern=r'^system-one(@[^:]+)?:.+',
+        pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
         description=(
-            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
-            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
-            'base_url and api_key. Applies at next start or /reload.'
+            'Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and '
+            'relevance compaction and answers the system_one tool; null turns them off. '
+            'Its /model settings set its base_url and api_key. Applies at next start or /reload.'
         ),
     )
     theme: str = Field(
@@ -226,7 +331,7 @@ class Settings(BaseModel):
     task_models: bool = Field(
         default=True,
         description=(
-            'Name the model each subagent runs on in its start row, which waits for the child to report it. '
+            'Name the model each sub-agent runs on in its start row, which waits for the child to report it. '
             'Off, the row prints at once without it.'
         ),
     )
@@ -276,12 +381,30 @@ class Settings(BaseModel):
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
 
+    @field_validator('accounts')
+    @classmethod
+    def validate_accounts(cls, value: list[AccountSettings]) -> list[AccountSettings]:
+        """Each account once, so its place and settings are unambiguous."""
+        counts = Counter(item.account for item in value)
+        if duplicates := sorted(name for name, count in counts.items() if count > 1):
+            raise ValueError(f'Accounts listed more than once: {", ".join(duplicates)}')
+        return value
+
     @field_validator('footer_fields')
     @classmethod
     def validate_footer_fields(cls, value: list[FooterField]) -> list[FooterField]:
         """One occurrence per visible field; omitted fields are hidden."""
         if len(value) != len(set(value)):
             raise ValueError('Footer fields must be unique')
+        return value
+
+    @field_validator('workspace_untrusted_paths')
+    @classmethod
+    def validate_workspace_untrusted_paths(cls, value: list[str]) -> list[str]:
+        """Each entry names a path: not empty, and without a NUL."""
+        for path in value:
+            if '\0' in path or not path.strip():
+                raise ValueError('Use a path, such as `vendor` or `~/code/shared`.')
         return value
 
     @field_validator('worktree_remove_commands')
@@ -342,6 +465,8 @@ SETTING_FIELDS = {
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
     'accounts.pool': 'pool_accounts',
+    'accounts.list': 'accounts',
+    'models.chains': 'chains',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
     'sessions.import_external': 'session_import_external',
@@ -350,6 +475,7 @@ SETTING_FIELDS = {
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
     'repo_context.global_file_paths': 'repo_context_global_file_paths',
+    'workspace.untrusted_paths': 'workspace_untrusted_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
     'input.bindings': 'input_bindings',
     'input.keyboard_labels': 'keyboard_labels',
@@ -371,6 +497,7 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
         'repo_context_global_file_paths',
+        'workspace_untrusted_paths',
         'worktree_remove_commands',
         'update_channel',
     }

@@ -18,7 +18,7 @@ load exactly the same way as in a regular run; nothing realtime-specific is requ
 | `get_native_tools` | Contributes native tools before connecting; a dynamic native-tool function is resolved once against the connect-time context. |
 | Tool validation/execution hooks | Runs around each local function-tool call. |
 | `handle_deferred_tool_calls` | Resolves deferred requests inline; see [deferred and approval-required tools](tools.md#deferred-and-approval-required-tools). |
-| Graph node, model-request, `get_wrapper_model`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
+| Graph node, model-request, `process_history`, `get_wrapper_model`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
 
 All regular [tool validation](../hooks.md#tool-validation-hooks) and
 [tool execution](../hooks.md#tool-execution-hooks) hooks — `before`, `after`, `wrap`, and `on_error`
@@ -79,6 +79,10 @@ a realtime model. Pass [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeMo
     the hook keeps the context copy captured before the session exists. It is also `None` in
     `before_run` and instruction functions. Use tool hooks or `on_event` when a capability needs the
     live session.
+
+A capability shared with standard runs that must skip token-based work (such as compaction) in a
+session can check `isinstance(ctx.model, RealtimeModel)`, using
+[`RealtimeModel`][pydantic_ai.realtime.RealtimeModel].
 
 ## Instructions that change
 
