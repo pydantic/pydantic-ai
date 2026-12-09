@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
+from urllib.request import getproxies_environment
 
 import anyio
 import anyio.lowlevel
@@ -4987,6 +4988,7 @@ class TestConnectionProxy:
         for name in list(os.environ):
             if name.lower().endswith('_proxy'):
                 monkeypatch.delenv(name)
+        monkeypatch.setattr(toolset_module, 'getproxies', getproxies_environment)
 
     @pytest.mark.parametrize('variable', ['http_proxy', 'HTTPS_PROXY', 'all_proxy'])
     async def test_a_launched_browser_keeps_a_proxy_that_is_already_set(

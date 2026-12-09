@@ -611,11 +611,10 @@ still refused until you opt out of `block_private_addresses`.
 
 With the private-address block on, a browser the session launches, where no proxy
 is already set, connects through a local SOCKS5 proxy, so Chromium does not
-resolve names itself. The proxy
-resolves each name, reusing the answer the route guard looked up, and connects
-only to addresses that pass the block, so a record that changes between the
-guard's lookup and the connection (DNS rebinding) cannot reach a private address.
-The proxy applies the address block alone: Chromium shares one connection between
+resolve names itself. The proxy resolves each name, reusing the answer the route
+guard looked up, and connects only to addresses that pass the block, so a record
+that changes between the guard's lookup and the connection (DNS rebinding) cannot
+reach a private address. The proxy applies the address block alone: Chromium shares one connection between
 requests of different kinds to a host, so the domain lists stay with the route
 guard, which sees each request. It checks every name it connects to, whatever
 `resolved_kinds` holds, and a custom `refuse` that admits a private address does
@@ -705,9 +704,8 @@ A policy blocks what this page says it blocks, and nothing more. A page can
 still signal outward through the request kinds the allowlist leaves alone (an
 image or script URL carries whatever the page puts in it). In a browser reached
 over `cdp_url`, or launched where a proxy is already set, a hostname is classified
-on the answer this process gets, while
-Chromium resolves it again before connecting, so a record that changes in between
-(DNS rebinding) still wins there.
+on the answer this process gets, while Chromium resolves it again before
+connecting, so a record that changes in between (DNS rebinding) still wins there.
 
 For untrusted-input scenarios, also run the browser in a container or VM with
 an egress firewall, or front it with a proxy, and pair it with the harness's

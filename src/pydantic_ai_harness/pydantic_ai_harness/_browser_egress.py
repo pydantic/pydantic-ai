@@ -135,8 +135,8 @@ async def resolve_host(host: str) -> tuple[str, ...] | None:
     caller should carry.
 
     The cache is kept short and small. The proxy in `_browser_proxy` resolves
-    through it too, so a launched browser connects to the addresses the guard
-    checked. A browser reached over `cdp_url` resolves the name a second time
+    through it too, so a browser the proxy carries connects to the addresses the
+    guard checked. A browser reached over `cdp_url` resolves the name a second time
     itself, and a record that changes between the two lookups gets past the
     block there.
 
