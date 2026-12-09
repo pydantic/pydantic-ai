@@ -60,8 +60,8 @@ _TABLES = (
     'id INTEGER PRIMARY KEY, hash TEXT NOT NULL, deltas TEXT NOT NULL, length INTEGER NOT NULL, '
     'words TEXT NOT NULL, UNIQUE (hash, deltas))',
     'CREATE TABLE IF NOT EXISTS conversation_search_messages ('
-    'id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, '
-    'deltas TEXT NOT NULL, UNIQUE (run_id, position))',
+    'run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, deltas TEXT NOT NULL, '
+    'PRIMARY KEY (run_id, position)) WITHOUT ROWID',
     'CREATE INDEX IF NOT EXISTS conversation_search_messages_document ON conversation_search_messages (hash, deltas)',
 )
 
@@ -81,6 +81,11 @@ an FTS5 string that FTS5 tokenizes as it tokenized the same word in a message, s
 _TRIGGERS = (
     'CREATE TRIGGER IF NOT EXISTS conversation_search_documents_insert '
     'AFTER INSERT ON conversation_search_documents BEGIN '
+    'INSERT INTO conversation_search_fts (rowid, words) VALUES (NEW.id, NEW.words); END',
+    'CREATE TRIGGER IF NOT EXISTS conversation_search_documents_update '
+    'AFTER UPDATE OF words, length ON conversation_search_documents BEGIN '
+    'INSERT INTO conversation_search_fts (conversation_search_fts, rowid, words) '
+    "VALUES ('delete', OLD.id, OLD.words); "
     'INSERT INTO conversation_search_fts (rowid, words) VALUES (NEW.id, NEW.words); END',
     'CREATE TRIGGER IF NOT EXISTS conversation_search_documents_delete '
     'AFTER DELETE ON conversation_search_documents BEGIN '
@@ -104,6 +109,7 @@ _SCHEMA_OBJECTS = (
     'conversation_search_messages_document',
     'conversation_search_fts',
     'conversation_search_documents_insert',
+    'conversation_search_documents_update',
     'conversation_search_documents_delete',
     'conversation_search_messages_delete',
     'conversation_search_runs_delete',
@@ -335,7 +341,10 @@ class _SqliteSearchIndex:
                 return
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
-                'INSERT OR IGNORE INTO conversation_search_documents (hash, deltas, length, words) VALUES (?, ?, ?, ?)',
+                # A document other runs hold keeps its row, so a rebuild after an upgrade refreshes its words.
+                'INSERT INTO conversation_search_documents (hash, deltas, length, words) VALUES (?, ?, ?, ?) '
+                'ON CONFLICT (hash, deltas) DO UPDATE SET words = excluded.words, length = excluded.length '
+                'WHERE words IS NOT excluded.words OR length IS NOT excluded.length',
                 [(m.hash, m.deltas, m.length, m.words) for m in messages],
             )
             conn.executemany(

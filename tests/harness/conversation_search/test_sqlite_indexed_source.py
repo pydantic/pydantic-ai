@@ -353,19 +353,28 @@ class TestSqliteIndexedHistorySource:
 
         # Each toolset over its own store instance stands in for another process on the same file.
         assert _excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra')) == expected
-        rows = _rows(database, 'SELECT id, run_id, position FROM conversation_search_messages ORDER BY id')
+        documents = _rows(database, 'SELECT id, words FROM conversation_search_documents ORDER BY id')
         assert _excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra')) == expected
-        assert _rows(database, 'SELECT id, run_id, position FROM conversation_search_messages ORDER BY id') == rows
+        assert _rows(database, 'SELECT id, words FROM conversation_search_documents ORDER BY id') == documents
 
-        # Rows written by a build with another rendering are rebuilt.
+        # Rows another build rendered are rebuilt, including a document that several runs hold.
         conn = sqlite3.connect(database)
         with conn:
+            conn.execute(
+                "UPDATE conversation_search_documents SET words = 'user stale' WHERE words LIKE 'user the zebra%'"
+            )
             conn.execute('UPDATE conversation_search_runs SET format_version = 0')
         conn.close()
+        stale = 'SELECT COUNT(*) FROM conversation_search_fts WHERE conversation_search_fts MATCH ?'
+        assert _rows(database, stale, ('stale',)) == [(1,)]
         assert _excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra')) == expected
-        rebuilt = _rows(database, 'SELECT id, run_id, position FROM conversation_search_messages ORDER BY id')
-        assert [row[1:] for row in rebuilt] == [row[1:] for row in rows]
-        assert rebuilt != rows
+        rebuilt = _rows(database, 'SELECT id, words FROM conversation_search_documents ORDER BY id')
+        # Documents only the rebuilt run held get new ids; the shared one keeps its row.
+        assert sorted(str(row[1]) for row in rebuilt) == sorted(str(row[1]) for row in documents)
+        assert [row for row in rebuilt if str(row[1]).startswith('user the zebra')] == [
+            row for row in documents if str(row[1]).startswith('user the zebra')
+        ]
+        assert _rows(database, stale, ('stale',)) == [(0,)]
 
     async def test_concurrent_searches_share_one_database(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
