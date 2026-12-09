@@ -540,8 +540,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         """
         if self._trust_store is None:
             return
-        sandbox = self._sandboxes.get(ref)
-        held = 'operator' if sandbox is None else sandbox.hold()
+        held = 'operator' if (sandbox := self._sandboxes.get(ref)) is None else sandbox.hold()
         level = min((held, self._unsaved.get(ref, 'operator'), *levels), key=TRUST_ORDER.index)
         try:
             saved = await self._trust_store.lower(ref, level)
@@ -552,7 +551,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         self._unsaved.pop(ref, None)
         self.unread.discard(ref)
         self._saved[ref] = saved
-        if sandbox is not None:
+        # Looked up again: something may have cached the sandbox while the database was read.
+        if (sandbox := self._sandboxes.get(ref)) is not None:
             sandbox.hold(saved)
 
     async def _refresh_bubblewrap(self) -> None:

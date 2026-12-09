@@ -3532,3 +3532,22 @@ async def test_a_saved_trust_that_is_not_a_level_stops_the_run(tmp_path: Path, s
         connection.execute('UPDATE pax_sandbox_trust SET level = ?', (stored,))
     with pytest.raises(UserError, match='is not a trust level'):
         await store.lower(ref, 'operator')
+
+
+async def test_a_sandbox_cached_while_its_trust_is_read_is_held_to_it(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox something caches while `sessions.db` is being read still gets the trust read."""
+    plugin = plugin_of(load(checkout, database=tmp_path / 'settings.db'))
+    ref = WorkspaceRef(provider='fake', id='box')
+    store = SandboxTrustStore(tmp_path / 'sessions.db')
+    await store.lower(ref, 'none')
+
+    async def lower(ref: WorkspaceRef, level: Authority) -> Authority:
+        plugin.sandbox(ref)
+        return await store.lower(ref, level)
+
+    monkeypatch.setattr(plugin, '_trust_store', SimpleNamespace(lower=lower))
+    await plugin.sync_trust(ref)
+
+    assert plugin.sandbox(ref).hold() == 'none'
