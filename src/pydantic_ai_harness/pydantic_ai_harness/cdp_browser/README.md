@@ -192,7 +192,8 @@ service workers. A target whose requests cannot be intercepted is never resumed,
 
 Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
 the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
-Logging, Web Payments, and network prediction, which covers prefetch, prerender and preconnect. Pages that rely on
+Logging, Web Payments, and network prediction, which covers prefetch, prerender and preconnect. A
+`<link rel="prefetch">` still loads, and the egress policy applies to it as to other requests. Pages that rely on
 them, such as a FedCM sign-in or a `PaymentRequest` checkout, do not work. Network prediction is turned off by a
 profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can reach a
 host the policy refuses. Use Chrome or Chromium.
@@ -203,7 +204,7 @@ What the guard does not cover:
   the two lookups gets past the block.
 - Speculative connections: Chrome can open a TCP connection to a refused host before the request is refused,
   without sending it.
-- **103 Early Hints.** A permitted server's `103 Early Hints` response makes Chrome send a preload request, or open a
+- 103 Early Hints: a permitted server's `103 Early Hints` response makes Chrome send a preload request, or open a
   connection, to a refused host. The guard does not see it. To block it, enforce egress at the network level.
 - Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
