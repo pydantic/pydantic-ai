@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
     WorkspaceSource,
+    post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -1762,7 +1763,8 @@ class TestNestedTraversal:
         message_history: list[ModelMessage] | None = None,
     ) -> AgentRunResult[str]:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            done = _tool_returns(messages) - _tool_returns(message_history or [])
+            # The model is sent the history from its latest summary on, so only the returns from there on were there.
+            done = _tool_returns(messages) - _tool_returns(post_compaction_window(message_history or []))
             if done < len(paths):
                 args = json.dumps({'path': paths[done]})
                 yield {0: DeltaToolCall(name='read_file', json_args=args, tool_call_id=f'read{done}')}

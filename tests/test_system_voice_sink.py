@@ -84,7 +84,14 @@ class NudgePart(InstructionCapabilityPart, namespace='test_sink'):
 def _history() -> list[ModelMessage]:
     """A conversation with text below `'operator'` in every channel, each part's text written out above."""
     return [
-        ModelRequest(parts=[SystemPromptPart('You are a support assistant.'), UserPromptPart(USER)]),
+        # A summary the application wrote is where every request starts, so it opens the history to send it all.
+        ModelRequest(
+            parts=[
+                SystemPromptPart('You are a support assistant.'),
+                CompactionPart(content=SUMMARY),
+                UserPromptPart(USER),
+            ]
+        ),
         ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')]),
         ModelRequest(
             parts=[
@@ -98,10 +105,7 @@ def _history() -> list[ModelMessage]:
         ModelResponse(parts=[TextPart('Here is the summary.')]),
         ModelRequest(parts=[RetryFeedbackPart(content=RETRY, retry=RetryInfo(cause='model_retry'))]),
         ModelResponse(parts=[TextPart('{"summary": "ok"}')]),
-        # After the compaction, which supersedes an instruction change before it.
-        ModelRequest(
-            parts=[CompactionPart(content=SUMMARY), InstructionDeltaPart(id=NOTES_ID, content=DELTA, authority='none')]
-        ),
+        ModelRequest(parts=[InstructionDeltaPart(id=NOTES_ID, content=DELTA, authority='none')]),
     ]
 
 

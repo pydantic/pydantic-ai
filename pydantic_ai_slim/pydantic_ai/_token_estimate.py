@@ -377,7 +377,8 @@ def estimate_context_tokens(
     parameters.
 
     A response before the latest `CompactionPart`, or one a compaction kept as it was, measured the
-    history the compaction replaced, so it's no anchor: see `_latest_usage_anchor`.
+    history the compaction replaced, so it's no anchor: see `_latest_usage_anchor`. The history a summary
+    stands for, which a compaction keeps ahead of it, isn't sent, so it isn't counted either.
 
     A history rewritten *after* the anchor's request went out (a capability editing older
     messages mid-cycle) is overestimated, because the anchor still describes the pre-rewrite
@@ -385,6 +386,9 @@ def estimate_context_tokens(
     mode; the heuristic's multi-x underestimate on dense content, which lets the history blow the
     context window, is the expensive one.
     """
+    from .models import _trim_messages_before_summary  # pyright: ignore[reportPrivateUsage]
+
+    messages = _trim_messages_before_summary(list(messages))
     if anchor := _latest_usage_anchor(messages):
         index, message = anchor
         anchored = context_tokens(message)

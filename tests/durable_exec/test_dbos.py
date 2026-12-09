@@ -9116,7 +9116,15 @@ async def test_dbos_run_compact_runs_the_compaction_as_a_step(dbos: DBOS) -> Non
             )
 
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        [summary] = messages[0].parts
+        # A provider's compaction goes in after the history it stands for. It's only a boundary for a model that trims
+        # there itself, which `FunctionModel` doesn't, so the step is sent that history too, the compaction merged into the
+        # response ahead of it.
+        assert [[type(part).__name__ for part in message.parts] for message in messages] == [
+            ['UserPromptPart'],
+            ['TextPart', 'CompactionPart'],
+            ['UserPromptPart'],
+        ]
+        summary = messages[1].parts[1]
         assert isinstance(summary, CompactionPart)
         return ModelResponse(parts=[TextPart(f'answered from {summary.content}')])
 

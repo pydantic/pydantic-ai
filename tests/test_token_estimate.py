@@ -124,9 +124,10 @@ def test_compaction_anchoring_is_pinned():
         *history[3:],
     ]
     # Every response measured the history before the compaction: the one before its part, and the one it kept.
+    # With no anchor, the estimate counts from the summary on: the messages ahead of it aren't sent.
     assert {
         'compacted': estimate_context_tokens(compacted),
         'without_kept_mark': estimate_context_tokens(
             [*compacted[:2], ModelRequest(parts=[CompactionPart(content=TEXTS['prose'])]), *compacted[3:]]
         ),
-    } == snapshot({'compacted': 247, 'without_kept_mark': 1625})
+    } == snapshot({'compacted': 148, 'without_kept_mark': 1625})

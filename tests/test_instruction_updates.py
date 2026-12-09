@@ -1057,7 +1057,10 @@ async def test_instruction_updates_compaction_drops_earlier_deltas_without_new_b
         [part.content for part in message.parts if isinstance(part, (SystemPromptPart, UserPromptPart))]
         for message in received[-1]
         if isinstance(message, ModelRequest)
-    ] == snapshot([['one'], ['two'], ['three']])
+    ] == (
+        # A summary the application wrote is where every request starts, so nothing before it is sent.
+        [['one'], ['two'], ['three']] if where == 'response' else [[], ['three']]
+    )
     request = received[-1][-1]
     assert isinstance(request, ModelRequest)
     assert request.instructions == 'Plain'

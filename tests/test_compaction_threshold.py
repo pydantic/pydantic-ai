@@ -352,8 +352,10 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
     [record] = compacted.compactions
     assert record.handler == ('native' if native else 'keep_latest_turn')
     messages = compacted.all_messages()
-    # The part's message, then the tool call it kept and its result.
-    assert [type(message).__name__ for message in messages] == ['ModelResponse' if native else 'ModelRequest'] + [
+    # The history it stands for, the part's message, then the tool call it kept and its result.
+    assert [type(message).__name__ for message in messages] == [
+        'ModelRequest',
+        'ModelResponse' if native else 'ModelRequest',
         'ModelResponse',
         'ModelRequest',
     ]
@@ -361,7 +363,7 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
     if native:
         # A response that's only a compaction leaves behind just its summary.
         marks = {'context_input_tokens': 0, **marks}
-    assert messages[0].metadata == {'__pydantic_ai__': marks}
+    assert messages[1].metadata == {'__pydantic_ai__': marks}
 
     result = await agent.run(message_history=await round_trip(messages, via))
 
@@ -419,6 +421,7 @@ async def test_no_retrigger_after_compact_history_kept_the_last_answer():
     messages = (await agent.compact_history(history)).all_messages()
 
     assert messages == [
+        history[0],
         ModelRequest(
             parts=[CompactionPart(content='summary for native')],
             metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
@@ -430,12 +433,34 @@ async def test_no_retrigger_after_compact_history_kept_the_last_answer():
     assert result.compactions == []
 
 
+async def test_no_retrigger_on_the_text_of_the_history_a_summary_stands_for():
+    """Without a response to anchor on, the estimate counts the messages from the summary on, not the ones it kept ahead.
+
+    The compaction keeps the history it stands for ahead of its summary, which is over the threshold on its text alone.
+    The only response after the summary is the one it kept, which measured the history before it, so there's no anchor.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('x' * 4 * WINDOW)]),
+        *ANSWERED_TOOL_CALL[1:],
+    ]
+    handler = KeepLatestTurn()
+    agent = Agent(CompactingModel(answer), capabilities=[CompactionThreshold(), handler])
+    compacted = (await agent.compact_history(history)).all_messages()
+    assert compacted[0] == history[0]
+
+    result = await agent.run(message_history=compacted)
+
+    assert result.output == 'done'
+    assert result.compactions == []
+    assert len(handler.calls) == 1
+
+
 async def test_kept_response_measures_the_history_before_the_compaction():
     """Without the record of what it kept, the kept response's usage would be read as the compacted history's size."""
     model = CompactingModel(answer)
     agent = Agent(model, capabilities=[CompactionThreshold(), KeepLatestTurn()])
     compacted = (await agent.compact_history(ANSWERED_TOOL_CALL)).all_messages()
-    compacted[0].metadata = None
+    compacted[1].metadata = None
 
     result = await agent.run(message_history=compacted)
 

@@ -36,7 +36,11 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai.messages import STANDING_PROMPT_PLANTED_KEY, ToolSearchReturnPart
-from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models import (
+    Model,
+    ModelRequestParameters,
+    _trim_messages_before_summary,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
@@ -88,6 +92,7 @@ def _history(
     dropped_response: list[ModelResponsePart] | None = None,
     response_details: dict[str, Any] | None = None,
     compaction_details: dict[str, Any] | None = None,
+    kept_request: list[ModelRequestPart] | None = None,
 ) -> list[ModelMessage]:
     """A tool call before a server-side compaction, and a question after it."""
     return [
@@ -114,7 +119,7 @@ def _history(
             provider_name=provider,
             model_name='model',
         ),
-        ModelRequest(parts=[UserPromptPart('Summarize it again.')]),
+        ModelRequest(parts=[*(kept_request or []), UserPromptPart('Summarize it again.')]),
     ]
 
 
@@ -311,6 +316,24 @@ CASES = [
         trims=False,
     ),
     Case(
+        'openai-summary-after-compaction',
+        'openai',
+        lambda: _history('openai', kept_request=[CompactionPart(content='The log was read.')]),
+        trims=True,
+    ),
+    Case(
+        'anthropic-summary-after-compaction',
+        'anthropic',
+        lambda: _history('anthropic', kept_request=[CompactionPart(content='The log was read.')]),
+        trims=True,
+    ),
+    Case(
+        'anthropic-summary-before-compaction',
+        'anthropic',
+        lambda: _history('anthropic', dropped_request=[CompactionPart(content='The log was read.')]),
+        trims=False,
+    ),
+    Case(
         'anthropic-mid-conversation-dynamic-prompt',
         'anthropic',
         lambda: _history('anthropic', dropped_request=[SystemPromptPart('Now 10:00.', dynamic_ref='clock')]),
@@ -375,6 +398,20 @@ def test_trim_is_idempotent_and_keeps_the_standing_prompt():
     assert isinstance(opening, ModelRequest)
     assert durable[0] == ModelRequest(parts=[opening.parts[0]], instructions='Answer in English.')
     assert model._durable_unit_messages(durable, None) == durable  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize('provider', ['openai', 'anthropic'])
+def test_summary_after_the_compaction_part_is_cut_at_first(provider: Provider):
+    """A summary written after a provider's compaction part is where the run cuts the history the unit is given.
+
+    The run sends every model the history from the latest summary on, so the provider's part ahead of it is gone
+    before the durable unit's input is made, and there's nothing left for `_durable_unit_messages` to cut.
+    """
+    model = _openai_model() if provider == 'openai' else _anthropic_model()
+    history = _history(provider, kept_request=[CompactionPart(content='The log was read.')])
+    from_summary = _trim_messages_before_summary(history)
+    assert not any(isinstance(part, CompactionPart) for message in from_summary[:-1] for part in message.parts)
+    assert model._durable_unit_messages(from_summary, None) is from_summary  # pyright: ignore[reportPrivateUsage]
 
 
 def test_unfinished_response_before_the_boundary_keeps_the_history():

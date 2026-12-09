@@ -4376,18 +4376,24 @@ def test_post_compaction_window_slices_at_the_latest_compaction_part():
     assert window[1] is messages[-1]
 
 
-def test_post_compaction_window_opens_at_the_turn_of_a_request_side_summary():
-    """A summary in a request opens the window at the start of its run of consecutive requests, which history
-    normalization merges into one and reorders, so the window is the same before and after."""
+def test_post_compaction_window_opens_at_a_request_side_summary():
+    """A summary in a request opens the window at the summary, where every model's request starts, so the window
+    leaves out what isn't sent: the requests and parts before it, and the result of a call it stands for."""
     messages: list[ModelMessage] = [
         ModelRequest.user_text_prompt('old context'),
-        ModelResponse(parts=[TextPart(content='old answer')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='look', args={}, tool_call_id='c1')]),
         ModelRequest.user_text_prompt('kept context'),
-        ModelRequest(parts=[CompactionPart(content='summary')]),
+        ModelRequest(
+            parts=[
+                UserPromptPart(content='merged before'),
+                CompactionPart(content='summary'),
+                ToolReturnPart(tool_name='look', content='seen', tool_call_id='c1'),
+            ]
+        ),
         ModelRequest.user_text_prompt('tail'),
     ]
 
-    assert post_compaction_window(messages) == messages[2:]
+    assert post_compaction_window(messages) == [ModelRequest(parts=[CompactionPart(content='summary')]), messages[4]]
 
 
 def test_post_compaction_window_accepts_a_minimal_sequence():

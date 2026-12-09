@@ -78,6 +78,12 @@ from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
 
+
+def markers(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """The messages holding a compaction part, which the history keeps with the messages they stand for."""
+    return [message for message in messages if any(isinstance(part, CompactionPart) for part in message.parts)]
+
+
 CompactionBuilder = Callable[[CompactionRequest], CompactionResult | None]
 """Builds a `compact_history` hook's result from its request."""
 
@@ -231,10 +237,12 @@ async def test_tool_requests_compaction_of_the_next_request():
         ['CompactionPart', 'ToolCallPart', 'ToolReturnPart', 'ToolCallPart', 'ToolReturnPart']
     )
     # The response it kept measured the history before the compaction, which the summary's request records.
-    assert result.all_messages()[0] == ModelRequest(
-        parts=[CompactionPart(content='summarize for primary')],
-        metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
-    )
+    assert markers(result.all_messages()) == [
+        ModelRequest(
+            parts=[CompactionPart(content='summarize for primary')],
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+        )
+    ]
     # The compaction is billed, but it isn't a request step.
     assert result.usage.requests == 3
     assert result.usage.input_tokens == COMPACTION_USAGE.input_tokens + responses.input_tokens
@@ -255,7 +263,7 @@ async def test_capability_order_is_the_fallback_chain():
     )
     result = await agent.run('hi')
     assert asked == ['wrapped', 'combined', 'first']
-    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='first')])
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='first')])]
 
 
 async def test_capability_ordering_decides_who_is_asked_first():
@@ -270,7 +278,7 @@ async def test_capability_ordering_decides_who_is_asked_first():
     )
     result = await agent.run('hi')
     assert asked == ['outermost']
-    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='outermost')])
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='outermost')])]
 
 
 async def test_no_capability_compacts():
@@ -318,9 +326,7 @@ async def test_discarded_attempt_compacts_again_for_the_next_model():
 
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary', 'fallback']
     assert seen[0][0].parts[0] == CompactionPart(content='summarize for fallback')
-    assert [m for m in result.all_messages() if any(isinstance(p, CompactionPart) for p in m.parts)] == [
-        ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
-    ]
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='summarize for fallback')])]
     # The primary's discarded compaction was billed too, as both compactions count in the run's usage, but neither
     # counts as a request.
     usage = result.usage
@@ -492,7 +498,7 @@ async def test_streamed_compaction_failure_falls_back():
     async with agent.run_stream('hi') as result:
         assert await result.get_output() == 'hello'
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['fallback']
-    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for fallback')])
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='summarize for fallback')])]
 
 
 async def test_streamed_request_is_compacted():
@@ -502,7 +508,9 @@ async def test_streamed_request_is_compacted():
     agent = Agent(FunctionModel(stream_function=stream), capabilities=[RequestOnce(), Summarize()])
     async with agent.run_stream('hi') as result:
         assert await result.get_output() == 'saw 1 messages'
-    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for function::stream')])
+    assert markers(result.all_messages()) == [
+        ModelRequest(parts=[CompactionPart(content='summarize for function::stream')])
+    ]
 
 
 async def test_events():
@@ -541,9 +549,9 @@ async def test_events():
                     model_name='test',
                     provider_name='test',
                     messages_before=3,
-                    messages_after=3,
-                    kept_from=1,
-                    part_message_index=0,
+                    messages_after=4,
+                    kept_from=2,
+                    part_message_index=1,
                     part_index=0,
                 ),
                 tokens_before=220,
@@ -951,14 +959,16 @@ async def test_resumed_request_stays_out_of_new_messages():
         ModelRequest(parts=[UserPromptPart('second')]),
     ]
     result = await agent.run(message_history=history)
-    # The compaction removed a message ahead of the resumed request, so its index shifted.
+    # The compaction inserted its summary ahead of the resumed request, so its index shifted.
     [record] = result.compactions
-    assert (record.messages_before, record.messages_after) == (3, 2)
-    summary, resumed, response = result.all_messages()
+    assert (record.messages_before, record.messages_after) == (3, 4)
+    *earlier, summary, resumed, response = result.all_messages()
+    assert earlier == history[:2]
     assert summary == ModelRequest(parts=[CompactionPart(content='summary')])
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
-    assert result.new_messages() == [result.all_messages()[-1]]
+    # The summary went in ahead of the resumed request, so the new messages start at it, with the request it kept.
+    assert result.new_messages() == result.all_messages()[2:]
 
 
 # Keyed by the compacted step alone: the new messages don't depend on reinjection, which only changes the usage,
@@ -1021,6 +1031,25 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
     ),
     3: snapshot(
         [
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
                 metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
@@ -1063,8 +1092,9 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
 async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(reinject: bool, compacted_step: int):
     """A compaction can keep the request a run resumed from history and summarize what came after it.
 
-    On step 2 the summary is inserted after the resumed request; on step 3 it also replaces the first tool call and
-    its result. System-prompt reinjection rebuilds the resumed request on the first step, so the boundary has to
+    On step 2 the summary is inserted after the resumed request; on step 3 it also stands for the first tool call and
+    its result, which the history keeps ahead of it. System-prompt reinjection rebuilds the resumed request on the
+    first step, so the boundary has to
     follow the rebuilt request through the compaction. Regression test for
     https://github.com/pydantic/pydantic-ai/issues/15039.
     """
@@ -1101,7 +1131,7 @@ async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(rein
 
     result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('Original prompt')])])
     [record] = result.compactions
-    assert (record.messages_before, record.messages_after) == {2: (3, 4), 3: (5, 4)}[compacted_step]
+    assert (record.messages_before, record.messages_after) == {2: (3, 4), 3: (5, 6)}[compacted_step]
     # Everything after the resumed request is new, the summary included.
     assert result.new_messages() == RESUMED_RUN_COMPACTION_NEW_MESSAGES[compacted_step]
     assert result.all_messages()[0].parts[-1] == UserPromptPart('Original prompt', timestamp=IsDatetime())
@@ -1167,7 +1197,7 @@ async def test_context_overflow_is_compacted_and_retried_on_the_same_model():
     ]
     [record] = result.compactions
     assert (record.reason, record.handler, record.model_name) == ('context_overflow', 'summarize', 'primary')
-    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='summarize for primary')])]
     # The overflow isn't a failed attempt of its own: the retry is part of the same attempt.
     assert result.response.failed_attempts is None
 
@@ -1360,9 +1390,10 @@ async def test_run_result_reports_the_kept_compactions():
     [record] = result.compactions
     [request] = summarize.calls
     assert record.replaced == request.messages
-    assert (record.messages_before, record.messages_after, record.kept_from) == (3, 3, 1)
-    # The last two messages were kept as they were, so the first one was summarized.
+    assert (record.messages_before, record.messages_after, record.kept_from) == (3, 4, 2)
+    # The last two messages were kept as they were, so the first one was summarized. The history keeps it.
     assert record.summarized == [history[0]]
+    assert result.all_messages()[0] is history[0]
     assert record == snapshot(
         CompactionRecord(
             part=CompactionPart(content='summarize for test'),
@@ -1371,42 +1402,56 @@ async def test_run_result_reports_the_kept_compactions():
             model_name='test',
             provider_name='test',
             messages_before=3,
-            messages_after=3,
-            kept_from=1,
-            part_message_index=0,
+            messages_after=4,
+            kept_from=2,
+            part_message_index=1,
             part_index=0,
         )
     )
-    # `new_messages()` are this run's messages still in the compacted history.
-    assert result.new_messages() == result.all_messages()[2:]
+    # The summary went in ahead of messages from before the run, so `new_messages()` start at it, with them after it.
+    assert result.new_messages() == result.all_messages()[1:]
 
 
-def store_run(
-    log: list[ModelMessage | CompactionRecord], history: list[ModelMessage], result: AgentRunResult[Any]
-) -> list[ModelMessage]:
-    """The append-only store from the compaction docs."""
-    position = len(history)
-    for record in result.compactions:
-        assert record.summarized is not None
-        log.extend(record.summarized[position:])
-        log.append(record)
-        position = record.kept_from + max(0, position - len(record.summarized))
-    log.extend(result.all_messages()[position:])
-    return result.all_messages()
+async def test_an_appended_log_starts_at_the_summary_when_loaded_again():
+    """A store that appends each run's `new_messages()` gets the marker, and the messages from before the run it kept.
+
+    They're in the log twice, ahead of the marker and after it, so a run from the loaded log is sent the history from
+    the summary on, as the run that compacted was, without the summarized message.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('earlier')]),
+    ]
+    agent = Agent(TestModel(custom_output_text='done'), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('second', message_history=history)
+    log = [*history, *result.new_messages()]
+
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    await Agent(FunctionModel(respond)).run('third', message_history=log)
+
+    [sent] = seen
+    assert isinstance(sent[0].parts[0], CompactionPart)
+    texts = [part.content for message in sent for part in message.parts if isinstance(part, UserPromptPart | TextPart)]
+    assert texts == ['earlier', 'second', 'done', 'third']
 
 
-def describe(entry: ModelMessage | CompactionRecord) -> str:
-    if isinstance(entry, CompactionRecord):
-        return f'compaction: {entry.part.content}'
+def describe(entry: ModelMessage) -> str:
     part = entry.parts[0]
+    if isinstance(part, CompactionPart):
+        return f'compaction: {part.content}'
     if isinstance(part, UserPromptPart | TextPart):
         return f'{entry.kind}: {part.content}'
     return f'{entry.kind}: {part.part_kind}'
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-async def test_records_rebuild_the_full_conversation():
-    """Storing each run's summarized messages before its compactions keeps every message exactly once."""
+async def test_new_messages_keep_the_full_conversation():
+    """Compaction keeps every message, so appending each run's `new_messages()` stores each exactly once."""
     compactions = 0
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1424,9 +1469,9 @@ async def test_records_rebuild_the_full_conversation():
         ctx.request_compaction()
         return f'compacting {compactions}'
 
-    log: list[ModelMessage | CompactionRecord] = []
-    history = store_run(log, [], await agent.run('first'))
-    store_run(log, history, await agent.run('second', message_history=history))
+    first = await agent.run('first')
+    second = await agent.run('second', message_history=first.all_messages())
+    log = [*first.new_messages(), *second.new_messages()]
     assert [describe(entry) for entry in log] == snapshot(
         [
             'request: first',
@@ -1463,16 +1508,20 @@ def _provider_response_after_the_system_prompt(request: CompactionRequest) -> Co
 @pytest.mark.parametrize(
     ('build', 'position', 'holder'),
     [
-        (_summary_after_the_system_prompt, (0, 1), ModelRequest),
-        (_provider_response_after_the_system_prompt, (1, 0), ModelResponse),
+        (_summary_after_the_system_prompt, (2, 0), ModelRequest),
+        (_provider_response_after_the_system_prompt, (2, 0), ModelResponse),
     ],
 )
 async def test_records_locate_their_part_after_a_round_trip(
     build: CompactionBuilder, position: tuple[int, int], holder: type[ModelMessage]
 ):
-    """A record's part position locates the part in the compacted history, also after both are loaded from JSON."""
+    """A record's part position locates the part in the compacted history, also after both are loaded from JSON.
+
+    The part goes in after the history it stands for, without the system prompt that history opens with.
+    """
+    first = await Agent(seen_by([]), system_prompt='You are a pirate.').run('hi')
     agent = Agent(seen_by([]), system_prompt='You are a pirate.', capabilities=[RequestOnce(), Returns(build)])
-    result = await agent.run('hi')
+    result = await agent.run('again', message_history=first.all_messages())
     [record] = result.compactions
     assert (record.part_message_index, record.part_index) == position
     message = result.all_messages()[record.part_message_index]
@@ -1630,9 +1679,13 @@ def _rebuilt_tail(request: CompactionRequest) -> CompactionResult:
     )
 
 
-@pytest.mark.parametrize(('build', 'kept_from'), [(_explicit_kept_from(2), 2), (_rebuilt_tail, 2)])
+@pytest.mark.parametrize(('build', 'kept_from'), [(_explicit_kept_from(2), 4), (_rebuilt_tail, 4)])
 async def test_kept_from(build: CompactionBuilder, kept_from: int):
-    """`kept_from` is the handler's, or the longest tail after the summary kept as it was."""
+    """`kept_from` is the handler's, or the longest tail after the summary kept as it was, in the history with the marker.
+
+    The history keeps the messages the summary stands for ahead of it, and a message the handler kept or rewrote ahead
+    of its tail goes in after it, with the summary: every model is sent the history from the summary on.
+    """
     agent = Agent(TestModel(custom_output_text='done'), capabilities=[RequestOnce(), Returns(build)])
     history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('first')]), ModelResponse(parts=[TextPart('x')])]
     result = await agent.run('second', message_history=history)
@@ -1762,12 +1815,12 @@ async def test_capability_loads_are_recorded_again_after_the_summary():
     result = await agent.run('hi')
 
     messages = result.all_messages()
-    assert isinstance(messages[0].parts[0], CompactionPart)
-    # The load was summarized away, and recorded again right after the summary, ahead of the kept messages.
-    assert recorded_load_ids(messages[1:3]) == ['weather']
-    assert 'get_forecast' in offered[-1]
     [record] = result.compactions
-    assert (record.messages_before, record.messages_after, record.kept_from) == (5, 4, 2)
+    assert isinstance(messages[record.part_message_index].parts[0], CompactionPart)
+    # The load was summarized, and recorded again right after the summary, ahead of the kept messages.
+    assert recorded_load_ids(messages[record.part_message_index + 1 : record.kept_from]) == ['weather']
+    assert 'get_forecast' in offered[-1]
+    assert (record.messages_before, record.messages_after, record.kept_from) == (5, 7, 5)
     assert record.replaced is not None
     assert record.summarized == record.replaced[:3]
 
@@ -1795,8 +1848,8 @@ async def test_capability_loads_after_a_provider_compaction_end_the_kept_message
 
     [record] = result.compactions
     # The kept request right after the compaction response now comes before the record, so the tail starts after it.
-    assert (record.messages_before, record.messages_after, record.kept_from) == (7, 5, 3)
-    assert recorded_load_ids(result.all_messages()[2:4]) == ['weather']
+    assert (record.messages_before, record.messages_after, record.kept_from) == (7, 9, 7)
+    assert recorded_load_ids(result.all_messages()[record.part_message_index : record.kept_from]) == ['weather']
     assert 'get_forecast' in offered[-1]
 
 
@@ -1930,11 +1983,19 @@ async def test_the_handler_sees_substitutions_not_the_originals_they_stand_for()
 
     [request] = native.calls
     assert texts(request.messages) == ['what is this?', 'a picture of a cat', 'a cat', 'and now?']
-    # The summary was written from the description, which it may keep; the file was summarized away.
+    # The summary was written from the description, which it may keep; the history keeps the file it summarized.
     assert texts(result.all_messages()) == snapshot(
-        ['summary of: what is this? | a picture of a cat | a cat', 'and now?', 'done']
+        [
+            'what is this?',
+            '<file>',
+            'a cat',
+            'summary of: what is this? | a picture of a cat | a cat',
+            'and now?',
+            'done',
+        ]
     )
-    assert texts(seen[0]) == texts(result.all_messages()[:-1])
+    [record] = result.compactions
+    assert texts(seen[0]) == texts(result.all_messages()[record.part_message_index : -1])
 
 
 async def test_without_the_substitution_the_compaction_gets_the_raw_file():
@@ -2075,11 +2136,19 @@ async def test_substitutes_are_sent_when_anything_they_stand_for_is_kept():
     # The handler kept the last two messages it was given: the second substitute, and the request.
     [request] = summarize.calls
     assert texts(request.messages) == ['first', 'a', 'SECOND', 'B', 'third']
-    # Both substitutes are sent, as one of them was kept, and both originals are committed.
+    # Both substitutes are sent, as one of them was kept, and both originals are committed after the summary.
     assert texts(seen[0]) == ['summarize for function:respond:', 'SECOND', 'B', 'third']
-    assert texts(result.all_messages()) == ['summarize for function:respond:', 'second', 'b', 'third', 'done']
+    assert texts(result.all_messages()) == [
+        'first',
+        'a',
+        'summarize for function:respond:',
+        'second',
+        'b',
+        'third',
+        'done',
+    ]
     [record] = result.compactions
-    assert (record.kept_from, record.summarized) == (1, history[:2])
+    assert (record.kept_from, record.summarized) == (3, history[:2])
 
 
 @dataclass
@@ -2129,15 +2198,25 @@ def _filter_substitute_and_note(messages: list[ModelMessage]) -> list[ModelMessa
 @pytest.mark.parametrize(
     ('build', 'committed', 'sent'),
     [
-        # Keeping only the last request: `second`, left out between what was summarized and what was kept, stays
-        # history, while `first`, left out ahead of what was summarized, goes with it.
-        (_summary_keeping(0), ['summary', 'second', 'third', 'done'], ['summary', 'third', 'note']),
-        # Keeping the substituted answer ahead of the summary: committed as the original, sent as this request shows it.
-        (_summary_keeping(1), ['a', 'b', 'summary', 'second', 'third', 'done'], ['a', 'B', 'summary', 'third', 'note']),
-        # Keeping nothing: only what this request inserts after its last message is still sent.
+        # Keeping only the last request: `second`, left out between what was summarized and what was kept, goes in
+        # after the summary with it. The history keeps every message.
+        (
+            _summary_keeping(0),
+            ['first', 'a', 'b', 'summary', 'second', 'third', 'done'],
+            ['summary', 'third', 'note'],
+        ),
+        # Keeping the substituted answer ahead of the summary: it's in the history already, as the original, and the
+        # request is sent from the summary on.
+        (
+            _summary_keeping(1),
+            ['first', 'a', 'b', 'summary', 'second', 'third', 'done'],
+            ['summary', 'third', 'note'],
+        ),
+        # Keeping nothing: the summary and its restatement go in after the request, and only what this request inserts
+        # after its last message is still sent.
         (
             _summary_restating_the_request,
-            ['summary', 'third, restated', 'done'],
+            ['first', 'a', 'b', 'second', 'third', 'summary', 'third, restated', 'done'],
             ['summary', 'third, restated', 'note'],
         ),
     ],
@@ -2157,6 +2236,22 @@ async def test_removals_substitutions_and_insertions(build: CompactionBuilder, c
     result = await agent.run('third', message_history=history)
     assert texts(result.all_messages()) == committed
     assert texts(seen[0]) == sent
+
+
+async def test_a_summary_after_the_resumed_request_is_new():
+    """A compaction that keeps nothing goes in after the request a run resumed from history, among the run's messages."""
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        capabilities=[RequestOnce(), Returns(_summary_restating_the_request)],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('earlier')]),
+        ModelRequest(parts=[UserPromptPart('second')]),
+    ]
+    result = await agent.run(message_history=history)
+    assert texts(result.all_messages()) == ['first', 'earlier', 'second', 'summary', 'third, restated', 'done']
+    assert texts(result.new_messages()) == ['summary', 'third, restated', 'done']
 
 
 async def test_substitutes_of_another_kind_and_left_out_parts():
@@ -2325,16 +2420,19 @@ def _looks_up_twice_then_compacts() -> tuple[Agent[None, str], ModelRequest]:
 
 
 async def test_a_run_that_compacts_mid_run_keeps_every_message_it_added_in_its_conversation():
-    """The history the run continues with is compacted, but its conversation keeps every message the run added.
+    """The history the run continues with keeps every message the run added, and so does its conversation.
 
-    The compaction is a rewrite, reported by its record, not an append: the summary sits where it replaced the
-    summarized messages, the messages it kept and the note appended after its snapshot appear once each, in order.
+    The compaction inserts its summary as a marker, reported by its record: it sits after the summarized messages,
+    ahead of the messages it kept, and the note appended after its snapshot appears once, in order.
     """
     agent, note = _looks_up_twice_then_compacts()
     result = await agent.run('look it up')
 
     assert _compaction_view(result.all_messages()) == snapshot(
         [
+            'user-prompt: look it up',
+            'call call-1',
+            'return call-1: fact 1',
             'compaction: summarize for model',
             'call call-2',
             'return call-2: fact 2',
@@ -2360,7 +2458,7 @@ async def test_a_run_that_compacts_mid_run_keeps_every_message_it_added_in_its_c
     assert sum(message is note for message in messages) == 1
     assert all(any(message is kept for message in messages) for kept in result.all_messages())
     [record] = result.compactions
-    assert (record.reason, record.messages_before, record.messages_after) == ('threshold', 5, 3)
+    assert (record.reason, record.messages_before, record.messages_after) == ('threshold', 5, 6)
     assert messages[3] is result.all_messages()[record.part_message_index]
 
     store = InMemoryConversationStore()
@@ -2371,18 +2469,17 @@ async def test_a_run_that_compacts_mid_run_keeps_every_message_it_added_in_its_c
 
 
 async def test_a_compacted_run_result_keeps_its_conversation_and_compactions_across_serialization():
-    """A serialized result carries both its compaction records and its whole conversation, and loads back to both."""
+    """A serialized result carries both its compaction records and its whole conversation, and loads back to both.
+
+    The history keeps every message, so the conversation is the history, and isn't written out separately.
+    """
     agent, _ = _looks_up_twice_then_compacts()
     result = await agent.run('look it up')
     adapter = pydantic.TypeAdapter(AgentRunResult[str])
 
     dumped = adapter.dump_python(result)
     assert len(dumped['compactions']) == 1
-    # The messages the compacted history still holds are referred to by their index in it, the summarized ones
-    # are written out.
-    assert [item for item in dumped['conversation_messages'] if isinstance(item, int)] == list(
-        range(len(result.all_messages()))
-    )
+    assert 'conversation_messages' not in dumped
     restored = adapter.validate_json(adapter.dump_json(result))
 
     assert restored.all_messages() == result.all_messages()

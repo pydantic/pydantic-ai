@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolSearchReturnContent,
     UserPromptPart,
+    post_compaction_window,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
@@ -218,8 +219,11 @@ class TestToolDiscoveriesAcrossCompaction:
         # The first request after the compaction still offers the discovered tool, and the model's call to it runs.
         assert 'get_forecast' in later_turn.tools[0]
         assert result.output == 'Sunny in Oslo'
-        # The discovery is recorded again as a reveal of its own, not as a search the model never made.
-        recorded = [part for part in _reveals(result.all_messages()) if part.tool_call_id is None]
+        # The discovery is recorded again as a reveal of its own, not as a search the model never made: once where
+        # requests start, so a record a later compaction's summary went in after is recorded again after it.
+        recorded = [
+            part for part in _reveals(post_compaction_window(result.all_messages())) if part.tool_call_id is None
+        ]
         assert recorded == [ToolAvailabilityDeltaPart(tools_added=['get_forecast'])]
 
     async def test_the_record_goes_right_after_the_summary(self) -> None:

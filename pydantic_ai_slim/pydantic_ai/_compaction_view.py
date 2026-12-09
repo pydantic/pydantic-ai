@@ -12,10 +12,10 @@ the two by object identity tells those edits apart:
 - a *removal* is something the history holds that this request leaves out, like content filtered out of it.
 
 A compaction is made from the history as this request shows it, without what it only adds: substitutions applied, and
-insertions and removals left out, so a compaction never sees what this request doesn't send. What's committed is the
-compacted history with the persistent originals of everything it kept, removals among them, so nothing request-only
-becomes persistent, unless the summary itself absorbed it. What's sent is the compacted history with this request's
-edits applied to what it kept.
+insertions and removals left out, so a compaction never sees what this request doesn't send. A compaction never
+deletes history: what's committed is the persistent history with the messages the compaction wrote, its marker,
+inserted where the messages it kept start, so nothing request-only becomes persistent, unless the summary itself
+absorbed it. What's sent is this request's view with the marker inserted at the same place.
 """
 
 from __future__ import annotations
@@ -215,27 +215,28 @@ class CompactionView:
             start = min(start, self._origins[first_kept][0])
         return start
 
-    def committed(self, compacted: Sequence[ModelMessage], kept_from: int) -> list[ModelMessage]:
-        """The history to commit: `compacted`, with the persistent originals of everything it kept.
+    def committed(self, written: Sequence[ModelMessage], kept: int) -> tuple[list[ModelMessage], int]:
+        """The history to commit, and where the messages kept after the marker start in it.
 
-        `compacted[kept_from:]` are the last messages of `messages`; their originals start at the same index of the
-        result. A message of `messages` kept elsewhere is replaced by its original too.
+        `written` is the compaction's marker: the messages it wrote, starting with the one holding its part. They go
+        into the persistent history right before the originals of the last `kept` of `messages`, so every message
+        stays. A message of `messages` the marker holds is replaced by its original.
         """
-        start = self._kept_start(len(compacted) - kept_from)
-        prefix = [self._persistent.get(id(message), message) for message in compacted[:kept_from]]
-        return [*prefix, *self.history[start:]]
+        start = self._kept_start(kept)
+        marker = [self._persistent.get(id(message), message) for message in written]
+        return [*self.history[:start], *marker, *self.history[start:]], start + len(marker)
 
-    def sent(self, compacted: Sequence[ModelMessage], kept_from: int) -> list[ModelMessage]:
-        """The messages to send: `compacted`, with this request's edits to everything it kept.
+    def sent(self, written: Sequence[ModelMessage], kept: int) -> tuple[list[ModelMessage], int]:
+        """The messages to send, and where the messages kept after the marker start in them.
 
-        A substitution is kept if anything it stands for was kept, and an insertion if it's inserted after the last
-        message that wasn't.
+        This request's view, with the marker inserted where the last `kept` of `messages` start: a substitution goes
+        after it if anything it stands for was kept, and an insertion if it's inserted after the last message that
+        wasn't.
         """
-        start = self._kept_start(len(compacted) - kept_from)
-        prefix = [self._sent.get(id(message), message) for message in compacted[:kept_from]]
-        tail = [
-            message
-            for message, item in zip(self.view, self._aligned)
-            if (item.end >= start if item.kind == 'insert' else item.end > start)
-        ]
-        return [*prefix, *tail]
+        start = self._kept_start(kept)
+        marker = [self._sent.get(id(message), message) for message in written]
+        head: list[ModelMessage] = []
+        tail: list[ModelMessage] = []
+        for message, item in zip(self.view, self._aligned):
+            (tail if (item.end >= start if item.kind == 'insert' else item.end > start) else head).append(message)
+        return [*head, *marker, *tail], len(head) + len(marker)

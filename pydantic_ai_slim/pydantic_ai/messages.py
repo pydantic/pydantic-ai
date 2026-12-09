@@ -6437,10 +6437,9 @@ def post_compaction_window(messages: Sequence[ModelMessage]) -> list[ModelMessag
     After compaction, the summary replaces everything before it, so this window is what the model
     effectively works from — at part-level precision for a provider's compaction: within the response
     that carries the compaction part, parts before it are excluded and parts after it are kept. A
-    summary the application wrote into a request opens the window at the start of that request's turn
-    (the consecutive requests around it), since normalizing the history merges them and moves tool
-    results ahead of the summary. With no compaction part in the history, the whole history is
-    returned (as a new list).
+    summary in a request opens the window at the summary too, where every model's request starts: a
+    tool result after it whose call it stands for isn't sent, so it isn't in the window either. With no
+    compaction part in the history, the whole history is returned (as a new list).
 
     This is the boundary rule Pydantic AI itself uses when deriving model-visible state from
     history (discovered tools, loaded capabilities). Capability and toolset authors should apply
@@ -6469,10 +6468,12 @@ def post_compaction_window(messages: Sequence[ModelMessage]) -> list[ModelMessag
     # Indexed iteration rather than `messages[message_index + 1:]`: the runtime `Sequence` contract
     # only requires integer `__getitem__`, so a minimal conforming implementation may reject slices.
     # (`message.parts` is a list.)
-    return [
+    window: list[ModelMessage] = [
         replace(message, parts=list(message.parts[part_index:])),
         *(messages[i] for i in range(message_index + 1, len(messages))),
     ]
+    # The results of calls from before a summary are dropped from the request, as orphans.
+    return _drop_orphaned_tool_results(window) if isinstance(message, ModelRequest) else window
 
 
 def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int, int]:
@@ -6484,27 +6485,12 @@ def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int
     """
     for message_index in range(len(messages) - 1, -1, -1):
         message = messages[message_index]
-        if isinstance(message, ModelResponse):
-            # A provider's compaction part sits in a response, which the provider replays from that part on.
-            for part_index in range(len(message.parts) - 1, -1, -1):
-                if isinstance(message.parts[part_index], CompactionPart):
-                    return message_index, part_index
-        elif any(isinstance(part, CompactionPart) for part in message.parts):
-            return _request_turn_start(messages, message_index), 0
+        # A provider's compaction part sits in a response, which the provider replays from that part on; a summary in a
+        # request is where every model's request starts.
+        for part_index in range(len(message.parts) - 1, -1, -1):
+            if isinstance(message.parts[part_index], CompactionPart):
+                return message_index, part_index
     return 0, 0
-
-
-def _request_turn_start(messages: Sequence[ModelMessage], message_index: int) -> int:
-    """Where the turn of the request at `message_index` starts.
-
-    A summary the application wrote sits in a request, and the window opens with that request's turn: the run of
-    consecutive requests that history normalization merges into one, hoisting its tool results ahead of the summary
-    as providers require. Cutting at the part instead would let that reordering decide what was discovered or loaded.
-    """
-    start = message_index
-    while start > 0 and isinstance(messages[start - 1], ModelRequest):
-        start -= 1
-    return start
 
 
 _StatelessArtifactPredicate: TypeAlias = Callable[[ModelResponse, ModelResponsePart | None], bool]
@@ -6575,7 +6561,9 @@ def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunctio
 
     serving_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is serving_response), None)
     assert serving_index is not None, '`serving_response` must be present in `messages`'
-    for message_index in range(serving_index - 1, -1, -1):
+    # A summary in a request is where every model's history starts, whichever provider served.
+    summary_index = _latest_request_summary_index(messages, serving_index)
+    for message_index in range(serving_index - 1, summary_index, -1):
         message = messages[message_index]
         if not isinstance(message, ModelResponse):
             continue
@@ -6586,7 +6574,24 @@ def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunctio
                     replace(message, parts=list(message.parts[part_index:])),
                     *(messages[i] for i in range(message_index + 1, len(messages))),
                 ]
+    if summary_index >= 0:
+        return _drop_orphaned_tool_results(
+            [*post_compaction_window(messages[: summary_index + 1]), *messages[summary_index + 1 :]]
+        )
     return list(messages)
+
+
+def _latest_request_summary_index(messages: Sequence[ModelMessage], before: int) -> int:
+    """The index of the latest request before `before` that holds a `CompactionPart`, or -1 if there's none."""
+    return next(
+        (
+            index
+            for index in range(before - 1, -1, -1)
+            if isinstance(message := messages[index], ModelRequest)
+            and any(isinstance(part, CompactionPart) for part in message.parts)
+        ),
+        -1,
+    )
 
 
 def _narrow_response_part(part: ModelResponsePart) -> ModelResponsePart:
@@ -6677,7 +6682,6 @@ def _drop_compaction_parts(messages: Sequence[ModelMessage]) -> list[ModelMessag
 
 
 _PYDANTIC_AI_METADATA_KEY = '__pydantic_ai__'
-
 
 SYNTHESIZED_TOOL_RETURN_METADATA_KEY = 'pydantic_ai_synthesized_tool_return'
 """Metadata key set to `True` on `ToolReturnPart`s synthesized for tool calls that never received a result."""
@@ -9260,22 +9264,21 @@ class CompactionStartEvent:
 class CompactionRecord(_SerializesItself):
     """A compaction a run kept, on [`AgentRunResult.compactions`][pydantic_ai.agent.AgentRunResult.compactions].
 
-    The run's message history only shows the compacted history, so this is how you tell what a compaction
-    replaced, for example to store a conversation's full log next to the history the model sees. The compacted
-    history is `messages_after` messages long: the ones up to `kept_from` hold the summary, and the ones from
-    `kept_from` on are the last messages of the history it replaced, kept as they were. So the messages it
-    summarized are the history it replaced without that tail; see
-    [`summarized`][pydantic_ai.messages.CompactionRecord.summarized].
+    A compaction never deletes history: it inserts the messages it wrote, from the one holding its
+    [`part`][pydantic_ai.messages.CompactionRecord.part], into the run's history as a marker, ahead of the messages
+    it kept as they were. The history with the marker is `messages_after` messages long: the marker is at
+    [`part_message_index`][pydantic_ai.messages.CompactionRecord.part_message_index], the messages it kept start at
+    `kept_from`, and the messages it summarized are the ones ahead of it when it was made; see
+    [`summarized`][pydantic_ai.messages.CompactionRecord.summarized]. Each request is sent the history from the
+    latest marker its model can use.
 
     [`replaced`][pydantic_ai.messages.CompactionRecord.replaced] and `summarized` are held in memory only. Every
-    other field is serialized, so a store that recorded the history before the compaction can rebuild what was
-    summarized from a loaded record: the first `messages_before - (messages_after - kept_from)` messages of the
-    history it recorded. [`part_message_index`][pydantic_ai.messages.CompactionRecord.part_message_index] and
-    [`part_index`][pydantic_ai.messages.CompactionRecord.part_index] locate the compaction in the compacted history.
+    other field is serialized, so a loaded record still locates its part, with `part_message_index` and
+    [`part_index`][pydantic_ai.messages.CompactionRecord.part_index], in the history it was inserted into.
     """
 
     part: CompactionPart
-    """The part that marks where the compacted history starts."""
+    """The part that marks where the compacted history starts, for each model that can use it."""
 
     handler: str
     """The stable identifier of the capability that compacted, from
@@ -9294,17 +9297,17 @@ class CompactionRecord(_SerializesItself):
     """The number of messages in the history that was compacted."""
 
     messages_after: int
-    """The number of messages in the history that replaced it."""
+    """The number of messages in that history with the compaction's marker inserted."""
 
     kept_from: int
-    """The index in the compacted history where the messages kept as they were start.
+    """The index in the history with the marker where the messages kept as they were start, after the marker.
 
-    The compacted history's messages from this index on are the last `messages_after - kept_from` messages of the
-    history it replaced.
+    The messages from this index on are the last `messages_after - kept_from` messages of the history that was
+    compacted.
     """
 
     part_message_index: int
-    """The index in the compacted history of the message holding [`part`][pydantic_ai.messages.CompactionRecord.part].
+    """The index in the history with the marker of the message holding [`part`][pydantic_ai.messages.CompactionRecord.part].
 
     A [`ModelRequest`][pydantic_ai.messages.ModelRequest] for a summary a capability wrote, or the
     [`ModelResponse`][pydantic_ai.messages.ModelResponse] a provider's compaction arrived in, which can come after a
@@ -9317,7 +9320,9 @@ class CompactionRecord(_SerializesItself):
     replaced: Annotated[SkipJsonSchema[list[ModelMessage] | None], pydantic.Field(exclude=True)] = field(
         default=None, compare=False
     )
-    """The run's persistent history the compaction replaced, ending with the request being answered.
+    """The run's persistent history the compaction was made from, ending with the request being answered.
+
+    The history keeps every message of it, with the compaction's marker inserted.
 
     It's the history itself, not the request's view the handler was given: what a hook only changed for that request
     isn't in it.
@@ -9332,6 +9337,8 @@ class CompactionRecord(_SerializesItself):
     @property
     def summarized(self) -> list[ModelMessage] | None:
         """The messages of [`replaced`][pydantic_ai.messages.CompactionRecord.replaced] the compaction summarized: all but the kept tail.
+
+        They're the messages ahead of the marker that stand for them, which the history keeps.
 
         `None` when `replaced` isn't available, on a record loaded from a serialized result.
         """
