@@ -90,7 +90,15 @@ from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
-from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
+from ..conftest import (
+    IsDatetime,
+    IsSameStr,
+    IsStr,
+    caller_client_api_version,
+    google_genai_merges_user_agent_spellings,
+    legacy_retry_prompt_part,
+    try_import,
+)
 from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
 
@@ -833,12 +841,14 @@ async def test_connect_serializes_shared_client_header_mutations(monkeypatch: py
 
 
 async def test_connect_sends_one_user_agent_for_a_user_built_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    # google-genai adds its own label under a lowercase `user-agent`, so a client the user builds with
+    # Before 3.4, google-genai adds its own label under a lowercase `user-agent`, so a client the user builds with
     # `User-Agent` holds both keys, and `websockets` rejects the pair at the Live handshake.
     client = Client(api_key='test-key', http_options=genai_types.HttpOptions(headers={'User-Agent': 'my-app'}))
     headers = client._api_client._http_options.headers  # pyright: ignore[reportPrivateUsage]
     assert headers is not None
-    assert [key for key in headers if key.lower() == 'user-agent'] == ['User-Agent', 'user-agent']
+    assert [key for key in headers if key.lower() == 'user-agent'] == (
+        ['user-agent'] if google_genai_merges_user_agent_spellings() else ['User-Agent', 'user-agent']
+    )
     original_headers = headers.copy()
     handshake_headers: list[dict[str, str]] = []
 
@@ -931,6 +941,28 @@ async def test_non_gateway_handshake_has_no_bearer_auth(monkeypatch: pytest.Monk
             pass  # pragma: no cover
 
     assert 'Authorization' not in captured['headers']
+
+
+@pytest.mark.parametrize(('http_options_api_version', 'api_version'), [(None, None), ('v1alpha', 'v1alpha')])
+async def test_caller_built_client_live_api_version(
+    monkeypatch: pytest.MonkeyPatch, http_options_api_version: str | None, api_version: str | None
+) -> None:
+    # A client the caller built without a version dials Live on `v1beta`, as the provider's own does, and one
+    # with a version keeps it. See `caller_client_api_version`.
+    client = Client(api_key='k', http_options=genai_types.HttpOptions(api_version=http_options_api_version))
+    model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr('google.genai.live.ws_connect', _capture_ws_connect(captured))
+    with pytest.raises(_StopDial):
+        async with _connect(model, 'hi'):
+            pass  # pragma: no cover
+
+    version = api_version or caller_client_api_version()
+    assert captured['uri'] == (
+        f'wss://generativelanguage.googleapis.com//ws/google.ai.generativelanguage.{version}'
+        '.GenerativeService.BidiGenerateContent'
+    )
 
 
 # --- provider resolution & capabilities --------------------------------------
@@ -4496,6 +4528,7 @@ async def test_proactive_audio_uses_a_caller_client_already_on_v1alpha(monkeypat
 
 async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """A client the caller built can't be rebuilt on `v1alpha`, so the session is refused before dialing."""
+    monkeypatch.delenv('GOOGLE_GENAI_API_VERSION', raising=False)
     client = Client(api_key='k')
     model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
     captured = _proactive_capture(monkeypatch)
@@ -4504,7 +4537,9 @@ async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch
             pass  # pragma: no cover
 
     message = str(exc_info.value)
-    assert 'needs a client on the `v1alpha` API version, but this one is on `v1beta`' in message
+    # The SDK's own default: `v1beta` on google-genai 2, `v1` on 3, which the provider leaves as the caller built it.
+    api_version = client._api_client._http_options.api_version  # pyright: ignore[reportPrivateUsage]
+    assert f'needs a client on the `v1alpha` API version, but this one is on `{api_version}`' in message
     assert "types.HttpOptions(api_version='v1alpha')" in message
     assert captured == {}
 

@@ -22,7 +22,7 @@ from opentelemetry.context import Context
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator, core_schema
 
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, ConcurrencyLimiter, ModelRetry, RunContext
 from pydantic_ai._agent_graph import resolve_conversation_id
 from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, NativeTool, WebFetch
@@ -142,6 +142,7 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionTools
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import IsDatetime, IsStr, legacy_retry_prompt_part
 from ..realtime_connections import InferredConnection
 from .conversation import assert_conversation_invariants
@@ -13366,3 +13367,123 @@ async def test_tool_rounds_the_connection_keeps_stay_in_the_replay() -> None:
             await _until(lambda: conn.attempts == 1)
         replayed = session._core.replayable_messages()  # pyright: ignore[reportPrivateUsage]
         assert any(isinstance(part, ToolCallPart) for message in replayed for part in message.parts)
+
+
+@pytest.mark.parametrize('limited', [False, True])
+async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bool) -> None:
+    """A session bounds its tool calls by the agent's `max_tool_concurrency`, as a standard run does.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    finished = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    agent = Agent(max_tool_concurrency=CountingLimiter(2) if limited else None)
+
+    @agent.tool_plain
+    async def work() -> str:
+        nonlocal active, peak, finished
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        async with changed:
+            active -= 1
+            finished += 1
+            changed.notify_all()
+        return 'done'
+
+    connection = BlockingRealtimeConnection(
+        [ToolCall(tool_call_id=f'call-{index}', tool_name='work', args='{}') for index in range(3)]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection)).session() as session:
+        events = asyncio.create_task(drain_events(session))
+        # Hold the calls until the limit is saturated: all three asked the limiter for a slot and two got one, or,
+        # without a limit, all three are running.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with changed:
+                await changed.wait_for(lambda: (attempts == 3 and active == 2) if limited else active == 3)
+        release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with changed:
+                await changed.wait_for(lambda: finished == 3)
+        await session.close()
+        events.cancel()
+
+    assert peak == (2 if limited else 3)
+
+
+async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approval_is_pending() -> None:
+    """A call waiting on its approval handler doesn't hold a `max_tool_concurrency` slot; it takes one again to run.
+
+    Not a VCR test: the claim is about which call holds the slot while a handler waits, which a recording can't schedule.
+    """
+    executed: list[str] = []
+    slots: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            await super().acquire(source)
+            slots.append(f'take {source}')
+
+        def release(self) -> None:
+            slots.append('give back')
+            super().release()
+
+    agent: Agent[None, str] = Agent(max_tool_concurrency=RecordingLimiter(1))
+    answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    @agent.tool_plain(requires_approval=True)
+    def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    @agent.tool_plain
+    def look_up_balance() -> str:
+        return 'balance'
+
+    async def ask_a_person(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: await answer for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='transfer', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='balance', tool_name='look_up_balance', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    results: list[str] = []
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=ask_a_person)]
+        ).session() as session:
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent):
+                    results.append(event.part.tool_call_id)
+                    # The balance call ran with the only slot free while the transfer waited on its approval.
+                    if not answer.done():
+                        answer.set_result(True)
+
+    assert results == ['balance', 'transfer']
+    assert executed == ['ran']
+    assert slots == [
+        'take tool:transfer_funds',
+        'give back',
+        'take tool:look_up_balance',
+        'give back',
+        'take tool:transfer_funds',
+        'give back',
+    ]
