@@ -284,7 +284,7 @@ async def _wait_for_exit(
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> bool:
-    """Wait for the job to exit for up to `timeout` seconds slept between polls; whether its last poll found it running."""
+    """Wait for the job to exit for up to `timeout` seconds slept between polls; whether it is still running."""
     interval = POLL_MIN
     waited = 0.0
     running = True
@@ -294,7 +294,8 @@ async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: f
         await anyio.sleep(pause)
         waited += pause
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
-    return running
+    # A job that exited during the last sleep is only seen by one more poll.
+    return running and (await job.status())[0]
 
 
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:

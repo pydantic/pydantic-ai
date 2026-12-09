@@ -13,7 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_even
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai_harness.shell import CommandStartedEvent, Shell
-from pydantic_ai_harness.shell._jobs import track_job
+from pydantic_ai_harness.shell._jobs import Job
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -65,15 +65,23 @@ class Seen(AbstractCapability[None]):
 
 async def test_start_command_registers_detached_work(tmp_path: Path) -> None:
     registry = InFlightRegistry([])
+    ctx = replace(run_context(tmp_path), _in_flight=registry, run_id='run', tool_call_id='call')
     toolset = _toolset()
-    command_id = _command_id(await toolset.start_command(_ctx(tmp_path, registry), 'sleep 300'))
+    launches = tmp_path / 'launches.txt'
+    command = f'echo launched >> {launches}; sleep 300'
+    command_id = _command_id(await toolset.start_command(ctx, command))
     try:
         assert _live(registry) == [(command_id, 'detach')]
-        # A retried call names the job it launched before, which is listed once.
-        track_job(_ctx(tmp_path, registry), command_id, 'sleep 300')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: a real subprocess writes the file without setting an event
+            while not launches.exists():
+                await anyio.sleep(0.01)
+        # A retried call attaches to the job it launched before, which is listed once.
+        assert _command_id(await toolset.start_command(ctx, command)) == command_id
         assert _live(registry) == [(command_id, 'detach')]
     finally:
-        await toolset.stop_command(_ctx(tmp_path, registry), command_id)
+        await toolset.stop_command(ctx, command_id)
+    assert launches.read_text().splitlines() == ['launched']
 
 
 async def test_run_ends_without_waiting_for_a_background_command(tmp_path: Path) -> None:
@@ -166,7 +174,37 @@ async def test_persistent_shell_lists_a_job_until_it_exits(
             for part in message.parts
             if isinstance(part, ToolReturnPart)
         )
-        os.kill(int(output.split('PID: ')[1].split()[0]), signal.SIGTERM)
+        # The supervisor leads the job's process group; signalling only the supervisor would leave the command running.
+        os.killpg(int(output.split('PID: ')[1].split()[0]), signal.SIGTERM)
+
+
+async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = Job.status
+    polls: list[bool] = []
+
+    async def exits_after_the_first_poll(job: Job) -> tuple[bool, int | None]:
+        # The first poll reports the job running, but it has exited by the end of the sleep that follows.
+        if polls:
+            return await status(job)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: a real subprocess exits without setting an event
+            while (await status(job))[0]:
+                await anyio.sleep(0.01)
+        polls.append(True)
+        return True, None
+
+    monkeypatch.setattr(Job, 'status', exits_after_the_first_poll)
+    seen = Seen()
+    agent = Agent(
+        scripted_model([('shell', {'command': 'true', 'timeout': 0.01})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), seen],
+    )
+    await agent.run('go')
+    assert polls == [True]
+    assert seen.events == [('started', 'shell_job', 'detach'), ('settled', 'shell_job', 'detach')]
 
 
 async def test_a_context_without_a_registry_tracks_nothing(tmp_path: Path) -> None:
