@@ -17,7 +17,7 @@ doesn't inherit it: see `pydantic_ai_harness._from_spec`.
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, fields
 from functools import cache
 from pathlib import Path
 
@@ -165,6 +165,20 @@ def test_narrowed_from_spec_keeps_init_parameters(name: str):
         return {p.name: (p.kind, p.default) for p in signature.parameters.values() if p.name != 'self'}
 
     assert parameters(inspect.signature(cls.from_spec)) == parameters(inspect.signature(cls.__init__))
+
+
+@pytest.mark.parametrize('name', ['Coder', 'StepPersistence'])
+def test_wider_from_spec_keeps_init_defaults(name: str):
+    """A `from_spec` that takes more than `__init__` keeps the defaults of the parameters both take."""
+    cls = _shipped_class(name)
+    spec = inspect.signature(cls.from_spec).parameters
+    init = inspect.signature(cls.__init__).parameters
+    shared = spec.keys() & init.keys() - {'self'}
+    made = {f.name: f.default_factory() for f in fields(cls) if f.name in shared and f.default_factory is not MISSING}
+    loaded = cls.from_spec()
+    assert {p: getattr(loaded, p) if p in made else spec[p].default for p in shared} == {
+        p: made.get(p, init[p].default) for p in shared
+    }
 
 
 @pytest.mark.parametrize('name', NARROWED_FROM_SPEC)
