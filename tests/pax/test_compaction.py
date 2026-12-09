@@ -167,6 +167,8 @@ async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str)
 
 
 async def test_compact_closes_the_model_it_ran_on() -> None:
+    """Not a VCR test: a cassette records the request sent, not whether the model was entered and closed."""
+
     class Counted(TestModel):
         enters = exits = 0
 

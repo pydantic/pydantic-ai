@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Self
 
 import anyio
+import anyio.lowlevel
 import pytest
 from rich.console import Console
 
@@ -200,8 +201,8 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
 
 
 async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
-    """A background task falling back after its turn ended keeps that model until it settles, not the next turn."""
-    failing, fell_back, finishing = anyio.Event(), anyio.Event(), anyio.Event()
+    """A task from an earlier turn keeps the model it falls back to until it settles, though a turn ends mid-resolve."""
+    failing, resolving, release, fell_back, finishing = (anyio.Event() for _ in range(5))
     built: list[tuple[str, _EnteredFunction]] = []
 
     async def fallback(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -210,17 +211,23 @@ async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
         yield 'child done'
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
-        if prompt == 'child':
+        prompts = [part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)]
+        if 'child' in prompts:
             await failing.wait()
             raise ModelHTTPError(503, 'a:x')
-        elif prompt == 'start' and len(messages) == 1:
+        if 'start' in prompts:
             args = '{"agent_name": "self", "task": "child", "background": true}'
             yield {0: DeltaToolCall(name='delegate_task', json_args=args, tool_call_id='delegate')}
-        else:
-            yield 'done'
+            return
+        if 'again' in prompts:
+            failing.set()
+            await resolving.wait()
+        yield 'done'
 
-    def build(name: str) -> _EnteredFunction:
+    async def build(name: str) -> _EnteredFunction:
+        if name == 'b:y':
+            resolving.set()
+            await release.wait()
         built.append((name, _EnteredFunction(stream_function=fallback if name == 'b:y' else stream, model_name=name)))
         return built[-1][1]
 
@@ -229,15 +236,21 @@ async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
     session.plugins = (SubAgents[None](include_self=True, agent_folders=None, task_control=TaskControl()),)
     async with DelegationTasks().opened() as session.delegations:
         await session.prompt('start')
-        failing.set()
+        async with anyio.create_task_group() as turn:
+            turn.start_soon(session.prompt, 'again')
+            # The task falls back during turn 2, which ends while `b:y` still resolves.
+            await resolving.wait()
+            while session.running:
+                await anyio.lowlevel.checkpoint()
+            release.set()
         await fell_back.wait()
-        await session.prompt('again')
+        await session.prompt('later')
         fell_back_to = next(model for name, model in built if name == 'b:y')
         assert fell_back_to.exits == 0
 
         finishing.set()
         await session.delegations.wait_children(None)
-        await session.prompt('again')
+        await session.prompt('later')
         assert fell_back_to.enters == fell_back_to.exits
     await session.close_models()
     assert all(model.enters == model.exits for _, model in built)

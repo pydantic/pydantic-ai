@@ -1552,14 +1552,16 @@ class Session(Generic[DepsT, OutputT]):
         """
         own = _TASK_MODELS.get()
         async with self._models_lock:
+            # Read once: the turn may end, swapping `_models_stack`, while the model resolves.
+            stack = own or self._models_stack
             if (task := DelegationTasks.child_id()) is not None:
-                self._stack_tasks.setdefault(own or self._models_stack, set()).add(task)
+                self._stack_tasks.setdefault(stack, set()).add(task)
             if own is None and (model := self._resolved.get(model_id)) is not None:
                 return model
             if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
                 return None
-            model = await (own or self._models_stack).enter_async_context(model)
-            if own is None and self._in_turn:
+            model = await stack.enter_async_context(model)
+            if own is None and self._in_turn and stack is self._models_stack:
                 self._resolved[model_id] = model
             return model
 
