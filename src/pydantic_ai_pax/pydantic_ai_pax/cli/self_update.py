@@ -32,7 +32,6 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Annotated
 
 from anyio import CancelScope, open_process, run_process, to_thread
-from packaging.version import InvalidVersion, Version
 from pydantic import StringConstraints, TypeAdapter
 from typing_extensions import TypedDict
 
@@ -329,19 +328,12 @@ def required_extras(requested: Mapping[str, set[str]]) -> dict[str, set[str]]:
 
 
 def find_update(channel: UpdateChannel, current: Installed, target: str) -> Update | None:
-    """Offer `target` unless it is what runs, or on `stable` a release no newer than it; a Git install on `stable` is offered the release.
+    """Offer `target` unless it is what runs; a Git install on `stable` is offered the release.
 
-    PyPI's newest final release can be older than a pre-release that runs.
     A `pydantic-clai2` environment is offered what runs too, as a move to `pax`: its package has no releases
     after the last one that moves it.
     """
     if not _runs(current, channel, target):
-        if channel == 'stable' and current.commit is None:
-            try:
-                if Version(target) <= Version(current.version):
-                    return None
-            except InvalidVersion:
-                return None
         return Update(channel=channel, target=target, extras=current.extras)
     if tool_distribution() != LEGACY_DISTRIBUTION:
         return None
@@ -786,6 +778,7 @@ class Updates:
 
     def _check(self, channel: UpdateChannel, done: threading.Event) -> None:
         import httpx
+        from packaging.version import Version
 
         try:
             # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
