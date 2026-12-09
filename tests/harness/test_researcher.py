@@ -108,6 +108,14 @@ def test_researcher_appends_instructions_to_the_defaults() -> None:
     assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Custom instructions']
 
 
+def test_researcher_instructions_with_the_defaults_prefix_warns_and_drops_it() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match='now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`'):
+        researcher = Researcher(instructions=DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n')
+
+    capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Answer in French.\n']
+
+
 def test_researcher_empty_sub_agents_disables_delegation() -> None:
     researcher = Researcher(sub_agents=[])
 
@@ -115,7 +123,10 @@ def test_researcher_empty_sub_agents_disables_delegation() -> None:
 
 
 def test_researcher_subagents_is_a_deprecated_alias() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match=r'`Researcher\(subagents=\.\.\.\)` has been renamed'):
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=r'`Researcher\(subagents=\.\.\.\)` has been renamed to `Researcher\(sub_agents=\.\.\.\)`',
+    ):
         researcher = Researcher(subagents=[])
     assert not any(isinstance(capability, SubAgents) for capability in researcher.capabilities)
     with pytest.raises(TypeError, match='Pass `sub_agents` only'):

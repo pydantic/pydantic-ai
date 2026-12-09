@@ -1,12 +1,13 @@
 """Complete research-agent harness assembled from regular capabilities."""
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, WebFetch, WebSearch
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai_harness._warn import warn_argument_renamed
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_renamed
 from pydantic_ai_harness._workspace import RequireWorkspace
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
@@ -66,6 +67,13 @@ class Researcher(CombinedCapability[AgentDepsT]):
                 raise TypeError('Pass `sub_agents` only: `subagents` is its deprecated name.')
             warn_argument_renamed('Researcher', 'subagents', 'sub_agents')
             sub_agents = subagents
+        if instructions and instructions.startswith(DEFAULT_RESEARCHER_INSTRUCTIONS):
+            warnings.warn(
+                '`Researcher` now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`: pass only your extra text as `instructions`.',
+                HarnessDeprecationWarning,
+                stacklevel=2,
+            )
+            instructions = instructions.removeprefix(DEFAULT_RESEARCHER_INSTRUCTIONS)
         delegates = [_researcher(store)] if sub_agents is None else sub_agents
         capabilities: list[AbstractCapability[AgentDepsT]] = []
         if store is None or isinstance(store, WorkspaceOverflowStore):
