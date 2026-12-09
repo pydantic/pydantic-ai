@@ -512,6 +512,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.listdir', 'pydantic_ai/_display.py', '_version_line'),
     ('io.TextIOWrapper.read', 'pydantic_ai/_display.py', '_version_line'),
     ('io.BufferedReader.read', 'pydantic_ai/_display.py', '_version_line'),
+    # The same banner reads the version check's small cache file to say whether an update is out:
+    # once per process, and only where a banner is actually shown.
+    ('io.BufferedReader.read', 'pydantic_ai/_version_check.py', 'read_cache'),
     # `load_mcp_toolsets` is a sync config-file loader; reading the file is its documented job.
     ('os.stat', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
     ('io.BufferedReader.read', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
@@ -742,6 +745,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
+    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),
@@ -804,6 +809,9 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
     # on the event loop; the import loads `jsonschema_specifications`' bundled schema files from disk once.
     ('jsonschema_specifications/_core.py', '_schemas'),
+    # `stackone-defender` reads the model's calibration file once per process, in `PromptDefense()`'s
+    # synchronous constructor.
+    ('stackone_defender/classifiers/tier2_classifier.py', '_read_calibration_defaults'),
 )
 
 
