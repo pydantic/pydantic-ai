@@ -1463,7 +1463,8 @@ class Session(Generic[DepsT, OutputT]):
         """The selected model after `resolve_model`, else the agent's own (Pax's default).
 
         A capability that selects a model can replace that default per request, so a run may use another.
-        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them, unless
+        no model is chosen: the agent's own may be in use by a run or task, so never enter that one.
         """
         if self.model is None:
             return self.agent.model

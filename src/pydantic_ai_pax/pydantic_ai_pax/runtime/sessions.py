@@ -196,6 +196,7 @@ class Sessions(Generic[DepsT, OutputT]):
     async def generate(self, prompt: str) -> NamingResult | None:
         """Resolve credentials on the owning loop, without loading any coding plugins."""
         name = self.context.settings.session_namer_model
+        owned = bool(name) or self.session.model is not None
         if name:
             model = self.session.resolve_model(name)
             if isinstance(model, Awaitable):
@@ -204,7 +205,7 @@ class Sessions(Generic[DepsT, OutputT]):
             model = await self.session.resolved_model()
         if model is None:
             return None
-        async with model if isinstance(model, Model) else nullcontext(model):
+        async with model if owned and isinstance(model, Model) else nullcontext(model):
             return await generate_name(model=model, prompt=prompt)
 
     def naming_may_see(self, summary: ConversationSummary) -> bool:

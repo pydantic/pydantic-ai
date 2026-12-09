@@ -225,7 +225,8 @@ class Conversation(Protocol):
         """The model Pax or the user selected for the next run; `None` when neither has chosen one.
 
         A capability that selects a model can replace Pax's default per request, so a run may use another.
-        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them, unless
+        no model is chosen: the agent's own may be in use by a run or task, so never enter that one.
         """
         ...
 

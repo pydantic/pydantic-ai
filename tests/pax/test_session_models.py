@@ -21,6 +21,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, SubAgents, TaskControl
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
@@ -151,6 +152,35 @@ async def test_session_naming_closes_the_model_it_ran_on(tmp_path: Path) -> None
     shell.sessions.context.set_setting(['sessions.naming_model', 'a:n'])
     await shell.sessions.generate('Fix tests')
     assert build.closed == [True, True]
+    await shell.close('exit')
+
+
+async def test_naming_and_compact_leave_the_agents_own_model_open(tmp_path: Path) -> None:
+    """With no model chosen they run on the agent's own, which a run or task may be using, so never close it."""
+    own = _EnteredModel()
+    shell = create_shell(
+        Agent(own),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={'protected_tokens': 0}
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    await shell.session.prompt('hello')
+    await shell.session.prompt('again')
+    await shell.sessions.generate('Fix tests')
+    assert own.enters == 0
+    await shell.commands.execute_async('/compact')
+    assert own.enters == 0
     await shell.close('exit')
 
 

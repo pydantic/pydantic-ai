@@ -4087,7 +4087,8 @@ is what the next prompt actually runs on. A capability that selects a model, suc
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
-so its client closes after them. `conversation_id` is the ID `--resume` restores it by, and
+so its client closes after them, unless `model` is `None`: the agent's own model may be in use by a
+run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
 `title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
 when either changes. `await resume(conversation_id)` switches to a saved conversation and
 shows its history, as `/resume ID` does, returning the notice to show: it only restores

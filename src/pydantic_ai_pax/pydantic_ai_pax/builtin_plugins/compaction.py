@@ -549,7 +549,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         model = await conversation.resolved_model()
         if model is None:
             raise ValueError('Choose a model first: /set model <Tab>')
-        async with model if isinstance(model, Model) else nullcontext(model):
+        # The agent's own model (no model chosen) isn't ours to close: a run or task may be using it.
+        async with model if conversation.model is not None and isinstance(model, Model) else nullcontext(model):
             # Counted as the provider reported them, so thinking returned without text is not missed.
             tokens = sum(estimate_message_tokens(before))
             focus = ' '.join(args) or None
