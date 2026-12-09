@@ -182,21 +182,18 @@ def _runs(current: Installed, channel: UpdateChannel, target: str) -> bool:
 
 
 def latest(channel: UpdateChannel, *, transport: 'httpx.BaseTransport | None' = None) -> str:
-    """The newest release for `stable`, or the commit the `clai2-bleeding` release was built from for `main`."""
+    """The newest PyPI version for `stable`, or the commit the `clai2-bleeding` release was built from for `main`."""
     import httpx
 
     with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
         if channel == 'stable':
-            # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
-            if (version := _checked_version(client)) is not None and Version(version) > Version(running().version):
-                return version
             response = client.get(PYPI_URL).raise_for_status()
             return _PYPI_PROJECT.validate_json(response.content)['info']['version']
         response = client.get(f'{bleeding_url()}/{MANIFEST}').raise_for_status()
     return _MANIFEST.validate_json(response.content)['commit']
 
 
-def _checked_version(client: 'httpx.Client') -> str | None:
+def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | None:
     """The newest Pax release from Pydantic AI's version check, or `None` when PyPI should answer instead.
 
     The check keeps the library's limits: only once a banner has announced it, and at most once per 24 hours
@@ -209,9 +206,10 @@ def _checked_version(client: 'httpx.Client') -> str | None:
         return None
     product = f'{DISTRIBUTION}/{running().version}'
     try:
-        response = client.get(
-            _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(product)}
-        ).raise_for_status()
+        with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
+            response = client.get(
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(product)}
+            ).raise_for_status()
         body = response.json()
         _version_check.record_response(checked_at, body)
         if (entry := _REGISTRIES.validate_python(body)['pypi'].get(DISTRIBUTION)) is None:
@@ -650,6 +648,8 @@ class Updates:
     channel: Callable[[], UpdateChannel]
     current: Installed = field(default_factory=installed)
     fetch: Callable[[UpdateChannel], str] = latest
+    checked: Callable[[], str | None] = checked_latest
+    """The day's version check, which only the background check uses: `/update` installs what `fetch` finds."""
     spawn: Callable[[Callable[[], None]], None] = _in_thread
     """Runs the background check; tests run it inline."""
     clock: Callable[[], float] = time.monotonic
@@ -788,7 +788,11 @@ class Updates:
         import httpx
 
         try:
-            update = find_update(channel, self.current, self.fetch(channel))
+            # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
+            version = self.checked() if channel == 'stable' else None
+            if version is None or Version(version) <= Version(self.current.version):
+                version = self.fetch(channel)
+            update = find_update(channel, self.current, version)
             found = UpdateCheck(channel=channel, update=update, checked=self.clock())
         except (httpx.HTTPError, ValueError) as exc:
             # Offline or rate-limited: no footer notice. The menu says why, and `/update now` reports it too.

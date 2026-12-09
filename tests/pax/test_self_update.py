@@ -48,6 +48,7 @@ from pydantic_ai_pax.cli.self_update import (
     _run_uv,  # pyright: ignore[reportPrivateUsage]
     after_exit_script,
     bleeding_url,
+    checked_latest,
     find_update,
     find_uv,
     install_after_exit,
@@ -55,6 +56,7 @@ from pydantic_ai_pax.cli.self_update import (
     latest,
     powershell,
     required_extras,
+    running,
     tool_build,
     tool_executable,
 )
@@ -162,9 +164,8 @@ def version_check_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path
 
 
 @pytest.fixture
-def announced(version_check_cache: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A banner has announced the version check, so the next lookup may make it, from a Pax older than its answers."""
-    monkeypatch.setattr(self_update, 'running', lambda: Installed(version='0.50.0'))
+def announced(version_check_cache: Path) -> Path:
+    """A banner has announced the version check, so the next lookup may make it."""
     version_check_cache.parent.mkdir(parents=True)
     version_check_cache.write_text(json.dumps({'checked_at': None, 'latest': {}}), encoding='utf-8')
     return version_check_cache
@@ -297,7 +298,7 @@ def _registry(request: httpx.Request) -> httpx.Response:
     )
 
 
-def test_latest_stable_asks_the_version_check_once_a_day(announced: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: the endpoint's answer is pinned to show what Pax reads and what it keeps for the banner."""
     monkeypatch.setattr(display, 'known_coding_agent', lambda: 'codex')
     seen: list[httpx.Request] = []
@@ -307,10 +308,10 @@ def test_latest_stable_asks_the_version_check_once_a_day(announced: Path, monkey
         return _registry(request)
 
     transport = httpx.MockTransport(respond)
-    assert latest('stable', transport=transport) == '1.0.0'
+    assert checked_latest(transport=transport) == '1.0.0'
     [request] = seen
     assert str(request.url) == VERSION_CHECK_URL
-    pax = 'pydantic-ai-pax/0.50.0'
+    pax = f'pydantic-ai-pax/{running().version}'
     assert request.headers['user-agent'].startswith('pydantic-ai/')
     # Pax's own product goes before the coding agent's, which always ends the header.
     assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']
@@ -320,26 +321,19 @@ def test_latest_stable_asks_the_version_check_once_a_day(announced: Path, monkey
     assert version_check.start_version_check(version_check.read_cache()) is None
 
     # Every other lookup that day asks PyPI.
-    assert latest('stable', transport=transport) == '0.53.0'
-    assert [str(request.url) for request in seen] == [VERSION_CHECK_URL, PYPI_URL]
+    assert checked_latest(transport=transport) is None
+    assert len(seen) == 1
 
 
-def test_latest_stable_never_asks_the_version_check_before_it_is_announced(version_check_cache: Path) -> None:
-    """Not a VCR test: what's pinned is which host is asked, before and after a banner checked today."""
-    seen: list[str] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        seen.append(str(request.url))
-        return _registry(request)
-
-    transport = httpx.MockTransport(respond)
-    assert latest('stable', transport=transport) == '0.53.0'
+def test_checked_latest_never_asks_before_the_check_is_announced(version_check_cache: Path) -> None:
+    """Not a VCR test: what's pinned is that no request is made, before and after a banner checked today."""
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
+    assert checked_latest(transport=transport) is None
     assert not version_check_cache.exists()
     # Nor after a banner made the day's check.
     version_check_cache.parent.mkdir(parents=True)
     version_check_cache.write_text(json.dumps({'checked_at': time.time(), 'latest': {}}), encoding='utf-8')
-    assert latest('stable', transport=transport) == '0.53.0'
-    assert seen == [PYPI_URL, PYPI_URL]
+    assert checked_latest(transport=transport) is None
 
 
 @pytest.mark.parametrize(
@@ -349,20 +343,28 @@ def test_latest_stable_never_asks_the_version_check_before_it_is_announced(versi
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-slim': {'latest': '2.70.0'}}}), id='no-pax'),
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0\x1b[31m'}}}), id='unsafe'),
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0.0b2'}}}), id='pre-release'),
-        pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '0.1.0'}}}), id='lagging'),
         pytest.param(httpx.Response(200, text='not json'), id='not-json'),
     ],
 )
 @pytest.mark.usefixtures('announced')
-def test_latest_stable_falls_back_to_pypi(endpoint: httpx.Response) -> None:
+def test_checked_latest_falls_back_to_pypi(endpoint: httpx.Response) -> None:
     """Not a VCR test: the live endpoint can't be made to fail, omit Pax, or send terminal escapes on demand."""
+    assert checked_latest(transport=httpx.MockTransport(lambda request: endpoint)) is None
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        if str(request.url) == PYPI_URL:
-            return httpx.Response(200, json={'info': {'version': '0.53.0'}})
-        return endpoint
 
-    assert latest('stable', transport=httpx.MockTransport(respond)) == '0.53.0'
+@pytest.mark.parametrize(
+    ('checked', 'hint'),
+    [('0.60.0', '0.60.0'), ('0.50.0', '0.53.0'), (None, '0.53.0')],
+    ids=['newer', 'lagging', 'unchecked'],
+)
+async def test_only_the_status_row_uses_the_version_check(checked: str | None, hint: str) -> None:
+    """The endpoint can lag PyPI just after a release, so `/update` always installs PyPI's newest."""
+    current = Installed(version='0.50.0', tool=True)
+    updates, _ = _updates(['stable'], current=current, fetch=lambda _: '0.53.0', uv=None)
+    updates.checked = lambda: checked
+    assert updates.segment() == f'update {hint}: /update'
+    updates.checked = lambda: pytest.fail('`/update` asked the version check')
+    assert 'pydantic-ai-pax==0.53.0' in await updates.command([])
 
 
 def test_bleeding_url() -> None:
