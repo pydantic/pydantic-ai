@@ -1390,6 +1390,34 @@ def test_spent_go_subscription_hands_the_review_to_the_other(
     assert launches.read_text().splitlines() == [f'{OPENCODE_GO.model} {key} ' for key in (first, second)]
 
 
+@pytest.mark.parametrize(
+    ('run_number', 'first', 'second'),
+    [('3188', 'mistral-key', 'mistral-key-2'), ('3189', 'mistral-key-2', 'mistral-key')],
+)
+def test_spent_mistral_subscription_hands_the_review_to_the_other(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    run_number: str,
+    first: str,
+    second: str,
+) -> None:
+    """Two Mistral links on one model take turns, and a spent Vibe allowance on either hands the review to the other."""
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1')
+    refused = _vibe_output([], vibe_export(0, 'infrastructure_failure'), vibe_failure(402, '2304'), 2)
+    answer = _vibe_output([VIBE_READ, _vibe_answer(_result('a.py'))], vibe_export(2))
+    keys = tmp_path / 'vibe-keys'
+    vibe = f'echo "$MISTRAL_API_KEY" >> {shlex.quote(str(keys))}; '
+    vibe += f'if [ "$MISTRAL_API_KEY" = {first} ]; then {refused}; else {answer}; fi'
+    _fake_vibe(tmp_path, monkeypatch, vibe)
+    monkeypatch.setenv('MISTRAL_API_KEY_2', 'mistral-key-2')
+    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
+    chain = [{'model': MISTRAL.model, 'secret': name} for name in ('MISTRAL_API_KEY', 'MISTRAL_API_KEY_2')]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    run_pr_review_check.main()
+    assert keys.read_text().splitlines() == [first, second]
+
+
 def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     """The review step passes each provider secret by a fixed name, and the chain only by a repository variable.
 
@@ -1401,7 +1429,7 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     [env] = [step['env'] for step in steps if step.get('name') == 'Review with OpenCode']
     assert env['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
     linked = {secret for _, secret in CHAIN_LINKS if secret}
-    assert linked == {'OPENCODE_API_KEY', 'OPENCODE_API_KEY_2', 'ZAI_API_KEY', 'MISTRAL_API_KEY'}
+    assert linked == {'OPENCODE_API_KEY', 'OPENCODE_API_KEY_2', 'ZAI_API_KEY', 'MISTRAL_API_KEY', 'MISTRAL_API_KEY_2'}
     assert {name: env[name] for name in linked} == {name: f'${{{{ secrets.{name} }}}}' for name in linked}
 
 

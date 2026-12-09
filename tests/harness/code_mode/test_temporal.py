@@ -1643,6 +1643,16 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert len(output) < 3000
 
 
+async def test_remote_turns_keep_the_utf8_budget_under_temporal(
+    client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temporal sends UTF-8, so non-ASCII prints that fit in UTF-8 are not cut as if escaped."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    output = await _run(client, workflow_id, snippet_agents['default'], 'print("中" * 400)')
+    assert '中' * 400 in output
+    assert _CUT.format(2000) not in output
+
+
 async def test_remote_turns_charge_cut_prints_to_the_print_cap(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

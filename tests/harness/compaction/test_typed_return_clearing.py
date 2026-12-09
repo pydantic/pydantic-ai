@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
@@ -253,3 +254,64 @@ async def test_clear_tool_results_clears_a_plain_return_carrying_the_read_file_k
     [result] = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
     assert type(result) is ToolReturnPart
     assert (result.content, result.tool_kind, result.outcome) == ('[tool result cleared]', READ_FILE_KIND.id, 'denied')
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_clear_tool_results_clears_typed_nested_returns_the_same_way_after_a_round_trip(round_trip: bool) -> None:
+    """A Code Mode result's nested returns lose only their content, typed or not; other tools' metadata is kept."""
+    search = ToolSearchReturnPart(content={'discovered_tools': [{'name': 'alpha'}]}, tool_call_id='rc__1')
+    blob = ToolReturnPart('read_blob', 'A' * 2_000, tool_call_id='rc__2')
+    own_metadata = {'tool_returns': {'x': {'content': 'kept'}}}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Go')]),
+        ModelResponse(
+            parts=[ToolCallPart('run_code', {}, tool_call_id='rc'), ToolCallPart('own', {}, tool_call_id='o')]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'run_code',
+                    'ran',
+                    tool_call_id='rc',
+                    metadata={'code_mode': True, 'tool_returns': {'1': search, '2': blob, '3': None}},
+                ),
+                ToolReturnPart('own', 'mine', tool_call_id='o', metadata=own_metadata),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done')]),
+    ]
+    if round_trip:
+        history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+
+    run_code, own = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+
+    if not round_trip:
+        assert type(run_code.metadata['tool_returns']['1']) is ToolReturnPart
+    *nested, odd = to_jsonable_python(run_code.metadata['tool_returns']).values()
+    assert [(value['part_kind'], value['content']) for value in nested] == [
+        ('tool-return', '[cleared with the enclosing result]'),
+        ('tool-return', '[cleared with the enclosing result]'),
+    ]
+    assert odd is None
+    assert own.content == '[tool result cleared]'
+    assert own.metadata['tool_returns'] == own_metadata['tool_returns']
+
+
+async def test_clearing_drops_a_nested_return_dicts_file_digests() -> None:
+    """The digests of a nested return's original files don't outlive its cleared content."""
+    nested = {'part_kind': 'tool-return', 'content': 'secret', 'content_file_digests': ['abc'], 'tool_name': 'f'}
+    metadata = {'code_mode': True, 'tool_returns': {'1': nested}}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Go')]),
+        ModelResponse(parts=[ToolCallPart('run_code', {}, tool_call_id='rc')]),
+        ModelRequest(parts=[ToolReturnPart('run_code', 'ran', tool_call_id='rc', metadata=metadata)]),
+        ModelResponse(parts=[TextPart('Done')]),
+    ]
+
+    [run_code] = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+
+    assert run_code.metadata['tool_returns']['1'] == {
+        'part_kind': 'tool-return',
+        'content': '[cleared with the enclosing result]',
+        'tool_name': 'f',
+    }
