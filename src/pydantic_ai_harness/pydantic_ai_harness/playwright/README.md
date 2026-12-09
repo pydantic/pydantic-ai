@@ -581,6 +581,17 @@ These paths stay outside the policy:
   APIs until they navigate. A tab already open when the session attaches is checked
   only for each request's first URL until it loads a new document, so the browser
   follows a redirect from it to a refused host.
+- **Speculation rules in declarative closed shadow DOM.** A `<template
+  shadowrootmode="closed">` element carrying `<script type="speculationrules">`
+  is attached by Chromium's HTML parser outside `Element.prototype.attachShadow`
+  with `shadowRoot === null`, so the page observer does not reach it. Read-back
+  remains blocked by the tool URL re-checks.
+- **`103 Early Hints` and `<link rel="preconnect">`.** HTTP/2 `103 Early Hints`
+  `Link` preloads and preconnects, and `<link rel="preconnect">` hints, bypass
+  DevTools `Fetch` interception.
+- **Browser-generated reports and payment manifests.** `Reporting API` reports,
+  Network Error Logging (NEL) reports, and `PaymentRequest` method-manifest
+  requests bypass DevTools `Fetch` interception wherever Chromium sends them.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.
@@ -600,8 +611,8 @@ still refused until you opt out of `block_private_addresses`.
 
 Enforcement is at three layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
-`navigate`), and `get_text`, `snapshot`, `screenshot` and the navigation and
-interaction tools re-check the resulting URL and bounce to `about:blank` so
+`navigate`), and `get_text`, `snapshot`, `screenshot`, `tabs` and the navigation
+and interaction tools re-check the resulting URL and bounce to `about:blank` so
 disallowed content never reaches the model. Service workers are blocked in a new
 browser context so their traffic cannot slip past the route guard; [Reusing the
 default context](#reusing-the-default-context) covers what an inherited context

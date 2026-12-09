@@ -12,6 +12,7 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
     nullcontext,
+    suppress,
 )
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -167,6 +168,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -657,6 +659,7 @@ def create_shell(
         send_input=lambda text, images: shell.send_input(text, images=images),
         wake=None if headless else (lambda: shell.wake()),
         can_wake=None if headless else (lambda: shell.can_wake),
+        idle=lambda: shell.idle,
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
         setting=context.setting,
@@ -690,6 +693,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -866,6 +870,16 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
     total = session_usage(messages, auxiliary=session.auxiliary_usage).total
     status.cost = total.cost
     status.cost_is_lower_bound = bool(total.unmeasured_requests)
+
+
+_DROPPED_SHOWN = 20
+_PREVIEW_CHARS = 200
+
+
+def _preview(text: str) -> str:
+    """One line of dropped input, cut to `_PREVIEW_CHARS`."""
+    line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
+    return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
 @dataclass(kw_only=True)
@@ -1075,7 +1089,24 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
-        """End this session's plugins and leave the process's live sessions."""
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        dropped = [
+            *((text, ' (steering)') for text in self.session.unread_steering),
+            *((entry.text, '') for entry in self._queued_prompts()),
+        ]
+        shown = self.process.live.shown_console
+        out = self.console if self.terminal is not None or shown is None else shown
+        where = '' if out is self.console else f' in session {self.session.conversation_id}'
+        if dropped:
+            lines = [
+                f'Input that never ran{where} is dropped:',
+                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
+            ]
+            if len(dropped) > _DROPPED_SHOWN:
+                lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
+            # Best-effort: a console that can't encode the preview must not keep the session from closing.
+            with suppress(UnicodeError, OSError):
+                out.print('\n'.join(lines), style=theme.color(theme.WARNING), markup=False, highlight=False)
         self.process.live.leaving(self)
         try:
             try:
@@ -1548,6 +1579,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if terminal is not None:
             self.process.live.focused = self.live_session.id
             self.process.live.composer = not terminal.lines
+            self.process.live.shown_console = self.console
         self.bind(terminal.editor if terminal is not None else None)
         # Both now hold every image; each keeps those its own texts use, so none counts twice against the limit.
         self._retain_images()
@@ -1835,7 +1867,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
         configured = self._workspace_capabilities()
         try:
-            place = shell_line_workspace(configured, self.session.messages)
+            with self.session.shell_line_scope():
+                place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
