@@ -254,7 +254,7 @@ class TestConfiguration:
             'description',
             'defer_loading',
         }
-        assert set(params['required']) == {'model', 'question'}
+        assert set(params['required']) == {'question'}
 
     def test_agent_spec_loads_the_capability(self) -> None:
         agent = Agent.from_spec(

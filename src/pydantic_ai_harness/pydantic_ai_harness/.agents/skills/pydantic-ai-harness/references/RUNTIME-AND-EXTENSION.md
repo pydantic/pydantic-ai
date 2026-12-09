@@ -677,7 +677,7 @@ Python-only. Pass those instances with the
 `capabilities=` keyword of `Agent.from_spec`/`Agent.from_file`, which adds them to the spec's list.
 Keep secrets out of spec files and let capabilities read their env vars.
 
-`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string and `tools` is
+`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string (or, for `ApprovalReviewer`, omitted) and `tools` is
 `'all'`, a name list, or a metadata match. A live model, predicate selector, and the `on_verdict` or
 `on_review` callback are code-only.
 
