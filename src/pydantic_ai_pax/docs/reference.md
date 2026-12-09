@@ -3859,8 +3859,8 @@ its agent folders are not loaded, as they would not be on this machine. Run `/tr
 repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
 rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/sandbox` picks up the
 new decision. The lowest trust a sandbox conversation has run with is kept in `sessions.db`, so rewinding or
-restarting can't raise it either. If that database stays locked for 30 seconds, or another session lowered the
-trust meanwhile, the run stops instead of guessing.
+restarting can't raise it either. If that database stays locked (a run waits up to a minute), or another
+session lowered the trust meanwhile, the run stops instead of guessing.
 
 A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes
