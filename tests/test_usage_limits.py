@@ -80,6 +80,7 @@ def test_response_token_limit() -> None:
 
 
 def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
+    """Not a VCR test: the refusal happens before any request is sent, so there is no provider exchange to record."""
     test_agent = Agent(TestModel(custom_output_text='This response exceeds the response tokens limit by a few!'))
 
     usage = RunUsage(output_tokens=11)
@@ -94,6 +95,8 @@ def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
 
 
 def test_output_tokens_limit_allows_carried_in_usage_at_the_limit() -> None:
+    """Not a VCR test: pins the strict `>` boundary with a stub response that reports zero output tokens, which a recorded response cannot."""
+
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1))
 
@@ -107,6 +110,7 @@ def test_output_tokens_limit_allows_carried_in_usage_at_the_limit() -> None:
 
 
 def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
+    """Not a VCR test: the parent's second request must never be sent, so there is nothing to record for it."""
     delegate_agent = Agent(TestModel(custom_output_text='this response has more than five tokens!'))
     parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))
 
@@ -127,6 +131,8 @@ def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> N
 
 
 async def test_output_tokens_limit_refuses_compact_history_before_compaction() -> None:
+    """Not a VCR test: a declined compaction sends no request, so there is no provider exchange to record."""
+
     class DeclineCompaction(AbstractCapability[object]):
         async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
             """Decline compaction."""
@@ -173,6 +179,7 @@ class SubmitOutputIn(AbstractCapability[object]):
     ],
 )
 async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, streamed: bool) -> None:
+    """Not a VCR test: the run must refuse before sending any request, so there is no provider exchange to record."""
     sent: list[int] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
