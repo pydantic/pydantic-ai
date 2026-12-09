@@ -314,6 +314,12 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """Save the trust the run's sandbox is held to before the model sees anything, so a failed run saves it too."""
         if (ref := _owned(ctx.workspace.ref)) is not None:
             await self.plugin.sync_trust(ref, run_folder_authority(), *_recorded_authority(ctx.messages))
+            # Another session may have lowered it since the workspace was attached, which capabilities already read.
+            held = self.plugin.sandbox(ref, ctx.messages).hold()
+            if TRUST_ORDER.index(held) < TRUST_ORDER.index(ctx.workspace.authority):
+                raise UserError(
+                    "Another session lowered this sandbox's trust as the run started: send the prompt again."
+                )
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse

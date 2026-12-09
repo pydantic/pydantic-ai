@@ -3522,16 +3522,58 @@ async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
     assert seen == ['operator', 'operator']
 
 
+def trust_session(
+    checkout: Path, tmp_path: Path, *, trusted: bool
+) -> tuple[Session[None, str], SandboxPlugin, list[Authority]]:
+    """A session running in the `fake` sandbox, with `sessions.db` in `tmp_path`, and the authority each run's workspace had."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.workspace.authority)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout, database=tmp_path / 'settings.db')
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    loaded.host.conversation = session
+    return session, plugin_of(loaded), seen
+
+
 @pytest.mark.parametrize('stored', [-1, 3, 'operator'])
-async def test_a_saved_trust_that_is_not_a_level_stops_the_run(tmp_path: Path, stored: object) -> None:
-    """A hand-edited `sessions.db` can't grant trust: a value that isn't a level raises instead."""
-    store = SandboxTrustStore(tmp_path / 'sessions.db')
-    ref = WorkspaceRef(provider='fake', id='box')
-    await store.lower(ref, 'none')
-    with closing(sqlite3.connect(store.database)) as connection, connection:
+async def test_a_saved_trust_that_is_not_a_level_stops_the_run(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, stored: object
+) -> None:
+    """A hand-edited `sessions.db` can't grant trust: a value that isn't a level stops the run."""
+    session, plugin, _ = trust_session(checkout, tmp_path, trusted=True)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    with closing(sqlite3.connect(tmp_path / 'sessions.db')) as connection, connection:
         connection.execute('UPDATE pax_sandbox_trust SET level = ?', (stored,))
     with pytest.raises(UserError, match='is not a trust level'):
-        await store.lower(ref, 'operator')
+        await session.prompt('again')
+
+
+async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A workspace attached before another session saved a lower trust isn't run with: the next run gets the lower one."""
+    session, plugin, seen = trust_session(checkout, tmp_path, trusted=True)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    with pytest.raises(UserError, match='Another session lowered'):
+        await session.prompt('again')
+    await session.prompt('once more')
+    assert seen[0] == 'operator' and seen[-1] == 'none'
 
 
 async def test_a_sandbox_cached_while_its_trust_is_read_is_held_to_it(
