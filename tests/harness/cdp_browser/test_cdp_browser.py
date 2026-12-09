@@ -1861,7 +1861,9 @@ class TestCDPBrowserProfile:
         monkeypatch.setattr(os, 'getpid', lambda: 2**22 + 1)
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
         monkeypatch.undo()
-        with pytest.raises(RuntimeError, match='did not start with these settings'):
+        with pytest.raises(
+            RuntimeError, match=r'Chrome \(PID \d+\) on .* was started by a CDPBrowser process that has ended'
+        ):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
 
     async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
@@ -1915,6 +1917,7 @@ class TestCDPBrowserProfile:
 
     def test_from_spec_takes_a_profile_and_extra_args(self):
         capability = CDPBrowser[None].from_spec(user_data_dir='~/profile', extra_args=['--lang=en'])
-        assert (capability.user_data_dir, capability.extra_args) == ('~/profile', ('--lang=en',))
+        assert (capability.user_data_dir, capability.extra_args) == (Path('~/profile'), ('--lang=en',))
+        assert CDPBrowser(user_data_dir='~/p') == CDPBrowser(user_data_dir=Path('~/p'))
         assert CDPBrowser[None].from_spec().extra_args == ()
         assert CDPBrowser(extra_args=['--lang=en']) == CDPBrowser(extra_args=('--lang=en',))

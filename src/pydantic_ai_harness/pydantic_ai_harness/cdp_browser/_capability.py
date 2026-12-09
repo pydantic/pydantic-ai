@@ -170,9 +170,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
-        # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
+        # Normalized, so the same settings given in either form compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = check_extra_args(self.extra_args)
+        if self.user_data_dir is not None:
+            self.user_data_dir = Path(self.user_data_dir)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )

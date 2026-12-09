@@ -280,7 +280,14 @@ async def _attach_or_launch(
             await attach.aclose()
         else:
             stack.push_async_exit(attach)
-            if await _recorded_owner(profile, ws_url) != owner:
+            record = await _launch_record(profile, ws_url)
+            if record is not None and not _launcher_alive(record):
+                raise RuntimeError(
+                    f'Chrome (PID {", ".join(map(str, await browser_pids(client)))}) on {profile} was started by a CDPBrowser process that '
+                    'has ended (on Windows, by any other CDPBrowser process), and is not used without the egress '
+                    'controls that process held: stop it, or use another user_data_dir.'
+                )
+            if record is None or record.get('owner') != owner:
                 raise RuntimeError(
                     f'A Chrome that CDPBrowser did not start with these settings is running on {profile}: '
                     'close it, or use another user_data_dir.'
@@ -371,15 +378,18 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
     A Chrome started on a profile another Chrome already holds hands over to it and exits, so the port file can be that
     other Chrome's, which this launch's settings must not be recorded for.
     """
-    info = await client.send('SystemInfo.getProcessInfo')
-    processes = info.get('processInfo')
-    browser = [
+    if await browser_pids(client) != [process.pid]:
+        raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
+
+
+async def browser_pids(client: CDPClient) -> list[object]:
+    """The process ids Chrome reports for its browser process."""
+    processes = (await client.send('SystemInfo.getProcessInfo')).get('processInfo')
+    return [
         entry.get('id')
         for entry in (processes if is_object_list(processes) else [])
         if is_str_keyed_dict(entry) and entry.get('type') == 'browser'
     ]
-    if browser != [process.pid]:
-        raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
 
 
 def reset_site_state(profile: Path) -> None:
@@ -471,21 +481,19 @@ def write_replacing(path: Path, text: str) -> None:
     os.replace(file.name, path)
 
 
-async def _recorded_owner(profile: Path, ws_url: str) -> str | None:
-    """The `owner` a launch recorded for the Chrome at `ws_url`, or `None` if that Chrome's launch recorded none."""
+async def _launch_record(profile: Path, ws_url: str) -> dict[str, object] | None:
+    """The record a launch on `profile` wrote for the Chrome at `ws_url`, or `None` if that Chrome's launch wrote none."""
     try:
         record = json.loads(await anyio.Path(profile / OWNER_FILE).read_text())
     except (OSError, ValueError):
         return None
-    if not is_str_keyed_dict(record) or record.get('devtools') != ws_url:
-        return None
-    # The Chrome's egress proxies and download denial live in the launching process, so a Chrome that outlived it
-    # has neither.
+    return record if is_str_keyed_dict(record) and record.get('devtools') == ws_url else None
+
+
+def _launcher_alive(record: Mapping[str, object]) -> bool:
+    """Whether the process that launched a recorded Chrome still runs: its egress proxies and download denial live there."""
     launcher = record.get('launcher')
-    if not isinstance(launcher, int) or not process_alive(launcher):
-        return None
-    owner = record.get('owner')
-    return owner if isinstance(owner, str) else None
+    return isinstance(launcher, int) and process_alive(launcher)
 
 
 async def existing_devtools_url(profile: Path) -> str | None:
