@@ -415,7 +415,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, pages lose WebRTC, WebTransport, `WebSocketStream` and FedCM, whose traffic no guard sees; workers, isolated sandboxed iframes and documents loaded before attachment keep some of them.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, and browser-generated reports and payment manifests stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,
@@ -483,8 +483,14 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
-- The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
-  interception, including navigations page scripts start. DNS rebinding on HTTP requests is not covered.
+- The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`
+  interception, including navigations page scripts start. DNS rebinding on HTTP requests is not covered, and neither
+  are the preloads or connections that a permitted server's `103 Early Hints` response triggers. Traffic other than
+  HTTP requests and WebSockets is not covered: block it with an egress firewall.
+- Under any policy, pages lose FedCM, the Reporting API, Network Error Logging, Web Payments and network prediction
+  (prefetch, prerender, preconnect), whose requests the guard does not see. `<link rel="prefetch">` still loads, under
+  the egress policy. `chrome-headless-shell` keeps network prediction on, so set `chrome_path` only to Chrome or
+  Chromium.
 - `Page.captureScreenshot` returns image content (5 MB cap). Dialogs are dismissed; downloads are denied.
 - WebSocket connections go through a local proxy that applies the egress policy to their host and port.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").

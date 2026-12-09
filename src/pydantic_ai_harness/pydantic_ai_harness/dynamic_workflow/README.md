@@ -373,8 +373,8 @@ DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 ```
 
 `max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no
-default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets and
-blocks the workflow thread under Temporal. Set `max_duration_seconds` to stop such loops. A partial
+default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set
+`max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial
 limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the
 separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of
 `max_duration_seconds` and still works, with a warning.
@@ -541,8 +541,14 @@ Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflo
 sub-agent whose model requests should run as activities, then register every agent with its own
 `AgentPlugin`. The script runs in workflow code, like [Code Mode's `run_code`](../code_mode/README.md#temporal-durability),
 and is re-executed during replay against the recorded sub-agent results.
-Unlike Code Mode, a `max_duration_seconds` you set still applies inside the workflow, so a script that
-runs close to it can stop at a different point on replay and cause a `NondeterminismError`.
+As in Code Mode, `max_duration_seconds` doesn't apply there: a limit that fired on the run but not on
+replay would make the replay silently take another path, since Temporal matches recorded activities by
+type, not input. The cost: a script that never yields can hold the worker, and only Temporal's
+deadlock detector flags it, failing the workflow task after 2 seconds.
+
+`DynamicWorkflow` doesn't support `AzureDurableTaskDurability` yet: the script would run in
+orchestrator code, where nothing stops one that computes forever, so `run_workflow` raises
+`UserError` there ([#14974](https://github.com/pydantic/pydantic-ai/issues/14974)).
 
 ## Running under other durable engines
 
