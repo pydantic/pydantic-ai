@@ -72,6 +72,9 @@ jobs:
         # A label added with `GITHUB_TOKEN` starts no workflow, so this does not run this job again.
         run: gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" -f 'labels[]=ci:full' --silent
       - name: Rerun the latest CI run of the pull request head
+        # A `douwebot` request on a pull request that already carries `ci:full` is on the full tier already, so
+        # rerunning would only repeat, or cancel and restart, a full run. The event's labels include the new one.
+        if: github.event.label.name == 'ci:full' || !contains(github.event.pull_request.labels.*.name, 'ci:full')
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

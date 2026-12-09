@@ -802,7 +802,8 @@ requires, it reruns this pull request's latest `CI` run for the head commit (can
 waiting for it first when in progress), so `classify` re-reads the labels. It does nothing without a run, since the
 next push already reads the label, and does nothing for a fork's pull request, which is `full` already and has no
 write token. When the label is `douwebot`, it also adds `ci:full`, because the bot removes `douwebot` once it has
-reviewed and the pushes after the review should keep the full tier. A label added with `GITHUB_TOKEN` starts no
+reviewed and the pushes after the review should keep the full tier. A `douwebot` request on a pull request that
+already carries `ci:full` reruns nothing, since its runs are on the full tier already. A label added with `GITHUB_TOKEN` starts no
 workflow, so that does not start `ci-full-tier.yml` again. The sender check runs in its own read-only job, and only
 the rerun job holds the per-PR concurrency group, so an unrelated or unauthorized label event never cancels a rerun
 already in flight.
