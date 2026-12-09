@@ -2309,14 +2309,14 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     assert reopened.load().busy_delivery == 'next-checkpoint'
     assert reopened.load().question_placement == 'composer'
     assert reopened.load().input_bindings == InputBindings(
-        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='alt-a', queue='alt-q'
+        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='f4'
     )
     store.set(
         'input.bindings',
-        {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter', 'question': 'f2', 'queue': 'ctrl-t'},
+        {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter', 'question': 'alt-a', 'queue': 'ctrl-t'},
     )
     assert SettingsStore(store.path).load().input_bindings == InputBindings(
-        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='ctrl-t'
+        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='alt-a', queue='ctrl-t'
     )
     reopened = SettingsStore(store.path)
     saved = reopened.overrides()
@@ -2389,19 +2389,19 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
     assert SettingsStore(store.path).load().input_bindings == InputBindings(send='ctrl-s')
 
     # Rebinding question/queue via `/input` keeps `input.bindings` v2.78-safe while restoring all five keys here.
-    await menu.actions['question'](ScriptedDialogs([Pick(value='f2')]))
+    await menu.actions['question'](ScriptedDialogs([Pick(value='alt-a')]))
     await menu.actions['queue'](ScriptedDialogs([Pick(value='ctrl-t')]))
     assert load_as_v278(store.path) == LegacyInputBindings(send='ctrl-s')
     assert SettingsStore(store.path).load().input_bindings == InputBindings(
-        send='ctrl-s', question='f2', queue='ctrl-t'
+        send='ctrl-s', question='alt-a', queue='ctrl-t'
     )
 
     # Binding send to a new key (`ctrl-t`) and newline to `enter` (which collides with v2.78's default send)
     # must omit both from the legacy row so v2.78 does not crash on collision, while this build restores all five.
-    store.set('input.bindings', {'send': 'ctrl-t', 'newline': 'enter', 'question': 'f2', 'queue': 'f4'})
+    store.set('input.bindings', {'send': 'ctrl-t', 'newline': 'enter', 'question': 'alt-a', 'queue': 'alt-q'})
     assert load_as_v278(store.path) == LegacyInputBindings(steer='alt-enter')
     assert SettingsStore(store.path).load().input_bindings == InputBindings(
-        send='ctrl-t', steer='alt-enter', newline='enter', question='f2', queue='f4'
+        send='ctrl-t', steer='alt-enter', newline='enter', question='alt-a', queue='alt-q'
     )
 
     # Resetting `input.bindings` clears both the legacy row and the companion row.
@@ -2415,9 +2415,9 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
-            ('{"question": "f2", "queue": "f4"}',),
+            ('{"question": "alt-a", "queue": "alt-q"}',),
         )
-    assert SettingsStore(store.path).load().input_bindings == InputBindings(question='f2', queue='f4')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(question='alt-a', queue='alt-q')
 
     # A future build saving unknown action names, unknown keys, or cross-version collisions loads gracefully here.
     with closing(sqlite3.connect(store.path)) as connection, connection:

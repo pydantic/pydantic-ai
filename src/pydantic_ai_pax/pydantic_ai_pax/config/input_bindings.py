@@ -64,8 +64,8 @@ class InputBindings(BaseModel):
     send: str = 'enter'
     steer: str = 'alt-enter'
     newline: str = 'shift-enter'
-    question: str = 'alt-a'
-    queue: str = 'alt-q'
+    question: str = 'f2'
+    queue: str = 'f4'
 
     @model_validator(mode='after')
     def distinct_actions(self) -> 'InputBindings':

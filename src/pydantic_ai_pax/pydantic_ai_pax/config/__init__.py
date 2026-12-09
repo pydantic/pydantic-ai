@@ -197,7 +197,7 @@ class Settings(BaseModel):
         default='picker',
         description=(
             'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
-            'your draft and keys, and the question binding (Alt+A by default) reviews the choices.'
+            'your draft and keys, and the question binding (F2 by default) reviews the choices.'
         ),
     )
     request_limit: int = Field(

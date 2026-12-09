@@ -1373,7 +1373,7 @@ class PluginHost(Generic[DepsT]):
     ) -> AskUserResponse | None:
         """Ask `request` in the session's terminal composer: it waits above the draft until it is answered.
 
-        It never takes the composer's focus: the configured question key (Alt+A by default) does. With `approval`, the request asks whether a held tool call
+        It never takes the composer's focus: the configured question key (F2 by default) does. With `approval`, the request asks whether a held tool call
         may run, so only a choice made with that focus answers it; text sent from the composer never does.
         `preamble` is printed in the session's transcript first, as `TerminalAnswerer` prints a held command.
 

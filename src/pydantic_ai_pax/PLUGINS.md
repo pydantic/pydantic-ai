@@ -1694,7 +1694,7 @@ is restored on exit, and the question and your picks are printed to the transcri
 
 With `input.questions=composer`, each question instead waits above the composer without
 taking focus or changing the draft, cursor, undo history, or attachments. The configured question key
-(Alt+A by default) focuses its
+(F2 by default) focuses its
 numbered picker and returns to the composer; the configured send key (Enter by default)
 or an option's number selects. Ctrl+C while focused declines the whole request, and Esc
 backs out of custom entry or returns from choices to the composer. The composer's own key
@@ -1728,7 +1728,7 @@ session`, and `Deny`; a typed answer denies the call with it as the reason. The 
 picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
 replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
 `approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
-approvals wait in the live composer without taking focus and require explicit focus (Alt+A by default) before a choice
+approvals wait in the live composer without taking focus and require explicit focus (F2 by default) before a choice
 authorizes a call. Generic
 send, steering, queue actions, custom text, and remembered question routing never
 approve tools. On that path, each held command is printed once its own approval's choices are the
@@ -3554,7 +3554,7 @@ streamed, such as `FileWrittenEvent`, are not saved and are not sent again.
 A plugin that answers `ask_user` questions or held calls itself, such as a replacement
 for the built-in `ask_user`, asks in the session's composer with
 `await self.host.ask_in_composer(request)`. The request waits above the draft without
-taking its focus; the configured question key (Alt+A by default) focuses it. Pass `approval=True` for a held call, which only a
+taking its focus; the configured question key (F2 by default) focuses it. Pass `approval=True` for a held call, which only a
 choice made with that focus answers, and `preamble` for text printed in the transcript
 just before the request appears, such as the held command. A session the terminal does
 not show keeps the request until the terminal shows it, so race it with another way to
@@ -3576,7 +3576,7 @@ editor's input reader, and restores the editor and its draft when the block exit
 The editor remains active during agent turns. By default, Enter queues a separate
 turn with its own `turn_start` and `turn_end` hooks. Opt-in
 `input.busy_delivery=next-checkpoint` instead steers new busy composer prompts
-through the same native enqueue path described below. The configured queue key (Alt+Q by default) shows the saved delivery
+through the same native enqueue path described below. The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers
 questions or grants approval. With saved edits or older queued entries, Send opens

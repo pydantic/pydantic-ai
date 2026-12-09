@@ -214,7 +214,7 @@ class PromptQuestions:
                 queue()
         return True
 
-    def hint(self, *, send_label: str, newline_label: str, question_label: str = 'Alt+A') -> str:
+    def hint(self, *, send_label: str, newline_label: str, question_label: str) -> str:
         """Describe what the effective send key does in the current question context."""
         if self.focused:
             return f'{send_label}: choose - {question_label} composer - {newline_label} newline'
@@ -239,7 +239,7 @@ class PromptQuestions:
         height: int,
         send_label: str = 'Enter',
         newline_label: str = 'Ctrl+J',
-        question_label: str = 'Alt+A',
+        question_label: str = 'F2',
     ) -> tuple[str, ...]:
         """Pending target, focused choices, or an explicit draft routing preview."""
         if self.menu is None:

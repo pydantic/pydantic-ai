@@ -138,8 +138,8 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
 | <kbd>Ctrl</kbd>+<kbd>J</kbd> | Insert a newline, including when Shift+Enter arrives as plain Enter. On Windows it steers. |
-| <kbd>Alt</kbd>+<kbd>A</kbd> (<kbd>Option</kbd>+<kbd>A</kbd>) | With `input.questions=composer`, review a pending question or approval without losing your draft. |
-| <kbd>Alt</kbd>+<kbd>Q</kbd> (<kbd>Option</kbd>+<kbd>Q</kbd>) | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode. |
+| <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft (configurable in `/input`). |
+| <kbd>F4</kbd> | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode (configurable in `/input`). |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
@@ -150,7 +150,7 @@ labels. `/input test` safely shows the keys your connection actually reports; Ct
 closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
 stay unchanged unless you remap them. Mac hints use Return and Option.
 
-Alt+Q (Option+Q on Mac; configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
+F4 (configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
 **next checkpoint**, after current tool work and before the next feasible model
 request. With older queued entries or a saved edit, choose **Steer/promote** at the
 next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
@@ -256,7 +256,7 @@ an answer with the arrow keys and <kbd>Enter</kbd>, or press its number. **Other
 your own answer. <kbd>Esc</kbd> declines; the model is told, and carries on with a choice it states.
 
 To keep typing while questions and approvals wait, set `input.questions` to `composer` in `/input`.
-Press <kbd>Alt</kbd>+<kbd>A</kbd> (<kbd>Option</kbd>+<kbd>A</kbd> on Mac; configurable in `/input`) to review a waiting question's choices; press it again to return to your draft. Sending
+Press <kbd>F2</kbd> (configurable in `/input`) to review a waiting question's choices; <kbd>F2</kbd> returns to your draft. Sending
 your draft while a question waits offers **Answer this question** or **Queue follow-up**, with a
 remember-my-choice option. It never approves tools: approvals require explicitly focusing their choices.
 

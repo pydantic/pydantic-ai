@@ -206,7 +206,7 @@ module whose Plugin returns AskUser(answerer=...) from get_capabilities with you
 own async answerer; see PLUGINS.md.
 
 With input.questions set to composer, pending questions and approvals keep
-composer focus, cursor, undo history, draft and attachments intact. Alt+A
+composer focus, cursor, undo history, draft and attachments intact. F2
 (configurable) focuses choices and returns to the composer. Sending a draft while a question waits
 offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
 resets it. Each later question in a batch requires review or an explicit routing
@@ -221,7 +221,7 @@ shows decoded keys/actions without submitting, interrupting, or
 showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
 fallback in the composer and custom answers, never question confirmation, except
 on Windows, where Ctrl+Enter and Ctrl+J steer.
-Alt+Q (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
+F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 
 The inline `ask_user_question` picker also offers `Other (type answer)`.

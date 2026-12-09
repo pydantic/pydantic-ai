@@ -69,7 +69,7 @@ def test_defaults_aliases_and_collisions() -> None:
     settings = Settings()
     assert (settings.keyboard_labels, settings.question_submit) == ('neutral', 'ask')
     assert [
-        settings.input_bindings.action(key) for key in ('enter', 'alt-enter', 'shift-enter', 'ctrl-j', 'alt-a', 'alt-q')
+        settings.input_bindings.action(key) for key in ('enter', 'alt-enter', 'shift-enter', 'ctrl-j', 'f2', 'f4')
     ] == [
         'send',
         'steer',
@@ -80,29 +80,31 @@ def test_defaults_aliases_and_collisions() -> None:
     ]
     assert InputBindings(send='ctrl-enter').action('enter') == 'send'
     assert InputBindings(steer='option-enter').action('alt-enter') == 'steer'
-    assert InputBindings(question='option-s', queue='cmd-shift-enter').action('alt-s') == 'question'
-    assert InputBindings(question='option-s', queue='cmd-shift-enter').action('super-shift-enter') == 'queue'
-    assert InputBindings(question='f2', queue='f4').action('f2') == 'question'
-    assert InputBindings(question='f2', queue='f4').action('f4') == 'queue'
-    assert InputBindings(question='ctrl-t').action('ctrl-t') == 'question'
+    assert InputBindings(question='option-a', queue='cmd-shift-enter').action('alt-a') == 'question'
+    assert InputBindings(question='option-a', queue='cmd-shift-enter').action('super-shift-enter') == 'queue'
+    assert InputBindings(question='ctrl-t', queue='alt-q').action('ctrl-t') == 'question'
+    assert InputBindings(question='ctrl-t', queue='alt-q').action('alt-q') == 'queue'
     for key in ('ctrl-enter', 'ctrl-shift-enter', 'ctrl-m', 'enter'):
         with pytest.raises(ValidationError, match='collide'):
             InputBindings(newline=key)
-    for key in ('enter', 'alt-q', 'option-q'):
+    for key in ('enter', 'f4'):
         with pytest.raises(ValidationError, match='collide'):
             InputBindings(question=key)
+    with pytest.raises(ValidationError, match='collide'):
+        InputBindings(question='option-q', queue='alt-q')
     for key in ('ctrl-c', 'ctrl-j', 'ctrl-n', 'paste', 'escape', 'ctrl-x ctrl-s', 'a'):
         with pytest.raises(ValidationError, match='Choose a decoded key'):
             InputBindings(send=key)
     assert InputBindings().label('steer', keyboard='mac') == 'Option+Return'
     assert InputBindings().label('steer', keyboard='pc') == 'Alt+Enter'
-    assert InputBindings().label('question', keyboard='mac') == 'Option+A'
-    assert InputBindings().label('question', keyboard='pc') == 'Alt+A'
-    assert InputBindings().label('queue', keyboard='mac') == 'Option+Q'
-    assert InputBindings().label('queue', keyboard='neutral') == 'Alt+Q'
+    assert InputBindings().label('question', keyboard='mac') == 'F2'
+    assert InputBindings().label('queue', keyboard='mac') == 'F4'
+    assert InputBindings(question='alt-a', queue='alt-q').label('question', keyboard='mac') == 'Option+A'
+    assert InputBindings(question='alt-a', queue='alt-q').label('question', keyboard='pc') == 'Alt+A'
+    assert InputBindings(question='alt-a', queue='alt-q').label('queue', keyboard='mac') == 'Option+Q'
+    assert InputBindings(question='alt-a', queue='alt-q').label('queue', keyboard='neutral') == 'Alt+Q'
     assert InputBindings(steer='cmd-enter').label('steer', keyboard='mac') == 'Cmd+Return'
-    assert InputBindings(question='ctrl-t', queue='f4').label('question', keyboard='mac') == 'Ctrl+T'
-    assert InputBindings(question='ctrl-t', queue='f4').label('queue', keyboard='mac') == 'F4'
+    assert InputBindings(question='ctrl-t').label('question', keyboard='mac') == 'Ctrl+T'
 
 
 async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
@@ -113,11 +115,11 @@ async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
         assert await live.read() == 'one\ntwo\nthree'
         # Newline keeps naming Ctrl+J, which every terminal sends.
         live.input_changed = lambda: True
-        hint = 'Ctrl+S: send - Option+Q Delivery - Ctrl+J newline - /input'
+        hint = 'Ctrl+S: send - F4 Delivery - Ctrl+J newline - /input'
         assert live.input_hint() == hint
         assert live.key_label('steer') == 'Option+S'
-        assert live.key_label('question') == 'Option+A'
-        assert live.key_label('queue') == 'Option+Q'
+        assert live.key_label('question') == 'F2'
+        assert live.key_label('queue') == 'F4'
         assert hint in Text.from_ansi('\n'.join(live.frame())).plain
         live.steer = steered = Steered()
         live.feed('paste', 'steering')
@@ -189,8 +191,8 @@ async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
         'input.busy_delivery',
     } == rows.keys()
     assert menu.source.current(rows['send']) == 'enter'
-    assert menu.source.current(rows['question']) == 'alt-a'
-    assert menu.source.current(rows['queue']) == 'alt-q'
+    assert menu.source.current(rows['question']) == 'f2'
+    assert menu.source.current(rows['queue']) == 'f4'
     assert await menu.actions['send'](ScriptedDialogs([Back()])) == ()
     await menu.actions['send'](ScriptedDialogs([Pick(value='ctrl-s')]))
     assert context.settings.input_bindings.action('ctrl-s') == 'send'
@@ -202,12 +204,12 @@ async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
     await menu.actions['question'](ScriptedDialogs([Pick(value='ctrl-t')]))
     assert context.settings.input_bindings.question == 'ctrl-t'
     swapped_queue = await menu.actions['queue'](ScriptedDialogs([Pick(value='ctrl-t')]))
-    assert swapped_queue[-1] == 'Queue is now ctrl-t; Question moved to alt-q.'
-    assert (context.settings.input_bindings.question, context.settings.input_bindings.queue) == ('alt-q', 'ctrl-t')
+    assert swapped_queue[-1] == 'Queue is now ctrl-t; Question moved to f4.'
+    assert (context.settings.input_bindings.question, context.settings.input_bindings.queue) == ('f4', 'ctrl-t')
     menu.source.reset(rows['queue'])
-    assert (context.settings.input_bindings.question, context.settings.input_bindings.queue) == ('ctrl-t', 'alt-q')
+    assert (context.settings.input_bindings.question, context.settings.input_bindings.queue) == ('ctrl-t', 'f4')
     menu.source.reset(rows['question'])
-    assert context.settings.input_bindings.question == 'alt-a'
+    assert context.settings.input_bindings.question == 'f2'
     result = await menu.actions['test'](ScriptedDialogs([]))
     assert isinstance(result, CloseMenu) and tested == [True]
     assert 'Saved' in menu.source.apply(rows['input.keyboard_labels'], 'mac')
@@ -352,7 +354,7 @@ async def test_follow_up_choice_does_not_answer_and_cancel_preserves_draft() -> 
             assert live.queued_messages == ('follow-up',)
             assert live.questions.menu is not None and responses == []
             live.feed('paste', 'keep this draft')
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[0].cancelled
@@ -369,11 +371,11 @@ async def test_a_focused_question_names_the_composer_keys_once() -> None:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             frame = Text.from_ansi('\n'.join(live.frame())).plain
             assert 'number/Enter select - Esc composer' in frame
-            assert 'Alt+A composer - Ctrl+J newline - Ctrl+C decline' in frame
+            assert 'F2 composer - Ctrl+J newline - Ctrl+C decline' in frame
             live.feed('3')  # Other: the menu's own footer now names Ctrl+C.
             frame = Text.from_ansi('\n'.join(live.frame())).plain
             assert 'Enter submits - Esc back - Ctrl+C decline' in frame
@@ -407,7 +409,7 @@ async def test_enter_on_a_highlighted_completion_completes_while_a_question_wait
             live.feed('enter')
             assert live.buffer.text in ('look at @notebook.md', 'look at @notes.md')
             assert not live.questions.routing and responses == []
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[0].cancelled
@@ -421,7 +423,7 @@ async def test_the_hint_row_shows_after_an_input_change_or_while_input_waits() -
 
         assert 'Ctrl+J newline' not in shown(), "with no input setting changed, the frame is main's"
         live.input_changed = lambda: True
-        assert 'Enter: send - Alt+Q Delivery - Ctrl+J newline - /input' in shown()
+        assert 'Enter: send - F4 Delivery - Ctrl+J newline - /input' in shown()
         live.input_changed = lambda: False
         live.questions.preference = lambda: 'follow-up'
         responses: list[AskUserResponse] = []
@@ -432,10 +434,10 @@ async def test_the_hint_row_shows_after_an_input_change_or_while_input_waits() -
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
-            assert 'Enter: queue follow-up - Alt+A choices' in shown()
+            assert 'Enter: queue follow-up - F2 choices' in shown()
             live.feed('paste', 'next step')
             live.feed('enter')
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[0].cancelled and live.queued_messages == ('next step',)
@@ -462,7 +464,7 @@ async def test_remembered_follow_up_queues_the_draft_without_routing() -> None:
             assert not live.questions.routing
             assert live.queued_messages == ('next step',) and live.buffer.text == ''
             assert live.questions.menu is not None and responses == []
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[0].cancelled
@@ -508,7 +510,7 @@ async def test_focused_question_uses_remapped_send_and_ctrl_j_only_inserts_newli
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-j')
             assert live.questions.menu is not None and live.questions.menu.cursor == 0
@@ -542,7 +544,7 @@ async def test_approval_requires_explicit_focus_regardless_of_question_preferenc
             live.feed('alt-enter')
             assert live.questions.menu is not None and responses == []
             assert live.queued_messages == ('Approve',)
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-j')
             assert responses == []
@@ -564,7 +566,7 @@ async def test_visible_queue_edit_keeps_id_order_and_entire_earlier_draft() -> N
         live.buffer.insert('earlier draft')
         live.buffer.cursor = 3
         earlier = live.buffer
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         assert 'e Edit - d Remove - s Steer' in '\n'.join(live.frame())
         live.feed('down')
@@ -587,7 +589,7 @@ async def test_a_key_the_queue_panel_does_not_handle_closes_it_and_reaches_the_d
     async with editor() as (live, _, _):
         live.submit('first')
         (first,) = live.queued_prompts()
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         assert 'e Edit - d Remove - s Steer' in '\n'.join(live.frame())
         live.feed('x')
@@ -601,7 +603,7 @@ async def test_typing_after_the_panels_entry_ran_reaches_the_draft(kind: str) ->
     """The entry selected in the queue panel runs while the panel is open; what is typed next still reaches the draft."""
     async with editor() as (live, _, _):
         live.submit('first')
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         assert await live.read() == 'first'
         if kind == 'letter':
@@ -618,19 +620,19 @@ async def test_visible_queue_remove_and_steer_cannot_execute_a_finished_entry() 
         live.submit('first')
         live.submit('second')
         live.buffer.insert('draft')
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         assert await live.read() == 'first'
         live.feed('s')  # Selected first already ran; never steer the next entry instead.
         assert steered == [] and live.queued_messages == ('second',)
         assert live.notice == 'That message is no longer queued.' and live.buffer.text == 'draft'
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         live.feed('s')
         assert steered == ['second'] and live.queued_messages == ()
         assert live.buffer.text == 'draft'
         live.submit('remove me')
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         live.feed('d')
         assert live.queued_messages == () and live.buffer.text == 'draft'
@@ -647,7 +649,7 @@ async def test_explicit_focused_approval_still_authorizes_only_its_current_call(
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
-            live.feed('alt-a')
+            live.feed('f2')
             live.feed('enter')  # Same decoder batch as focus: cannot authorize.
             assert not responses
             await anyio.lowlevel.checkpoint()
@@ -689,7 +691,7 @@ async def test_cancelled_question_keeps_images_and_queue_action_draft_inventory(
             tasks.cancel_scope.cancel()
         assert live.questions.menu is None and live.buffer is original
         live.submit('queued')
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         live.feed('e')
         live.paste('edited')
@@ -795,7 +797,9 @@ async def test_physical_enter_labels_follow_effective_bindings(
             tasks.start_soon(live.questions.ask, question_request())
             await anyio.wait_all_tasks_blocked()
             assert f'{alt}+Shift+{enter}' in live.questions.hint(
-                send_label=live.key_label('send'), newline_label=live.key_label('newline')
+                send_label=live.key_label('send'),
+                newline_label=live.key_label('newline'),
+                question_label=live.key_label('question'),
             )
             tasks.cancel_scope.cancel()
 
@@ -841,13 +845,13 @@ async def test_delivery_mode_is_persistent_and_reachable_without_queued_messages
             return context.set_setting(['input.busy_delivery', mode])
 
         live.remember_busy_delivery = remember
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         frame = '\n'.join(live.frame())
         assert 'New busy: after turn - m change - Esc close' in frame and 'e Edit' not in frame
         live.feed('e')  # Nothing is queued to edit, so the key closes the panel and types into the draft.
         assert live.buffer.text == 'e' and 'm change' not in '\n'.join(live.frame())
-        live.feed('alt-q')
+        live.feed('f4')
         await anyio.lowlevel.checkpoint()
         live.feed('m')
         assert context.settings.busy_delivery == 'next-checkpoint'
@@ -1079,7 +1083,7 @@ async def test_checkpoint_delivery_and_remembered_answer_never_approve_waiting_t
                     assert steered == ['Approve'] and not responses
                     assert not live.questions.focused
                     assert live.queued_messages == (('/help',) if older_entries else ())
-                    live.feed('alt-a')
+                    live.feed('f2')
                     await anyio.lowlevel.checkpoint()
                     live.feed('ctrl-c')
                 assert not decision(responses[0]).approved
@@ -1271,7 +1275,7 @@ async def test_image_answer_notice_clears_for_new_routing_or_question(boundary: 
                 live.feed('enter')
                 assert live.questions.routing
             else:
-                live.feed('alt-a')
+                live.feed('f2')
                 await anyio.lowlevel.checkpoint()
                 live.feed('enter')
                 await anyio.wait_all_tasks_blocked()
@@ -1293,9 +1297,9 @@ async def test_queue_edit_save_cannot_confirm_a_previously_focused_approval() ->
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
             live.submit('queued')
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
-            live.feed('alt-q')
+            live.feed('f4')
             await anyio.lowlevel.checkpoint()
             live.feed('e')
             assert not live.questions.focused and not live.questions.routing
@@ -1321,10 +1325,10 @@ async def test_a_key_that_closes_the_queue_panel_cannot_confirm_a_focused_approv
             await anyio.wait_all_tasks_blocked()
             if queued:
                 live.submit('queued')
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             assert live.questions.focused
-            live.feed('alt-q')
+            live.feed('f4')
             await anyio.lowlevel.checkpoint()
             live.feed('enter')
             await anyio.wait_all_tasks_blocked()
@@ -1388,11 +1392,11 @@ async def test_short_terminal_never_chooses_an_unseen_approval() -> None:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
             live.console.size = (40, 5)
-            live.feed('alt-a')
+            live.feed('f2')
             assert not live.questions.focused and 'Enlarge the terminal' in live.notice
             # Six rows leave the composer frame no room, so the focused approval takes the frame.
             live.console.size = (40, 6)
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             assert live.questions.focused
             assert any(row.startswith('> 1.') for row in Text.from_ansi('\n'.join(live.frame())).plain.splitlines())
@@ -1400,7 +1404,7 @@ async def test_short_terminal_never_chooses_an_unseen_approval() -> None:
             live.feed('enter')
             assert responses == [] and not live.questions.focused
             live.console.size = (80, 24)
-            live.feed('alt-a')
+            live.feed('f2')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert not decision(responses[0]).approved
@@ -1442,17 +1446,17 @@ async def test_second_queue_edit_after_history_search_keeps_the_original_compose
 
 async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_calibration() -> None:
     async with editor() as (live, _, _):
-        live.bindings = lambda: InputBindings(question='f2', queue='ctrl-t')
+        live.bindings = lambda: InputBindings(question='alt-a', queue='ctrl-t')
         live.keyboard_labels = lambda: 'mac'
         live.input_changed = lambda: True
-        assert live.input_action('f2') == 'no pending question'
+        assert live.input_action('alt-a') == 'no pending question'
         assert live.input_action('ctrl-t') == 'queue actions'
-        assert live.input_action('alt-a') == 'edit'
-        assert live.input_action('alt-q') == 'edit'
+        assert live.input_action('f2') == 'edit'
+        assert live.input_action('f4') == 'edit'
         assert 'Return: send - Ctrl+T Delivery - Ctrl+J newline - /input' in live.input_hint()
         live.submit('first')
         assert 'Ctrl+T Queue: Edit / Remove / Steer / Delivery' in live.input_hint()
-        live.feed('alt-q')
+        live.feed('f4')
         assert 'e Edit' not in '\n'.join(live.frame())
         live.feed('ctrl-t')
         await anyio.lowlevel.checkpoint()
@@ -1467,23 +1471,25 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
-            assert live.input_action('f2') == 'focus question'
+            assert live.input_action('alt-a') == 'focus question'
             frame = Text.from_ansi('\n'.join(live.frame())).plain
-            assert 'F2 review/answer; keep typing below' in frame
-            assert 'F2 choices' in live.input_hint()
-            live.feed('alt-a')
+            assert 'Option+A review/answer; keep typing below' in frame
+            assert 'Option+A choices' in live.input_hint()
+            live.feed('f2')
             assert not live.questions.focused
             live.console.size = (40, 5)
-            live.feed('f2')
+            live.feed('alt-a')
             assert not live.questions.focused and 'Enlarge the terminal' in live.notice
             live.console.size = (80, 24)
-            live.feed('f2')
+            live.feed('alt-a')
             await anyio.lowlevel.checkpoint()
             assert live.questions.focused
-            assert 'F2 composer - Ctrl+J newline - Ctrl+C decline' in Text.from_ansi('\n'.join(live.frame())).plain
-            live.feed('f2')
+            assert (
+                'Option+A composer - Ctrl+J newline - Ctrl+C decline' in Text.from_ansi('\n'.join(live.frame())).plain
+            )
+            live.feed('alt-a')
             assert not live.questions.focused
-            live.feed('f2')
+            live.feed('alt-a')
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[0].cancelled
