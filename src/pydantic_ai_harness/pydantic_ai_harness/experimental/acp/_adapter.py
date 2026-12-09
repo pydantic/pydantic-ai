@@ -325,6 +325,21 @@ class _ToolCallFields:
     kind: schema.ToolKind | None
     content: list[ToolCallContent] | None
     locations: list[schema.ToolCallLocation] | None
+    # Unbounded presenter title when `_bound_title` shortened or collapsed it, so approval prompts
+    # can surface the full command text on `execute` calls where clients hide `raw_input`.
+    full_title: str | None = None
+
+
+def _permission_content(turn: _TurnState, tool_call_id: str, fields: _ToolCallFields) -> list[ToolCallContent] | None:
+    """Attach bounded full command text to `request_permission` when an execute title was shortened."""
+    if fields.content is not None or fields.kind != 'execute' or fields.full_title is None:
+        return fields.content
+    text = _output_text(fields.full_title)
+    assert text is not None
+    items: list[ToolCallContent] = [acp.tool_content(acp.text_block(text))]
+    if tool_call_id in turn.terminal_calls:
+        items.append(acp.tool_terminal_ref(tool_call_id))
+    return items
 
 
 class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
@@ -930,11 +945,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         presentation = self._tool_presenter(call)
         presentation = absolutize(presentation, cwd) if presentation is not None else ToolCallPresentation()
         title = _bound_title(presentation.title) if presentation.title is not None else None
+        full_title = (
+            presentation.title
+            if presentation.title is not None and title is not None and title != presentation.title.strip()
+            else None
+        )
         return _ToolCallFields(
             title=title or call.tool_name,
             kind=presentation.kind or default_kind,
             content=list(presentation.content) or None,
             locations=list(presentation.locations) or None,
+            full_title=full_title,
         )
 
     async def _emit_event(self, turn: _TurnState, event: AgentStreamEvent) -> None:
@@ -1167,7 +1188,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 title=fields.title,
                 kind=fields.kind,
                 status='pending',
-                content=fields.content,
+                content=_permission_content(turn, call.tool_call_id, fields),
                 locations=fields.locations,
                 raw_input=bounded_jsonable(_raw_input(call)),
             ),

@@ -2896,6 +2896,12 @@ class TestToolInputAndOutputContent:
 
         assert starts['c-heredoc'].title == 'cat <<EOF > out.txt...'
         assert perms['c-heredoc'].title == 'cat <<EOF > out.txt...'
+        heredoc_content = perms['c-heredoc'].content
+        assert heredoc_content is not None and len(heredoc_content) == 1
+        assert isinstance(heredoc_content[0], schema.ContentToolCallContent)
+        assert isinstance(heredoc_content[0].content, schema.TextContentBlock)
+        assert heredoc_content[0].content.text.startswith('cat <<EOF > out.txt\n')
+        assert f'(truncated, {len(heredoc)} chars total)' in heredoc_content[0].content.text
 
         assert starts['c-long'].title is not None
         assert starts['c-long'].title.endswith('...')
@@ -3223,7 +3229,8 @@ class TestDisplayTerminalOutput:
         }
 
     async def test_denied_execute_call_reports_denial_and_null_exit_code(self) -> None:
-        delta = DeltaToolCall(name='shell', json_args=json.dumps({'command': 'rm -rf /tmp/x'}), tool_call_id='c-deny')
+        command = 'printf ok\nrm -rf /tmp/x'
+        delta = DeltaToolCall(name='shell', json_args=json.dumps({'command': command}), tool_call_id='c-deny')
         agent = Agent(_calls_tool_each_turn(delta))
 
         @agent.tool_plain(requires_approval=True)
@@ -3235,6 +3242,15 @@ class TestDisplayTerminalOutput:
         session_id = await self._start_with_terminal_output(adapter, client)
 
         await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+
+        # Approval prompt surfaces the full multi-line command while preserving the terminal ref.
+        [request] = client.permission_requests
+        assert request.title == 'printf ok...'
+        assert request.content is not None and len(request.content) == 2
+        assert isinstance(request.content[0], schema.ContentToolCallContent)
+        assert isinstance(request.content[0].content, schema.TextContentBlock)
+        assert request.content[0].content.text == command
+        assert request.content[1] == acp.tool_terminal_ref('c-deny')
 
         [done] = [u for u in _tool_progress_updates(client) if u.status == 'failed']
         assert done.field_meta == {
