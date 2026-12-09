@@ -347,14 +347,14 @@ async def _attach_or_launch(
             if record is not None and not _launcher_alive(record, profile):
                 pids = ', '.join(map(str, await browser_pids(client)))
                 raise RuntimeError(
-                    f'Chrome (PID {pids}) on {profile} was started by a CDPBrowser run that has ended (on Windows, '
+                    f'Chrome (PID {pids}) on {profile} was started by a `CDPBrowser` run that has ended (on Windows, '
                     'by any run in another process), and is not used without the egress controls that run held: '
-                    'stop it, or use another user_data_dir.'
+                    'stop it, or use another `user_data_dir`.'
                 )
             if record is None or record.get('owner') != owner:
                 raise RuntimeError(
-                    f'A Chrome that CDPBrowser did not start with these settings is running on {profile}: '
-                    'close it, or use another user_data_dir.'
+                    f'A Chrome that `CDPBrowser` did not start with these settings is running on {profile}: '
+                    'close it, or use another `user_data_dir`.'
                 )
             return client, True
     client = await stack.enter_async_context(launch())
@@ -398,23 +398,23 @@ def check_private(profile: Path) -> None:
     if getuid is None:
         if not profile.resolve().is_relative_to(Path.home().resolve()):
             raise RuntimeError(
-                f'{profile} is outside your home folder, which on Windows is the only place CDPBrowser can rely on '
-                'being private to you: use a user_data_dir under it.'
+                f'{profile} is outside your home folder, which on Windows is the only place `CDPBrowser` can rely on '
+                'being private to you: use a `user_data_dir` under it.'
             )
         return
     uid = getuid()
     info = profile.stat()
     if info.st_uid != uid or info.st_mode & 0o022:
         raise RuntimeError(
-            f'{profile} is owned by another user or writable by others, so CDPBrowser does not use a Chrome found '
-            'there: make it private to you, or use another user_data_dir.'
+            f'{profile} is owned by another user or writable by others, so `CDPBrowser` does not use a Chrome found '
+            'there: make it private to you, or use another `user_data_dir`.'
         )
     for parent in profile.resolve().parents:
         info = parent.stat()
         if info.st_uid not in (uid, 0) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
             raise RuntimeError(
-                f'{parent}, above {profile}, can be changed by another user, so CDPBrowser does not use a Chrome found '
-                'there: use a user_data_dir under a directory only you can change.'
+                f'{parent}, above {profile}, can be changed by another user, so `CDPBrowser` does not use a Chrome found '
+                'there: use a `user_data_dir` under a directory only you can change.'
             )
 
 
@@ -428,8 +428,8 @@ def claim_profile(profile: Path) -> None:
         return
     if any(profile.iterdir()):
         raise RuntimeError(
-            f'{profile} is not empty and CDPBrowser did not create it: CDPBrowser resets the site settings of the '
-            'profile it keeps, so give it a new or empty user_data_dir.'
+            f'{profile} is not empty and `CDPBrowser` did not create it: `CDPBrowser` resets the site settings of the '
+            'profile it keeps, so give it a new or empty `user_data_dir`.'
         )
     write_replacing(profile / OWNER_FILE, '{}')
 
@@ -488,8 +488,8 @@ def read_prefs(path: Path) -> object:
         return {}
     except ValueError:
         raise RuntimeError(
-            f'{path} is not valid JSON, so CDPBrowser cannot update its settings: remove it, or use another '
-            'user_data_dir.'
+            f'{path} is not valid JSON, so `CDPBrowser` cannot update its settings: remove it, or use another '
+            '`user_data_dir`.'
         ) from None
 
 

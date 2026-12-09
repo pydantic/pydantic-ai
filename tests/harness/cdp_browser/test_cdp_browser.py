@@ -1509,7 +1509,7 @@ class TestCDPBrowserProfile:
         """Such as a person's own Chrome profile, whose site settings a launch would reset."""
         profile = tmp_path / 'profile'
         (profile / 'Default').mkdir(mode=0o700, parents=True)
-        with pytest.raises(RuntimeError, match='is not empty and CDPBrowser did not create it'):
+        with pytest.raises(RuntimeError, match='is not empty and `CDPBrowser` did not create it'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert [path.name for path in profile.iterdir()] == ['Default'] and chrome.launches == []
 
@@ -1746,7 +1746,7 @@ class TestCDPBrowserProfile:
         profile = tmp_path / 'shared'
         async with launched(CDPBrowser(user_data_dir=profile, allowed_domains=['example.com'], session_scope='agent')):
             with pytest.raises(
-                RuntimeError, match='A Chrome that CDPBrowser did not start with these settings is running'
+                RuntimeError, match='A Chrome that `CDPBrowser` did not start with these settings is running'
             ):
                 await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
             assert len(chrome.launches) == 1
@@ -1991,7 +1991,7 @@ class TestCDPBrowserProfile:
 
             monkeypatch.setattr(os, 'kill', probe)
         with pytest.raises(
-            RuntimeError, match=r'Chrome \(PID \d+\) on .* was started by a CDPBrowser run that has ended'
+            RuntimeError, match=r'Chrome \(PID \d+\) on .* was started by a `CDPBrowser` run that has ended'
         ):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
 
@@ -2002,7 +2002,7 @@ class TestCDPBrowserProfile:
         chrome.ignore_close = True
         monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
-        with pytest.raises(RuntimeError, match='was started by a CDPBrowser run that has ended'):
+        with pytest.raises(RuntimeError, match='was started by a `CDPBrowser` run that has ended'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='`os.kill` cannot probe a process there')
@@ -2045,24 +2045,24 @@ class TestCDPBrowserProfile:
         assert 'hunter2' not in (profile / 'pydantic-ai-cdp-browser.json').read_text()
 
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
-        with pytest.raises(UserError, match=r'extra_args cannot set --disable-features, --proxy-server'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-features, --proxy-server'):
             CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --incognito, --no-sandbox'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --incognito, --no-sandbox'):
             CDPBrowser(extra_args=['--incognito', '--No-Sandbox '])
         with pytest.raises(UserError, match=r'item 1 is not one') as error:
             CDPBrowser(extra_args=['--lang=en', 'https://internal.example/?token=secret'])
         assert 'secret' not in str(error.value)
         with pytest.raises(UserError, match=r'item 0, 2 is not one'):
             CDPBrowser(extra_args=['--', '--lang=en', '--=x', '--window-size=1280,900'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --disable-seccomp-filter-sandbox'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-seccomp-filter-sandbox'):
             CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --disable-extensions-except, --load-extension'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-extensions-except, --load-extension'):
             CDPBrowser(extra_args=['--load-extension=/x', '--disable-extensions-except=/x'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --disk-cache-dir'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --disk-cache-dir'):
             CDPBrowser(extra_args=['--disk-cache-dir=/tmp/shared'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --single-process'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --single-process'):
             CDPBrowser(extra_args=['--single-process'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --profile-directory'):
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --profile-directory'):
             CDPBrowser(extra_args=['--profile-directory=Work'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(self, chrome: FakeChrome, tmp_path: Path):

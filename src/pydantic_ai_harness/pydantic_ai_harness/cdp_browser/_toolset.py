@@ -9,7 +9,7 @@ import json
 import os
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
@@ -222,13 +222,13 @@ def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
         # its switches, so it opens the items after one too. The values are not repeated, since one can be a secret
         # meant as a flag's `=value`.
         raise UserError(
-            f'extra_args takes only `--flag` or `--flag=value` items; '
+            f'`extra_args` takes only `--flag` or `--flag=value` items; '
             f'item {", ".join(map(str, positional))} is not one.'
         )
     # Chrome trims its arguments, and on Windows lowercases switch names, before reading them.
     if reserved := sorted({name.lower() for name in names} & RESERVED_FLAGS):
         raise UserError(
-            f'extra_args cannot set {", ".join(reserved)}: CDPBrowser sets these itself, from its own options and its '
+            f'`extra_args` cannot set {", ".join(reserved)}: `CDPBrowser` sets these itself, from its own options and its '
             'egress guard.'
         )
     return tuple(extra_args)
@@ -303,14 +303,10 @@ def egress_owner(policy: EgressPolicy) -> str:
         {
             'class': f'{type(policy).__module__}.{type(policy).__qualname__}',
             'instance': None if type(policy) is EgressPolicy else f'{os.getpid()}:{id(policy)}',
-            'allowed_domains': policy.allowed_domains,
-            'blocked_domains': policy.blocked_domains,
-            'block_private_addresses': policy.block_private_addresses,
-            'include_subdomains': policy.include_subdomains,
-            'allowlist_reach': sorted(policy.allowlist_reach),
-            'resolved_kinds': sorted(policy.resolved_kinds),
+            **{field.name: getattr(policy, field.name) for field in fields(EgressPolicy)},
         },
         sort_keys=True,
+        default=sorted,
     )
 
 
