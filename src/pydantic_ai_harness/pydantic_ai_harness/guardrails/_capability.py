@@ -56,6 +56,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     OperatorText,
     SpeechPart,
+    TextContent,
     TextPart,
     UserContent,
     UserPromptPart,
@@ -63,7 +64,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
-from pydantic_ai_harness._message_text import capability_part_text, user_prompt_texts
+from pydantic_ai_harness._message_text import capability_part_text
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
 from pydantic_ai_harness._warn import positional_args_deprecated
@@ -242,10 +243,14 @@ def _prompt_text(content: str | Sequence[UserContent]) -> str:
         return completion.content
     if isinstance(content, str):
         return content
-    texts = user_prompt_texts(UserPromptPart(content))
-    # The text the model is sent, not a Python repr of the items (which would escape line breaks and carry
-    # application-only `TextContent.metadata`). A prompt with no text items has nothing else to show a guard.
-    return ' '.join(texts) if texts else str(content)
+    if not any(isinstance(item, str | TextContent) for item in content):
+        return str(content)
+    # A text item is the text the model is sent, not its Python repr (which would escape line breaks and carry
+    # application-only `TextContent.metadata`). Any other item, such as an image or a document, keeps its repr.
+    return ' '.join(
+        item if isinstance(item, str) else item.content if isinstance(item, TextContent) else str(item)
+        for item in content
+    )
 
 
 def _replace_prompt(part: UserPromptPart, new_content: str) -> None:

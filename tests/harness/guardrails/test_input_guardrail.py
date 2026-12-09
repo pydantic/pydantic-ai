@@ -319,7 +319,7 @@ class TestInputGuardrail:
         result = await allowing_agent.run(None, message_history=history)
 
         assert result.output == 'ok'
-        assert seen == ['background answer']
+        assert seen == [f'background answer {document!r}']
 
         replacing_agent = Agent(
             TestModel(custom_output_text='ok'),
@@ -1919,6 +1919,10 @@ class TestFindPromptPart:
 
     def test_joins_the_text_items_of_non_str_content(self):
         assert _prompt_text(['multimodal', TextContent('content', metadata={'app': 'x'})]) == 'multimodal content'
+
+    def test_keeps_the_repr_of_the_items_that_are_not_text(self):
+        image = ImageUrl('https://example.com/a.png')
+        assert _prompt_text(['look', image]) == f'look {image!r}'
 
     def test_stringifies_content_without_text_items(self):
         content = [ImageUrl('https://example.com/a.png')]
