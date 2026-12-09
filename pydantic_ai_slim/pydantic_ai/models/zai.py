@@ -193,7 +193,8 @@ class ZaiModel(OpenAIChatModel):
         ):
             # Flagged GLM models stream tool call arguments, output tools' included, only when the request sets `tool_stream`.
             # A `tool_stream` the user passed via `extra_body` wins.
-            extra_body = dict(cast(dict[str, object], model_settings.get('extra_body', {})))
+            configured = model_settings.get('extra_body')
+            extra_body: dict[str, object] = {} if configured is None else dict(cast(dict[str, object], configured))
             if 'tool_stream' not in extra_body:
                 extra_body['tool_stream'] = True
             model_settings = {**model_settings, 'extra_body': extra_body}

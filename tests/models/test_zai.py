@@ -1,13 +1,11 @@
 from __future__ import annotations as _annotations
 
-import json
 import re
 from collections.abc import Callable
 
-import httpx2
 import pytest
 from dirty_equals import IsOneOf
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel
 
 from pydantic_ai import (
     Agent,
@@ -16,8 +14,10 @@ from pydantic_ai import (
     ModelResponse,
     ModelSettingsDeltaPart,
     PartDeltaEvent,
+    PartStartEvent,
     TextPart,
     ThinkingPart,
+    ToolCallPart,
     ToolCallPartDelta,
     UserPromptPart,
 )
@@ -680,6 +680,15 @@ class Forecast(BaseModel):
         pytest.param(
             'glm-5.2',
             True,
+            [weather],
+            'Paris is sunny.',
+            ModelSettings(extra_body=None),
+            snapshot({'thinking': {'clear_thinking': False}, 'tool_stream': True}),
+            id='extra-body-none',
+        ),
+        pytest.param(
+            'glm-5.2',
+            True,
             [],
             'Paris is sunny.',
             None,
@@ -760,86 +769,41 @@ async def test_zai_tool_stream_extra_body(
 
 
 @pytest.mark.parametrize(
-    'tools,output_type,tool_name,arguments,expected_output',
+    'tools,output_type,prompt,tool_name',
     [
-        pytest.param([weather], str, 'weather', ['{"city": ', '"Paris"}'], 'It is sunny in Paris.', id='function-tool'),
         pytest.param(
-            [], Forecast, 'final_result', ['{"weather": ', '"sunny"}'], Forecast(weather='sunny'), id='output-tool'
+            [weather], str, 'Use the weather tool to look up the weather in Paris.', 'weather', id='function-tool'
         ),
+        pytest.param([], Forecast, 'Describe the weather in Paris in one sentence.', 'final_result', id='output-tool'),
     ],
 )
 async def test_zai_tool_stream_streams_tool_call_arguments(
     allow_model_requests: None,
+    zai_api_key: str,
     request_capture: RequestCapture,
     tools: list[Callable[[str], str]],
     output_type: type[str] | type[Forecast],
+    prompt: str,
     tool_name: str,
-    arguments: list[str],
-    expected_output: str | Forecast,
 ):
-    """A streamed GLM-5.2 tool call's arguments reach the run as separate deltas, for function and output tools.
+    """With `tool_stream`, GLM-5.2 streams a tool call's arguments as several deltas, for function and output tools."""
+    provider = ZaiProvider(api_key=zai_api_key, http_client=request_capture.client)
+    agent = Agent(ZaiModel('glm-5.2', provider=provider), output_type=output_type, tools=tools)
+    async with agent.run_stream_events(prompt) as stream:
+        events = [event async for event in stream]
 
-    The fake endpoint answers the way Z.AI documents `tool_stream`: it splits the arguments across chunks only
-    when the request sets `tool_stream`, and sends them whole otherwise, so this fails if `ZaiModel` stops sending
-    it. Unit test until a live `glm-5.2` recording exists, which needs a standard Z.AI key.
-    """
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if len(request_capture.paths) == 1:
-            parts = arguments if request_capture.body('/chat/completions').get('tool_stream') else [''.join(arguments)]
-            deltas: list[dict[str, JsonValue]] = [
-                {
-                    'tool_calls': [
-                        {
-                            'index': 0,
-                            'id': 'call_1',
-                            'type': 'function',
-                            'function': {'name': tool_name, 'arguments': parts[0]},
-                        }
-                    ]
-                },
-                *({'tool_calls': [{'index': 0, 'function': {'arguments': part}}]} for part in parts[1:]),
-            ]
-            finish_reason = 'tool_calls'
-        else:
-            deltas = [{'content': 'It is sunny in Paris.'}]
-            finish_reason = 'stop'
-        chunks = [{'delta': delta, 'finish_reason': None} for delta in deltas] + [
-            {'delta': {}, 'finish_reason': finish_reason}
-        ]
-        content = ''.join(
-            'data: '
-            + json.dumps(
-                {
-                    'id': '123',
-                    'object': 'chat.completion.chunk',
-                    'created': 1704067200,  # 2024-01-01
-                    'model': 'glm-5.2',
-                    'choices': [{'index': 0, **chunk}],
-                }
-            )
-            + '\n\n'
-            for chunk in chunks
-        )
-        return httpx2.Response(
-            200, content=f'{content}data: [DONE]\n\n'.encode(), headers={'content-type': 'text/event-stream'}
-        )
-
-    async with httpx2.AsyncClient(
-        transport=httpx2.MockTransport(handler),
-        event_hooks={'request': list(request_capture.client.event_hooks['request'])},
-    ) as http_client:
-        # The cassette layer ignores localhost, so the request reaches `handler`.
-        provider = ZaiProvider(api_key='test', base_url='http://localhost/api/paas/v4', http_client=http_client)
-        agent = Agent(ZaiModel('glm-5.2', provider=provider), output_type=output_type, tools=tools)
-        async with agent.run_stream_events('Weather in Paris?') as stream:
-            events = [event async for event in stream]
-
-    assert [
+    tool_call_starts = [
+        event.part.tool_name
+        for event in events
+        if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
+    ]
+    args_deltas = [
         event.delta.args_delta
         for event in events
         if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ToolCallPartDelta)
-    ] == arguments[1:]
+    ]
+    assert tool_call_starts == [tool_name]
+    assert len(args_deltas) > 1
     assert {fields.get('tool_stream') for fields in zai_request_fields(request_capture)} == {True}
     assert isinstance(events[-1], AgentRunResultEvent)
-    assert events[-1].result.output == expected_output
+    assert isinstance(events[-1].result.output, output_type)
