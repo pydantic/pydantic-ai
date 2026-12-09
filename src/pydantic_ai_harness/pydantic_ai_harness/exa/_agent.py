@@ -22,7 +22,7 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResu
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, raise_retry, retry_as_result
-from pydantic_ai_harness._warn import warn_argument_renamed
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness._workspace_provider import stop_shielded
 from pydantic_ai_harness.exa._toolset import (
     DefaultExa,
@@ -238,6 +238,9 @@ class ExaAgentToolset(FunctionToolset[AgentDepsT]):
         raise CallDeferred(metadata={RUN_ID_METADATA_KEY: run_id, _OWNER_METADATA_KEY: self._owner_id})
 
 
+@positional_args_deprecated(
+    'effort', 'execution', 'output_schema', 'system_prompt', 'poll_interval', 'timeout_ms', 'guidance', 'runs'
+)
 @dataclass
 class ExaAgent(AbstractCapability[AgentDepsT]):
     """Delegation of deep research tasks to the [Exa](https://exa.ai) Agent API.
@@ -265,6 +268,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     result instead of creating or polling the Exa run again.
     """
 
+    _: KW_ONLY
     effort: AgentEffort | None = None
     """How much work the Exa agent invests per run; `None` uses the API default."""
 
@@ -309,7 +313,6 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     API key explicitly or substitute a fake in tests.
     """
 
-    _: KW_ONLY
     timeout: float = _DEFAULT_TIMEOUT
     """Seconds to wait for each run to finish when resolving inline. Must be positive.
 
