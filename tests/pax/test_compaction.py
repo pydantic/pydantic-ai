@@ -161,6 +161,24 @@ async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str)
     assert plugin.host.status.context_alert, 'the colour follows the figure: both wait for the next reading'
 
 
+async def test_compact_closes_the_model_it_ran_on() -> None:
+    class Counted(TestModel):
+        enters = exits = 0
+
+        async def __aenter__(self) -> 'Counted':
+            self.enters += 1
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            self.exits += 1
+
+    model = Counted(custom_output_text='the gist')
+    await make_plugin(Transcript(messages=two_turns(), model=model), protected_tokens=0).commands.execute_async(
+        '/compact'
+    )
+    assert (model.enters, model.exits) == (1, 1)
+
+
 async def test_compact_says_when_there_is_nothing_to_do() -> None:
     plugin = make_plugin()
     assert plugin.commands.runs_live('/compact'), 'a long summary must keep the spinner up and stay cancellable'

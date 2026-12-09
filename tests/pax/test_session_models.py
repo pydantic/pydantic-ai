@@ -21,14 +21,18 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 
 class _EnteredModel(TestModel):
-    entries = 0
+    enters = exits = 0
+
+    @property
+    def entries(self) -> int:
+        return self.enters - self.exits
 
     async def __aenter__(self) -> '_EnteredModel':
-        self.entries += 1
+        self.enters += 1
         return self
 
     async def __aexit__(self, *args: object) -> None:
-        self.entries -= 1
+        self.exits += 1
 
 
 class _FailingClose(_EnteredModel):
@@ -42,11 +46,12 @@ class _Builder:
         self.built: list[_EnteredModel] = []
         self.failing = failing
         self.call_tools: list[str] = []
+        self.text = True
 
     def __call__(self, name: str) -> _EnteredModel:
         self.built.append(
             (_FailingClose if name == self.failing else _EnteredModel)(
-                call_tools=self.call_tools, custom_output_text=name
+                call_tools=self.call_tools, custom_output_text=name if self.text else None
             )
         )
         return self.built[-1]
@@ -54,6 +59,11 @@ class _Builder:
     @property
     def entries(self) -> list[int]:
         return [model.entries for model in self.built]
+
+    @property
+    def closed(self) -> list[bool]:
+        """Whether each model was entered and then closed, once."""
+        return [model.enters == model.exits == 1 for model in self.built]
 
 
 def _session(build: _Builder) -> Session[None, str]:
@@ -85,31 +95,28 @@ async def test_each_turn_closes_the_models_it_resolved() -> None:
     build = _Builder()
     session = _session(build)
     assert (await session.prompt('hello')).output == 'a:x'
-    assert build.entries == [0]
-    session.model = 'a:y'
-    assert (await session.prompt('hello')).output == 'a:y'
-    assert build.entries == [0, 0]
+    assert build.closed == [True]
+    assert (await session.prompt('hello')).output == 'a:x'
+    assert build.closed == [True, True]
 
 
 async def test_a_turn_shares_its_model_with_what_it_delegates() -> None:
-    """A delegated task resolving the session's model mid-turn gets the turn's, not another client."""
+    """A run started mid-turn on the session's model, as a delegated task's is, gets the turn's, not another client."""
     build = _Builder()
     session = _session(build)
     build.call_tools = ['delegate']
-    seen: list[object] = []
 
     async def delegate() -> str:
-        seen.append(await session._resolve_model_id(None, 'a:x'))  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-        return 'done'
+        build.call_tools.clear()
+        assert build.entries == [1]
+        return (await session.agent.run('task', model='a:x', deps=None)).output
 
     session.plugins = (Capability(tools=[delegate]),)
     await session.prompt('hello')
-    assert seen == build.built
-    assert build.entries == [0]
+    assert build.closed == [True]
 
 
 async def test_a_request_outside_a_turn_owns_its_model_across_a_turn_end() -> None:
-    """`/compact` and naming enter the model `resolved_model` builds, so a turn ending meanwhile can't close it."""
     build = _Builder()
     session = _session(build)
     model = await session.resolved_model()
@@ -117,7 +124,43 @@ async def test_a_request_outside_a_turn_owns_its_model_across_a_turn_end() -> No
     async with model:
         await session.prompt('hello')
         assert build.entries == [1, 0]
-    assert build.entries == [0, 0]
+    assert build.closed == [True, True]
+
+
+async def test_session_naming_closes_the_model_it_ran_on(tmp_path: Path) -> None:
+    build = _Builder()
+    build.text = False  # Naming asks for structured output.
+    shell = _shell(tmp_path, build)
+    shell.session.model = 'a:x'
+    await shell.sessions.generate('Fix tests')
+    shell.sessions.context.set_setting(['sessions.naming_model', 'a:n'])
+    await shell.sessions.generate('Fix tests')
+    assert build.closed == [True, True]
+    await shell.close('exit')
+
+
+async def test_a_task_prompt_closes_its_models_when_it_settles() -> None:
+    build = _Builder()
+    session = _session(build)
+    async with DelegationTasks().opened() as session.delegations:
+        with pytest.raises(ValueError):
+            await session.prompt_task(agent_name='self', task_id='a' * 32, text='hello')
+    assert build.closed == [True]
+
+
+async def test_a_task_keeps_only_the_models_of_turns_it_could_run_on() -> None:
+    build = _Builder()
+    session = _session(build)
+    async with DelegationTasks().opened() as session.delegations:
+        session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
+        )
+        for _ in range(3):
+            await session.prompt('hello')
+        assert build.entries == [1, 0, 0]  # Turns after the task started close theirs.
+        del session.delegations.records['task']
+        await session.prompt('hello')
+    assert build.closed == [True] * 4
 
 
 async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
@@ -132,14 +175,14 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
 
         del session.delegations.records['task']
         await session.prompt('hello')
-        assert build.entries == [0, 0]
+        assert build.closed == [True, True]
 
         session.delegations.records['task'] = DelegationTask(
             id='task', agent_name='worker', prompt='hello', conversation_id='another'
         )
         await session.prompt('hello')
     await session.close_models()
-    assert build.entries == [0, 0, 0]
+    assert build.closed == [True] * 3
 
 
 async def test_a_model_failing_to_close_fails_neither_the_turn_nor_the_others(
@@ -156,7 +199,7 @@ async def test_a_model_failing_to_close_fails_neither_the_turn_nor_the_others(
             await session.prompt('hello')
         del session.delegations.records['task']
         assert (await session.prompt('hello')).output == 'a:z'
-        assert build.entries == [0, 0, 0]
+        assert build.closed == [True] * 3
     assert 'Could not close a retired model' in caplog.text
 
 
@@ -172,7 +215,7 @@ async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
         assert build.entries == [1]  # The task may still run on it.
         del shell.session.delegations.records['task']
     await shell.close('exit')
-    assert build.entries == [0]
+    assert build.closed == [True]
 
 
 async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:
@@ -182,5 +225,5 @@ async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:
     (record,) = shell.forks.records
     await record.task
     assert record.status == 'done'
-    assert build.entries == [0]
+    assert build.closed == [True]
     await shell.close('exit')

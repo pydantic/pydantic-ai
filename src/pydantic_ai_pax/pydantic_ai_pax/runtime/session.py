@@ -108,6 +108,8 @@ def session_context(session_id: str) -> Generator[None]:
 
 
 _FOLDER_AUTHORITY: ContextVar[tuple[str, Authority] | None] = ContextVar('pax_folder_authority', default=None)
+_TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
+"""The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 """The running session's folder (`Session.workspace`) and the `authority` its `LocalWorkspace` gives its files."""
 
 
@@ -825,7 +827,10 @@ class Session(Generic[DepsT, OutputT]):
         self._in_turn = False
         """Whether a prompt or Monty cell is running, whose requests and delegated tasks share `_resolved`."""
         self._models_stack = AsyncExitStack()
-        self._retired_models: list[AsyncExitStack] = []
+        self._models_known = frozenset[str]()
+        """The delegated tasks there were when `_models_stack` opened: tasks that started since may run on its models."""
+        self._retired_models: list[tuple[AsyncExitStack, frozenset[str]]] = []
+        """Stacks left open for the tasks that started while they were open and still ran when they were retired."""
         self._models_lock = Lock()
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
@@ -1366,36 +1371,55 @@ class Session(Generic[DepsT, OutputT]):
     async def _session_model(self, model_id: str) -> Model | None:
         """What `resolve_model_name` makes of `model_id`, entered until the turn ends; the running turn reuses it.
 
-        Outside a turn, as for `prompt_task`, it's built afresh and closes with the next turn or the session.
+        A task prompt's go on its own stack; others outside a turn close with the next turn or the session.
         """
+        own = _TASK_MODELS.get()
         async with self._models_lock:
-            if (model := self._resolved.get(model_id)) is None:
-                if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
-                    return None
-                model = await self._models_stack.enter_async_context(model)
-                if self._in_turn:
-                    self._resolved[model_id] = model
+            if own is None and (model := self._resolved.get(model_id)) is not None:
+                return model
+            if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
+                return None
+            model = await (own or self._models_stack).enter_async_context(model)
+            if own is None and self._in_turn:
+                self._resolved[model_id] = model
             return model
 
-    def _retire_models(self) -> None:
-        self._retired_models.append(self._models_stack)
-        self._models_stack, self._resolved = AsyncExitStack(), {}
+    def _task_ids(self, *, running: bool) -> frozenset[str]:
+        # `delegations` is the process-wide owner: a task started before a `/new` or `/resume` belongs to
+        # another conversation yet may run on this session's models.
+        records = self.delegations.records.values() if self.delegations is not None else ()
+        return frozenset(r.id for r in records if not running or r.status == 'running')
 
     async def _end_turn_models(self) -> None:
-        """Retire the models resolved so far, closing them, and any retired before, once no delegated task can run on them."""
         self._in_turn = False
-        self._retire_models()
-        # `delegations` is the process-wide owner: any session's running task keeps these open, as a task
-        # started before a `/new` or `/resume` belongs to another conversation yet may run on them.
-        if self.delegations is None or not any(r.status == 'running' for r in self.delegations.records.values()):
-            with move_on_after(5, shield=True):
-                await self._close_retired_models()
+        stack, known = self._models_stack, self._models_known
+        self._models_stack, self._models_known, self._resolved = AsyncExitStack(), self._task_ids(running=False), {}
+        await self._settle_models(stack, known)
 
-    async def _close_retired_models(self) -> None:
-        """Close each retired model, logging a failure: it's housekeeping, never the turn's or the caller's error."""
+    async def _settle_models(self, stack: AsyncExitStack, known: frozenset[str]) -> None:
+        """Retire `stack` for the tasks not in `known` still running, then close each retired stack none of whose tasks runs.
+
+        A task resolves its models when it starts, so one that started before `stack` opened never runs on them.
+        """
+        self._retired_models.append((stack, self._task_ids(running=True) - known))
+        with move_on_after(5, shield=True):
+            await self._close_retired_models()
+
+    async def _close_retired_models(self, *, all_of_them: bool = False) -> None:
+        """Close retired stacks one at a time, logging a failure: it's housekeeping, never the turn's or the caller's error.
+
+        A stack whose recorded tasks still run stays, unless `all_of_them`. One not reached before a
+        timeout stays for the next turn end or session close.
+        """
         async with self._models_lock:
-            retired, self._retired_models = self._retired_models, []
-            for stack in retired:
+            running = frozenset[str]() if all_of_them else self._task_ids(running=True)
+            index = 0
+            while index < len(self._retired_models):
+                stack, tasks = self._retired_models[index]
+                if tasks & running:
+                    index += 1
+                    continue
+                del self._retired_models[index]
                 try:
                     await stack.aclose()
                 except Exception:
@@ -1403,8 +1427,9 @@ class Session(Generic[DepsT, OutputT]):
 
     async def close_models(self) -> None:
         """Close the models this session resolved, as when it ends."""
-        self._retire_models()
-        await self._close_retired_models()
+        self._retired_models.append((self._models_stack, frozenset()))
+        self._models_stack, self._resolved = AsyncExitStack(), {}
+        await self._close_retired_models(all_of_them=True)
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -1460,22 +1485,28 @@ class Session(Generic[DepsT, OutputT]):
         if self.delegations is None:
             raise RuntimeError('This session delegates no tasks.')
         script = TaskPrompt(agent_name=agent_name, task_id=task_id, text=text)
-        with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
-            run_model, capabilities = self._bind(await self._models())
-            capabilities.append(script)
-            self._add_local_workspace(capabilities)
-            await self.agent.run(
-                "Resume the user's task.",
-                output_type=str,
-                deps=self.deps,
-                # The session's model, which a task that inherits its parent's runs on.
-                model=run_model,
-                message_history=[],
-                conversation_id=self.summary.id,
-                capabilities=capabilities,
-                usage_limits=self.usage_limits,
-                metadata={TASK_PROMPT: True},
-            )
+        known = self._task_ids(running=False)
+        token = _TASK_MODELS.set(models := AsyncExitStack())
+        try:
+            with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
+                run_model, capabilities = self._bind(await self._models())
+                capabilities.append(script)
+                self._add_local_workspace(capabilities)
+                await self.agent.run(
+                    "Resume the user's task.",
+                    output_type=str,
+                    deps=self.deps,
+                    # The session's model, which a task that inherits its parent's runs on.
+                    model=run_model,
+                    message_history=[],
+                    conversation_id=self.summary.id,
+                    capabilities=capabilities,
+                    usage_limits=self.usage_limits,
+                    metadata={TASK_PROMPT: True},
+                )
+        finally:
+            _TASK_MODELS.reset(token)
+            await self._settle_models(models, known)
         if script.refused is not None:
             raise ValueError(script.refused)
 
