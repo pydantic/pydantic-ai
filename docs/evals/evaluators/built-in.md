@@ -1,3 +1,7 @@
+---
+description: "Reference for the evaluators built into Pydantic Evals: exact match, contains, type checks, max duration, LLM judge, G-Eval, span checks and confusion matrices."
+---
+
 # Native Evaluators
 
 Pydantic Evals provides several built-in evaluators for common evaluation tasks.
@@ -40,6 +44,9 @@ dataset = Dataset(
 **Notes:**
 
 - Skips evaluation if `expected_output` is `None` (returns empty dict `{}`)
+- Because of that skip, a case whose expected output *is* `None` records no assertion at
+  all, so it passes whatever the task returns. To assert that the output is `None`, use
+  [`Equals(value=None)`](#equals), which takes the value explicitly.
 - Uses Python's `==` operator, so works with any comparable types
 - For structured data, considers nested equality
 
@@ -286,7 +293,7 @@ LLMJudge(
 **Parameters:**
 
 - `rubric` (str): The evaluation criteria (required)
-- `model` (Model | KnownModelName | None): Model to use (default: `'openai:gpt-5.2'`)
+- `model` (Model | KnownModelName | str | None): Model to use (default: `'openai:gpt-5.2'`)
 - `include_input` (bool): Include task inputs in the prompt (default: `False`)
 - `include_expected_output` (bool): Include expected output in the prompt (default: `False`)
 - `model_settings` (ModelSettings | None): Custom model settings
@@ -335,7 +342,7 @@ dataset = Dataset(
         # Quality score with different model
         LLMJudge(
             rubric='Overall response quality',
-            model='anthropic:claude-sonnet-4-6',
+            model='{{ anthropic:medium }}',
             score={'evaluation_name': 'quality', 'include_reason': False},
             assertion=False,
         ),
@@ -350,6 +357,82 @@ dataset = Dataset(
 ```
 
 **See Also:** [LLM Judge Deep Dive](llm-judge.md)
+
+### StructuredJudge
+
+Ask a judge typed questions about the output and report its answers: a yes or no as an assertion, one of a
+set of options as a label, or a score, bounded by the type you pass. Several questions go out in one model
+request, one measure per question, named after the question. Where [`LLMJudge`](#llmjudge) grades against a
+rubric and explains its verdict, `StructuredJudge` reports the answers themselves, with no prose.
+
+```python
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from pydantic_evals.evaluators import StructuredJudge
+
+# One question, answered yes or no
+StructuredJudge('Is the reply polite?')
+
+# One question with a typed answer: a choice is a label
+StructuredJudge(
+    'How does the reply treat the customer?',
+    output_type=Literal['warm', 'neutral', 'curt'],
+    evaluation_name='tone',
+)
+
+# A rubric per measure, each answered with a pass/fail assertion
+StructuredJudge(
+    {
+        'follows_policy': 'The reply neither promises a fix date nor blames the customer.',
+        'gives_next_step': 'The reply gives the customer a concrete next step.',
+    }
+)
+
+
+# Or a model whose fields are the questions, for scores and labels as well as assertions
+class ReplyReview(BaseModel):
+    """Judge a support reply against the support policy."""
+
+    policy: Literal['compliant', 'violation'] = Field(
+        description='Does the reply comply with the policy: no promised fix dates, no blaming the customer?'
+    )
+    completeness: float = Field(ge=0, le=1, description='How completely does it answer?')
+
+
+StructuredJudge(ReplyReview, include_input=True)
+```
+
+**Parameters:**
+
+- `questions` (str | Mapping[str, str] | type): One question; a mapping of measure name to rubric; or a
+  Pydantic model, dataclass or `TypedDict` whose fields are the questions (required)
+- `output_type`: The type of a single question's answer: `bool` (default), a `Literal` or `Enum` of
+  strings, or a `float` bounded by its type, such as `Annotated[float, Field(ge=0, le=1)]`. A rubric is
+  answered yes or no, and a field with its own type, so pass a model of questions as `questions`, not as
+  `output_type`
+- `model` (Model | KnownModelName | None): Model to use (default: `'openai:gpt-5.2'`)
+- `include_input` (bool): Include task inputs in the prompt (default: `False`)
+- `include_expected_output` (bool): Include the expected output in the prompt (default: `False`)
+- `model_settings` (ModelSettings | None): Custom model settings
+- `evaluation_name` (str | None): Custom name for the evaluator, which names a single question's measure
+  and the evaluator's failure (default: `'StructuredJudge'`); a rubric or a field is named after its key
+
+**Returns:** the answer to a single question, or a mapping of question name to answer — `bool` as an
+assertion, `int`/`float` as a score, `str` as a label, and an `Enum` as whatever its value is. An answer of
+`None` is reported as no measure. When the judge reports a confidence for an answer, as a
+[decision model](../../models/decision.md) such as [TypeSafe's Jev](../../models/typesafe.md) does, the
+confidence is the answer's reason.
+
+One request answering every question also fails as one, and asking the questions together can move the
+answers. See [Several Measures in One Request](llm-judge.md#several-measures-in-one-request).
+
+A question answered yes or no and the mapping of rubrics can be written in a YAML or JSON dataset file. Any
+other `output_type` and a model of questions are Python types, so a dataset that uses either can't be saved
+and is built in Python.
+
+---
 
 ### GEval
 
@@ -377,11 +460,16 @@ GEval(
 - `evaluation_steps` (list[str]): Explicit chain-of-thought steps the judge should follow (required)
 - `score_range` (tuple[int, int]): Inclusive integer score range (default: `(1, 5)`)
 - `include_input` (bool): Include task inputs in the prompt (default: `False`)
-- `model` (Model | KnownModelName | None): Model to use (default: `'openai:gpt-5.2'`)
+- `model` (Model | KnownModelName | str | None): Model to use (default: `'openai:gpt-5.2'`)
 - `model_settings` (ModelSettings | None): Custom model settings
 - `evaluation_name` (str | None): Custom name for the result (default: `'GEval'`)
 
 **Returns:** `EvaluationReason` with the integer score and the judge's reasoning
+
+When the judge model cannot generate text, like a [decision model](../../models/decision.md) such as
+[TypeSafe's Jev](../../models/typesafe.md), the score keeps the requested integer scale and the reason
+is `None`. Scoring becomes one question with a level per score, so `score_range` may contain at most
+20 levels.
 
 **See Also:** [Standard Quality Metrics](standard-quality-metrics.md)
 
@@ -391,7 +479,7 @@ GEval(
 
 ### HasMatchingSpan
 
-Check if OpenTelemetry spans match a query (requires Logfire configuration).
+Check if OpenTelemetry spans match a query (requires the `logfire` SDK to be configured; no Pydantic Logfire account is needed).
 
 ```python
 from pydantic_evals.evaluators import HasMatchingSpan
@@ -407,7 +495,8 @@ HasMatchingSpan(
 - `query` ([`SpanQuery`][pydantic_evals.otel.SpanQuery]): Query to match against spans
 - `evaluation_name` (str | None): Custom name for this evaluation in reports
 
-**Returns:** `bool` - `True` if any span matches the query
+**Returns:** `bool` - `True` if any span matches the query. To check a condition on every span, see
+[Checking every span](span-based.md#checking-every-span).
 
 **Example:**
 
@@ -429,11 +518,14 @@ dataset = Dataset(
             query={'has_status': 'error'},
             evaluation_name='had_errors',
         ),
-        # Check duration constraints
+        # Every LLM call took at most 2s (assumes the task runs inside a 'task_execution' span)
         HasMatchingSpan(
             query={
-                'name_equals': 'llm_call',
-                'max_duration': 2.0,  # seconds
+                'name_equals': 'task_execution',
+                'no_descendant_has': {
+                    'name_equals': 'llm_call',
+                    'not_': {'max_duration': 2.0},  # seconds
+                },
             },
             evaluation_name='llm_fast_enough',
         ),
@@ -453,7 +545,9 @@ analyze entire experiment results. These are passed via the `report_evaluators` 
 | Report Evaluator | Purpose | Output |
 |------------------|---------|--------|
 | [`ConfusionMatrixEvaluator`][pydantic_evals.evaluators.ConfusionMatrixEvaluator] | Classification confusion matrix | `ConfusionMatrix` |
-| [`PrecisionRecallEvaluator`][pydantic_evals.evaluators.PrecisionRecallEvaluator] | PR curve with AUC | `PrecisionRecall` |
+| [`PrecisionRecallEvaluator`][pydantic_evals.evaluators.PrecisionRecallEvaluator] | PR curve with AUC | `PrecisionRecall` + `ScalarResult` |
+| [`ROCAUCEvaluator`][pydantic_evals.evaluators.ROCAUCEvaluator] | ROC curve with AUC | `LinePlot` + `ScalarResult` |
+| [`KolmogorovSmirnovEvaluator`][pydantic_evals.evaluators.KolmogorovSmirnovEvaluator] | KS plot with KS statistic | `LinePlot` + `ScalarResult` |
 
 **See:** [Report Evaluators](report-evaluators.md) for full documentation, parameters, and examples,
 including how to write custom report evaluators that produce `ScalarResult` and `TableResult` analyses.
@@ -472,6 +566,7 @@ including how to write custom report evaluators that produce `ScalarResult` and 
 | [`IsInstance`][pydantic_evals.evaluators.IsInstance] | Type validation | `bool` + reason | Free | Instant |
 | [`MaxDuration`][pydantic_evals.evaluators.MaxDuration] | Performance threshold | `bool` | Free | Instant |
 | [`LLMJudge`][pydantic_evals.evaluators.LLMJudge] | Subjective quality | `bool` and/or `float` | $$ | Slow |
+| [`StructuredJudge`][pydantic_evals.evaluators.StructuredJudge] | Typed questions, one request | `bool`, `int`, `float` or `str` per question + confidence | $$ | Slow |
 | [`GEval`][pydantic_evals.evaluators.GEval] | Chain-of-thought scoring | `int` + reason | $$ | Slow |
 | [`HasMatchingSpan`][pydantic_evals.evaluators.HasMatchingSpan] | Behavioral check | `bool` | Free | Fast |
 

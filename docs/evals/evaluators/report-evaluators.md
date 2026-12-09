@@ -1,3 +1,7 @@
+---
+description: "Compute experiment-wide metrics with Pydantic Evals report evaluators: confusion matrices, precision-recall and ROC curves with AUC, accuracy and custom tables."
+---
+
 # Report Evaluators
 
 Report evaluators analyze entire experiment results rather than individual cases. Use them to compute
@@ -550,7 +554,7 @@ class ClassificationSummary(ReportEvaluator):
 
 ### Async Report Evaluators
 
-Report evaluators support async `evaluate` methods, handled automatically via `evaluate_async`:
+Report evaluators support async `evaluate` methods, handled automatically via `evaluate_async`, which also awaits any other awaitable a sync `evaluate` returns, such as an `asyncio.Future` or `asyncio.Task`:
 
 ```python
 from dataclasses import dataclass
@@ -574,9 +578,8 @@ class AsyncAccuracy(ReportEvaluator):
 
 ## Serialization
 
-Report evaluators are serialized to and from YAML/JSON dataset files using the same format as
-case-level evaluators. This means datasets with report evaluators can be fully round-tripped
-through file serialization.
+Report evaluators use the same YAML/JSON format as case-level evaluators, so datasets containing
+them can be round-tripped through serialization.
 
 **Example YAML dataset with report evaluators:**
 
@@ -601,7 +604,7 @@ report_evaluators:
 Native report evaluators (`ConfusionMatrixEvaluator`, `PrecisionRecallEvaluator`,
 `ROCAUCEvaluator`, `KolmogorovSmirnovEvaluator`) are recognized automatically. For custom report evaluators, pass them via `custom_report_evaluator_types`:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: MyCustomReportEvaluator is your own evaluator" lint="skip"}
 from pydantic_evals import Dataset
 
 dataset = Dataset[str, str, None].from_file(
@@ -613,7 +616,7 @@ dataset = Dataset[str, str, None].from_file(
 Similarly, when saving a dataset with custom report evaluators, pass them to `to_file` so the
 JSON schema includes them:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: dataset comes from your own code" lint="skip"}
 dataset.to_file(
     'test_cases.yaml',
     custom_report_evaluator_types=[MyCustomReportEvaluator],

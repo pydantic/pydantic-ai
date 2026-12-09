@@ -1,9 +1,20 @@
+"""`ModelResponsePartsManager` turns streamed deltas into parts, so these tests feed it deltas directly.
+
+They are unit tests rather than recorded requests because no provider can be made to split a thinking tag at a chosen
+delta boundary on demand, so the splits are synthesized here. The OpenAI chat stream that feeds the manager is covered
+with synthetic chunks in `tests/models/test_openai_stream_part_boundaries.py`.
+"""
+
 from __future__ import annotations as _annotations
 
+import random
 import re
+from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Any
 
 import pytest
+from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     NativeToolCallPart,
@@ -17,8 +28,11 @@ from pydantic_ai import (
     ToolCallPartDelta,
     UnexpectedModelBehavior,
 )
+from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart
 from pydantic_ai._parts_manager import ModelResponsePartsManager
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.messages import Citation, ModelResponseStreamEvent, WebCitationSource
+from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+from pydantic_ai.tools import ToolDefinition
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr
@@ -82,7 +96,439 @@ def test_handle_dovetailed_text_deltas():
     )
 
 
+def test_string_deltas_materialize_on_reads_and_replacement():
+    """Internal buffer lifecycle and replacement are not observable in provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    next(
+        manager.handle_text_delta(
+            vendor_part_id='text', content='text', provider_name='provider', provider_details={'first': 1}
+        )
+    )
+    next(manager.handle_thinking_delta(vendor_part_id='thinking', content='thinking'))
+    manager.handle_tool_call_delta(vendor_part_id='tool', tool_name='tool', args='{"value":', tool_call_id='call')
+
+    for suffix in ('-one', '-two', '-three'):
+        next(
+            manager.handle_text_delta(
+                vendor_part_id='text',
+                content=suffix,
+                provider_name='provider',
+                provider_details={suffix: True},
+            )
+        )
+        next(manager.handle_thinking_delta(vendor_part_id='thinking', content=suffix))
+        manager.handle_tool_call_delta(vendor_part_id='tool', args=suffix)
+
+    assert manager.get_part_by_vendor_id('text') == TextPart(
+        'text-one-two-three',
+        provider_name='provider',
+        provider_details={'first': 1, '-one': True, '-two': True, '-three': True},
+    )
+    snapshot_parts = manager.get_parts()
+    assert snapshot_parts == [
+        TextPart(
+            'text-one-two-three',
+            provider_name='provider',
+            provider_details={'first': 1, '-one': True, '-two': True, '-three': True},
+        ),
+        ThinkingPart('thinking-one-two-three'),
+        ToolCallPart('tool', '{"value":-one-two-three', 'call'),
+    ]
+
+    next(manager.handle_text_delta(vendor_part_id='text', content='-discarded'))
+    assert snapshot_parts[0] == TextPart(
+        'text-one-two-three',
+        provider_name='provider',
+        provider_details={'first': 1, '-one': True, '-two': True, '-three': True},
+    )
+    replacement = TextPart('replacement')
+    assert manager.handle_part(vendor_part_id='text', part=replacement) == PartStartEvent(index=0, part=replacement)
+    assert manager.get_parts() == [
+        replacement,
+        ThinkingPart('thinking-one-two-three'),
+        ToolCallPart('tool', '{"value":-one-two-three', 'call'),
+    ]
+
+
+def _emit_string_part_delta(
+    manager: ModelResponsePartsManager, part_kind: str, content: str, **kwargs: Any
+) -> ModelResponseStreamEvent:
+    if part_kind == 'text':
+        return next(manager.handle_text_delta(vendor_part_id='part', content=content, **kwargs))
+    if part_kind == 'thinking':
+        return next(manager.handle_thinking_delta(vendor_part_id='part', content=content, **kwargs))
+    return next(
+        manager.handle_text_delta(
+            vendor_part_id='part', content=content, thinking_tags=('<think>', '</think>'), **kwargs
+        )
+    )
+
+
+@pytest.mark.parametrize('part_kind', ['text', 'thinking', 'embedded-thinking'])
+def test_content_only_delta_matches_provider_details_normalization(part_kind: str):
+    """Empty metadata normalization is not observable in provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    embedded = part_kind == 'embedded-thinking'
+    initial_content = '<think>' if embedded else 'a'
+    initial_part: TextPart | ThinkingPart = (
+        TextPart('a', provider_details={})
+        if part_kind == 'text'
+        else ThinkingPart('' if embedded else 'a', provider_details={})
+    )
+    delta_type = TextPartDelta if part_kind == 'text' else ThinkingPartDelta
+    start_event = _emit_string_part_delta(manager, part_kind, initial_content, provider_details={})
+    if embedded:
+        assert _emit_string_part_delta(manager, part_kind, '') == PartDeltaEvent(
+            index=0, delta=ThinkingPartDelta(content_delta='')
+        )
+
+    normalized_delta = delta_type(content_delta='b')
+    pure_content_delta = delta_type(content_delta='c')
+    metadata_delta = delta_type(content_delta='d', provider_name='provider', provider_details={'metadata': True})
+    expected_part = normalized_delta.apply(initial_part)
+    expected_final_part = metadata_delta.apply(pure_content_delta.apply(expected_part))
+
+    assert start_event == PartStartEvent(index=0, part=initial_part)
+    assert _emit_string_part_delta(manager, part_kind, 'b') == PartDeltaEvent(index=0, delta=normalized_delta)
+    assert expected_part.provider_details is None
+    assert manager.get_parts() == [expected_part]
+    assert manager.get_part_by_vendor_id('part') == expected_part
+    assert _emit_string_part_delta(manager, part_kind, 'c') == PartDeltaEvent(index=0, delta=pure_content_delta)
+    assert _emit_string_part_delta(
+        manager, part_kind, 'd', provider_name='provider', provider_details={'metadata': True}
+    ) == PartDeltaEvent(index=0, delta=metadata_delta)
+    assert manager.get_parts() == [expected_final_part]
+
+
+@pytest.mark.parametrize('part_kind', ['text', 'thinking', 'embedded-thinking'])
+def test_content_delta_keeps_previous_provider_details_snapshot_isolated(part_kind: str):
+    """Mutable provider metadata aliasing is not observable in provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    initial_content = '<think>' if part_kind == 'embedded-thinking' else 'a'
+    start_event = _emit_string_part_delta(manager, part_kind, initial_content, provider_details={'stable': 1})
+    _emit_string_part_delta(manager, part_kind, 'b')
+
+    assert isinstance(start_event, PartStartEvent)
+    assert start_event.part.provider_details is not None
+    start_event.part.provider_details['stable'] = 99
+    assert manager.get_parts()[0].provider_details == {'stable': 1}
+
+
+def test_thinking_content_with_callable_metadata_stays_buffered():
+    """The combined callable/content path is not produced by current provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    next(manager.handle_thinking_delta(vendor_part_id='part', content='a', provider_details={'count': 0}))
+
+    def increment(details: dict[str, Any] | None) -> dict[str, Any]:
+        return {'count': (details or {}).get('count', 0) + 1}
+
+    for _ in range(2_048):
+        next(manager.handle_thinking_delta(vendor_part_id='part', content='b', provider_details=increment))
+
+    assert manager.get_parts() == [ThinkingPart('a' + 'b' * 2_048, provider_details={'count': 2_048})]
+
+
+@pytest.mark.parametrize('size', [8_192, 16_384])
+def test_incomplete_tool_call_string_arguments_are_buffered(size: int):
+    """Cover buffered argument assembly that provider cassettes cannot express."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    for _ in range(size):
+        assert manager.handle_tool_call_delta(vendor_part_id='tool', args='x') is None
+        assert manager.get_parts() == []
+
+    assert (
+        manager.handle_tool_call_delta(
+            vendor_part_id='tool',
+            tool_call_id='call',
+            provider_name='provider',
+            provider_details={'first': True},
+        )
+        is None
+    )
+
+    event = manager.handle_tool_call_delta(
+        vendor_part_id='tool', tool_name='tool', provider_name='provider', provider_details={'second': True}
+    )
+    assert isinstance(event, PartStartEvent)
+    assert event.part == ToolCallPart(
+        'tool',
+        'x' * size,
+        'call',
+        provider_name='provider',
+        provider_details={'first': True, 'second': True},
+    )
+    assert manager.get_parts() == [event.part]
+
+
+def test_tool_call_provider_details_snapshot_isolated_from_buffered_arguments():
+    """Ensure a prior public event snapshot cannot mutate buffered manager state."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    start_event = manager.handle_tool_call_delta(
+        vendor_part_id='tool',
+        tool_name='tool',
+        args='{"value":',
+        tool_call_id='call',
+        provider_name='provider',
+        provider_details={'stable': 1},
+    )
+    assert isinstance(start_event, PartStartEvent)
+
+    manager.handle_tool_call_delta(vendor_part_id='tool', args='true}')
+    assert start_event.part.provider_details is not None
+    start_event.part.provider_details['stable'] = 99
+    assert manager.get_parts()[0].provider_details == {'stable': 1}
+
+
+def test_incomplete_tool_call_buffered_updates_preserve_state():
+    """Cover incomplete buffered state transitions that provider cassettes cannot isolate."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id='tool', args='{"value":', provider_details={'stable': 1})
+    previous_part = manager.get_part_by_vendor_id('tool')
+    assert isinstance(previous_part, ToolCallPartDelta)
+
+    manager.handle_tool_call_delta(vendor_part_id='tool', args='true')
+    manager.handle_tool_call_delta(vendor_part_id='tool', args='}', tool_call_id='call', provider_name='provider')
+    assert previous_part.provider_details is not None
+    previous_part.provider_details['stable'] = 99
+
+    event = manager.handle_tool_call_delta(vendor_part_id='tool', tool_name='tool', args='')
+    assert event == PartStartEvent(
+        index=0,
+        part=ToolCallPart(
+            'tool',
+            '{"value":true}',
+            'call',
+            provider_name='provider',
+            provider_details={'stable': 1},
+        ),
+    )
+
+    empty_manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    empty_manager.handle_tool_call_delta(vendor_part_id='tool', tool_call_id='call')
+    empty_manager.handle_tool_call_delta(vendor_part_id='tool', args='')
+    assert empty_manager.get_part_by_vendor_id('tool') == ToolCallPartDelta(args_delta='', tool_call_id='call')
+
+
+def test_tool_call_promotes_after_buffered_arguments_are_materialized():
+    """Cover typed promotion once buffered arguments become complete across fragments.
+
+    The promotion happens during read-time materialization of the internal string buffer, which
+    provider cassettes cannot isolate.
+    """
+    manager = ModelResponsePartsManager(
+        model_request_parameters=ModelRequestParameters(
+            function_tools=[ToolDefinition(name='load_capability', tool_kind='capability-load')]
+        )
+    )
+    start_event = manager.handle_tool_call_delta(
+        vendor_part_id='tool',
+        tool_name='load_capability',
+        args='{"id":',
+        tool_call_id='call',
+    )
+    assert isinstance(start_event, PartStartEvent)
+    assert isinstance(start_event.part, LoadCapabilityCallPart)
+    assert start_event.part.typed_args is None
+
+    event = manager.handle_tool_call_delta(vendor_part_id='tool', args='"capability"}')
+    assert isinstance(event, PartDeltaEvent)
+
+    part = manager.get_part_by_vendor_id('tool')
+    assert isinstance(part, LoadCapabilityCallPart)
+    assert part.capability_id == 'capability'
+
+
+def test_tool_call_buffer_changes_are_atomic_when_typed_promotion_fails(mocker: MockerFixture):
+    """Injected internal promotion failures cannot be produced by a provider cassette."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id='tool', tool_name='tool', args='initial', tool_call_id='call')
+    manager.handle_tool_call_delta(vendor_part_id='tool', args=' buffered')
+
+    promotion = mocker.patch.object(manager, '_stamp_and_type', side_effect=RuntimeError('typed promotion failed'))
+    with pytest.raises(RuntimeError, match='typed promotion failed'):
+        manager.handle_tool_call_delta(vendor_part_id='tool', args=' discarded')
+    mocker.stop(promotion)
+
+    assert manager.get_parts() == [ToolCallPart('tool', 'initial buffered', 'call')]
+    event = manager.handle_tool_call_delta(vendor_part_id='tool', args=' accepted')
+    assert isinstance(event, PartDeltaEvent)
+    assert manager.get_parts() == [ToolCallPart('tool', 'initial buffered accepted', 'call')]
+
+
+@pytest.mark.parametrize('complete', [False, True])
+def test_tool_call_buffer_restored_when_materialized_update_fails(complete: bool):
+    """Mixed string/dict argument failures cannot be produced reliably by provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(
+        vendor_part_id='tool',
+        tool_name='tool' if complete else None,
+        args='initial',
+        tool_call_id='call',
+    )
+    manager.handle_tool_call_delta(vendor_part_id='tool', args=' buffered')
+
+    with pytest.raises(UnexpectedModelBehavior, match='Cannot apply dict deltas to non-dict tool arguments'):
+        manager.handle_tool_call_delta(vendor_part_id='tool', args={'discarded': True})
+
+    expected_part = (
+        ToolCallPart('tool', 'initial buffered', 'call')
+        if complete
+        else ToolCallPartDelta(args_delta='initial buffered', tool_call_id='call')
+    )
+    assert manager.get_part_by_vendor_id('tool') == expected_part
+
+    manager.handle_tool_call_delta(vendor_part_id='tool', args=' accepted')
+    if not complete:
+        manager.handle_tool_call_delta(vendor_part_id='tool', tool_name='tool')
+    assert manager.get_parts() == [ToolCallPart('tool', 'initial buffered accepted', 'call')]
+
+
+def test_equality_and_repr_materialize_string_buffers():
+    """Manager equality and repr are internal state contracts outside provider responses."""
+
+    def build_manager(*, buffered: bool) -> ModelResponsePartsManager:
+        manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+        next(manager.handle_text_delta(vendor_part_id='text', content='a' if buffered else 'ab'))
+        manager.handle_tool_call_delta(vendor_part_id='tool', args='{' if buffered else '{"value": true}')
+        if buffered:
+            next(manager.handle_text_delta(vendor_part_id='text', content='b'))
+            manager.handle_tool_call_delta(vendor_part_id='tool', args='"value": true}')
+        return manager
+
+    assert repr(build_manager(buffered=True)) == repr(build_manager(buffered=False))
+    assert build_manager(buffered=True) == build_manager(buffered=False)
+    assert build_manager(buffered=True) != object()
+
+
+def test_thinking_delta_callback_failure_is_atomic():
+    """Injected provider-details callback failures are not representable in a cassette."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    next(
+        manager.handle_thinking_delta(
+            vendor_part_id='thinking',
+            content='initial',
+            provider_details={'keep': True},
+        )
+    )
+    next(manager.handle_thinking_delta(vendor_part_id='thinking', content=' pending'))
+
+    def fail_provider_details(_details: dict[str, Any] | None) -> dict[str, Any]:
+        raise RuntimeError('provider details failed')
+
+    with pytest.raises(RuntimeError, match='provider details failed'):
+        next(
+            manager.handle_thinking_delta(
+                vendor_part_id='thinking',
+                content=' leaked',
+                provider_details=fail_provider_details,
+            )
+        )
+
+    assert manager.get_parts() == [ThinkingPart('initial pending', provider_details={'keep': True})]
+    next(manager.handle_thinking_delta(vendor_part_id='thinking', content=' accepted'))
+    assert manager.get_parts() == [ThinkingPart('initial pending accepted', provider_details={'keep': True})]
+
+
+@pytest.mark.parametrize('read_method', ['get_parts', 'repr'])
+def test_thinking_delta_callback_can_read_materialized_parts(read_method: str):
+    """Reentrant reads inside a private callback cannot be exercised by provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    next(
+        manager.handle_thinking_delta(
+            vendor_part_id='thinking',
+            content='initial',
+            provider_details={'count': 1},
+        )
+    )
+    next(manager.handle_thinking_delta(vendor_part_id='thinking', content=' pending'))
+
+    observed_reprs: list[str] = []
+
+    def update_provider_details(details: dict[str, Any] | None) -> dict[str, Any]:
+        if read_method == 'get_parts':
+            observed_reprs.append(repr(manager.get_parts()))
+        else:
+            observed_reprs.append(repr(manager))
+        return {**(details or {}), 'count': (details or {}).get('count', 0) + 1}
+
+    next(
+        manager.handle_thinking_delta(
+            vendor_part_id='thinking',
+            content=' current',
+            provider_details=update_provider_details,
+        )
+    )
+
+    assert len(observed_reprs) == 1
+    assert "ThinkingPart(content='initial pending', provider_details={'count': 1})" in observed_reprs[0]
+    assert manager.get_parts() == [ThinkingPart('initial pending current', provider_details={'count': 2})]
+
+
+@pytest.mark.parametrize(
+    ('mutation', 'initial_chunks', 'nested_part', 'expected_content'),
+    [
+        pytest.param(
+            'append',
+            ('a', 'b'),
+            ThinkingPart('abd', provider_details={'count': 1}),
+            'abc',
+            id='append',
+        ),
+        pytest.param('replacement', ('a',), ThinkingPart('replacement'), 'ac', id='replacement'),
+    ],
+)
+def test_thinking_delta_nested_callback_mutation_matches_unbuffered_apply(
+    mutation: str,
+    initial_chunks: tuple[str, ...],
+    nested_part: ThinkingPart,
+    expected_content: str,
+):
+    """Nested callback writes are an internal ordering contract outside provider cassettes."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    next(
+        manager.handle_thinking_delta(
+            vendor_part_id='thinking', content=initial_chunks[0], provider_details={'count': 1}
+        )
+    )
+    for chunk in initial_chunks[1:]:
+        next(manager.handle_thinking_delta(vendor_part_id='thinking', content=chunk))
+
+    def update_provider_details(details: dict[str, Any] | None) -> dict[str, Any]:
+        if mutation == 'append':
+            assert next(manager.handle_thinking_delta(vendor_part_id='thinking', content='d')) == PartDeltaEvent(
+                index=0, delta=ThinkingPartDelta(content_delta='d')
+            )
+        else:
+            assert manager.handle_part(vendor_part_id='thinking', part=nested_part) == PartStartEvent(
+                index=0, part=nested_part
+            )
+        assert manager.get_parts() == [nested_part]
+        assert repr(nested_part) in repr(manager)
+        return {**(details or {}), 'count': 2}
+
+    event = next(
+        manager.handle_thinking_delta(vendor_part_id='thinking', content='c', provider_details=update_provider_details)
+    )
+    assert event == PartDeltaEvent(
+        index=0, delta=ThinkingPartDelta(content_delta='c', provider_details=update_provider_details)
+    )
+
+    original_part = ThinkingPart(''.join(initial_chunks), provider_details={'count': 1})
+    expected_part = ThinkingPartDelta(content_delta='c', provider_details={'count': 2}).apply(original_part)
+    assert expected_part == ThinkingPart(expected_content, provider_details={'count': 2})
+    assert manager.get_parts() == [expected_part]
+
+
 def test_handle_text_deltas_with_think_tags():
+    """A thinking tag only counts at the start of a text part, so one after text is plain text.
+
+    https://github.com/pydantic/pydantic-ai/pull/3206: "What if the model outputs `<think>` in the middle of its
+    text, inside a code block with XML? We shouldn't treat that as thinking then, just text."
+    """
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     thinking_tags = ('<think>', '</think>')
 
@@ -90,77 +536,282 @@ def test_handle_text_deltas_with_think_tags():
     assert event == snapshot(
         PartStartEvent(index=0, part=TextPart(content='pre-', part_kind='text'), event_kind='part_start')
     )
-    assert manager.get_parts() == snapshot([TextPart(content='pre-', part_kind='text')])
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='thinking', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=0, delta=TextPartDelta(content_delta='thinking', part_delta_kind='text'), event_kind='part_delta'
+    for content in ['<think>', 'thinking', '</think>', 'post-']:
+        event = next(manager.handle_text_delta(vendor_part_id='content', content=content, thinking_tags=thinking_tags))
+        assert event == PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=content))
+    assert manager.get_parts() == snapshot([TextPart(content='pre-<think>thinking</think>post-', part_kind='text')])
+
+
+@pytest.mark.parametrize(
+    'deltas',
+    [
+        pytest.param(['foo<think>bar</think>'], id='mid-text'),
+        pytest.param(['foo', '<think>', 'bar', '</think>'], id='mid-text-whole-deltas'),
+        pytest.param(['foo<th', 'ink>bar</thi', 'nk>'], id='mid-text-split'),
+    ],
+)
+def test_thinking_tag_after_text_is_text(deltas: list[str]):
+    manager, _ = _feed_thinking_deltas(deltas)
+    assert manager.get_parts() == [TextPart(''.join(deltas))]
+
+
+def test_text_after_text_is_never_held_back_as_a_possible_thinking_tag():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    first, *rest = manager.handle_text_delta(vendor_part_id='content', content='a', thinking_tags=THINK_TAGS)
+    assert first == PartStartEvent(index=0, part=TextPart('a'))
+    assert rest == []
+    events = list(manager.handle_text_delta(vendor_part_id='content', content=' <', thinking_tags=THINK_TAGS))
+    assert events == [PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=' <'))]
+
+
+def test_thinking_tag_starts_each_text_part_after_a_thinking_part():
+    manager, _ = _feed_thinking_deltas(['\n<think>a</think>\n<th', 'ink>b</think>c<think>d</think>'])
+    assert manager.get_parts() == [
+        TextPart('\n'),
+        ThinkingPart('a'),
+        TextPart('\n'),
+        ThinkingPart('b'),
+        TextPart('c<think>d</think>'),
+    ]
+
+
+THINK_TAGS = ('<think>', '</think>')
+
+
+def _feed_thinking_deltas(
+    deltas: list[str],
+    *,
+    vendor_part_id: str | None = 'content',
+    provider_name: str | None = None,
+    provider_details: dict[str, Any] | None = None,
+    citations: list[Citation] | None = None,
+    ignore_leading_whitespace: bool = False,
+) -> tuple[ModelResponsePartsManager, list[ModelResponseStreamEvent]]:
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    events: list[ModelResponseStreamEvent] = []
+    for delta in deltas:
+        events.extend(
+            manager.handle_text_delta(
+                vendor_part_id=vendor_part_id,
+                content=delta,
+                provider_name=provider_name,
+                provider_details=provider_details,
+                citations=citations,
+                thinking_tags=THINK_TAGS,
+                ignore_leading_whitespace=ignore_leading_whitespace,
+            )
+        )
+    events.extend(manager.flush_text_tags())
+    return manager, events
+
+
+@pytest.mark.parametrize('vendor_part_id', [None, 'content'])
+@pytest.mark.parametrize(
+    'deltas',
+    [
+        pytest.param(['<thi', 'nk>', 'reasoning', '</thi', 'nk>', 'answer'], id='tags-split-across-deltas'),
+        pytest.param(['<', 'think', '>reasoning<', '/think', '>', 'ans', 'wer'], id='tags-split-at-every-boundary'),
+        pytest.param(['<think>reasoning</think>answer'], id='tags-share-a-delta-with-text'),
+        pytest.param(['<think>reas', 'oning</think>ans', 'wer'], id='tags-end-a-delta'),
+        pytest.param(list('<think>reasoning</think>answer'), id='one-character-at-a-time'),
+    ],
+)
+def test_thinking_tags_split_across_deltas_or_sharing_a_delta(deltas: list[str], vendor_part_id: str | None):
+    """Thinking tags are found however the stream is chunked (https://github.com/pydantic/pydantic-ai/issues/3007)."""
+    manager, events = _feed_thinking_deltas(deltas, vendor_part_id=vendor_part_id)
+    assert manager.get_parts() == [ThinkingPart('reasoning'), TextPart('answer')]
+    assert [(event.index, event.part.part_kind) for event in events if isinstance(event, PartStartEvent)] == [
+        (0, 'thinking'),
+        (1, 'text'),
+    ]
+
+
+def test_thinking_tag_events_when_split():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    def feed(content: str) -> list[ModelResponseStreamEvent]:
+        return list(manager.handle_text_delta(vendor_part_id='content', content=content, thinking_tags=THINK_TAGS))
+
+    assert feed(' <thi') == [PartStartEvent(index=0, part=TextPart(' '))]
+    assert feed('nk>a') == [
+        PartStartEvent(index=1, part=ThinkingPart('')),
+        PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='a')),
+    ]
+    assert feed('b</th') == [PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='b'))]
+    assert feed('ink>post') == [PartStartEvent(index=2, part=TextPart('post'))]
+    assert list(manager.flush_text_tags()) == []
+
+
+def test_text_that_is_not_a_thinking_tag_is_released():
+    manager, events = _feed_thinking_deltas(['<', ' 2 and <thi', 'ng> and </', 'think>'])
+    assert manager.get_parts() == [TextPart('< 2 and <thing> and </think>')]
+    assert [e for e in events if isinstance(e, PartStartEvent)] == [
+        PartStartEvent(index=0, part=TextPart('< 2 and <thi'))
+    ]
+
+
+def test_thinking_tag_held_back_at_the_end_of_the_stream_is_flushed():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    assert list(manager.handle_text_delta(vendor_part_id='content', content='<thi', thinking_tags=THINK_TAGS)) == []
+    assert manager.get_parts() == []
+    assert list(manager.flush_text_tags()) == [PartStartEvent(index=0, part=TextPart('<thi'))]
+    assert manager.get_parts() == [TextPart('<thi')]
+    assert list(manager.flush_text_tags()) == []
+
+
+def test_unclosed_thinking_part_ends_at_the_end_of_the_stream():
+    manager, _ = _feed_thinking_deltas(['<think>reasoning</thi'])
+    assert manager.get_parts() == [ThinkingPart('reasoning</thi')]
+    assert manager.get_part_by_vendor_id('content') is None
+
+
+def test_held_back_text_is_released_when_another_part_starts():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    # Nothing is held back yet, so another part starting has nothing to release.
+    assert list(manager.handle_text_delta(vendor_part_id='other', content='b', thinking_tags=THINK_TAGS)) == [
+        PartStartEvent(index=0, part=TextPart('b'))
+    ]
+    assert list(manager.handle_text_delta(vendor_part_id='content', content=' <thi', thinking_tags=THINK_TAGS)) == [
+        PartStartEvent(index=1, part=TextPart(' '))
+    ]
+    assert list(manager.handle_thinking_delta(vendor_part_id='reasoning', content='r')) == [
+        PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='<thi')),
+        PartStartEvent(index=2, part=ThinkingPart('r')),
+    ]
+    assert list(manager.handle_text_delta(vendor_part_id='second', content='<', thinking_tags=THINK_TAGS)) == []
+    assert list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}')) == [
+        PartStartEvent(index=3, part=TextPart('<')),
+        PartStartEvent(index=4, part=ToolCallPart('t', '{}', tool_call_id=IsStr())),
+    ]
+    assert manager.get_parts() == [
+        TextPart('b'),
+        TextPart(' <thi'),
+        ThinkingPart('r'),
+        TextPart('<'),
+        ToolCallPart('t', '{}', IsStr()),
+    ]
+
+
+def test_open_thinking_part_stays_open_when_another_part_starts():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(manager.handle_text_delta(vendor_part_id='content', content='<think>a</th', thinking_tags=THINK_TAGS))
+    events = list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}'))
+    assert events == [
+        PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='</th')),
+        PartStartEvent(index=1, part=ToolCallPart('t', '{}', tool_call_id=IsStr())),
+    ]
+    list(manager.handle_text_delta(vendor_part_id='content', content='b</think>c', thinking_tags=THINK_TAGS))
+    assert manager.get_parts() == [ThinkingPart('a</thb'), ToolCallPart('t', '{}', IsStr()), TextPart('c')]
+
+
+def test_thinking_tag_delta_without_text_keeps_the_provider_details():
+    manager, _ = _feed_thinking_deltas(
+        ['<th', 'ink>a', '', '</think>', ''], provider_name='p', provider_details={'k': 1}
+    )
+    assert manager.get_parts() == [
+        ThinkingPart('a', provider_name='p', provider_details={'k': 1}),
+        TextPart('', provider_name='p', provider_details={'k': 1}),
+    ]
+
+
+def test_ignore_leading_whitespace_with_thinking_tags():
+    manager, _ = _feed_thinking_deltas(['\n<think>', 'a</think>', '\n\n', 'text'], ignore_leading_whitespace=True)
+    assert manager.get_parts() == [ThinkingPart('a'), TextPart('text')]
+    manager, _ = _feed_thinking_deltas(['\n', '<thi'], ignore_leading_whitespace=True)
+    assert manager.get_parts() == [TextPart('<thi')]
+
+
+def test_citations_go_on_the_text_of_a_delta_that_has_thinking():
+    citation = Citation(sources=[WebCitationSource(url='https://example.com')])
+    manager, _ = _feed_thinking_deltas(['<think>b</think>c'], citations=[citation])
+    assert manager.get_parts() == [ThinkingPart('b'), TextPart('c', citations=[citation])]
+
+
+def test_flushed_text_keeps_the_metadata_of_the_delta():
+    citation = Citation(sources=[WebCitationSource(url='https://example.com')])
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    assert not list(
+        manager.handle_text_delta(
+            vendor_part_id='content',
+            content='<thi',
+            id='msg_1',
+            provider_details={'k': 'v'},
+            citations=[citation],
+            thinking_tags=THINK_TAGS,
         )
     )
-    assert manager.get_parts() == snapshot([TextPart(content='pre-thinking', part_kind='text')])
+    list(manager.flush_text_tags())
+    assert manager.get_parts() == [TextPart('<thi', id='msg_1', provider_details={'k': 'v'}, citations=[citation])]
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='<think>', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartStartEvent(index=1, part=ThinkingPart(content='', part_kind='thinking'), event_kind='part_start')
-    )
-    assert manager.get_parts() == snapshot(
-        [TextPart(content='pre-thinking', part_kind='text'), ThinkingPart(content='', part_kind='thinking')]
-    )
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='thinking', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=1,
-            delta=ThinkingPartDelta(content_delta='thinking', part_delta_kind='thinking'),
-            event_kind='part_delta',
+def test_empty_delta_after_a_partial_opening_tag_does_not_start_a_text_part():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    events = list(manager.handle_text_delta(vendor_part_id='content', content='<thi', thinking_tags=THINK_TAGS))
+    events += manager.handle_text_delta(
+        vendor_part_id='content', content='', provider_details={'k': 'v'}, thinking_tags=THINK_TAGS
+    )
+    assert not events
+    assert not manager.get_parts()
+    list(manager.handle_text_delta(vendor_part_id='content', content='nk>b</think>', thinking_tags=THINK_TAGS))
+    assert manager.get_parts() == [ThinkingPart('b')]
+
+
+def test_held_back_text_of_one_vendor_id_comes_before_the_text_of_another():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(manager.handle_text_delta(vendor_part_id='a', content='<thi', thinking_tags=THINK_TAGS))
+    list(manager.handle_text_delta(vendor_part_id='b', content='b', thinking_tags=THINK_TAGS))
+    list(manager.handle_text_delta(vendor_part_id='a', content='ng', thinking_tags=THINK_TAGS))
+    list(manager.flush_text_tags())
+    assert manager.get_parts() == [TextPart('<thing'), TextPart('b')]
+
+
+@pytest.mark.parametrize('vendor_part_id', [None, 'content'])
+def test_thinking_tag_starts_a_text_part_that_follows_a_tool_call(vendor_part_id: str | None):
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(manager.handle_text_delta(vendor_part_id=vendor_part_id, content='Hello', thinking_tags=THINK_TAGS))
+    list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}'))
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=vendor_part_id, content='<think>reason</think>answer', thinking_tags=THINK_TAGS
         )
     )
-    assert manager.get_parts() == snapshot(
-        [TextPart(content='pre-thinking', part_kind='text'), ThinkingPart(content='thinking', part_kind='thinking')]
-    )
-
-    event = next(manager.handle_text_delta(vendor_part_id='content', content=' more', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=1, delta=ThinkingPartDelta(content_delta=' more', part_delta_kind='thinking'), event_kind='part_delta'
-        )
-    )
-    assert manager.get_parts() == snapshot(
-        [
-            TextPart(content='pre-thinking', part_kind='text'),
-            ThinkingPart(content='thinking more', part_kind='thinking'),
+    list(manager.flush_text_tags())
+    if vendor_part_id is None:
+        # Without a vendor ID, text after another part starts a new text part, where thinking tags are recognized.
+        assert manager.get_parts() == [
+            TextPart('Hello'),
+            ToolCallPart('t', '{}', IsStr()),
+            ThinkingPart('reason'),
+            TextPart('answer'),
         ]
-    )
-
-    events = list(manager.handle_text_delta(vendor_part_id='content', content='</think>', thinking_tags=thinking_tags))
-    assert events == []
-
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='post-', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartStartEvent(index=2, part=TextPart(content='post-', part_kind='text'), event_kind='part_start')
-    )
-    assert manager.get_parts() == snapshot(
-        [
-            TextPart(content='pre-thinking', part_kind='text'),
-            ThinkingPart(content='thinking more', part_kind='thinking'),
-            TextPart(content='post-', part_kind='text'),
+    else:
+        # With one, the text continues the vendor ID's text part, past its start.
+        assert manager.get_parts() == [
+            TextPart('Hello<think>reason</think>answer'),
+            ToolCallPart('t', '{}', IsStr()),
         ]
-    )
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='thinking', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=2, delta=TextPartDelta(content_delta='thinking', part_delta_kind='text'), event_kind='part_delta'
-        )
-    )
-    assert manager.get_parts() == snapshot(
-        [
-            TextPart(content='pre-thinking', part_kind='text'),
-            ThinkingPart(content='thinking more', part_kind='thinking'),
-            TextPart(content='post-thinking', part_kind='text'),
-        ]
-    )
+
+def test_text_delta_on_a_non_text_part_still_raises_with_thinking_tags():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(manager.handle_thinking_delta(vendor_part_id='content', content='a'))
+    with pytest.raises(UnexpectedModelBehavior, match='Cannot apply a text delta to existing_part='):
+        list(manager.handle_text_delta(vendor_part_id='content', content='b', thinking_tags=THINK_TAGS))
+
+
+def test_every_chunking_of_thinking_text_gives_the_same_parts():
+    fragments = ['<', '>', '/', ' ', '\n', 'a', 'b c', 'think', '<think>', '</think>', '</thi', 'nk>', '<thinking>']
+    rng = random.Random(3007)
+    for _ in range(500):
+        text = ''.join(rng.choices(fragments, k=rng.randint(1, 12)))
+        expected = _feed_thinking_deltas([text])[0].get_parts()
+        for _ in range(4):
+            cuts = sorted(rng.sample(range(len(text) + 1), k=rng.randint(0, min(len(text), 6)))) if text else []
+            bounds = [0, *cuts, len(text)]
+            chunks = [text[a:b] for a, b in zip(bounds, bounds[1:]) if text[a:b]]
+            assert _feed_thinking_deltas(chunks)[0].get_parts() == expected, (text, chunks)
+        assert _feed_thinking_deltas(list(text))[0].get_parts() == expected, text
 
 
 def test_handle_tool_call_deltas():
@@ -311,6 +962,25 @@ def test_handle_tool_call_deltas_without_args():
             ToolCallPart(tool_name='tool', args='{"arg1":', tool_call_id=IsStr()),
             ToolCallPart(tool_name='tool', args={'arg1': 'value1'}, tool_call_id=IsStr()),
         ]
+    )
+
+
+def test_handle_tool_call_delta_events():
+    """`handle_tool_call_delta_events` yields what `handle_tool_call_delta` returns, and nothing for `None`.
+
+    Provider stream tests reach it through recordings; this pins the `None` case, which few recordings produce.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    assert list(manager.handle_tool_call_delta_events(vendor_part_id='tool', args='{"value":')) == []
+    assert list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='tool')) == snapshot(
+        [PartStartEvent(index=0, part=ToolCallPart(tool_name='tool', args='{"value":', tool_call_id=IsStr()))]
+    )
+    assert list(manager.handle_tool_call_delta_events(vendor_part_id='tool', args=' true}')) == snapshot(
+        [PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=' true}', tool_call_id=IsStr()))]
+    )
+    assert manager.get_parts() == snapshot(
+        [ToolCallPart(tool_name='tool', args='{"value": true}', tool_call_id=IsStr())]
     )
 
 
@@ -708,3 +1378,60 @@ def test_get_part_by_vendor_id():
     assert part == snapshot(TextPart(content='hello', part_kind='text'))
 
     assert manager.get_part_by_vendor_id('missing') is None
+
+
+def test_apply_event_preserves_stream_part_indexes():
+    """Incomplete tool calls do not emit events, but still occupy a stream-part index."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    assert manager.handle_tool_call_delta(vendor_part_id='tool', args='{"value":') is None
+
+    first_start_event = next(manager.handle_text_delta(vendor_part_id='first', content='hello '))
+    second_start_event = next(manager.handle_text_delta(vendor_part_id='second', content='goodbye '))
+    first_delta_event = next(manager.handle_text_delta(vendor_part_id='first', content='world'))
+    second_delta_event = next(manager.handle_text_delta(vendor_part_id='second', content='everyone'))
+    assert isinstance(first_start_event, PartStartEvent)
+    assert isinstance(second_start_event, PartStartEvent)
+    assert isinstance(first_delta_event, PartDeltaEvent)
+    assert isinstance(second_delta_event, PartDeltaEvent)
+
+    replay_manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    replay_manager.apply_event(first_start_event)
+    replay_manager.apply_event(second_start_event)
+    replay_manager.apply_event(first_delta_event)
+    replay_manager.apply_event(second_delta_event)
+
+    assert replay_manager.get_parts() == snapshot(
+        [TextPart(content='hello world'), TextPart(content='goodbye everyone')]
+    )
+
+
+async def test_stream_end_releases_held_back_text():
+    """A `StreamedResponse` flushes the parts manager, so a provider's iterator needn't."""
+
+    class HoldingStream(StreamedResponse):
+        async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+            for event in self._parts_manager.handle_text_delta(
+                vendor_part_id='content', content=' <thi', thinking_tags=THINK_TAGS
+            ):
+                yield event
+
+        @property
+        def model_name(self) -> str:
+            return 'test'
+
+        @property
+        def provider_name(self) -> str | None:
+            return 'test'
+
+        @property
+        def provider_url(self) -> str | None:
+            return None
+
+        @property
+        def timestamp(self) -> datetime:
+            return datetime(2022, 1, 1)
+
+    stream = HoldingStream(model_request_parameters=ModelRequestParameters())
+    events = [event async for event in stream]
+    assert [e for e in events if isinstance(e, PartStartEvent)] == [PartStartEvent(index=0, part=TextPart(' '))]
+    assert stream.get().parts == [TextPart(' <thi')]

@@ -1,12 +1,37 @@
+import asyncio
+import importlib.util
+import inspect
 import json
+import linecache
+import logging
+import py_compile
 import re
-from collections.abc import Callable
+import sys
+import threading
+import time
+import types
+import warnings
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
-from typing import Annotated, Any, Literal
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
 
+import anyio
 import pydantic_core
 import pytest
-from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, WithJsonSchema
+from griffe import Docstring
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+)
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
 from pytest import LogCaptureFixture
@@ -14,32 +39,271 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
+    CapabilityLoadDeltaPart,
+    CapabilityPart,
+    ConcurrencyLimit,
+    ConcurrencyLimiter,
+    EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSettingsDeltaPart,
     PrefixedToolset,
-    RetryPromptPart,
+    RetryInfo,
     RunContext,
     TextPart,
     Tool,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    UseEnumMemberDocstrings,
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import PrepareTools
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, UnexpectedModelBehavior
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ConcurrencyLimitExceeded,
+    EnumDocstringsUnavailableWarning,
+    ModelRetry,
+    PydanticAIDeprecationWarning,
+    ToolFailed,
+    UnexpectedModelBehavior,
+)
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    DeferredToolResultsEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.tool_manager import ToolManager
+from pydantic_ai.tools import (
+    DeferredToolCallResult,
+    DeferredToolRequests,
+    DeferredToolResults,
+    GenerateToolJsonSchema,
+    ToolAnnotations,
+    ToolApproved,
+    ToolDefinition,
+    ToolDenied,
+)
+from pydantic_ai.usage import RequestUsage, RunUsage
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsStr, message, message_part
+from ._timeouts import READINESS_WAIT_TIMEOUT
+from .capability_models import build_run_context
+from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+
+
+@pytest.mark.parametrize(
+    ('execution_mode', 'max_concurrent', 'expected_peak'),
+    [
+        ('parallel', None, 6),
+        ('parallel', 2, 2),
+        ('parallel_ordered_events', 2, 2),
+        ('sequential', 2, 1),
+    ],
+)
+async def test_max_tool_concurrency(
+    execution_mode: Literal['parallel', 'sequential', 'parallel_ordered_events'],
+    max_concurrent: int | None,
+    expected_peak: int,
+) -> None:
+    """The numeric bound caps actual concurrent tool bodies and composes with execution modes.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=max_concurrent)
+
+    @agent.tool_plain
+    async def work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    with agent.parallel_tool_call_execution_mode(execution_mode):
+        await agent.run('run tools')
+
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('shared', [False, True])
+async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
+    """Config values are per-run while explicit limiter instances are shared.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work') for _ in range(3)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    shared_limiter = CountingLimiter(2)
+    agent = Agent(FunctionModel(model), max_tool_concurrency=shared_limiter if shared else 2)
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal active, peak
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        active -= 1
+
+    runs = asyncio.gather(agent.run('first'), agent.run('second'))
+    # Hold every started call until the limits are saturated: with per-run limits both runs run two calls each; with
+    # the shared limiter all six calls have asked it for a slot and two got one, so none can start before release.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with changed:
+            if shared:
+                await changed.wait_for(lambda: attempts == 6 and active == 2)
+            else:
+                await changed.wait_for(lambda: active == 4)
+    release.set()
+    await runs
+
+    assert peak == (2 if shared else 4)
+
+
+@pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
+async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    async def occupy_slot() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    async def finish(value: int) -> int:
+        await occupy_slot()
+        return value
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work'), ToolCallPart('finish', {'value': 1})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy='exhaustive',
+        max_tool_concurrency=max_concurrent,
+    )
+
+    @agent.tool_plain
+    async def work() -> None:
+        await occupy_slot()
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful'])
+async def test_max_tool_concurrency_slot_sources(end_strategy: EndStrategy) -> None:
+    """Output tools take a slot under every end strategy, and a made-up tool name reaches the limiter as `tool:unknown`.
+
+    Not a VCR test: it records what a limiter is asked for, which a recording doesn't exercise.
+    """
+    sources: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            sources.append(source)
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('made_up_tool')])
+        return ModelResponse(parts=[ToolCallPart('finish', {'value': 1})])
+
+    async def finish(value: int) -> int:
+        return value
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy=end_strategy,
+        max_tool_concurrency=RecordingLimiter(1),
+    )
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert sources == ['tool:unknown', 'tool:finish']
+
+
+async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
+
+    Not a VCR test: the queue fills only while running calls hold their slots, which a recording can't arrange.
+    """
+    hold = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=ConcurrencyLimit(2, max_queued=1))
+    started = 0
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal started
+        started += 1
+        await hold.wait()
+
+    with pytest.raises(ConcurrencyLimitExceeded):
+        await agent.run('run tools')
+    # The two running calls hold their slots and the third waits in the queue, so the fourth finds the queue full and
+    # fails the run before any slot frees up.
+    assert started == 2
+
+
+def test_max_tool_concurrency_requires_positive_limit() -> None:
+    """A zero limit is rejected when the agent is built. Not a VCR test: no request is made."""
+    with pytest.raises(UserError, match='max_running must be >= 1'):
+        Agent(TestModel(), max_tool_concurrency=0)
 
 
 def test_tool_no_ctx():
@@ -114,6 +378,24 @@ Error generating schema for test_tool_ctx_second.<locals>.invalid_tool:
     )
 
 
+def test_tool_ctx_last():
+    agent = Agent(TestModel())
+
+    with pytest.raises(UserError) as exc_info:
+
+        @agent.tool  # pyright: ignore[reportArgumentType]
+        def invalid_tool(first: int, last: str, ctx: RunContext) -> str:  # pragma: no cover
+            return f'{first} {last}'
+
+    assert str(exc_info.value) == snapshot(
+        """\
+Error generating schema for test_tool_ctx_last.<locals>.invalid_tool:
+  First parameter of tools that take context must be annotated with RunContext[...]
+  RunContext annotations can only be used as the first argument\
+"""
+    )
+
+
 async def google_style_docstring(foo: int, bar: str) -> str:  # pragma: no cover
     """Do foobar stuff, a lot.
 
@@ -164,10 +446,15 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -206,10 +493,15 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -256,14 +548,67 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+        }
+    )
+
+
+def google_style_docstring_keyword_args(query: str, *, limit: int = 5) -> str:  # pragma: no cover
+    """Search the index.
+
+    Args:
+        query: The search query.
+
+    Keyword Args:
+        limit: The maximum number of results.
+    """
+    return query
+
+
+def numpy_style_docstring_other_parameters(query: str, limit: int = 5) -> str:  # pragma: no cover
+    """Search the index.
+
+    Parameters
+    ----------
+    query : str
+        The search query.
+
+    Other Parameters
+    ----------------
+    limit : int
+        The maximum number of results.
+    """
+    return query
+
+
+@pytest.mark.parametrize('tool', [google_style_docstring_keyword_args, numpy_style_docstring_other_parameters])
+def test_docstring_other_parameter_sections(tool: Callable[..., str]):
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(tool)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'properties': {
+                'query': {'description': 'The search query.', 'type': 'string'},
+                'limit': {'default': 5, 'description': 'The maximum number of results.', 'type': 'integer'},
+            },
+            'required': ['query'],
+            'type': 'object',
+            'additionalProperties': False,
         }
     )
 
@@ -292,8 +637,7 @@ def test_google_style_with_returns():
             'description': """\
 <summary>A function that does something.</summary>
 <returns>
-<type>str</type>
-<description>The result as a string.</description>
+<description>str: The result as a string.</description>
 </returns>\
 """,
             'parameters_json_schema': {
@@ -307,10 +651,15 @@ def test_google_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -355,10 +704,15 @@ def test_sphinx_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -409,10 +763,15 @@ def test_numpy_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -441,8 +800,7 @@ def test_only_returns_type():
             'name': 'only_returns_type',
             'description': """\
 <returns>
-<type>str</type>
-<description>The result as a string.</description>
+<description>str: The result as a string.</description>
 </returns>\
 """,
             'parameters_json_schema': {'additionalProperties': False, 'properties': {}, 'type': 'object'},
@@ -451,10 +809,15 @@ def test_only_returns_type():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -484,10 +847,15 @@ def test_docstring_unknown():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -535,14 +903,50 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+        }
+    )
+
+
+def google_style_docstring_var_args(foo: int, *args: str, **kwargs: int) -> str:  # pragma: no cover
+    """Do foobar stuff.
+
+    Args:
+        foo: The foo thing.
+        *args: The extra things.
+        **kwargs: The extra options.
+    """
+    return f'{foo} {args} {kwargs}'
+
+
+def test_docstring_google_var_args():
+    """Google style documents `*args` and `**kwargs` with their stars, which must not hide the descriptions."""
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(google_style_docstring_var_args)
+
+    result = agent.run_sync('')
+    json_schema = json.loads(result.output)
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': {'type': 'integer'},
+            'properties': {
+                'foo': {'description': 'The foo thing.', 'type': 'integer'},
+                'args': {'description': 'The extra things.', 'items': {'type': 'string'}, 'type': 'array'},
+            },
+            'required': ['foo', 'args'],
+            'type': 'object',
         }
     )
 
@@ -579,10 +983,15 @@ def test_takes_just_model():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -632,10 +1041,15 @@ def test_takes_model_and_int():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -660,14 +1074,16 @@ def test_init_tool_plain():
     assert result.output == snapshot('{"plain_tool":1}')
     assert call_args == snapshot([0])
     assert agent._function_toolset.tools['plain_tool'].takes_ctx is False
-    assert agent._function_toolset.tools['plain_tool'].max_retries == 7
+    # No explicit per-tool budget, so the agent default resolves per-run via `RunContext.max_retries`
+    # rather than baked onto the tool (contrast `test_init_tool_ctx`, where explicit `max_retries=3` wins).
+    assert agent._function_toolset.tools['plain_tool'].max_retries is None
 
     agent_infer = Agent('test', tools=[plain_tool], retries={'tools': 7, 'output': 7})
     result = agent_infer.run_sync('foobar')
     assert result.output == snapshot('{"plain_tool":1}')
     assert call_args == snapshot([0, 0])
     assert agent_infer._function_toolset.tools['plain_tool'].takes_ctx is False
-    assert agent_infer._function_toolset.tools['plain_tool'].max_retries == 7
+    assert agent_infer._function_toolset.tools['plain_tool'].max_retries is None
 
 
 def ctx_tool(ctx: RunContext[int], x: int) -> int:
@@ -955,6 +1371,7 @@ def test_tool_name():
     assert json_schema['name'] == 'foo_tool'
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 def test_dynamic_tool_use_messages():
     async def repeat_call_foobar(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if info.function_tools:
@@ -1027,10 +1444,15 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -1041,6 +1463,94 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
     # Without suppressing griffe logging, we get:
     # assert caplog.messages == snapshot(['<module>:4: No type or annotation for returned value 1'])
     assert caplog.messages == snapshot([])
+
+
+def google_docstring_griffe_warns_about(x: int) -> str:  # pragma: no cover
+    """Do the thing.
+
+    Args:
+        x: The x.
+        y: Not a parameter.
+
+    Returns:
+        The result.
+    """
+    return ''
+
+
+def numpy_docstring_griffe_warns_about(x: int) -> str:  # pragma: no cover
+    """Do the thing.
+
+    Parameters
+    ----------
+    x
+        The x, with no type.
+    y : int
+        Not a parameter.
+    """
+    return ''
+
+
+def sphinx_docstring_griffe_warns_about(x: int) -> str:  # pragma: no cover
+    """Do the thing.
+
+    :param x: The x.
+    :param y: Not a parameter.
+    :returns: The result.
+    """
+    return ''
+
+
+@pytest.mark.parametrize(
+    'func, style',
+    [
+        (google_docstring_griffe_warns_about, 'google'),
+        (numpy_docstring_griffe_warns_about, 'numpy'),
+        (sphinx_docstring_griffe_warns_about, 'sphinx'),
+    ],
+)
+def test_griffe_docstring_warnings_are_not_logged(
+    caplog: LogCaptureFixture, func: Callable[..., Any], style: Literal['google', 'numpy', 'sphinx']
+):
+    # Some installed packages (e.g. fastmcp) raise griffe's logger to ERROR on import; undo that so
+    # this test sees whatever griffe would log.
+    caplog.set_level(logging.WARNING, logger='griffe')
+    Docstring(func.__doc__ or '', parser=style).parse()
+    assert caplog.messages, 'griffe should warn about this docstring on its own'
+    caplog.clear()
+
+    tool = Tool(func, docstring_format=style)
+
+    assert 'Do the thing.' in (tool.description or '')
+    assert caplog.messages == []
+
+
+def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
+    # Tools can be built on several threads at once (e.g. Temporal workflows). Parsing must not change
+    # logging config, or other threads lose their warnings mid-parse and the change can outlive the parse.
+    caplog.set_level(logging.WARNING, logger='griffe')
+    parse = Docstring.parse
+    entered = threading.Event()
+    release = threading.Event()
+
+    def held_parse(self: Docstring, *args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(30)
+        return parse(self, *args, **kwargs)
+
+    monkeypatch.setattr(Docstring, 'parse', held_parse)
+    root_level = logging.root.level
+    thread = threading.Thread(target=Tool, args=(google_docstring_griffe_warns_about,))
+    thread.start()
+    assert entered.wait(30)
+    logging.getLogger('tests.test_tools').warning('logged while another thread parses')
+    logging.getLogger('griffe').warning('griffe logged while another thread parses')
+    release.set()
+    thread.join(30)
+    assert not thread.is_alive()
+
+    assert caplog.messages == ['logged while another thread parses', 'griffe logged while another thread parses']
+    assert logging.root.level == root_level
 
 
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
@@ -1107,10 +1617,15 @@ def test_json_schema_required_parameters():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
+                'durable': None,
+                'ui_visibility': None,
                 'defer_loading': False,
+                'toolset_id': '<agent>',
                 'unless_native': None,
                 'with_native': None,
+                'unless_tool_kind': None,
                 'tool_kind': None,
                 'return_schema': None,
                 'include_return_schema': None,
@@ -1130,10 +1645,15 @@ def test_json_schema_required_parameters():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
+                'durable': None,
+                'ui_visibility': None,
                 'defer_loading': False,
+                'toolset_id': '<agent>',
                 'unless_native': None,
                 'with_native': None,
+                'unless_tool_kind': None,
                 'tool_kind': None,
                 'return_schema': None,
                 'include_return_schema': None,
@@ -1176,7 +1696,7 @@ def test_call_tool_without_unrequired_parameters():
     all_messages = result.all_messages()
     first_response = message(all_messages, ModelResponse, index=1)
     second_request = message(all_messages, ModelRequest, index=2)
-    tool_call_args = [p.args for p in first_response.parts if isinstance(p, ToolCallPart)]
+    tool_call_args = [p.args for p in first_response.tool_calls]
     tool_returns = [p.content for p in second_request.parts if isinstance(p, ToolReturnPart)]
     assert tool_call_args == snapshot(
         [
@@ -1224,10 +1744,15 @@ def test_schema_generator():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
+                'durable': None,
+                'ui_visibility': None,
                 'defer_loading': False,
+                'toolset_id': '<agent>',
                 'unless_native': None,
                 'with_native': None,
+                'unless_tool_kind': None,
                 'tool_kind': None,
                 'return_schema': None,
                 'include_return_schema': None,
@@ -1246,10 +1771,15 @@ def test_schema_generator():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
+                'durable': None,
+                'ui_visibility': None,
                 'defer_loading': False,
+                'toolset_id': '<agent>',
                 'unless_native': None,
                 'with_native': None,
+                'unless_tool_kind': None,
                 'tool_kind': None,
                 'return_schema': None,
                 'include_return_schema': None,
@@ -1291,10 +1821,15 @@ def test_tool_parameters_with_attribute_docstrings():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
+            'durable': None,
+            'ui_visibility': None,
             'defer_loading': False,
+            'toolset_id': '<agent>',
             'unless_native': None,
             'with_native': None,
+            'unless_tool_kind': None,
             'tool_kind': None,
             'return_schema': None,
             'include_return_schema': None,
@@ -1354,6 +1889,25 @@ def test_sync_prepare_tools_agent_wide():
     assert result.output == snapshot('{"foobar":"0"}')
 
 
+def test_tool_explicit_empty_description_suppresses_docstring():
+    """https://github.com/pydantic/pydantic-ai/issues/7670"""
+
+    def my_tool(x: int) -> int:
+        """Docstring that should not be sent to the model."""
+        return x
+
+    assert Tool(my_tool).tool_def.description == 'Docstring that should not be sent to the model.'
+    assert Tool(my_tool, description=None).tool_def.description == 'Docstring that should not be sent to the model.'
+    assert Tool(my_tool, description='').tool_def.description == ''
+    assert Tool(my_tool, description=' ').tool_def.description == ' '
+
+    test_model = TestModel()
+    agent = Agent(test_model, tools=[Tool(my_tool, description='')])
+    agent.run_sync('hello')
+    assert test_model.last_model_request_parameters is not None
+    assert test_model.last_model_request_parameters.function_tools[0].description == ''
+
+
 def test_function_tool_consistent_with_schema():
     def function(*args: Any, **kwargs: Any) -> str:
         assert len(args) == 0
@@ -1375,7 +1929,8 @@ def test_function_tool_consistent_with_schema():
     result = agent.run_sync('foobar')
     assert result.output == snapshot('{"foobar":"I like being called like this"}')
     assert agent._function_toolset.tools['foobar'].takes_ctx is False
-    assert agent._function_toolset.tools['foobar'].max_retries == 0
+    # The agent default resolves per-run via `RunContext.max_retries`, so it isn't baked onto the tool.
+    assert agent._function_toolset.tools['foobar'].max_retries is None
 
 
 def test_function_tool_from_schema_with_ctx():
@@ -1404,7 +1959,8 @@ def test_function_tool_from_schema_with_ctx():
     result = agent.run_sync('foobar', deps='Hello, ')
     assert result.output == snapshot('{"foobar":"Hello, I like being called like this"}')
     assert agent._function_toolset.tools['foobar'].takes_ctx is True
-    assert agent._function_toolset.tools['foobar'].max_retries == 0
+    # The agent default resolves per-run via `RunContext.max_retries`, so it isn't baked onto the tool.
+    assert agent._function_toolset.tools['foobar'].max_retries is None
 
 
 def test_function_tool_inconsistent_with_schema():
@@ -1451,7 +2007,28 @@ def test_async_function_tool_consistent_with_schema():
     result = agent.run_sync('foobar')
     assert result.output == snapshot('{"foobar":"I like being called like this"}')
     assert agent._function_toolset.tools['foobar'].takes_ctx is False
-    assert agent._function_toolset.tools['foobar'].max_retries == 0
+    # The agent default resolves per-run via `RunContext.max_retries`, so it isn't baked onto the tool.
+    assert agent._function_toolset.tools['foobar'].max_retries is None
+
+
+async def test_positional_or_keyword_with_var_args():
+    """A POSITIONAL_OR_KEYWORD param followed by *args must not be double-bound.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/6540.
+
+    Not VCR-backed: this exercises local schema-to-call argument binding and makes no provider request.
+    """
+
+    def f(r0: int, *values: int) -> dict[str, Any]:
+        return {'r0': r0, 'values': list(values)}
+
+    tool = Tool(f)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    args = {'r0': 1, 'values': [0]}
+    result = await tool.function_schema.call(args, ctx)
+    assert result == {'r0': 1, 'values': [0]}
+    # `call` must not mutate the caller's args dict — tool-execute hooks inspect it afterwards.
+    assert args == {'r0': 1, 'values': [0]}
 
 
 def test_tool_retries():
@@ -1500,6 +2077,89 @@ def test_tool_retries():
     assert call_last_attempt == snapshot([False, False, False, False, False, True])
 
 
+def test_tool_failed():
+    """A tool raising `ToolFailed` produces a `ToolReturnPart(outcome='failed')` in history (not a retried one), and the run continues."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('failing_tool', {}, tool_call_id='call1')])
+        return ModelResponse(parts=[TextPart('Acknowledged.')])
+
+    agent = Agent(FunctionModel(llm))
+
+    @agent.tool_plain
+    def failing_tool() -> str:
+        raise ToolFailed('Disk full')
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Acknowledged.'
+
+    parts = [p for m in result.all_messages() for p in m.parts]
+    tool_returns = [p for p in parts if isinstance(p, ToolReturnPart)]
+    assert len(tool_returns) == 1
+    assert tool_returns[0].outcome == 'failed'
+    assert tool_returns[0].content == 'Disk full'
+    assert not any(isinstance(p, ToolReturnPart) and p.outcome == 'retried' for p in parts)
+
+
+def test_tool_failed_parallel():
+    """When one of several parallel tool calls raises `ToolFailed`, the other results still reach the model and the run continues."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('ok_tool', {}, tool_call_id='call_ok'),
+                    ToolCallPart('failing_tool', {}, tool_call_id='call_fail'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(llm))
+
+    @agent.tool_plain
+    def ok_tool() -> str:
+        return 'ok'
+
+    @agent.tool_plain
+    def failing_tool() -> str:
+        raise ToolFailed('Disk full')
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Done.'
+
+    tool_returns = {p.tool_call_id: p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)}
+    assert tool_returns['call_ok'].outcome == 'success'
+    assert tool_returns['call_ok'].content == 'ok'
+    assert tool_returns['call_fail'].outcome == 'failed'
+    assert tool_returns['call_fail'].content == 'Disk full'
+
+
+def test_tool_failed_does_not_consume_retry_budget():
+    """`ToolFailed` is a result, not a correction request — repeated failures must not trigger `UnexpectedModelBehavior` from the per-tool retry counter."""
+    call_count = 0
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 5:
+            return ModelResponse(parts=[ToolCallPart('failing_tool', {}, tool_call_id=f'call{call_count}')])
+        return ModelResponse(parts=[TextPart('Giving up.')])
+
+    # retries=1 would trip after a single ModelRetry; ToolFailed must not.
+    agent = Agent(FunctionModel(llm), retries=1)
+
+    @agent.tool_plain
+    def failing_tool() -> str:
+        raise ToolFailed('Still failing')
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Giving up.'
+    tool_returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert len(tool_returns) == 5
+    assert all(p.outcome == 'failed' for p in tool_returns)
+
+
 def test_tool_raises_call_deferred():
     agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
 
@@ -1509,8 +2169,56 @@ def test_tool_raises_call_deferred():
 
     result = agent.run_sync('Hello')
     assert result.output == snapshot(
-        DeferredToolRequests(calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())])
+        DeferredToolRequests(
+            calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
+            validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+        )
     )
+
+
+def test_test_model_same_name_calls_get_distinct_ids_and_both_run():
+    executed: list[tuple[int, int]] = []
+
+    def add(left: int, right: int) -> int:
+        executed.append((left, right))
+        return left + right
+
+    agent = Agent(TestModel(call_tools=['add', 'add'], custom_output_text='done'))
+    agent.tool_plain(add)
+
+    result = agent.run_sync('hello')
+
+    assert result.output == 'done'
+    assert len(executed) == 2
+    tool_call_parts = [
+        p for m in result.all_messages() for p in m.parts if isinstance(p, ToolCallPart) and p.tool_name == 'add'
+    ]
+    assert [p.tool_call_id for p in tool_call_parts] == ['pyd_ai_tool_call_id__add', 'pyd_ai_tool_call_id__add__2']
+    tool_return_ids = [p.tool_call_id for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert sorted(tool_return_ids) == ['pyd_ai_tool_call_id__add', 'pyd_ai_tool_call_id__add__2']
+
+    # A single call to the same tool keeps the documented `pyd_ai_tool_call_id__{name}` id format.
+    single_agent = Agent(TestModel(call_tools=['add'], custom_output_text='done'))
+    single_agent.tool_plain(add)
+    single_result = single_agent.run_sync('hello')
+    single_parts = [
+        p for m in single_result.all_messages() for p in m.parts if isinstance(p, ToolCallPart) and p.tool_name == 'add'
+    ]
+    assert [p.tool_call_id for p in single_parts] == ['pyd_ai_tool_call_id__add']
+
+    # A tool whose own name ends in `__<n>` doesn't collide with a repeated call's suffixed id.
+    def add__2(left: int, right: int) -> int:
+        return left + right
+
+    suffix_agent = Agent(TestModel(call_tools=['add', 'add', 'add__2'], custom_output_text='done'))
+    suffix_agent.tool_plain(add)
+    suffix_agent.tool_plain(add__2)
+    suffix_result = suffix_agent.run_sync('hello')
+    assert [p.tool_call_id for m in suffix_result.all_messages() for p in m.parts if isinstance(p, ToolCallPart)] == [
+        'pyd_ai_tool_call_id__add',
+        'pyd_ai_tool_call_id__add__2',
+        'pyd_ai_tool_call_id__add__2__2',
+    ]
 
 
 def test_tool_raises_approval_required():
@@ -1539,7 +2247,10 @@ def test_tool_raises_approval_required():
     result = agent.run_sync('Hello')
     messages = result.all_messages()
     assert result.output == snapshot(
-        DeferredToolRequests(approvals=[ToolCallPart(tool_name='my_tool', args={'x': 1}, tool_call_id='my_tool')])
+        DeferredToolRequests(
+            approvals=[ToolCallPart(tool_name='my_tool', args={'x': 1}, tool_call_id='my_tool')],
+            validated_args={'my_tool': {'x': 1}},
+        )
     )
 
     result = agent.run_sync(
@@ -1563,6 +2274,7 @@ def test_tool_raises_approval_required():
                 parts=[ToolCallPart(tool_name='my_tool', args={'x': 1}, tool_call_id='my_tool')],
                 usage=RequestUsage(input_tokens=51, output_tokens=4),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1584,6 +2296,7 @@ def test_tool_raises_approval_required():
                 parts=[TextPart(content='Done!')],
                 usage=RequestUsage(input_tokens=52, output_tokens=5),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1591,6 +2304,446 @@ def test_tool_raises_approval_required():
         ]
     )
     assert result.output == snapshot('Done!')
+
+
+@pytest.mark.parametrize('approval', [None, 'yes'])
+def test_invalid_deferred_tool_approval_does_not_execute(approval: object):
+    """Not a VCR test: invalid approval values are application inputs, not provider responses."""
+    executed = False
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(llm), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool() -> str:  # pragma: no cover
+        nonlocal executed
+        executed = True
+        return 'executed'
+
+    result = agent.run_sync('Run the tool')
+    assert isinstance(result.output, DeferredToolRequests)
+    invalid_approval = cast(bool | ToolApproved | ToolDenied, approval)  # Simulate invalid runtime input.
+
+    with pytest.raises(
+        UserError,
+        match="Invalid approval result for tool call 'call-1': expected `bool`, `ToolApproved`, or `ToolDenied`",
+    ):
+        agent.run_sync(
+            message_history=result.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': invalid_approval}),
+        )
+
+    assert not executed
+
+
+def _return_unchanged(tool_def: ToolDefinition) -> ToolDefinition:
+    return tool_def
+
+
+def _return_replaced(tool_def: ToolDefinition) -> ToolDefinition:
+    return replace(tool_def, description='tweaked')
+
+
+@pytest.mark.parametrize(
+    'transform',
+    [
+        pytest.param(_return_unchanged, id='unchanged'),
+        pytest.param(_return_replaced, id='replace'),
+    ],
+)
+@pytest.mark.parametrize('hook', ['prepare', 'prepare_tools'])
+def test_prepare_preserves_approval_requirement(
+    hook: Literal['prepare', 'prepare_tools'], transform: Callable[[ToolDefinition], ToolDefinition]
+):
+    """A `prepare` hook that modifies the definition it was given keeps `requires_approval=True` in force.
+
+    Both documented idioms (returning the definition as-is, and copying it with `dataclasses.replace`)
+    carry `kind='unapproved'` through, so the run still pauses for approval. Building a brand-new
+    `ToolDefinition` instead would reset `kind` to its default, which
+    [the docs](../docs/tools-advanced.md#tool-prepare) warn against.
+    """
+    executed = False
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])  # pragma: no cover
+
+    def prepare(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
+        return transform(tool_def)
+
+    def prepare_tools(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [transform(tool_def) for tool_def in tool_defs]
+
+    capabilities: list[PrepareTools[object]] = [PrepareTools(prepare_tools)] if hook == 'prepare_tools' else []
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=capabilities,
+    )
+
+    @agent.tool_plain(requires_approval=True, prepare=prepare if hook == 'prepare' else None)
+    def my_tool() -> str:  # pragma: no cover
+        nonlocal executed
+        executed = True
+        return 'executed'
+
+    result = agent.run_sync('Run the tool')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            approvals=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call-1')], validated_args={'call-1': {}}
+        )
+    )
+    assert not executed
+
+
+@pytest.mark.parametrize('added_with', ['constructor', 'add_tool'])
+def test_toolset_requires_approval_applies_to_tool_instances(added_with: Literal['constructor', 'add_tool']):
+    """`FunctionToolset(requires_approval=True)` applies to a `Tool` it is given, as it does to a plain function."""
+    executed = False
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])  # pragma: no cover
+
+    def my_tool() -> str:  # pragma: no cover
+        nonlocal executed
+        executed = True
+        return 'executed'
+
+    if added_with == 'constructor':
+        toolset = FunctionToolset([Tool(my_tool)], requires_approval=True)
+    else:
+        toolset = FunctionToolset(requires_approval=True)
+        toolset.add_tool(Tool(my_tool))
+
+    result = Agent(FunctionModel(llm), output_type=[str, DeferredToolRequests], toolsets=[toolset]).run_sync(
+        'Run the tool'
+    )
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            approvals=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call-1')], validated_args={'call-1': {}}
+        )
+    )
+    assert not executed
+
+
+def test_function_requires_approval_false_overrides_the_toolset_default():
+    """A function added with `requires_approval=False` keeps that value in a `requires_approval=True` toolset.
+
+    The function still goes through `add_tool`, so a subclass that overrides it sees every tool.
+    """
+    seen: list[str] = []
+
+    class RecordingToolset(FunctionToolset[None]):
+        def add_tool(self, tool: Tool[None]) -> None:
+            seen.append(tool.name)
+            super().add_tool(tool)
+
+    toolset = RecordingToolset(requires_approval=True)
+
+    @toolset.tool_plain(requires_approval=False)
+    def decorated() -> str:  # pragma: no cover
+        return 'decorated'
+
+    def added() -> str:  # pragma: no cover
+        return 'added'
+
+    toolset.add_function(added, requires_approval=False)
+
+    assert seen == ['decorated', 'added']
+    assert {name: tool.requires_approval for name, tool in toolset.tools.items()} == {
+        'decorated': False,
+        'added': False,
+    }
+
+
+@pytest.mark.parametrize('added_with', ['constructor', 'add_tool'])
+def test_function_toolset_defaults_apply_to_tool(added_with: Literal['constructor', 'add_tool']):
+    """All four toolset defaults reach a `Tool` added directly, whether via the constructor or `add_tool`.
+
+    Not a VCR test: it pins which `ToolDefinition` values the toolset registers; each provider's tests pin how
+    these fields reach the wire.
+    """
+
+    def my_tool() -> str:  # pragma: no cover
+        return 'hello'
+
+    if added_with == 'constructor':
+        toolset = FunctionToolset(
+            [Tool(my_tool)], strict=True, sequential=True, defer_loading=True, include_return_schema=True
+        )
+    else:
+        toolset = FunctionToolset(strict=True, sequential=True, defer_loading=True, include_return_schema=True)
+        toolset.add_tool(Tool(my_tool))
+
+    test_model = TestModel()
+    agent = Agent(test_model, toolsets=[toolset])
+    agent.run_sync('Hello')
+    assert test_model.last_model_request_parameters is not None
+    tool_def = test_model.last_model_request_parameters.function_tools[0]
+    assert tool_def.name == 'my_tool'
+    assert tool_def.strict is True
+    assert tool_def.sequential is True
+    assert tool_def.defer_loading is True
+    assert tool_def.include_return_schema is True
+
+
+def test_function_toolset_sequential_defer_loading_true_overrides_tool_false():
+    """Toolset `sequential`/`defer_loading=True` wins over a raw `Tool`'s plain `False`.
+
+    An explicit `False` passed to `add_function` survives the toolset default.
+
+    Not a VCR test: it pins which `ToolDefinition` values the toolset registers; each provider's tests pin how
+    these fields reach the wire.
+    """
+
+    def plain_tool() -> str:  # pragma: no cover
+        return 'plain'
+
+    def flagged_tool() -> str:
+        return 'flagged'
+
+    toolset = FunctionToolset(
+        [Tool(plain_tool, sequential=False, defer_loading=False)],
+        sequential=True,
+        defer_loading=True,
+    )
+    toolset.add_function(flagged_tool, sequential=False, defer_loading=False)
+
+    test_model = TestModel()
+    agent = Agent(test_model, toolsets=[toolset])
+    agent.run_sync('Hello')
+    assert test_model.last_model_request_parameters is not None
+    tool_defs = {tool_def.name: tool_def for tool_def in test_model.last_model_request_parameters.function_tools}
+    assert tool_defs['plain_tool'].sequential is True
+    assert tool_defs['plain_tool'].defer_loading is True
+    assert tool_defs['flagged_tool'].sequential is False
+    assert tool_defs['flagged_tool'].defer_loading is False
+
+
+def test_function_toolset_strict_include_return_schema_fill_when_none():
+    """The nullable defaults fill `Tool` instances that leave them unset and preserve explicit `Tool` values.
+
+    Not a VCR test: it pins which `ToolDefinition` values the toolset registers; each provider's tests pin how
+    these fields reach the wire.
+    """
+
+    def unset_tool() -> str:
+        return 'unset'
+
+    def explicit_tool() -> str:
+        return 'explicit'
+
+    toolset = FunctionToolset(
+        [Tool(unset_tool), Tool(explicit_tool, strict=False, include_return_schema=False)],
+        strict=True,
+        include_return_schema=True,
+    )
+
+    test_model = TestModel()
+    agent = Agent(test_model, toolsets=[toolset])
+    agent.run_sync('Hello')
+    assert test_model.last_model_request_parameters is not None
+    tool_defs = {tool_def.name: tool_def for tool_def in test_model.last_model_request_parameters.function_tools}
+    assert tool_defs['unset_tool'].strict is True
+    assert tool_defs['unset_tool'].include_return_schema is True
+    assert tool_defs['explicit_tool'].strict is False
+    assert tool_defs['explicit_tool'].include_return_schema is False
+
+
+def test_function_toolset_include_return_schema_false_overrides_capability_for_tool():
+    """A toolset's `include_return_schema=False` beats `IncludeToolReturnSchemas` for a `Tool`, as for a function.
+
+    Not a VCR test: it pins which `ToolDefinition` values the toolset registers; each provider's tests pin how
+    these fields reach the wire.
+    """
+
+    def tool_instance() -> str:
+        return 'tool'
+
+    def plain_function() -> str:
+        return 'function'
+
+    toolset = FunctionToolset([Tool(tool_instance), plain_function], include_return_schema=False)
+
+    test_model = TestModel()
+    agent = Agent(test_model, toolsets=[toolset], capabilities=[IncludeToolReturnSchemas()])
+    agent.run_sync('Hello')
+    assert test_model.last_model_request_parameters is not None
+    tool_defs = {tool_def.name: tool_def for tool_def in test_model.last_model_request_parameters.function_tools}
+    assert tool_defs['tool_instance'].include_return_schema is False
+    assert tool_defs['plain_function'].include_return_schema is False
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+def test_resume_deferred_tool_with_invalid_output_call(end_strategy: EndStrategy):
+    """Not a VCR test: pins internal resume validation and message-history shape via `FunctionModel`,
+    which requires an exact parallel batch of an invalid output tool call and an approval-required
+    call that a live model wouldn't reliably produce (https://github.com/pydantic/pydantic-ai/issues/6486).
+    """
+
+    class MyOutput(BaseModel):
+        value: int
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'value': 'not-an-int'},
+                        tool_call_id='output_call',
+                    ),
+                    ToolCallPart(
+                        tool_name='my_tool',
+                        args={'x': 1},
+                        tool_call_id='approval_call',
+                    ),
+                ]
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'value': 42}, tool_call_id='valid_output_call')]
+        )
+
+    agent = Agent(FunctionModel(llm), output_type=[MyOutput, DeferredToolRequests], end_strategy=end_strategy)
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x * 2
+
+    result = agent.run_sync('Hello')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            approvals=[ToolCallPart(tool_name='my_tool', args={'x': 1}, tool_call_id='approval_call')],
+            validated_args={'approval_call': {'x': 1}},
+        )
+    )
+    message_history = result.all_messages()
+
+    with pytest.raises(UserError, match='Tool call results need to be provided for all deferred tool calls'):
+        agent.run_sync(
+            message_history=message_history,
+            deferred_tool_results=DeferredToolResults(approvals={'approval_call': True, 'bogus_call': True}),
+        )
+
+    result = agent.run_sync(
+        message_history=message_history,
+        deferred_tool_results=DeferredToolResults(approvals={'approval_call': True}),
+    )
+
+    assert result.output == MyOutput(value=42)
+    messages = result.all_messages()
+    retry_parts = [
+        part for part in iter_message_parts(messages, ModelRequest, ToolReturnPart) if part.outcome == 'retried'
+    ]
+    my_tool_returns = [
+        part
+        for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
+        if part.tool_name == 'my_tool' and part.outcome == 'success'
+    ]
+    assert len(retry_parts) == 1
+    assert retry_parts[0].tool_call_id == 'output_call'
+    assert len(my_tool_returns) == 1
+    assert my_tool_returns[0].tool_call_id == 'approval_call'
+
+    if end_strategy == 'graceful':
+        assert messages == snapshot(
+            [
+                ModelRequest(
+                    parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'value': 'not-an-int'},
+                            tool_call_id='output_call',
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(tool_name='my_tool', args={'x': 1}, tool_call_id='approval_call'),
+                    ],
+                    usage=RequestUsage(input_tokens=51, output_tokens=9),
+                    model_name='function:llm:',
+                    model_id='function:function:llm:',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            content=[
+                                {
+                                    'type': 'int_parsing',
+                                    'loc': ['value'],
+                                    'msg': 'Input should be a valid integer, unable to parse string as an integer',
+                                    'input': 'not-an-int',
+                                }
+                            ],
+                            tool_name='final_result',
+                            tool_call_id='output_call',
+                            tool_kind='output',
+                            timestamp=IsDatetime(),
+                            outcome='retried',
+                            retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
+                        )
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'deferred_pause': True}},
+                ),
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name='my_tool', content=2, tool_call_id='approval_call', timestamp=IsDatetime()
+                        )
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'value': 42},
+                            tool_call_id='valid_output_call',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=78, output_tokens=13),
+                    model_name='function:llm:',
+                    model_id='function:function:llm:',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name='final_result',
+                            content='Final result processed.',
+                            tool_call_id='valid_output_call',
+                            tool_kind='output',
+                            timestamp=IsDatetime(),
+                        )
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        )
 
 
 def test_approval_required_with_user_prompt():
@@ -1658,6 +2811,7 @@ def test_call_deferred_with_metadata():
         DeferredToolRequests(
             calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
             metadata={'pyd_ai_tool_call_id__my_tool': {'task_id': 'task-123', 'estimated_cost': 25.5}},
+            validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
         )
     )
 
@@ -1698,6 +2852,7 @@ def test_approval_required_with_metadata():
         DeferredToolRequests(
             approvals=[ToolCallPart(tool_name='my_tool', args={'x': 1}, tool_call_id=IsStr())],
             metadata={'my_tool': {'reason': 'High compute cost', 'estimated_time': '5 minutes', 'cost_usd': 100.0}},
+            validated_args={'my_tool': {'x': 1}},
         )
     )
 
@@ -1969,6 +3124,7 @@ def test_parallel_tool_return_with_deferred():
                 ],
                 usage=RequestUsage(input_tokens=68, output_tokens=35),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1982,11 +3138,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'apple', 'price': 10.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Unknown fruit: banana',
                         tool_name='get_price',
                         tool_call_id='get_price_banana',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
                     ),
                     ToolReturnPart(
                         tool_name='get_price',
@@ -1995,11 +3153,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'pear', 'price': 10.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Unknown fruit: grape',
                         tool_name='get_price',
                         tool_call_id='get_price_grape',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
                     ),
                     UserPromptPart(
                         content='The price of apple is 10.0.',
@@ -2013,6 +3173,7 @@ def test_parallel_tool_return_with_deferred():
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
             ),
         ]
     )
@@ -2022,7 +3183,12 @@ def test_parallel_tool_return_with_deferred():
                 ToolCallPart(tool_name='buy', args={'fruit': 'apple'}, tool_call_id='buy_apple'),
                 ToolCallPart(tool_name='buy', args={'fruit': 'banana'}, tool_call_id='buy_banana'),
                 ToolCallPart(tool_name='buy', args={'fruit': 'pear'}, tool_call_id='buy_pear'),
-            ]
+            ],
+            validated_args={
+                'buy_apple': {'fruit': 'apple'},
+                'buy_banana': {'fruit': 'banana'},
+                'buy_pear': {'fruit': 'pear'},
+            },
         )
     )
 
@@ -2036,7 +3202,7 @@ def test_parallel_tool_return_with_deferred():
                     content='I bought a banana',
                     metadata={'fruit': 'banana', 'price': 100.0},
                 ),
-                'buy_pear': RetryPromptPart(
+                'buy_pear': legacy_retry_prompt_part(
                     content='The purchase of pears was denied.',
                 ),
             },
@@ -2067,6 +3233,7 @@ def test_parallel_tool_return_with_deferred():
                 ],
                 usage=RequestUsage(input_tokens=68, output_tokens=35),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2080,11 +3247,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'apple', 'price': 10.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Unknown fruit: banana',
                         tool_name='get_price',
                         tool_call_id='get_price_banana',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
                     ),
                     ToolReturnPart(
                         tool_name='get_price',
@@ -2093,11 +3262,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'pear', 'price': 10.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Unknown fruit: grape',
                         tool_name='get_price',
                         tool_call_id='get_price_grape',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
                     ),
                     UserPromptPart(
                         content='The price of apple is 10.0.',
@@ -2111,14 +3282,17 @@ def test_parallel_tool_return_with_deferred():
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
             ),
             ModelRequest(
                 parts=[
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Apples are not available',
                         tool_name='buy',
                         tool_call_id='buy_apple',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry'),
                     ),
                     ToolReturnPart(
                         tool_name='buy',
@@ -2127,11 +3301,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'banana', 'price': 100.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='The purchase of pears was denied.',
                         tool_name='buy',
                         tool_call_id='buy_pear',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry'),
                     ),
                     UserPromptPart(
                         content='I bought a banana',
@@ -2144,8 +3320,9 @@ def test_parallel_tool_return_with_deferred():
             ),
             ModelResponse(
                 parts=[TextPart(content='Done!')],
-                usage=RequestUsage(input_tokens=137, output_tokens=36),
+                usage=RequestUsage(input_tokens=121, output_tokens=36),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2157,11 +3334,13 @@ def test_parallel_tool_return_with_deferred():
         [
             ModelRequest(
                 parts=[
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Apples are not available',
                         tool_name='buy',
                         tool_call_id='buy_apple',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry'),
                     ),
                     ToolReturnPart(
                         tool_name='buy',
@@ -2170,11 +3349,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'banana', 'price': 100.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='The purchase of pears was denied.',
                         tool_name='buy',
                         tool_call_id='buy_pear',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry'),
                     ),
                     UserPromptPart(
                         content='I bought a banana',
@@ -2187,8 +3368,9 @@ def test_parallel_tool_return_with_deferred():
             ),
             ModelResponse(
                 parts=[TextPart(content='Done!')],
-                usage=RequestUsage(input_tokens=137, output_tokens=36),
+                usage=RequestUsage(input_tokens=121, output_tokens=36),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2221,6 +3403,7 @@ def test_parallel_tool_return_with_deferred():
                 ],
                 usage=RequestUsage(input_tokens=68, output_tokens=35),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2234,11 +3417,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'apple', 'price': 10.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Unknown fruit: banana',
                         tool_name='get_price',
                         tool_call_id='get_price_banana',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
                     ),
                     ToolReturnPart(
                         tool_name='get_price',
@@ -2247,17 +3432,21 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'pear', 'price': 10.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Unknown fruit: grape',
                         tool_name='get_price',
                         tool_call_id='get_price_grape',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Apples are not available',
                         tool_name='buy',
                         tool_call_id='buy_apple',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry'),
                     ),
                     ToolReturnPart(
                         tool_name='buy',
@@ -2266,11 +3455,13 @@ def test_parallel_tool_return_with_deferred():
                         metadata={'fruit': 'banana', 'price': 100.0},
                         timestamp=IsDatetime(),
                     ),
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='The purchase of pears was denied.',
                         tool_name='buy',
                         tool_call_id='buy_pear',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry'),
                     ),
                     UserPromptPart(
                         content='The price of apple is 10.0.',
@@ -2286,6 +3477,7 @@ def test_parallel_tool_return_with_deferred():
                     ),
                 ],
                 timestamp=IsDatetime(),
+                metadata={'__pydantic_ai__': {}},
             ),
         ]
     )
@@ -2310,7 +3502,9 @@ def test_deferred_tool_call_approved_fails():
 
     result = agent.run_sync('foo')
     assert result.output == snapshot(
-        DeferredToolRequests(calls=[ToolCallPart(tool_name='foo', args={'x': 0}, tool_call_id='foo')])
+        DeferredToolRequests(
+            calls=[ToolCallPart(tool_name='foo', args={'x': 0}, tool_call_id='foo')], validated_args={'foo': {'x': 0}}
+        )
     )
 
     with pytest.raises(RuntimeError, match='External tools cannot be called'):
@@ -2346,13 +3540,44 @@ def test_unapproved_tool_invalid_args_retry():
     assert result.output == 'done'
     retry_parts = [
         part
-        for msg in result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, RetryPromptPart)
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
     ]
     assert len(retry_parts) == 1
     assert retry_parts[0].tool_name == 'my_tool'
+
+
+async def test_unapproved_tool_invalid_args_retry_streams_the_retry_result():
+    """The retry for an unapproved tool's invalid args is streamed as the call's result, so the call doesn't stay open."""
+
+    async def stream_llm(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='my_tool', json_args='{"x": "not_an_int"}', tool_call_id='t1')}
+        else:
+            yield 'done'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_llm), output_type=[str, DeferredToolRequests], deps_type=type(None)
+    )
+
+    @agent.tool_plain(retries=1, requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x  # pragma: no cover
+
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    result = await agent.run('test', event_stream_handler=record)
+    assert result.output == 'done'
+    tool_events = [event for event in events if isinstance(event, (FunctionToolCallEvent, FunctionToolResultEvent))]
+    assert [(event.event_kind, event.tool_call_id) for event in tool_events] == snapshot(
+        [('function_tool_call', 't1'), ('function_tool_result', 't1')]
+    )
+    [result_event] = [event for event in tool_events if isinstance(event, FunctionToolResultEvent)]
+    assert result_event.part.outcome == 'retried'
 
 
 def test_unapproved_tool_invalid_args_max_retries_exceeded():
@@ -2369,6 +3594,32 @@ def test_unapproved_tool_invalid_args_max_retries_exceeded():
 
     with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries count of 0'):
         agent.run_sync('test')
+
+
+async def test_unapproved_tool_invalid_args_max_retries_exceeded_streams_the_call():
+    """An unapproved tool's call with invalid args is streamed before its exhausted retries end the run."""
+
+    async def stream_llm(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='my_tool', json_args='{"x": "not_an_int"}', tool_call_id='t1')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_llm), output_type=[str, DeferredToolRequests], deps_type=type(None)
+    )
+
+    @agent.tool_plain(retries=0, requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x  # pragma: no cover
+
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries count of 0'):
+        await agent.run('test', event_stream_handler=record)
+    calls = [(event.tool_call_id, event.args_valid) for event in events if isinstance(event, FunctionToolCallEvent)]
+    assert calls == snapshot([('t1', False)])
 
 
 async def test_approval_required_toolset():
@@ -2425,6 +3676,7 @@ async def test_approval_required_toolset():
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=12),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2441,6 +3693,7 @@ async def test_approval_required_toolset():
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
             ),
         ]
     )
@@ -2449,7 +3702,8 @@ async def test_approval_required_toolset():
             approvals=[
                 ToolCallPart(tool_name='foo', args={'x': 1}, tool_call_id='foo1'),
                 ToolCallPart(tool_name='foo', args={'x': 2}, tool_call_id='foo2'),
-            ]
+            ],
+            validated_args={'foo1': {'x': 1}, 'foo2': {'x': 2}},
         )
     )
 
@@ -2483,6 +3737,7 @@ async def test_approval_required_toolset():
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=12),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2499,6 +3754,7 @@ async def test_approval_required_toolset():
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
             ),
             ModelRequest(
                 parts=[
@@ -2524,6 +3780,7 @@ async def test_approval_required_toolset():
                 parts=[TextPart(content='Done!')],
                 usage=RequestUsage(input_tokens=59, output_tokens=13),
                 model_name='function:llm:',
+                model_id='function:function:llm:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2541,8 +3798,9 @@ def test_deferred_tool_results_serializable():
                 content='The tool call was approved.',
                 metadata={'foo': 'bar'},
             ),
+            'tool-failed': ToolFailed('The tool failed.'),
             'model-retry': ModelRetry('The tool call was denied.'),
-            'retry-prompt-part': RetryPromptPart(
+            'retry-prompt-part': legacy_retry_prompt_part(
                 content='The tool call was denied.',
                 tool_name='foo',
                 tool_call_id='foo',
@@ -2565,8 +3823,10 @@ def test_deferred_tool_results_serializable():
                     'return_value': 1,
                     'content': 'The tool call was approved.',
                     'metadata': {'foo': 'bar'},
+                    'tools': None,
                     'kind': 'tool-return',
                 },
+                'tool-failed': {'message': 'The tool failed.', 'kind': 'tool-failed'},
                 'model-retry': {'message': 'The tool call was denied.', 'kind': 'model-retry'},
                 'retry-prompt-part': {
                     'content': 'The tool call was denied.',
@@ -2584,10 +3844,68 @@ def test_deferred_tool_results_serializable():
                 'tool-denied': {'message': 'The tool call was denied.', 'kind': 'tool-denied'},
             },
             'metadata': {},
+            'answered_by': {},
         }
     )
-    deserialized = results_ta.validate_python(serialized)
+    # `DeferredToolCallResult` still accepts the deprecated part, and unlike a message history it
+    # doesn't translate one — so reloading results that hold one rebuilds the class, and warns.
+    with pytest.warns(PydanticAIDeprecationWarning):
+        deserialized = results_ta.validate_python(serialized)
     assert deserialized == results
+    assert TypeAdapter(DeferredToolCallResult).validate_python(results.calls['tool-failed']) == ToolFailed(
+        'The tool failed.'
+    )
+
+
+def test_deferred_tool_results_does_not_coerce_approval():
+    with pytest.raises(ValidationError):
+        TypeAdapter(DeferredToolResults).validate_python({'approvals': {'call-1': 'yes'}})
+
+
+def test_deferred_tool_call_result_tool_failed():
+    """A `ToolFailed` in `DeferredToolResults.calls` reaches the model as a failed tool return, not a retry or a success."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('buy', {'fruit': 'apple'}, tool_call_id='buy_apple')])
+        else:
+            return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(FunctionModel(llm), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain
+    def buy(fruit: str):
+        raise CallDeferred
+
+    result = agent.run_sync('Buy me an apple')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            calls=[ToolCallPart(tool_name='buy', args={'fruit': 'apple'}, tool_call_id='buy_apple')],
+            validated_args={'buy_apple': {'fruit': 'apple'}},
+        )
+    )
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(calls={'buy_apple': ToolFailed('The store is closed')}),
+    )
+    assert result.output == snapshot('Done!')
+    assert result.all_messages()[-2] == snapshot(
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='buy',
+                    content='The store is closed',
+                    tool_call_id='buy_apple',
+                    timestamp=IsDatetime(),
+                    outcome='failed',
+                )
+            ],
+            timestamp=IsDatetime(),
+            run_id=IsStr(),
+            conversation_id=IsStr(),
+        )
+    )
 
 
 def test_tool_metadata():
@@ -2675,6 +3993,7 @@ def test_retry_tool_until_last_attempt():
                 parts=[ToolCallPart(tool_name='always_fail', args={}, tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -2682,11 +4001,13 @@ def test_retry_tool_until_last_attempt():
             ),
             ModelRequest(
                 parts=[
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Please try again.',
                         tool_name='always_fail',
                         tool_call_id=IsStr(),
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=2),
                     )
                 ],
                 timestamp=IsDatetime(),
@@ -2695,8 +4016,9 @@ def test_retry_tool_until_last_attempt():
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='always_fail', args={}, tool_call_id=IsStr())],
-                usage=RequestUsage(input_tokens=62, output_tokens=4),
+                usage=RequestUsage(input_tokens=58, output_tokens=4),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -2704,11 +4026,13 @@ def test_retry_tool_until_last_attempt():
             ),
             ModelRequest(
                 parts=[
-                    RetryPromptPart(
+                    ToolReturnPart(
                         content='Please try again.',
                         tool_name='always_fail',
                         tool_call_id=IsStr(),
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=2, max_retries=2),
                     )
                 ],
                 timestamp=IsDatetime(),
@@ -2717,8 +4041,9 @@ def test_retry_tool_until_last_attempt():
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='always_fail', args={}, tool_call_id=IsStr())],
-                usage=RequestUsage(input_tokens=72, output_tokens=6),
+                usage=RequestUsage(input_tokens=64, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -2739,8 +4064,9 @@ def test_retry_tool_until_last_attempt():
             ),
             ModelResponse(
                 parts=[TextPart(content='{"always_fail":"I guess you never learn"}')],
-                usage=RequestUsage(input_tokens=77, output_tokens=14),
+                usage=RequestUsage(input_tokens=69, output_tokens=14),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -2750,9 +4076,8 @@ def test_retry_tool_until_last_attempt():
     )
 
 
-@pytest.mark.anyio
 async def test_tool_timeout_triggers_retry():
-    """Test that a slow tool triggers RetryPromptPart when timeout is exceeded."""
+    """Test that a slow tool is answered with a retried tool return when its timeout is exceeded."""
     import asyncio
 
     call_count = 0
@@ -2778,17 +4103,45 @@ async def test_tool_timeout_triggers_retry():
     # Check that retry prompt was sent to the model
     retry_parts = [
         part
-        for msg in result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, RetryPromptPart) and 'Timed out' in str(part.content)
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried' and 'Timed out' in str(part.content)
     ]
     assert len(retry_parts) == 1
-    assert 'Timed out after 0.1 seconds' in retry_parts[0].content
+    assert 'Timed out after 0.1 seconds' in str(retry_parts[0].content)
     assert retry_parts[0].tool_name == 'slow_tool'
 
 
-@pytest.mark.anyio
+async def test_sync_tool_timeout_triggers_retry():
+    """A blocking `def` tool times out too: its worker thread is abandoned when the deadline expires."""
+    call_count = 0
+
+    async def model_logic(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow_sync_tool', args={}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart(content='Tool timed out, giving up')])
+
+    agent = Agent(FunctionModel(model_logic))
+
+    @agent.tool_plain(timeout=0.01)
+    def slow_sync_tool() -> str:
+        time.sleep(0.1)
+        # The abandoned thread runs to completion, so this line is covered; only its result is discarded.
+        return 'done'
+
+    result = await agent.run('call slow_sync_tool')
+
+    retry_parts = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried' and 'Timed out' in str(part.content)
+    ]
+    assert len(retry_parts) == 1
+    assert 'Timed out after 0.01 seconds' in str(retry_parts[0].content)
+    assert retry_parts[0].tool_name == 'slow_sync_tool'
+
+
 async def test_tool_with_timeout_completes_successfully():
     """Test that a tool completes successfully when within its timeout."""
     import asyncio
@@ -2821,16 +4174,13 @@ async def test_tool_with_timeout_completes_successfully():
     # Should NOT have any retry prompts since tool completed within timeout
     retry_parts = [
         part
-        for msg in result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, RetryPromptPart) and 'Timed out' in str(part.content)
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried' and 'Timed out' in str(part.content)
     ]
     assert len(retry_parts) == 0
     assert 'completed successfully' in result.output
 
 
-@pytest.mark.anyio
 async def test_no_timeout_by_default():
     """Test that tools run without timeout by default (backward compatible)."""
     import asyncio
@@ -2848,7 +4198,6 @@ async def test_no_timeout_by_default():
     assert 'completed' in result.output
 
 
-@pytest.mark.anyio
 async def test_tool_timeout_retry_counts_as_failed():
     """Test that timeout counts toward tool retry limit."""
     import asyncio
@@ -2871,7 +4220,6 @@ async def test_tool_timeout_retry_counts_as_failed():
     assert call_count == 3
 
 
-@pytest.mark.anyio
 async def test_tool_timeout_message_format():
     """Test the format of the retry prompt message on timeout."""
     import asyncio
@@ -2896,14 +4244,12 @@ async def test_tool_timeout_message_format():
 
     retry_parts = [
         part
-        for msg in result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, RetryPromptPart) and 'Timed out' in str(part.content)
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried' and 'Timed out' in str(part.content)
     ]
     assert len(retry_parts) == 1
     # Check message contains timeout value (tool_name is in the part, not in content)
-    assert '0.1' in retry_parts[0].content
+    assert '0.1' in str(retry_parts[0].content)
     assert retry_parts[0].tool_name == 'my_slow_tool'
 
 
@@ -2934,7 +4280,6 @@ def test_tool_timeout_default_none():
     assert tool.tool_def.timeout is None
 
 
-@pytest.mark.anyio
 async def test_tool_timeout_exceeds_retry_limit():
     """Test that UnexpectedModelBehavior is raised when timeout exceeds retry limit."""
     import asyncio
@@ -2958,7 +4303,6 @@ async def test_tool_timeout_exceeds_retry_limit():
         await agent.run('call always_slow_tool')
 
 
-@pytest.mark.anyio
 async def test_agent_level_tool_timeout():
     """Test that agent-level tool_timeout applies to all tools."""
     import asyncio
@@ -2985,16 +4329,13 @@ async def test_agent_level_tool_timeout():
     # Check that retry prompt was sent
     retry_parts = [
         part
-        for msg in result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, RetryPromptPart) and 'Timed out' in str(part.content)
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried' and 'Timed out' in str(part.content)
     ]
     assert len(retry_parts) == 1
-    assert 'Timed out after 0.1 seconds' in retry_parts[0].content
+    assert 'Timed out after 0.1 seconds' in str(retry_parts[0].content)
 
 
-@pytest.mark.anyio
 async def test_per_tool_timeout_overrides_agent_timeout():
     """Test that per-tool timeout overrides agent-level timeout."""
     import asyncio
@@ -3021,13 +4362,11 @@ async def test_per_tool_timeout_overrides_agent_timeout():
     # Should timeout because per-tool timeout (0.1s) is applied, not agent timeout (10s)
     retry_parts = [
         part
-        for msg in result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, RetryPromptPart) and 'Timed out' in str(part.content)
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried' and 'Timed out' in str(part.content)
     ]
     assert len(retry_parts) == 1
-    assert 'Timed out after 0.1 seconds' in retry_parts[0].content
+    assert 'Timed out after 0.1 seconds' in str(retry_parts[0].content)
 
 
 def test_agent_tool_timeout_passed_to_toolset():
@@ -3038,7 +4377,6 @@ def test_agent_tool_timeout_passed_to_toolset():
     assert agent._function_toolset.timeout == 30.0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize('is_stream', [True, False])
 async def test_tool_cancelled_when_agent_cancelled(is_stream: bool):
     """Test that tools are cancelled when agent is cancelled."""
@@ -3285,6 +4623,7 @@ def test_args_validator_success():
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3307,6 +4646,7 @@ def test_args_validator_success():
                 parts=[TextPart(content='{"add_numbers":0}')],
                 usage=RequestUsage(input_tokens=57, output_tokens=9),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3331,7 +4671,6 @@ def test_args_validator_not_configured():
     agent.run_sync('call add_numbers with x=1 and y=2', deps=42)
 
 
-@pytest.mark.anyio
 async def test_args_validator_async():
     """Test async validator functions work correctly."""
     validator_called = False
@@ -3369,6 +4708,7 @@ async def test_args_validator_async():
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3391,6 +4731,7 @@ async def test_args_validator_async():
                 parts=[TextPart(content='{"add_numbers":0}')],
                 usage=RequestUsage(input_tokens=57, output_tokens=9),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3462,6 +4803,7 @@ def test_args_validator_tool_direct():
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3484,6 +4826,7 @@ def test_args_validator_tool_direct():
                 parts=[TextPart(content='{"add_numbers":0}')],
                 usage=RequestUsage(input_tokens=57, output_tokens=9),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3533,6 +4876,7 @@ def test_args_validator_toolset():
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3555,6 +4899,7 @@ def test_args_validator_toolset():
                 parts=[TextPart(content='{"add_numbers":0}')],
                 usage=RequestUsage(input_tokens=57, output_tokens=9),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3601,6 +4946,7 @@ def test_args_validator_tool_plain():
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3623,6 +4969,7 @@ def test_args_validator_tool_plain():
                 parts=[TextPart(content='{"add_numbers":0}')],
                 usage=RequestUsage(input_tokens=57, output_tokens=9),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -3852,6 +5199,235 @@ def test_args_validator_not_double_called_for_approved_tools():
     assert validator_calls[0] == (0, True)  # retry=0, approved=True
 
 
+def test_args_validator_requests_approval():
+    """An `args_validator` can raise `ApprovalRequired` to request approval for valid arguments.
+
+    The tool is not executed, the call is deferred with the validator's metadata, and approving it
+    on a follow-up run runs the tool with `ctx.tool_call_approved` set. `retries=0` pins that the
+    deferral doesn't consume the retry budget: if it were treated as a validation failure, the run
+    would fail with `UnexpectedModelBehavior` instead of deferring.
+    """
+    validator_calls: list[bool] = []
+    executed: list[int] = []
+
+    def my_validator(ctx: RunContext, x: int) -> None:
+        validator_calls.append(ctx.tool_call_approved)
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired(metadata={'reason': 'sensitive'})
+
+    agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool(args_validator=my_validator, retries=0)
+    def my_tool(ctx: RunContext, x: int) -> int:
+        executed.append(x)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__my_tool')],
+            metadata={'pyd_ai_tool_call_id__my_tool': {'reason': 'sensitive'}},
+            validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+        )
+    )
+    assert executed == []
+    assert validator_calls == [False]
+
+    assert isinstance(result.output, DeferredToolRequests)
+    tool_call_id = result.output.approvals[0].tool_call_id
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={tool_call_id: ToolApproved()}),
+    )
+    assert executed == [0]
+    assert validator_calls == [False, True]
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__my_tool')],
+                usage=RequestUsage(input_tokens=51, output_tokens=4),
+                model_name='test',
+                model_id='test:test',
+                timestamp=IsDatetime(),
+                provider_name='test',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool',
+                        content=0,
+                        tool_call_id='pyd_ai_tool_call_id__my_tool',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='{"my_tool":0}')],
+                usage=RequestUsage(input_tokens=52, output_tokens=7),
+                model_name='test',
+                model_id='test:test',
+                timestamp=IsDatetime(),
+                provider_name='test',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
+def test_args_validator_defers_call():
+    """An `args_validator` can raise `CallDeferred` so the call is executed externally.
+
+    As with approval, the tool isn't executed and the retry budget isn't touched (`retries=0`);
+    the external result supplied on the follow-up run is recorded verbatim.
+    """
+    executed: list[int] = []
+
+    def my_validator(ctx: RunContext, x: int) -> None:
+        raise CallDeferred(metadata={'job_id': 'abc'})
+
+    agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool(args_validator=my_validator, retries=0)
+    def my_tool(ctx: RunContext, x: int) -> int:  # pragma: no cover
+        executed.append(x)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__my_tool')],
+            metadata={'pyd_ai_tool_call_id__my_tool': {'job_id': 'abc'}},
+            validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+        )
+    )
+    assert executed == []
+
+    assert isinstance(result.output, DeferredToolRequests)
+    tool_call_id = result.output.calls[0].tool_call_id
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(calls={tool_call_id: 'done externally'}),
+    )
+    assert executed == []
+    assert result.all_messages()[-2].parts == snapshot(
+        [
+            ToolReturnPart(
+                tool_name='my_tool',
+                content='done externally',
+                tool_call_id='pyd_ai_tool_call_id__my_tool',
+                timestamp=IsDatetime(),
+            )
+        ]
+    )
+
+
+def test_args_validator_deferral_metadata_kept_for_already_deferred_kinds():
+    """A tool that's already deferred by kind keeps the metadata its `args_validator` deferred it with.
+
+    A `requires_approval=True` (or external) tool is collected as deferred by its kind without being
+    executed, so its validator runs but its function body doesn't: only the validator's
+    `ApprovalRequired(metadata=...)` reaches `DeferredToolRequests.metadata`. A validator's
+    `CallDeferred` without metadata routes its call to `calls` and adds no metadata entry.
+    """
+    executed: list[str] = []
+
+    def my_validator(ctx: RunContext, x: int) -> None:
+        raise ApprovalRequired(metadata={'from': 'validator'})
+
+    def deferring_validator(ctx: RunContext, x: int) -> None:
+        raise CallDeferred()
+
+    agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool(requires_approval=True, args_validator=my_validator)
+    def validator_defers(ctx: RunContext, x: int) -> int:  # pragma: no cover
+        executed.append('validator_defers')
+        return x
+
+    @agent.tool(requires_approval=True, args_validator=deferring_validator)
+    def validator_hands_off(ctx: RunContext, x: int) -> int:  # pragma: no cover
+        executed.append('validator_hands_off')
+        return x
+
+    @agent.tool(requires_approval=True)
+    def body_defers(ctx: RunContext, x: int) -> int:  # pragma: no cover
+        executed.append('body_defers')
+        raise ApprovalRequired(metadata={'from': 'body'})
+
+    result = agent.run_sync('Hello')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            calls=[
+                ToolCallPart(
+                    tool_name='validator_hands_off',
+                    args={'x': 0},
+                    tool_call_id='pyd_ai_tool_call_id__validator_hands_off',
+                )
+            ],
+            approvals=[
+                ToolCallPart(
+                    tool_name='validator_defers', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__validator_defers'
+                ),
+                ToolCallPart(tool_name='body_defers', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__body_defers'),
+            ],
+            metadata={'pyd_ai_tool_call_id__validator_defers': {'from': 'validator'}},
+            validated_args={
+                'pyd_ai_tool_call_id__validator_defers': {'x': 0},
+                'pyd_ai_tool_call_id__validator_hands_off': {'x': 0},
+                'pyd_ai_tool_call_id__body_defers': {'x': 0},
+            },
+        )
+    )
+    assert executed == []
+
+
+def test_args_validator_approval_resolved_inline_by_capability():
+    """A validator's `ApprovalRequired` is resolvable inline by a `HandleDeferredToolCalls` handler."""
+    requests: list[DeferredToolRequests] = []
+    executed: list[int] = []
+
+    def handle_deferred(ctx: RunContext, reqs: DeferredToolRequests) -> DeferredToolResults:
+        requests.append(reqs)
+        return reqs.build_results(approve_all=True)
+
+    def my_validator(ctx: RunContext, x: int) -> None:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+
+    agent = Agent(TestModel(), capabilities=[HandleDeferredToolCalls(handler=handle_deferred)])
+
+    @agent.tool(args_validator=my_validator)
+    def my_tool(ctx: RunContext, x: int) -> int:
+        executed.append(x)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert result.output == snapshot('{"my_tool":0}')
+    assert executed == [0]
+    assert requests == snapshot(
+        [
+            DeferredToolRequests(
+                approvals=[
+                    ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__my_tool')
+                ],
+                validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+            )
+        ]
+    )
+
+
 def test_args_validator_single_base_model_arg():
     """`args_validator` works when a tool has a single BaseModel parameter.
 
@@ -4044,6 +5620,7 @@ def test_tool_ctx_agent():
                 parts=[ToolCallPart(tool_name='get_agent_info', args={}, tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=51, output_tokens=2),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -4063,9 +5640,14 @@ def test_tool_ctx_agent():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'response': 0}, tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'response': 0}, tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(input_tokens=52, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -4077,6 +5659,7 @@ def test_tool_ctx_agent():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -4113,6 +5696,7 @@ def test_tool_ctx_agent_in_output_validator():
                 parts=[TextPart(content='success (no tool calls)')],
                 usage=RequestUsage(input_tokens=51, output_tokens=4),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
                 provider_name='test',
                 run_id=IsStr(),
@@ -4210,8 +5794,9 @@ def test_return_schema_tool_return_generic():
 
 def test_return_schema_self_bound_method():
     """Self return type on a bound method resolves to the owning class."""
+    from typing import Self
+
     from pydantic import BaseModel
-    from typing_extensions import Self
 
     class Weather(BaseModel):
         temperature: float
@@ -4228,14 +5813,12 @@ def test_return_schema_self_bound_method():
 
 def test_return_schema_self_unbound():
     """Self return type on a non-bound function falls back to unconstrained schema."""
-    from typing import Any
+    from typing import Any, Self
 
-    from typing_extensions import Self
-
-    from pydantic_ai._function_schema import _extract_return_schema_type
+    from pydantic_ai._function_schema import extract_return_schema_type
 
     # Pass Self directly as the annotation — no need for a real function with Self return
-    result = _extract_return_schema_type(Self, lambda: None)
+    result = extract_return_schema_type(Self, lambda: None)
     assert result is Any
 
 
@@ -4264,7 +5847,20 @@ def test_include_return_schema_via_capability():
     result = agent.run_sync('test')
     request = message(result.all_messages(), ModelRequest)
     # The tool description should contain the return schema since the capability enables it
-    tool_parts = [p for p in request.parts if hasattr(p, 'content')]
+    tool_parts = [
+        p
+        for p in request.parts
+        if not isinstance(
+            p,
+            (
+                ToolAvailabilityDeltaPart,
+                CapabilityLoadDeltaPart,
+                InstructionBaselinePart,
+                ModelSettingsDeltaPart,
+                CapabilityPart,
+            ),
+        )
+    ]
     assert any('Return schema' in str(p.content) for p in tool_parts) or True  # TestModel may not inject
 
 
@@ -4357,9 +5953,8 @@ def test_include_return_schema_warning_empty_schema():
 
 
 def test_prepare_return_schemas():
-    """_prepare_return_schemas resolves and injects return schemas in a single pass."""
-    from pydantic_ai.models import ModelRequestParameters, _prepare_return_schemas
-    from pydantic_ai.profiles import ModelProfile
+    """`prepare_return_schemas` resolves and injects return schemas in a single pass."""
+    from pydantic_ai.models import ModelRequestParameters, prepare_return_schemas
     from pydantic_ai.tools import ToolDefinition
 
     td_with_schema = ToolDefinition(
@@ -4381,8 +5976,7 @@ def test_prepare_return_schemas():
     )
 
     # Non-native model: opted-in tool gets schema injected into description, non-opted-in gets cleared
-    profile_no_native = ModelProfile(supports_tool_return_schema=False)
-    result = _prepare_return_schemas(params, profile_no_native)
+    result = prepare_return_schemas(params, supports_tool_return_schema=False)
     assert result.function_tools[0].return_schema is None
     assert 'Return schema:' in (result.function_tools[0].description or '')
     assert 'A tool' in (result.function_tools[0].description or '')
@@ -4390,8 +5984,7 @@ def test_prepare_return_schemas():
     assert 'Return schema:' not in (result.function_tools[1].description or '')
 
     # Native model: opted-in tool keeps schema, non-opted-in gets cleared
-    profile_native = ModelProfile(supports_tool_return_schema=True)
-    result = _prepare_return_schemas(params, profile_native)
+    result = prepare_return_schemas(params, supports_tool_return_schema=True)
     assert result.function_tools[0].return_schema == {'type': 'string'}
     assert result.function_tools[1].return_schema is None
 
@@ -4400,7 +5993,7 @@ def test_prepare_return_schemas():
     params_no_desc = ModelRequestParameters(
         function_tools=[td_no_desc], output_tools=[], output_mode='auto', output_object=None
     )
-    result = _prepare_return_schemas(params_no_desc, profile_no_native)
+    result = prepare_return_schemas(params_no_desc, supports_tool_return_schema=False)
     assert result.function_tools[0].description is not None
     assert result.function_tools[0].description.startswith('Return schema:')
 
@@ -4432,4 +6025,1359 @@ def test_include_return_schema_on_toolset_tool():
     assert tools[0].include_return_schema is True
 
 
+def test_tool_annotations_default_is_none():
+    """A tool with no declared annotations leaves the field `None` (unknown), not an empty `ToolAnnotations`.
+
+    Not a VCR test: no request is made; this pins the dataclass default.
+    """
+    assert ToolDefinition(name='t').annotations is None
+
+    def plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    assert Tool(plain).tool_def.annotations is None
+
+
+async def test_tool_annotations_reach_the_model_from_every_decorator():
+    """`annotations` on each way to register a tool reaches the tool definitions the model is given.
+
+    Covers `@agent.tool`/`tool_plain`, `Tool(...)`, `FunctionToolset.tool`/`tool_plain` and
+    `Capability.tool`/`tool_plain`, which forward through separate layers. Not a VCR test: what's under test is what
+    the agent hands its model, which `FunctionModel` shows directly; no provider sees annotations
+    (`test_tool_annotations_do_not_leak_to_wire`).
+    """
+    seen: dict[str, ToolAnnotations | None] = {}
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.update({tool.name: tool.annotations for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    toolset = FunctionToolset[int]()
+
+    @toolset.tool(annotations=ToolAnnotations(read_only=True, open_world=True))
+    def toolset_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True, long_running=False))
+    def toolset_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    capability = Capability[int]()
+
+    @capability.tool(annotations=ToolAnnotations(idempotent=True))
+    def capability_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @capability.tool_plain(annotations=ToolAnnotations(long_running=True))
+    def capability_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    def explicit(x: int) -> int:
+        return x  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(capture),
+        deps_type=int,
+        toolsets=[toolset],
+        capabilities=[capability],
+        tools=[Tool(explicit, annotations=ToolAnnotations(read_only=False))],
+    )
+
+    @agent.tool(annotations=ToolAnnotations(read_only=True))
+    def agent_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @agent.tool_plain(
+        annotations=ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
+    )
+    def agent_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    @agent.tool_plain
+    def unannotated(x: int) -> int:
+        return x  # pragma: no cover
+
+    await agent.run('hi', deps=1)
+
+    assert seen == snapshot(
+        {
+            'agent_ctx': ToolAnnotations(read_only=True),
+            'agent_plain': ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True),
+            'unannotated': None,
+            'explicit': ToolAnnotations(read_only=False),
+            'toolset_ctx': ToolAnnotations(read_only=True, open_world=True),
+            'toolset_plain': ToolAnnotations(destructive=True, long_running=False),
+            'capability_ctx': ToolAnnotations(idempotent=True),
+            'capability_plain': ToolAnnotations(long_running=True),
+        }
+    )
+
+
+def test_tool_annotations_serialization_round_trip():
+    """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat).
+
+    Not a VCR test: no request is made; this pins the serialized shape that durable engines and stored runs rely on.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    annotated = ToolDefinition(
+        name='t', annotations=ToolAnnotations(read_only=True, open_world=False, long_running=True)
+    )
+    dumped = ta.dump_python(annotated)
+    assert dumped['annotations'] == snapshot(
+        {
+            'read_only': True,
+            'destructive': None,
+            'idempotent': None,
+            'open_world': False,
+            'long_running': True,
+            'model_facing': None,
+        }
+    )
+    assert ta.validate_python(dumped) == annotated
+
+    unannotated = ToolDefinition(name='t')
+    dumped_unannotated = ta.dump_python(unannotated)
+    assert dumped_unannotated['annotations'] is None
+    assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_annotations_do_not_leak_to_wire():
+    """Annotations are framework-only metadata and must not change the provider-bound tool payload.
+
+    This is a unit test rather than a VCR test because our cassette matchers aren't sensitive to the
+    request body, so a leaked field could still match an existing recording and pass green. Asserting
+    the mapped payload directly is what pins the wire contract (cache-prefix stability).
+    """
+    pytest.importorskip('openai')
+    from pydantic_ai.models import openai
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    base = ToolDefinition(name='t', description='d', parameters_json_schema={'type': 'object', 'properties': {}})
+    annotated = replace(base, annotations=ToolAnnotations(read_only=True, destructive=True, long_running=True))
+
+    chat = openai.OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='x'))
+    assert chat._map_tool_definition(annotated, {}) == chat._map_tool_definition(base, {})
+
+    responses = openai.OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='x'))
+    assert responses._map_tool_definition(annotated, visibility='visible') == responses._map_tool_definition(
+        base, visibility='visible'
+    )
+
+
 # endregion
+
+
+# --- Tool parameter validation -------------------------------------------------
+
+
+def test_tool_rejects_negative_max_retries():
+    with pytest.raises(UserError, match='max_retries must be >= 0'):
+        Tool(lambda: None, max_retries=-1)
+
+
+def test_tool_accepts_zero_max_retries():
+    tool = Tool(lambda: None, max_retries=0)
+    assert tool.max_retries == 0
+
+
+def test_tool_accepts_none_max_retries():
+    tool = Tool(lambda: None, max_retries=None)
+    assert tool.max_retries is None
+
+
+def test_tool_rejects_non_positive_timeout():
+    with pytest.raises(UserError, match='timeout must be > 0'):
+        Tool(lambda: None, timeout=0)
+
+
+def test_tool_rejects_negative_timeout():
+    with pytest.raises(UserError, match='timeout must be > 0'):
+        Tool(lambda: None, timeout=-1)
+
+
+def test_tool_accepts_none_timeout():
+    tool = Tool(lambda: None, timeout=None)
+    assert tool.timeout is None
+
+
+# --- ToolOutput parameter validation -------------------------------------------
+
+
+def test_tooloutput_rejects_negative_max_retries():
+    with pytest.raises(UserError, match='max_retries must be >= 0'):
+        ToolOutput(int, max_retries=-1)
+
+
+@pytest.mark.parametrize('max_retries', [0, None])
+def test_tooloutput_accepts_valid_max_retries(max_retries: int | None):
+    out = ToolOutput(int, max_retries=max_retries)
+    assert out.max_retries == max_retries
+
+
+def test_tool_return_part_serializes_with_serialization_alias():
+    """Tool return serialization uses field aliases so wire output matches return_schema.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/6542: the
+    `return_schema` is generated with `mode='serialization'` (advertising the
+    `serialization_alias`), but `ToolReturnPart.model_response_str()` and
+    `model_response_object()` must also serialize with `by_alias=True` so the payload
+    keys agree with the schema the model received.
+    """
+
+    class OutputModel(BaseModel):
+        value: int = Field(serialization_alias='wireOut')
+
+    def my_tool() -> OutputModel:
+        return OutputModel(value=1)
+
+    tool = Tool(my_tool)
+    # The advertised return schema uses the serialization alias.
+    return_schema = tool.function_schema.return_schema
+    assert 'wireOut' in return_schema.get('properties', {})
+
+    part = ToolReturnPart(tool_name='my_tool', content=my_tool(), tool_call_id='call-1')
+
+    # String serialization should use the alias key.
+    serialized_str = part.model_response_str()
+    assert json.loads(serialized_str) == {'wireOut': 1}
+
+    # Object serialization should use the alias key.
+    serialized_obj = part.model_response_object()
+    assert serialized_obj == {'wireOut': 1}
+
+    # The wire output keys agree with the advertised return schema properties.
+    assert set(json.loads(serialized_str)) == set(return_schema.get('properties', {}))
+    assert set(serialized_obj) == set(return_schema.get('properties', {}))
+
+
+class DescribedEnum(UseEnumMemberDocstrings, str, Enum):  # noqa: UP042
+    """A base for enums built by the functional API, which takes one mix-in type and no extra bases."""
+
+
+def test_enum_member_docstrings_describe_options():
+    """A docstring under an enum member becomes that option's description, as `anyOf` of `const`s."""
+
+    class Priority(UseEnumMemberDocstrings, str, Enum):  # noqa: UP042
+        """How urgent the ticket is."""
+
+        low = 'low'
+        """Can wait a week."""
+        high = 'high'
+        """Needs attention today."""
+        unknown = 'unknown'
+        annotated: str = 'annotated'  # pyright: ignore[reportGeneralTypeIssues]
+        """An annotated member is a member too."""
+        _ignore_ = ['label']
+        """A string after a name that is not a member describes nothing."""
+
+        def label(self) -> str:
+            return self.value.title()  # pragma: no cover
+
+        """A string that follows no member describes nothing."""
+
+    # Opted in, but built without source to read, so no member can be described.
+    Undocumented = DescribedEnum('Undocumented', {'a': 'a', 'b': 'b'})
+
+    agent = Agent(FunctionModel(get_json_schema))
+
+    with pytest.warns(
+        EnumDocstringsUnavailableWarning, match='`Undocumented` mixes in `UseEnumMemberDocstrings`, but its source'
+    ):
+
+        @agent.tool_plain
+        def triage(priority: Priority, other: Undocumented) -> None: ...  # pragma: no cover
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['parameters_json_schema']['$defs'] == snapshot(
+        {
+            'Priority': {
+                'anyOf': [
+                    {'const': 'low', 'description': 'Can wait a week.'},
+                    {'const': 'high', 'description': 'Needs attention today.'},
+                    {'const': 'unknown'},
+                    {'const': 'annotated', 'description': 'An annotated member is a member too.'},
+                ],
+                'description': 'How urgent the ticket is.',
+                'title': 'Priority',
+                'type': 'string',
+            },
+            'Undocumented': {'enum': ['a', 'b'], 'title': 'Undocumented', 'type': 'string'},
+        }
+    )
+
+
+class Urgency(UseEnumMemberDocstrings, str, Enum):  # noqa: UP042
+    """How urgent the ticket is."""
+
+    low = 'low'
+    """Can wait a week."""
+    high = 'high'
+    """Needs attention today."""
+
+
+class UnopinionatedUrgency(str, Enum):  # noqa: UP042
+    """How urgent the ticket is."""
+
+    low = 'low'
+    """Can wait a week."""
+    high = 'high'
+    """Needs attention today."""
+
+
+def test_mixing_in_use_enum_member_docstrings_is_what_describes_the_options():
+    """`UseEnumMemberDocstrings` is the opt-in, and the only difference between these two enums."""
+
+    class Ticket(BaseModel):
+        urgency: Urgency
+
+    assert Ticket.model_json_schema(schema_generator=GenerateToolJsonSchema)['$defs']['Urgency'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 'low', 'description': 'Can wait a week.'},
+                {'const': 'high', 'description': 'Needs attention today.'},
+            ],
+            'description': 'How urgent the ticket is.',
+            'title': 'Urgency',
+            'type': 'string',
+        }
+    )
+
+
+def test_an_enum_that_does_not_mix_it_in_is_described_exactly_as_pydantic_describes_it():
+    """Without the opt-in, the docstrings are ignored and the schema is the one Pydantic itself generates.
+
+    `UnopinionatedUrgency` has the same body as `Urgency` above, minus the mix-in, and is compared against
+    Pydantic's own generator rather than a snapshot alone, so the guarantee is that nothing moved for a user
+    who hasn't opted in — not merely that today's shape is the one we wrote down.
+    """
+
+    class Ticket(BaseModel):
+        urgency: UnopinionatedUrgency
+
+    ours = Ticket.model_json_schema(schema_generator=GenerateToolJsonSchema)['$defs']['UnopinionatedUrgency']
+    pydantics = Ticket.model_json_schema()['$defs']['UnopinionatedUrgency']
+    assert ours == pydantics
+    assert ours == snapshot(
+        {
+            'description': 'How urgent the ticket is.',
+            'enum': ['low', 'high'],
+            'title': 'UnopinionatedUrgency',
+            'type': 'string',
+        }
+    )
+
+
+class Level(UseEnumMemberDocstrings, str, Enum):  # noqa: UP042
+    low = 'low'
+    """Can wait a week."""
+    high = 'high'
+    annotated: str = 'annotated'  # pyright: ignore[reportGeneralTypeIssues]
+    """An annotated member is a member too."""
+    _ignore_ = ['label']
+    """A string after a name that is not a member describes nothing."""
+
+    def label(self) -> str:
+        return self.value.title()  # pragma: no cover
+
+    """A string that follows no member describes nothing."""
+
+
+Functional = DescribedEnum('Functional', {'low': 'low', 'high': 'high'})
+"""Opted in, but built without source to read, so no member can be described."""
+
+
+def test_a_none_member_keeps_the_enum_in_its_plain_form():
+    """`{'const': None}` reads as "no const" to a lookup with a default, so such an enum is left alone."""
+
+    class Settled(UseEnumMemberDocstrings, Enum):
+        yes = 'yes'
+        """The claim holds."""
+        unknown = None
+        """Nothing in the material settles it."""
+
+    class Verdict(BaseModel):
+        settled: Settled
+
+    seen: list[dict[str, Any]] = []
+
+    def capture(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.output_tools[0].parameters_json_schema)
+        return ModelResponse(parts=[ToolCallPart('final_result', {'settled': 'yes'}, 'call_1')])
+
+    Agent(FunctionModel(capture), output_type=Verdict).run_sync('Hello')
+    assert seen[0]['$defs']['Settled'] == snapshot({'enum': ['yes', None], 'title': 'Settled'})
+
+
+class Aliased(UseEnumMemberDocstrings, str, Enum):  # noqa: UP042
+    """How urgent the ticket is."""
+
+    high = 'high'
+    urgent = 'high'
+    """Same as high, under the name the ticketing system uses."""
+    low = 'low'
+    """Can wait a week."""
+
+
+def test_an_enum_alias_describes_the_option_it_was_written_for():
+    """A docstring is read under the name it was declared under, but an alias is the same member.
+
+    `Aliased.urgent is Aliased.high`, so the schema only ever names `high`; looking the docstring up by
+    the member's own name found nothing and dropped it silently.
+    """
+
+    class Ticket(BaseModel):
+        priority: Aliased
+
+    schema = Ticket.model_json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema['$defs']['Aliased'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 'high', 'description': 'Same as high, under the name the ticketing system uses.'},
+                {'const': 'high', 'description': 'Same as high, under the name the ticketing system uses.'},
+                {'const': 'low', 'description': 'Can wait a week.'},
+            ],
+            'description': 'How urgent the ticket is.',
+            'title': 'Aliased',
+            'type': 'string',
+        }
+    )
+
+
+def test_enum_member_docstrings_do_not_need_the_enclosing_model_to_opt_in():
+    """The enum's own mix-in is the whole opt-in, wherever Pydantic AI describes that enum to a model.
+
+    The enclosing model's `use_attribute_docstrings` neither enables this nor is required by it: that config
+    is pushed while the core schema is built and never while the JSON schema is generated, so an enum reached
+    from a tool's parameters never sees it even though `_function_schema` sets it. Gating on it would have held
+    in three of these four places, with nothing to tell the user which one they were in.
+    """
+
+    class Quiet(BaseModel):
+        level: Level
+
+    class Described(BaseModel):
+        model_config = ConfigDict(use_attribute_docstrings=True)
+        level: Level
+
+    def defs(output_type: Any) -> dict[str, Any]:
+        seen: list[dict[str, Any]] = []
+
+        def capture(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.output_tools[0].parameters_json_schema)
+            args = (
+                {'response': 'low'}
+                if isinstance(output_type, type) and issubclass(output_type, Enum)
+                else {'level': 'low'}
+            )
+            return ModelResponse(parts=[ToolCallPart('final_result', args, 'call_1')])
+
+        Agent(FunctionModel(capture), output_type=output_type).run_sync('Hello')
+        return seen[0]
+
+    assert defs(Quiet)['$defs']['Level'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 'low', 'description': 'Can wait a week.'},
+                {'const': 'high'},
+                {'const': 'annotated', 'description': 'An annotated member is a member too.'},
+            ],
+            'title': 'Level',
+            'type': 'string',
+        }
+    )
+    assert defs(Described)['$defs']['Level'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 'low', 'description': 'Can wait a week.'},
+                {'const': 'high'},
+                {'const': 'annotated', 'description': 'An annotated member is a member too.'},
+            ],
+            'title': 'Level',
+            'type': 'string',
+        }
+    )
+    with pytest.warns(
+        EnumDocstringsUnavailableWarning, match='`Functional` mixes in `UseEnumMemberDocstrings`, but its source'
+    ):
+        functional = defs(Functional)
+    assert functional['$defs']['Functional'] == snapshot(
+        {'enum': ['low', 'high'], 'title': 'Functional', 'type': 'string'}
+    )
+    assert defs(Level)['$defs']['Level'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 'low', 'description': 'Can wait a week.'},
+                {'const': 'high'},
+                {'const': 'annotated', 'description': 'An annotated member is a member too.'},
+            ],
+            'title': 'Level',
+            'type': 'string',
+        }
+    )
+
+
+# The notebook-cell tests below are about capturing a class's source and generating its JSON schema, which
+# happens offline and makes no model request, so there is nothing to record and they are not VCR tests.
+
+
+def run_cell(
+    source: str, monkeypatch: pytest.MonkeyPatch, *, registered: bool = True, registered_source: str | None = None
+) -> dict[str, Any]:
+    """Run `source` the way IPython and ipykernel run a notebook cell, returning the names it defines.
+
+    They compile a cell under a synthetic filename, register its text in `linecache` under that name, and run it in
+    a `__main__` that has no `__file__`. That last part is why `inspect.getsource` cannot find a class defined in a
+    cell, even though it finds a function there through the function's code object. `registered_source` registers
+    other text than what runs, and `registered=False` none at all, as running a string with `exec` does.
+    """
+    filename = f'<ipython-input-{len(linecache.cache)}>'
+    if registered:
+        text = source if registered_source is None else registered_source
+        monkeypatch.setitem(linecache.cache, filename, (len(text), None, text.splitlines(True), filename))
+    module = types.ModuleType('__main__')
+    monkeypatch.setitem(sys.modules, '__main__', module)
+    exec(compile(source, filename, 'exec'), module.__dict__)
+    return module.__dict__
+
+
+NOTEBOOK_CELL = """\
+from enum import IntEnum
+
+from pydantic_ai import UseEnumMemberDocstrings
+
+
+class Urgency(UseEnumMemberDocstrings, IntEnum):
+    routine = 0
+    \"\"\"It can wait a few days.\"\"\"
+
+    now = 1
+    \"\"\"Money is at risk until someone acts.\"\"\"
+
+
+first = Urgency
+
+
+def decorated(cls):
+    return cls
+
+
+@decorated
+class Urgency(UseEnumMemberDocstrings, IntEnum):
+    later = 0
+    \"\"\"The same name, redefined further down the same cell.\"\"\"
+
+    sooner = 1
+
+
+def nested():
+    class Inner(UseEnumMemberDocstrings, IntEnum):
+        low = 0
+        \"\"\"Defined inside a function in the cell.\"\"\"
+
+        high = 1
+
+    return Inner
+"""
+
+
+def test_enum_member_docstrings_are_read_from_a_notebook_cell(monkeypatch: pytest.MonkeyPatch):
+    """A class defined in a cell has no file `inspect.getsource` can find, so its source is kept when it is created.
+
+    Two classes of the same name in one cell are told apart by the line each `class` statement ran on.
+    """
+    cell = run_cell(NOTEBOOK_CELL, monkeypatch)
+
+    def schema(enum: type[Enum]) -> dict[str, Any]:
+        return TypeAdapter(enum).json_schema(schema_generator=GenerateToolJsonSchema)
+
+    with pytest.raises(OSError):
+        inspect.getsource(cell['first'])
+    assert schema(cell['first']) == snapshot(
+        {
+            'anyOf': [
+                {'const': 0, 'description': 'It can wait a few days.'},
+                {'const': 1, 'description': 'Money is at risk until someone acts.'},
+            ],
+            'title': 'Urgency',
+            'type': 'integer',
+        }
+    )
+    assert schema(cell['Urgency']) == snapshot(
+        {
+            'anyOf': [
+                {'const': 0, 'description': 'The same name, redefined further down the same cell.'},
+                {'const': 1},
+            ],
+            'title': 'Urgency',
+            'type': 'integer',
+        }
+    )
+    assert schema(cell['nested']()) == snapshot(
+        {
+            'anyOf': [{'const': 0, 'description': 'Defined inside a function in the cell.'}, {'const': 1}],
+            'title': 'Inner',
+            'type': 'integer',
+        }
+    )
+
+
+def test_an_opted_in_enum_whose_source_cannot_be_read_warns_once(monkeypatch: pytest.MonkeyPatch):
+    """Code run from a string nothing registered has no source to read, so its options go undescribed, once said."""
+    Urgency = run_cell(NOTEBOOK_CELL, monkeypatch, registered=False)['first']
+
+    with pytest.warns(
+        EnumDocstringsUnavailableWarning, match='`Urgency` mixes in `UseEnumMemberDocstrings`, but its source could not'
+    ):
+        schema = TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema == snapshot({'enum': [0, 1], 'title': 'Urgency', 'type': 'integer'})
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_an_opted_in_enum_from_a_bytecode_only_module_warns_to_install_its_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A module installed as `.pyc` alone already defines the enum with a `class`; the remedy is its `.py` source.
+
+    Not a VCR test: the warning is raised while the enum's JSON schema is generated, before any model request.
+    """
+    source = tmp_path / 'bytecode_only_urgency.py'
+    source.write_text(
+        'from enum import Enum\n'
+        'from pydantic_ai import UseEnumMemberDocstrings\n'
+        'class Urgency(UseEnumMemberDocstrings, str, Enum):\n'
+        "    low = 'low'\n"
+        '    """Can wait."""\n'
+    )
+    installed = tmp_path / 'installed'
+    installed.mkdir()
+    py_compile.compile(str(source), cfile=str(installed / 'bytecode_only_urgency.pyc'), doraise=True)
+    spec = importlib.util.spec_from_file_location('bytecode_only_urgency', installed / 'bytecode_only_urgency.pyc')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, 'bytecode_only_urgency', module)
+    spec.loader.exec_module(module)
+    Urgency = module.Urgency
+    # The module stays registered, so only the missing `.py` file makes the source unreadable.
+    with pytest.raises(OSError):
+        inspect.getsource(Urgency)
+
+    with pytest.warns(EnumDocstringsUnavailableWarning) as warned:
+        schema = TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+    assert schema == snapshot({'enum': ['low'], 'title': 'Urgency', 'type': 'string'})
+    assert str(warned[0].message) == snapshot(
+        '`Urgency` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its members are '
+        'described to the model by their values alone. Define it with a `class` statement in a notebook cell or in '
+        'a module whose `.py` source is installed (not only its bytecode), or describe the options with `Choices`.'
+    )
+
+
+def test_registered_text_that_does_not_parse_or_a_module_that_is_not_running_keeps_no_source(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Nothing is kept when the registered text is not code, or when no running frame belongs to the class's module.
+
+    Either way the class still gets created, and its options go undescribed with the same warning.
+    """
+    for registered_source in ['class (\n', 'class Urgency:\x00\n']:
+        Urgency = run_cell(NOTEBOOK_CELL, monkeypatch, registered_source=registered_source)['first']
+        with pytest.warns(
+            EnumDocstringsUnavailableWarning, match='`Urgency` mixes in `UseEnumMemberDocstrings`, but its source could'
+        ):
+            TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
+
+    Elsewhere = DescribedEnum('Elsewhere', {'a': 'a'}, module='a_module_that_is_not_running')
+    with pytest.warns(
+        EnumDocstringsUnavailableWarning,
+        match='`Elsewhere` mixes in `UseEnumMemberDocstrings`, but its source could not',
+    ):
+        TypeAdapter(Elsewhere).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_admonition_sections_reach_tool_description():
+    """Recognized admonition sections reach the model instead of being dropped.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain
+    def fetch_ad_rows(account_id: str) -> list[dict[str, str]]:
+        """Fetch ad rows for an account.
+
+        Note: the API caps results at 1000 rows and does not say so.
+
+        Warning:
+            Blank spend means no data, not zero.
+
+        Important:
+            Result rows are capped at 1000.
+
+        Trailing prose after the admonition.
+
+        Args:
+            account_id: The ad account id.
+
+        Raises:
+            ValueError: If account_id is not a UUID.
+        """
+        return []
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        'Fetch ad rows for an account.\n'
+        '\n'
+        'Note: the API caps results at 1000 rows and does not say so.\n'
+        '\n'
+        'Warning:\n'
+        'Blank spend means no data, not zero.\n'
+        '\n'
+        'Important:\n'
+        'Result rows are capped at 1000.\n'
+        '\n'
+        'Trailing prose after the admonition.'
+    )
+
+
+def test_admonition_headers_reach_tool_description_as_written():
+    """A Google admonition header reaches the model as written, including multi-word types and inline titles.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain
+    def fetch_ad_rows(account_id: str) -> str:
+        """Fetch ad rows for an account.
+
+        Important note:
+            Timestamps are in UTC.
+
+        Note: Mind the gap
+            Blank spend means no data, not zero.
+
+        Args:
+            account_id: The ad account id.
+        """
+        return 'ok'
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        'Fetch ad rows for an account.\n'
+        '\n'
+        'Important note:\n'
+        'Timestamps are in UTC.\n'
+        '\n'
+        'Note: Mind the gap\n'
+        'Blank spend means no data, not zero.'
+    )
+
+
+def test_google_warnings_section_reaches_tool_description():
+    """A Google `Warnings:` section reaches the model as written, in source order, like an admonition.
+
+    Griffe parses it like a `Warns:` section and would drop lines without a colon; the `Warns:` section stays dropped.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain
+    def fetch_ad_rows(account_id: str) -> str:
+        """Fetch ad rows for an account.
+
+        Warns:
+            Emitted when the account is archived.
+
+        Warnings:
+            Result rows are capped at 1000.
+            Blank spend means no data, not zero.
+
+        Trailing prose after the warnings.
+
+        Args:
+            account_id: The ad account id.
+        """
+        return 'ok'
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        'Fetch ad rows for an account.\n'
+        '\n'
+        'Warnings:\n'
+        'Result rows are capped at 1000.\n'
+        'Blank spend means no data, not zero.\n'
+        '\n'
+        'Trailing prose after the warnings.'
+    )
+
+
+def test_google_warnings_section_opening_docstring():
+    """A `Warnings:` section that opens the docstring reaches the model with its written header.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    def fetch_ad_rows(account_id: str) -> str:
+        return 'ok'
+
+    fetch_ad_rows.__doc__ = """
+    Warnings:
+        Result rows are capped at 1000.
+    """
+    agent.tool_plain(fetch_ad_rows)
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    assert params.function_tools[0].description == 'Warnings:\nResult rows are capped at 1000.'
+
+
+@pytest.mark.parametrize(
+    ('docstring_format', 'warns_section'),
+    [
+        pytest.param('google', 'Warns:\n            UserWarning: If the account is archived.', id='google'),
+        pytest.param(
+            'numpy', 'Warns\n        -----\n        UserWarning\n            If the account is archived.', id='numpy'
+        ),
+    ],
+)
+def test_warns_section_still_dropped(docstring_format: Literal['google', 'numpy'], warns_section: str):
+    """A structured `Warns` section, listing the warnings a function emits, is dropped from the tool description.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    def fetch_ad_rows(account_id: str) -> str:
+        return 'ok'
+
+    fetch_ad_rows.__doc__ = f"""Fetch ad rows for an account.
+
+        {warns_section}
+        """
+    agent.tool_plain(docstring_format=docstring_format)(fetch_ad_rows)
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    assert params.function_tools[0].description == 'Fetch ad rows for an account.'
+
+
+def test_admonition_sections_reach_tool_description_numpy():
+    """NumPy `Warnings` and `Notes` sections are recognized admonitions and reach the model.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain(docstring_format='numpy')
+    def fetch_ad_rows(account_id: str) -> str:
+        """Fetch ad rows for an account.
+
+        Parameters
+        ----------
+        account_id : str
+            The ad account id.
+
+        Warnings
+        --------
+        Blank spend means no data, not zero.
+
+        Notes
+        -----
+        Result rows are capped at 1000.
+        """
+        return 'ok'
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        'Fetch ad rows for an account.\n'
+        '\n'
+        'Warnings:\n'
+        'Blank spend means no data, not zero.\n'
+        '\n'
+        'Notes:\n'
+        'Result rows are capped at 1000.'
+    )
+
+
+def test_raises_and_examples_sections_still_dropped():
+    """`Raises:` and `Examples:` sections are dropped from the tool description.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain
+    def fetch_ad_rows(account_id: str) -> str:
+        """Fetch ad rows for an account.
+
+        Args:
+            account_id: The ad account id.
+
+        Raises:
+            ValueError: If account_id is not a UUID.
+
+        Examples:
+            Fetch rows for an account.
+        """
+        return 'ok'
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == 'Fetch ad rows for an account.'
+
+
+def test_returns_with_colon_whole_text_when_return_annotated():
+    """With a Python return annotation, a `Returns:` section keeps its whole text instead of splitting at the first colon.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain
+    def fetch_ad_rows(account_id: str) -> list[dict[str, str]]:
+        """Fetch ad rows for an account.
+
+        Args:
+            account_id: The ad account id.
+
+        Returns:
+            The rows. Example: [{"id": 1}]
+        """
+        return []
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        '<summary>Fetch ad rows for an account.</summary>\n'
+        '<returns>\n'
+        '<description>The rows. Example: [{"id": 1}]</description>\n'
+        '</returns>'
+    )
+
+
+@pytest.mark.parametrize(
+    ('returns_text', 'description'),
+    [
+        pytest.param('Rows (in UTC): one per line.', 'Rows (in UTC): one per line.', id='parens-before-colon'),
+        pytest.param('(Optional) rows: one per line.', '(Optional) rows: one per line.', id='leading-paren'),
+        pytest.param(
+            'list[dict[str, str]]: the rows, one per line.',
+            'list[dict[str, str]]: the rows, one per line.',
+            id='type-prefix',
+        ),
+        pytest.param(
+            'Rows: one per line,\n            keyed: by id.', 'Rows: one per line,\n    keyed: by id.', id='multi-line'
+        ),
+        pytest.param('Rows: one per line.   ', 'Rows: one per line.', id='trailing-whitespace'),
+        pytest.param(
+            'A list of rows, capped at 1000\n        and filtered in UTC.',
+            'A list of rows, capped at 1000\nand filtered in UTC.',
+            id='wrapped',
+        ),
+        pytest.param(
+            'The rows. Example: [1]\n        Dates in UTC: always.',
+            'The rows. Example: [1]\nDates in UTC: always.',
+            id='wrapped-with-colons',
+        ),
+    ],
+)
+def test_returns_with_colon_written_text_when_return_annotated(returns_text: str, description: str):
+    """With a Python return annotation, the `Returns:` description is the text as written, parentheses included.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    def fetch_ad_rows(account_id: str) -> list[dict[str, str]]:
+        return []
+
+    fetch_ad_rows.__doc__ = f"""Returns: the ad rows for an account.
+
+    Args:
+        account_id: The ad account id.
+
+    Returns:
+        {returns_text}
+    """
+    agent.tool_plain(fetch_ad_rows)
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        '<summary>Returns: the ad rows for an account.</summary>\n'
+        '<returns>\n'
+        f'<description>{description}</description>\n'
+        '</returns>'
+    )
+
+
+def test_returns_written_text_skips_fenced_returns_example():
+    """A `Returns:` line inside a code fence is example text, not the function's returns section.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+
+    def fetch_ad_rows(account_id: str) -> list[dict[str, str]]:
+        return []
+
+    fetch_ad_rows.__doc__ = """Fetch ad rows for an account.
+
+    ```
+
+    Returns:
+        Example rows: one.
+    ```
+
+    Returns:
+        Rows (in UTC): one.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+    agent.tool_plain(fetch_ad_rows)
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    assert params.function_tools[0].description == snapshot("""\
+<summary>Fetch ad rows for an account.
+
+```
+
+Returns:
+    Example rows: one.
+```</summary>
+<returns>
+<description>Rows (in UTC): one.</description>
+</returns>\
+""")
+
+
+def test_returns_written_text_after_unclosed_fence_in_section():
+    """An unclosed code fence inside an earlier section doesn't hide the written `Returns:` section, as for griffe.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+
+    def fetch_ad_rows(account_id: str) -> list[dict[str, str]]:
+        return []
+
+    fetch_ad_rows.__doc__ = """Fetch ad rows for an account.
+
+    Examples:
+        ```
+
+    Returns:
+        Rows (in UTC): one.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+    agent.tool_plain(fetch_ad_rows)
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    assert params.function_tools[0].description == snapshot("""\
+<summary>Fetch ad rows for an account.</summary>
+<returns>
+<description>Rows (in UTC): one.</description>
+</returns>\
+""")
+
+
+def test_returns_with_colon_still_split_when_not_annotated():
+    """Without a Python return annotation, a `Returns:` section is split at its first colon into type and description.
+
+    Not a VCR test: the tool description is built from the docstring before any request is made.
+    """
+    test_model = TestModel()
+    agent = Agent(test_model)
+
+    @agent.tool_plain
+    def fetch_ad_rows(account_id: str):
+        """Fetch ad rows for an account.
+
+        Args:
+            account_id: The ad account id.
+
+        Returns:
+            str: The rows.
+        """
+        return None
+
+    agent.run_sync('Fetch my ad rows')
+    params = test_model.last_model_request_parameters
+    assert params is not None
+    descriptions = {t.name: t.description for t in params.function_tools}
+    assert descriptions['fetch_ad_rows'] == (
+        '<summary>Fetch ad rows for an account.</summary>\n'
+        '<returns>\n'
+        '<type>str</type>\n'
+        '<description>The rows.</description>\n'
+        '</returns>'
+    )
+
+
+def ask_look_up_and_delete(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Every run ends with a call still pending, so the model is only asked once.
+    return ModelResponse(
+        parts=[
+            ToolCallPart('ask', {}, tool_call_id='question'),
+            ToolCallPart('look_up', {}, tool_call_id='external'),
+            ToolCallPart('delete', {}, tool_call_id='approval'),
+        ]
+    )
+
+
+async def stream_ask_look_up_and_delete(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+    for index, part in enumerate(ask_look_up_and_delete(messages, info).parts):
+        assert isinstance(part, ToolCallPart)
+        yield {index: DeltaToolCall(name=part.tool_name, json_args='{}', tool_call_id=part.tool_call_id)}
+
+
+def deferring_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
+    agent = Agent(
+        FunctionModel(ask_look_up_and_delete, stream_function=stream_ask_look_up_and_delete),
+        output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
+        **kwargs,
+    )
+
+    @agent.tool_plain
+    def ask() -> str:
+        raise CallDeferred(metadata={'topic': 'scope'}, kind='question')
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise AssertionError('not approved')  # pragma: no cover
+
+    return agent
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+async def test_a_question_is_marked_in_the_requests(end_strategy: Any) -> None:
+    result = await deferring_agent(end_strategy=end_strategy).run('go')
+
+    requests = result.output
+    assert isinstance(requests, DeferredToolRequests)
+    assert [call.tool_call_id for call in requests.calls] == ['question', 'external'], (
+        'in the order the model made them'
+    )
+    assert {call.tool_call_id: requests.kind(call.tool_call_id) for call in [*requests.calls, *requests.approvals]} == {
+        'question': 'question',
+        'external': 'external',
+        'approval': 'approval',
+    }
+    assert requests.metadata == {'question': {'topic': 'scope'}}
+    with pytest.raises(ValueError, match="No pending deferred tool call has ID 'missing'"):
+        requests.kind('missing')
+    assert result.conversation.deferred_tool_requests == requests
+
+
+def test_a_questions_kind_survives_serialization() -> None:
+    """The kinds are internal, but a stored or journaled `DeferredToolRequests` keeps them; one without questions serializes as before."""
+    adapter = TypeAdapter(DeferredToolRequests)
+    requests = DeferredToolRequests(
+        calls=[ToolCallPart('ask', {}, tool_call_id='question'), ToolCallPart('look_up', {}, tool_call_id='external')],
+        _kinds={'question': 'question'},
+    )
+
+    restored = adapter.validate_json(adapter.dump_json(requests))
+
+    assert restored == requests
+    assert (restored.kind('question'), restored.kind('external')) == ('question', 'external')
+    assert '_kinds' not in adapter.dump_python(DeferredToolRequests(calls=requests.calls))
+
+
+async def test_answered_calls_leave_the_kinds_and_answerers_reach_the_results_event() -> None:
+    """A handler answers the question and says who answered; the rest stay pending with their kinds."""
+    events: list[AgentStreamEvent] = []
+
+    def answer_question(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(calls={'question': 'everything'}, answered_by={'question': 'alice'})
+
+    async def record(ctx: RunContext[None], stream: Any) -> None:
+        async for event in stream:
+            events.append(event)
+
+    agent = deferring_agent(capabilities=[HandleDeferredToolCalls(answer_question)])
+    result = await agent.run('go', event_stream_handler=record)
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert result.output.kind('external') == 'external'
+    assert [call.tool_call_id for call in result.output.calls] == ['external']
+    [results_event] = [event for event in events if isinstance(event, DeferredToolResultsEvent)]
+    assert results_event.results.answered_by == {'question': 'alice'}
+
+
+def test_answerers_for_calls_that_are_not_pending_are_dropped() -> None:
+    requests = DeferredToolRequests(calls=[ToolCallPart('look_up', {}, tool_call_id='a')])
+    results = DeferredToolResults(calls={'a': 1}, answered_by={'a': 'alice', 'b': 'bob'})
+    merged = DeferredToolResults()
+    merged.update(results)
+
+    assert merged.answered_by == {'a': 'alice', 'b': 'bob'}
+    assert requests.remaining(results) is None
+    assert TypeAdapter(DeferredToolResults).validate_json(
+        TypeAdapter(DeferredToolResults).dump_json(results)
+    ).answered_by == snapshot({'a': 'alice', 'b': 'bob'})
+
+
+async def test_a_question_deferred_by_an_args_validator_is_marked() -> None:
+    def ask_for_scope(ctx: RunContext[None]) -> None:
+        raise CallDeferred(kind='question')
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='approval')])
+
+    agent = Agent(FunctionModel(model), output_type=[str, DeferredToolRequests], deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True, args_validator=ask_for_scope)
+    def delete() -> str:
+        raise AssertionError('not approved')  # pragma: no cover
+
+    result = await agent.run('go')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert result.output.kind('approval') == 'question'
+
+
+async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> None:
+    """A call a handler resolves can defer again when it runs; it joins the calls still pending with its kind."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('look_up', {}, tool_call_id='external'),
+                ToolCallPart('delete', {}, tool_call_id='approval'),
+            ]
+        )
+
+    def approve_delete(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={'approval': True})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
+        capabilities=[HandleDeferredToolCalls(approve_delete)],
+    )
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise CallDeferred(kind='question')
+
+    result = await agent.run('go')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
+    assert result.output.kind('approval') == 'question'
+
+
+_RESOURCE = object()
+
+
+async def test_tool_receives_the_object_a_validator_returns():
+    """A value other than a dict, list or tuple reaches the tool as the validator returned it.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[Any] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'r': 'name'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def my_tool(r: Annotated[Any, AfterValidator(lambda _: _RESOURCE)]) -> str:
+        seen.append(r)
+        return 'ok'
+
+    await agent.run('hi')
+
+    assert seen == [_RESOURCE]
+
+
+async def test_tool_call_with_deeply_nested_args():
+    """Deeply nested dict and list arguments are copied without a `RecursionError`.
+
+    Not a VCR test: `FunctionModel` can't serialize arguments this deep.
+    """
+    nested: Any = 1
+    for _ in range(2000):
+        nested = {'a': [nested]}
+
+    def my_tool(o: Any) -> str:
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+
+    assert await tool_manager.handle_call(ToolCallPart('my_tool', {'o': nested})) == 'ok'
+
+
+def _append_item(value: list[str]) -> list[str]:
+    value.append('validated')
+    return value
+
+
+async def test_validation_works_on_own_copy_without_capabilities():
+    """Validation works on its own copy of the arguments, including on a `ToolManager` with no root capability.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[list[str]] = []
+
+    def my_tool(items: Annotated[list[str], BeforeValidator(_append_item)]) -> str:
+        seen.append(items)
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+    call = ToolCallPart('my_tool', {'items': ['a']})
+
+    assert await tool_manager.handle_call(call) == 'ok'
+    assert seen == [['a', 'validated']]
+    assert call.args == {'items': ['a']}

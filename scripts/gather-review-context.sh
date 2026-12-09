@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gather PR context for auto-review into .github/.review-context/
+# Gather PR context for douwebot into .github/.review-context/
 # Usage: scripts/gather-review-context.sh <pr-number> [repo]
 #
 # Examples:
@@ -13,6 +13,13 @@ REPO="${2:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 CTX=".github/.review-context"
 mkdir -p "$CTX"
 
+# Where the PR head is checked out. Defaults to the current directory, which is
+# the case when a human runs this inside the PR's own worktree. `bots.yml` sets it
+# to a subdirectory instead: that job reviews untrusted fork code, so it keeps the
+# base ref at the workspace root and confines the head, and only the diff below
+# may read from the untrusted tree.
+PR_HEAD_DIR="${PR_HEAD_DIR:-.}"
+
 echo "Gathering context for PR #${PR_NUMBER} in ${REPO}..."
 
 # PR details (title, body, author, labels)
@@ -25,7 +32,7 @@ gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate --jq '.[] | "### 
 [ -s "$CTX/pr-comments.txt" ] || echo "(No PR comments)" > "$CTX/pr-comments.txt"
 
 # Inline review comments (with diff hunks and resolved state via GraphQL)
-# Fetch all review threads first, then determine last auto-review timestamp, then format
+# Fetch all review threads first, then determine last douwebot-review timestamp, then format
 echo "  - Review comments"
 OWNER="${REPO%%/*}"
 REPO_NAME="${REPO##*/}"
@@ -76,8 +83,8 @@ while true; do
   fi
 done
 
-# Find timestamp of last auto-review from both issue comments and inline review comments
-echo "  - Checking for previous auto-review"
+# Find timestamp of last douwebot review from both issue comments and inline review comments
+echo "  - Checking for previous douwebot review"
 LAST_ISSUE_COMMENT_TS=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
   | jq -s '[.[][] | select(.user.login == "github-actions" or .user.login == "github-actions[bot]") | .created_at] | sort | last // empty' -r)
 LAST_REVIEW_COMMENT_TS=$(jq -r '
@@ -99,9 +106,9 @@ else
 fi
 
 if [ -n "$LAST_REVIEW_TS" ]; then
-  echo "    Last auto-review: $LAST_REVIEW_TS"
+  echo "    Last douwebot review: $LAST_REVIEW_TS"
 else
-  echo "    No previous auto-review found"
+  echo "    No previous douwebot review found"
 fi
 
 # Format review threads with compaction
@@ -126,7 +133,7 @@ jq -r --arg last_review "$LAST_REVIEW_TS" '
   $arr[$i] as $t |
   $t.first as $first |
 
-  # Compact if: (resolved AND outdated) OR (all comments predate last auto-review)
+  # Compact if: (resolved AND outdated) OR (all comments predate last douwebot review)
   (
     ($t.resolved and $t.outdated) or
     ($last_review != "" and $t.lastCommentAt < $last_review)
@@ -170,8 +177,8 @@ echo "  - Fetching base branch for function-context diffs"
 BASE_REF=$(jq -r '.baseRefName' "$CTX/pr-details.json")
 MERGE_BASE=""
 if [ -n "$BASE_REF" ]; then
-  if git fetch "https://github.com/${REPO}.git" "$BASE_REF" --quiet 2>/dev/null; then
-    MERGE_BASE=$(git merge-base HEAD FETCH_HEAD 2>/dev/null || echo "")
+  if git -C "$PR_HEAD_DIR" fetch "https://github.com/${REPO}.git" "$BASE_REF" --quiet 2>/dev/null; then
+    MERGE_BASE=$(git -C "$PR_HEAD_DIR" merge-base HEAD FETCH_HEAD 2>/dev/null || echo "")
   fi
 fi
 if [ -n "$MERGE_BASE" ]; then
@@ -183,35 +190,119 @@ fi
 # Per-file diffs with function context (excluding generated files)
 echo "  - Per-file diffs (excluding generated files)"
 mkdir -p "$CTX/diff"
+# Without the `python` driver, -W extends a Python hunk to its whole top-level
+# class. A PR's `.gitattributes` takes precedence over `core.attributesFile`, so
+# in CI the checkout's `info/attributes`, which outranks it, also resets `diff`
+# for every path: a PR cannot mark files `-diff` to hide their changes, and git
+# still detects real binaries by content. Local runs leave the developer's
+# repository untouched. --no-ext-diff and --no-textconv keep a `.gitattributes`
+# from selecting a command.
+PY_ATTRIBUTES=$(mktemp)
+echo '*.py diff=python' > "$PY_ATTRIBUTES"
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  INFO_ATTRIBUTES=$(git -C "$PR_HEAD_DIR" rev-parse --path-format=absolute --git-path info/attributes)
+  mkdir -p "$(dirname "$INFO_ATTRIBUTES")"
+  { echo '* !diff'; cat "$PY_ATTRIBUTES"; } > "$INFO_ATTRIBUTES"
+fi
 if [ -n "$MERGE_BASE" ]; then
   # -W (--function-context) shows the full function body around each change,
   # so the reviewer can see the function signature and surrounding logic without
-  # needing to read the full source file separately.
-  git diff -W --no-color "$MERGE_BASE" HEAD
+  # needing to read the full source file separately. core.quotePath=false keeps a non-ASCII path
+  # unquoted, so its header names it.
+  git -C "$PR_HEAD_DIR" -c core.attributesFile="$PY_ATTRIBUTES" -c core.quotePath=false diff -W --no-color --no-ext-diff --no-textconv "$MERGE_BASE" HEAD
 else
   gh pr diff "$PR_NUMBER" --repo "$REPO"
-fi | awk -v dir="$CTX/diff" '
-  /^diff --git/ {
+fi | LC_ALL=C awk -v dir="$CTX/diff" '
+  # Reads the C-style quoted path git writes for a path holding a quote, a
+  # backslash or a control character. The API diff also quotes a non-ASCII
+  # path. s starts at the opening quote; qend is set to the closing quote, or 0
+  # when there is none. Under LC_ALL=C, %c turns each octal escape into its byte.
+  function unquote(s,    out, i, c, k) {
+    out = ""
+    for (i = 2; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\"") { qend = i; return out }
+      if (c == "\\") {
+        c = substr(s, ++i, 1)
+        k = index("abtnvfr", c)
+        if (k) c = sprintf("%c", k + 6)
+        else if (c ~ /[0-7]/) {
+          k = c * 64 + substr(s, i + 1, 1) * 8 + substr(s, i + 2, 1)
+          c = sprintf("%c", k)
+          i += 2
+        }
+      }
+      out = out c
+    }
+    qend = 0
+    return ""
+  }
+
+  # Names the held file from its new (b/) path, so renamed files match the
+  # GitHub API .filename field, then writes its held lines. "diff --git" alone
+  # is ambiguous: a crafted "z b/src.py" reads as "src.py". A rename or copy
+  # names its new path in the extended header; any other header repeats one
+  # path P as "a/P b/P", or quoted as "\"a/P\" \"b/P\"", so P is its first half.
+  function open_held(    rest, n, i) {
+    if (fname == "") {
+      rest = substr(held[1], 12)
+      n = (length(rest) - 5) / 2
+      if (substr(rest, 1, 3) == "\"a/") {
+        fname = unquote(rest)
+        fname = (qend && substr(rest, qend + 1) == (" \"b/" substr(rest, 4, qend - 3))) ? substr(fname, 3) : ""
+      } else if (n == int(n) && n > 0 && substr(rest, 1, 2) == "a/" && substr(rest, n + 3, 3) == " b/" \
+          && substr(rest, 3, n) == substr(rest, n + 6))
+        fname = substr(rest, 3, n)
+    }
+    # Generated files are each `uv.lock` and the `.yaml` cassettes under a
+    # `cassettes/` directory below the root. The pattern ends the path, so a
+    # real file cannot hide from review by naming either.
+    skip = (fname == "" || fname ~ /(^|\/)uv\.lock$|\/cassettes\/.*\.yaml$/)
+    if (!skip) {
+      # Percent-encode `%`, `/` and a leading `.`: each path gets one readable,
+      # non-hidden name that no other path shares. Encoding a backslash, tab,
+      # newline and carriage return too leaves nothing for the index to escape.
+      safe = fname
+      gsub(/%/, "%25", safe)
+      gsub(/\\/, "%5C", safe)
+      gsub(/\t/, "%09", safe)
+      gsub(/\n/, "%0A", safe)
+      gsub(/\r/, "%0D", safe)
+      gsub(/\//, "%2F", safe)
+      sub(/^\./, "%2E", safe)
+      outfile = dir "/" safe ".diff"
+      # A typechange diffs its path twice, as a deletion and then an addition.
+      # Truncating each name only on its first open keeps both.
+      if (!(outfile in opened)) { printf "" > outfile; close(outfile); opened[outfile] = 1 }
+      for (i = 1; i <= nheld; i++) print held[i] >> outfile
+    }
+    nheld = 0
+  }
+
+  /^diff --git / {
+    if (nheld) open_held()
     # Close previous file to avoid running out of file descriptors
     if (outfile) close(outfile)
     outfile = ""
-
-    # Extract new (b/) filename from "diff --git a/path b/path"
-    # Uses b/ side so renamed files match the GitHub API .filename field
-    fname = $0
-    sub(/^.* b\//, "", fname)
-
-    skip = (fname ~ /uv\.lock/ || fname ~ /\/cassettes\//)
-    if (!skip) {
-      # Sanitize path: replace / with __, strip leading dots to avoid hidden files
-      safe = fname
-      gsub(/\//, "__", safe)
-      sub(/^\.+/, "", safe)
-      outfile = dir "/" safe ".diff"
-    }
+    fname = ""
+    nheld = 1
+    held[1] = $0
+    next
   }
-  !skip && outfile { print > outfile }
+  nheld && /^(rename|copy) to / {
+    fname = $0
+    sub(/^(rename|copy) to /, "", fname)
+    if (substr(fname, 1, 1) == "\"") fname = unquote(fname)
+  }
+  nheld && /^(old mode|new mode|deleted file mode|new file mode|copy from|copy to|rename from|rename to|similarity index|dissimilarity index|index) / {
+    held[++nheld] = $0
+    next
+  }
+  nheld { open_held() }
+  !skip && outfile { print >> outfile }
+  END { if (nheld) open_held() }
 '
+rm -f "$PY_ATTRIBUTES"
 
 # Annotate commentable diff lines with source line numbers (NL:/OL: prefixes)
 # so the review bot can target inline comments without computing line numbers.
@@ -297,22 +388,30 @@ for diff_file in "$CTX/diff/"*.diff; do
   ' "$diff_file" > "${diff_file}.tmp" && mv "${diff_file}.tmp" "$diff_file"
 done
 
-# List of ALL changed files with change counts + diff file paths
+# List of ALL changed files with change counts + diff file paths. @tsv escapes a
+# tab or newline in a path, which would otherwise start a forged row.
 echo "  - Changed files"
 gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate \
-  --jq '.[] | "\(.filename)\t+\(.additions) -\(.deletions)\t\(.filename | gsub("/"; "__") | gsub("^\\.+"; "")).diff"' \
+  --jq '.[] | [.filename, "+\(.additions) -\(.deletions)", (.filename | gsub("%"; "%25") | gsub("\\\\"; "%5C") | gsub("\t"; "%09") | gsub("\n"; "%0A") | gsub("\r"; "%0D") | gsub("/"; "%2F") | sub("^\\."; "%2E")) + ".diff"] | @tsv' \
   | while IFS=$'\t' read -r fname counts diffname; do
-    if echo "$fname" | grep -qE 'uv\.lock|/cassettes/'; then
+    if echo "$fname" | grep -qE '(^|/)uv\.lock$|/cassettes/.*\.yaml$'; then
       printf '%s\t%s\n' "$fname" "$counts"
     else
       printf '%s\t%s\tdiff/%s\n' "$fname" "$counts" "$diffname"
     fi
   done > "$CTX/changed-files.txt"
 
-# Gather directory-specific AGENTS.md files for changed directories
+# Gather directory-specific AGENTS.md files for changed directories.
+# These are read as guidance the reviewer must enforce, so they must come from
+# the tree this script runs in -- never from $PR_HEAD_DIR, whose copies the PR
+# author controls. When that is a subdirectory, prune it.
 echo "  - Directory AGENTS.md files"
 > "$CTX/agents-md.txt"
-for agents_file in $(find . -name AGENTS.md -not -path './.venv/*' -not -path ./AGENTS.md | sed 's|^\./||' | sort); do
+find_args=(. -name AGENTS.md -not -path './.venv/*' -not -path ./AGENTS.md)
+if [ "$PR_HEAD_DIR" != "." ]; then
+  find_args+=(-not -path "./${PR_HEAD_DIR#./}/*")
+fi
+for agents_file in $(find "${find_args[@]}" | sed 's|^\./||' | sort); do
   dir=$(dirname "$agents_file")
   if grep -q "^${dir}/" "$CTX/changed-files.txt" 2>/dev/null && [ -f "$agents_file" ]; then
     echo "=== ${agents_file} ==="

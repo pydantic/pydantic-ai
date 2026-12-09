@@ -5,15 +5,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._history_processor import HistoryProcessor as HistoryProcessorFunc
-from pydantic_ai._utils import is_async_callable, run_in_executor, takes_run_context
+from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor, takes_run_context
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-
-    from pydantic_ai.models import ModelRequestContext
 
     _MsgList = list[_messages.ModelMessage]
     _AsyncWithCtx = Callable[[RunContext[Any], _MsgList], Awaitable[_MsgList]]
@@ -24,18 +22,19 @@ if TYPE_CHECKING:
 
 @dataclass
 class ProcessHistory(AbstractCapability[AgentDepsT]):
-    """A capability that processes message history before model requests."""
+    """A capability that processes message history before model requests.
+
+    It runs its history processor as its
+    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook, once per request step: the
+    processed messages are sent, and replace the run's message history.
+    """
 
     processor: HistoryProcessorFunc[AgentDepsT]
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        request_context.messages = await _run_history_processor(self.processor, ctx, request_context.messages)
-
-        return request_context
+    async def process_history(
+        self, ctx: RunContext[AgentDepsT], messages: list[_messages.ModelMessage]
+    ) -> list[_messages.ModelMessage]:
+        return await _run_history_processor(self.processor, ctx, messages)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -56,7 +55,8 @@ async def _run_history_processor(
         else:
             return await cast('_AsyncNoCtx', processor)(messages)
     else:
+        # A plain `def` may still return an awaitable, which `run_in_executor` would leave un-awaited.
         if takes_ctx:
-            return await run_in_executor(cast('_SyncWithCtx', processor), ctx, messages)
+            return await await_maybe(await run_in_executor(cast('_SyncWithCtx', processor), ctx, messages))
         else:
-            return await run_in_executor(cast('_SyncNoCtx', processor), messages)
+            return await await_maybe(await run_in_executor(cast('_SyncNoCtx', processor), messages))

@@ -1,0 +1,266 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1443"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: voxtral-small-latest
+        messages:
+        - content: What is the weather in Paris, London and Berlin?
+          role: user
+        - role: assistant
+          content: []
+          tool_calls:
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"Paris\"}"
+            id: 2pESUE4jw
+            type: function
+            index: 0
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"Londres\"}"
+            id: l4LUGq9qS
+            type: function
+            index: 0
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"Berlin\"}"
+            id: 9qOPVjwIC
+            type: function
+            index: 0
+          prefix: false
+        - content: Sunny, 21C
+          role: tool
+          tool_call_id: 2pESUE4jw
+        - content: "{\"error\":\"Use the English city name.\"}"
+          role: tool
+          tool_call_id: l4LUGq9qS
+        - content: Cloudy, 15C
+          role: tool
+          tool_call_id: 9qOPVjwIC
+        - role: assistant
+          content: []
+          tool_calls:
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"London\"}"
+            id: aB3dE5gH9
+            type: function
+            index: 0
+          prefix: false
+        - content: Rainy, 12C
+          role: tool
+          tool_call_id: aB3dE5gH9
+        - content: >-
+            Summarize the weather in those three cities in one sentence, without calling
+            tools.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        tools:
+        - function:
+            name: get_weather
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            description: ""
+          type: function
+        tool_choice: auto
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a21a02-d4b5-773d-a152-616a81f6f27d
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: c93a902a1dc64b568b0f7667319244c0
+        created: 1795732723
+        model: voxtral-small-latest
+        usage:
+          prompt_tokens: 295
+          total_tokens: 332
+          completion_tokens: 37
+          prompt_tokens_details:
+            cached_tokens: 0
+          service_tier: standard
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: stop
+          message:
+            role: assistant
+            tool_calls: null
+            content: >-
+              The weather in Paris is sunny and 21C, in London it is rainy and 12C, and in
+              Berlin it is cloudy and 15C.
+  recorded_at: 2026-11-26T22:38:43.382405+00:00
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1443"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: voxtral-small-latest
+        messages:
+        - content: What is the weather in Paris, London and Berlin?
+          role: user
+        - role: assistant
+          content: []
+          tool_calls:
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"Paris\"}"
+            id: 2pESUE4jw
+            type: function
+            index: 0
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"Londres\"}"
+            id: l4LUGq9qS
+            type: function
+            index: 0
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"Berlin\"}"
+            id: 9qOPVjwIC
+            type: function
+            index: 0
+          prefix: false
+        - content: Sunny, 21C
+          role: tool
+          tool_call_id: 2pESUE4jw
+        - content: "{\"error\":\"Use the English city name.\"}"
+          role: tool
+          tool_call_id: l4LUGq9qS
+        - content: Cloudy, 15C
+          role: tool
+          tool_call_id: 9qOPVjwIC
+        - role: assistant
+          content: []
+          tool_calls:
+          - function:
+              name: get_weather
+              arguments: "{\"city\":\"London\"}"
+            id: aB3dE5gH9
+            type: function
+            index: 0
+          prefix: false
+        - content: Rainy, 12C
+          role: tool
+          tool_call_id: aB3dE5gH9
+        - content: >-
+            Summarize the weather in those three cities in one sentence, without calling
+            tools.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        tools:
+        - function:
+            name: get_weather
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            description: ""
+          type: function
+        tool_choice: auto
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a21a02-d710-7585-861a-47081a74d169
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: ecd2ca8f8e704e2bbc772bb275a356f5
+        created: 1795732723
+        model: voxtral-small-latest
+        usage:
+          prompt_tokens: 295
+          total_tokens: 332
+          completion_tokens: 37
+          prompt_tokens_details:
+            cached_tokens: 256
+          service_tier: standard
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: stop
+          message:
+            role: assistant
+            tool_calls: null
+            content: >-
+              The weather in Paris is sunny and 21C, in London it is rainy and 12C, and in
+              Berlin it is cloudy and 15C.
+  recorded_at: 2026-11-26T22:38:43.926681+00:00
