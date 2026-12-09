@@ -256,8 +256,8 @@ class Coder(CombinedCapability[AgentDepsT]):
     Args:
         workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
         working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
-            on Windows) of its own. For when the agent has no other workspace: a run whose workspace comes
-            from elsewhere fails at its start.
+            on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
+            at its start.
         instructions: Appended to the default instructions.
         autonomy: How far the agent works on its own. This is guidance to the model, not a
             limit on its tools: nothing stops it from editing if it ignores the sentence.

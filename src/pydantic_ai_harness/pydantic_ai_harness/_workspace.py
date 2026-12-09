@@ -177,7 +177,7 @@ _HOST_WORKSPACES: Mapping[str, type[LocalWorkspace[Any]]] = {'win32': WindowsWor
 
 @dataclass
 class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
-    """This machine's workspace at the `working_dir` given to `owner`, which fails a run whose workspace is another.
+    """This machine's workspace at the `working_dir` given to `owner`, which fails a run that has another workspace.
 
     Placed before `owner` in a combined capability, like `RequireWorkspace`. It has no `id`, so it neither replaces
     nor is replaced by another workspace capability, and capabilities given the same directory share it.
@@ -196,13 +196,27 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         require_workspace(ctx.workspace, self.owner, ctx.messages)
+        if (other := self._other_workspace(ctx)) is not None:
+            raise UserError(
+                f'`{self.owner}(working_dir={str(self.working_dir)!r})` brings its own workspace, so the run '
+                f'cannot also use {other}. Pass the directory once: drop `working_dir`, or the other workspace.'
+            )
+
+    def _other_workspace(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        """Name what else supplies the run a workspace, whichever of them was selected, or `None`."""
+        leaves: list[AbstractCapability[AgentDepsT]] = []
+        if ctx.root_capability is not None:  # pragma: no branch
+            ctx.root_capability.apply(leaves.append)
+        for leaf in leaves:
+            if isinstance(leaf, WorkingDirWorkspace):
+                if leaf.working_dir != self.working_dir:
+                    return f'`{leaf.owner}(working_dir={str(leaf.working_dir)!r})`'
+            elif leaf.get_workspace(ctx, ref=None) is not None:
+                return f'`{type(leaf).__name__}`'
         own = self._workspace.get_workspace(ctx, ref=None)
         if own is None or ctx.workspace.ref != own.ref:
-            raise UserError(
-                f'`{self.owner}(working_dir={str(self.working_dir)!r})` brings its own workspace, but the run uses '
-                f'another: {ctx.workspace.ref!r}, from another workspace capability or `workspace=`. '
-                f'Pass the directory once: drop `working_dir`, or the other workspace.'
-            )
+            return f'the workspace passed with `workspace=` ({ctx.workspace.ref!r})'
+        return None
 
 
 def working_dir_workspace(owner: str, working_dir: str | Path | None) -> WorkingDirWorkspace[AgentDepsT] | None:

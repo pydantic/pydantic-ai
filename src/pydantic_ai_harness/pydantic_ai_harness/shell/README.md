@@ -40,16 +40,12 @@ stop by ID.
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Shell
 
 Path('./workspace').mkdir(exist_ok=True)
 agent = Agent(
     'anthropic:claude-opus-5-5',
-    capabilities=[
-        LocalWorkspace('./workspace'),
-        Shell(allowed_commands=['ls', 'cat', 'rg']),
-    ],
+    capabilities=[Shell(working_dir='./workspace', allowed_commands=['ls', 'cat', 'rg'])],
 )
 
 result = agent.run_sync('List the Python files and summarize the largest one.')
@@ -64,6 +60,10 @@ workspace fails at its start. Commands start in the workspace's working
 directory; to run them in a subdirectory, set it on the workspace:
 `LocalWorkspace('./repo')`. A read-only workspace can't run commands, so
 `Shell` offers no tools for that run.
+
+`Shell(working_dir='./repo')` is shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on
+Windows) next to `Shell()`. A run that has another workspace as well, such as a sandbox or a
+`LocalWorkspace`, fails at its start rather than picking one.
 
 ## Tools
 

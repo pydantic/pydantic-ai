@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -16,22 +16,32 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.tools import RunContext
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import FileSystem, Shell
 from pydantic_ai_harness.coder import Coder
 
-pytestmark = pytest.mark.anyio
-
 CapabilityFactory = Callable[[str | Path], AbstractCapability[object]]
+ToolArgs = dict[str, object]
 
-CASES: list[tuple[str, CapabilityFactory, str, dict[str, Any]]] = [
+CASES: list[tuple[str, CapabilityFactory, str, ToolArgs]] = [
     ('FileSystem', lambda d: FileSystem[object](working_dir=d), 'read_file', {'path': 'a.txt'}),
     ('Shell', lambda d: Shell[object](working_dir=d), 'run_command', {'command': 'cat a.txt'}),
     ('Coder', lambda d: Coder[object](working_dir=d), 'read_file', {'path': 'a.txt'}),
 ]
 
 
-def _calls(tool: str, args: dict[str, Any]) -> FunctionModel:
+@dataclass
+class _Sandbox(AbstractCapability[object]):
+    """A workspace capability standing in for a sandbox provider."""
+
+    root: Path
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return LocalWorkspaceBackend(self.root)
+
+
+def _calls(tool: str, args: ToolArgs) -> FunctionModel:
     """Call `tool` once, then answer; `Coder`'s runs stream."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -55,7 +65,7 @@ def _tool_output(messages: list[ModelMessage]) -> str:
 @pytest.mark.parametrize(('owner', 'make', 'tool', 'args'), CASES, ids=[case[0] for case in CASES])
 class TestWorkingDir:
     async def test_works_in_the_directory_without_a_workspace_capability(
-        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: dict[str, Any]
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
     ) -> None:
         (tmp_path / 'a.txt').write_text('hello from the dir\n')
         result = await Agent(_calls(tool, args), capabilities=[make(tmp_path)]).run('go')
@@ -69,7 +79,7 @@ class TestWorkingDir:
         owner: str,
         make: CapabilityFactory,
         tool: str,
-        args: dict[str, Any],
+        args: ToolArgs,
     ) -> None:
         (tmp_path / 'repo').mkdir()
         (tmp_path / 'repo' / 'a.txt').write_text('pinned\n')
@@ -79,28 +89,45 @@ class TestWorkingDir:
         result = await Agent(_calls(tool, args), capabilities=[capability]).run('go')
         assert 'pinned' in _tool_output(result.all_messages())
 
-    async def test_another_workspace_fails_the_run(
-        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: dict[str, Any]
+    @pytest.mark.parametrize('other_first', [True, False], ids=['other-first', 'other-last'])
+    async def test_another_workspace_capability_fails_the_run_in_either_order(
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs, other_first: bool
     ) -> None:
-        other = tmp_path / 'other'
-        other.mkdir()
-        message = re.escape(
-            f'`{owner}(working_dir={str(tmp_path)!r})` brings its own workspace, but the run uses another'
-        )
-        agent = Agent(TestModel(call_tools=[]), capabilities=[LocalWorkspace[object](other), make(tmp_path)])
-        with pytest.raises(UserError, match=message):
+        other_dir = tmp_path / 'other'
+        other_dir.mkdir()
+        others: list[tuple[AbstractCapability[object], str]] = [
+            (LocalWorkspace[object](other_dir), '`LocalWorkspace`'),
+            (LocalWorkspace[object](tmp_path, read_only=True), '`LocalWorkspace`'),
+            (_Sandbox(other_dir), '`_Sandbox`'),
+        ]
+        for other, name in others:
+            pair = [other, make(tmp_path)]
+            agent = Agent(TestModel(call_tools=[]), capabilities=pair if other_first else pair[::-1])
+            message = re.escape(
+                f'`{owner}(working_dir={str(tmp_path)!r})` brings its own workspace, so the run cannot also use {name}.'
+            )
+            with pytest.raises(UserError, match=message):
+                await agent.run('go')
+        # Two `working_dir`s: whichever checks first names the other.
+        pair = [Shell[object](working_dir=other_dir), make(tmp_path)]
+        agent = Agent(TestModel(call_tools=[]), capabilities=pair if other_first else pair[::-1])
+        with pytest.raises(UserError, match='so the run cannot also use `') as raised:
             await agent.run('go')
+        assert str(other_dir) in str(raised.value)
+
+    async def test_a_workspace_passed_to_the_run_fails_it(
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
+    ) -> None:
         agent = Agent(TestModel(call_tools=[]), capabilities=[make(tmp_path)])
-        with pytest.raises(UserError, match=message):
-            await agent.run('go', workspace=LocalWorkspaceBackend(other))
+        with pytest.raises(UserError, match=re.escape('so the run cannot also use the workspace passed with')):
+            await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path / '..'))
 
     async def test_the_same_directory_is_shared(
-        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: dict[str, Any]
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
     ) -> None:
         (tmp_path / 'a.txt').write_text('shared\n')
         other: AbstractCapability[object] = (
             FileSystem[object](working_dir=tmp_path) if owner == 'Shell' else Shell[object](working_dir=tmp_path)
         )
-        capabilities = [LocalWorkspace[object](tmp_path), make(tmp_path), other]
-        result = await Agent(_calls(tool, args), capabilities=capabilities).run('go')
+        result = await Agent(_calls(tool, args), capabilities=[make(tmp_path), other]).run('go')
         assert 'shared' in _tool_output(result.all_messages())

@@ -78,7 +78,7 @@ directory; to run them in a subdirectory, set it on the workspace:
 commands, so `Shell` offers no tools for that run.
 
 `Shell(working_dir='./repo')` is shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on
-Windows) next to `Shell()`. A run whose workspace isn't that one, such as a sandbox or another
+Windows) next to `Shell()`. A run that has another workspace as well, such as a sandbox or a
 `LocalWorkspace`, fails at its start rather than picking one.
 
 ## Tools

@@ -73,8 +73,8 @@ a sandbox. A run without a workspace fails at its start.
 
 `FileSystem(working_dir='./workspace')` is shorthand for adding `LocalWorkspace('./workspace')`
 (`WindowsWorkspace` on Windows) next to `FileSystem()`. Use the workspace capability instead to set its
-`env`, `read_only` or `authority`, or to use a sandbox: a run whose workspace isn't the `working_dir` one
-fails at its start rather than picking one.
+`env`, `read_only` or `authority`, or to use a sandbox: a run that has another workspace as well fails at its
+start rather than picking one.
 
 With a read-only workspace (`LocalWorkspace(..., read_only=True)`), only the
 read tools are offered. `list_files` and `grep` run `rg` inside the workspace;

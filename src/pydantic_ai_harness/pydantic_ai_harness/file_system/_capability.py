@@ -90,7 +90,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     working_dir: str | Path | None = None
     """A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace` on Windows) of its own.
 
-    For when the agent has no other workspace: a run whose workspace comes from elsewhere fails at its start.
+    For when the agent has no other workspace: a run that also has one fails at its start.
     """
 
     cwd: str | Path | None = None
