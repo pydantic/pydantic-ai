@@ -2071,7 +2071,7 @@ def _welcome() -> str:
 
 
 def test_first_launch_announces_the_version_check(monkeypatch: pytest.MonkeyPatch, version_check_cache: Path) -> None:
-    """Not a VCR test: what's pinned is the launch banner and which host each lookup asks, across launches."""
+    """Not a VCR test: what's pinned is the launch banner and when the update status asks the endpoint, across launches."""
     seen: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -2080,20 +2080,20 @@ def test_first_launch_announces_the_version_check(monkeypatch: pytest.MonkeyPatc
 
     transport = httpx.MockTransport(respond)
     # Before any banner announced it, the check is never made.
-    assert latest('stable', transport=transport) == '0.53.0'
+    assert checked_latest(transport=transport) is None
 
     assert _welcome().count(version_check.ANNOUNCEMENT) == 1
     assert json.loads(version_check_cache.read_text(encoding='utf-8')) == {'checked_at': None, 'latest': {}}
     # `/clear` shows the welcome again, without the announcement, and the launch that announced never checks.
     assert version_check.ANNOUNCEMENT not in _welcome()
-    assert latest('stable', transport=transport) == '0.53.0'
-    assert seen == [PYPI_URL, PYPI_URL]
+    assert checked_latest(transport=transport) is None
+    assert seen == []
 
     # The next launch makes the check, and doesn't announce it again.
     monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     assert version_check.ANNOUNCEMENT not in _welcome()
-    assert latest('stable', transport=transport) == '1.0.0b2'
-    assert seen == [PYPI_URL, PYPI_URL, VERSION_CHECK_URL]
+    assert checked_latest(transport=transport) == '1.0.0'
+    assert seen == [VERSION_CHECK_URL]
 
 
 @pytest.mark.parametrize('variable', ['PYDANTIC_AI_NO_VERSION_CHECK', 'DO_NOT_TRACK'])
@@ -2102,16 +2102,11 @@ def test_version_check_opt_outs_suppress_the_announcement(
 ) -> None:
     """Not a VCR test: what's pinned is that nothing is announced, written or requested from Pydantic."""
     monkeypatch.setenv(variable, '1')
-    seen: list[str] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        seen.append(str(request.url))
-        return _registry(request)
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
 
     assert version_check.ANNOUNCEMENT not in _welcome()
     assert not version_check_cache.exists()
-    assert latest('stable', transport=httpx.MockTransport(respond)) == '0.53.0'
-    assert seen == [PYPI_URL]
+    assert checked_latest(transport=transport) is None
 
 
 def test_announcement_shows_even_when_it_cannot_be_remembered(
