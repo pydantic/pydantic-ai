@@ -205,9 +205,9 @@ class AskUserResponse:
     """Who answered, when it was not the user, such as `'the orchestrating agent'`.
 
     `None`, the default, means the user answered. When set, the tool result hands the model the answer as data
-    from that agent, in an `<agent_answer>` tag, instead of as its user's own answer, so the model can tell it
-    apart from its user's own answer. An agent's answer carries no notes, which are the user's words. The name is
-    a nonblank single line of at most 100 printable characters.
+    from that agent, in an `<agent_answer>` tag, so the model can tell it apart from its user's own answer.
+    An agent's answer carries no notes, which are the user's words. The name is a nonblank single line of at most
+    100 printable characters.
     """
 
 
