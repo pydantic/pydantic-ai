@@ -91,8 +91,13 @@ _SELF_DESCRIPTION = (
 )
 """How the running agent is described in the prompt listing when `include_self` is on."""
 
-_UNSET: Any = object()
-"""`SubAgents.tool_retries` when not passed: `None` is one of its values."""
+
+class _Unset:
+    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
+
+
+_UNSET = _Unset()
+_DEFAULT_MAX_RETRIES = 2
 
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
 """The only fields a merge composes: the roster (including whether it lists the running agent),
@@ -256,7 +261,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     compose with another that does the same.
     """
 
-    max_retries: int | None = 2
+    max_retries: int | None = _DEFAULT_MAX_RETRIES
     """Retries for the delegate tool -- how many extra attempts it gets after a
     sub-agent error before the parent run aborts. A sub-agent failure (e.g. it
     exhausts its own output retries) surfaces to the parent as a tool retry it
@@ -266,7 +271,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
 
-    tool_retries: int | None = field(default=_UNSET, repr=False)
+    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
     """Deprecated: renamed to `max_retries`."""
 
     contain_errors: bool = False
@@ -413,8 +418,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     toolset and cleared per run in `wrap_run`."""
 
     def __post_init__(self) -> None:
-        if self.tool_retries is not _UNSET:
-            if self.max_retries != 2:
+        if not isinstance(self.tool_retries, _Unset):
+            if self.max_retries != _DEFAULT_MAX_RETRIES:
                 raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
             warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
             self.max_retries, self.tool_retries = self.tool_retries, _UNSET

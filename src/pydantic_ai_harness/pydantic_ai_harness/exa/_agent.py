@@ -57,6 +57,8 @@ recovers a durable run.
 """
 
 _AGENT_TOOL_NAME = 'exa_agent'
+_DEFAULT_TIMEOUT = 3600.0
+
 
 _INSTRUCTIONS = (
     'You can delegate open-ended research, list-building, or structured enrichment tasks that '
@@ -307,7 +309,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     """
 
     _: KW_ONLY
-    timeout: float = 3600.0
+    timeout: float = _DEFAULT_TIMEOUT
     """Seconds to wait for each run to finish when resolving inline. Must be positive.
 
     Calls are polled one after another, each with its own timeout, so a model
@@ -325,7 +327,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         if self.poll_interval <= 0:
             raise ValueError(f'poll_interval must be positive, got {self.poll_interval}')
         if self.timeout_ms is not None:
-            if self.timeout != 3600.0:
+            if self.timeout != _DEFAULT_TIMEOUT:
                 raise TypeError('Pass `timeout` only: `timeout_ms` is its deprecated form, in milliseconds.')
             warn_argument_renamed(
                 'ExaAgent', 'timeout_ms', 'timeout', note=', which takes seconds, not milliseconds', stacklevel=4
@@ -500,7 +502,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         output_schema: dict[str, object] | None = None,
         system_prompt: str | None = None,
         poll_interval: int = 1000,
-        timeout: float = 3600.0,
+        timeout: float = _DEFAULT_TIMEOUT,
         guidance: str | None = None,
         id: str | None = 'exa_agent',
         description: str | None = None,
