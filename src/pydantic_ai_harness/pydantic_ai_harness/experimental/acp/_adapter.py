@@ -87,7 +87,8 @@ DEFAULT_VERSION = '0.1.0'
 
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
-_EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]', re.MULTILINE)
+_EXIT_CODE_RE = re.compile(r'(?:^|\n)\[exit code: (-?\d+)\][^\n]*\Z')
+_TIMEOUT_RE = re.compile(r'(?:^|\n)\[Command timed out after [^\]\n]+\]\Z')
 
 
 def _raw_input(call: ToolCallPart) -> object:
@@ -129,8 +130,11 @@ def _terminal_exit_code(
         return recorded[tool_call_id]
     if status != 'completed':
         return None
-    if isinstance(raw_output, str) and (match := _EXIT_CODE_RE.search(raw_output)):
-        return int(match.group(1))
+    if isinstance(raw_output, str):
+        if match := _EXIT_CODE_RE.search(raw_output):
+            return int(match.group(1))
+        if _TIMEOUT_RE.search(raw_output):
+            return None
     return 0
 
 

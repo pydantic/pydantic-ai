@@ -2386,6 +2386,7 @@ class TestDefaultCodingPresenter:
         )
         assert presentation is not None
         assert presentation.kind == 'edit'
+        assert presentation.title == 'Edit a.py'
         assert [loc.path for loc in presentation.locations] == ['a.py']
         [diff] = presentation.content
         assert (diff.path, diff.old_text, diff.new_text) == ('a.py', 'x', 'y')
@@ -2394,6 +2395,7 @@ class TestDefaultCodingPresenter:
         presentation = default_coding_presenter(_tool_call('write_file', {'path': 'a.py', 'content': 'hello'}))
         assert presentation is not None
         assert presentation.kind == 'edit'
+        assert presentation.title == 'Write a.py'
         [diff] = presentation.content
         assert (diff.path, diff.old_text, diff.new_text) == ('a.py', None, 'hello')
 
@@ -2420,12 +2422,14 @@ class TestDefaultCodingPresenter:
         presentation = default_coding_presenter(_tool_call('create_directory', {'path': 'pkg'}))
         assert presentation is not None
         assert presentation.kind == 'other'
+        assert presentation.title == 'Create directory pkg'
         assert [loc.path for loc in presentation.locations] == ['pkg']
 
     def test_run_command_yields_execute_kind_without_location(self) -> None:
         presentation = default_coding_presenter(_tool_call('run_command', {'command': 'ls'}))
         assert presentation is not None
         assert presentation.kind == 'execute'
+        assert presentation.title == 'ls'
         assert presentation.locations == ()
 
     def test_unknown_tool_returns_none(self) -> None:
@@ -2643,7 +2647,11 @@ class TestPresenterArgValidation:
         assert multi is not None
         assert multi.kind == 'edit'
         assert multi.title == 'Edit a.py'
-        assert len(multi.content) == 2
+        assert [
+            (diff.path, diff.old_text, diff.new_text)
+            for diff in multi.content
+            if isinstance(diff, schema.FileEditToolCallContent)
+        ] == [('a.py', 'x', 'y'), ('a.py', 'a', '')]
         # Mixed or invalid replacements fall back to generic rendering.
         assert (
             default_coding_presenter(
@@ -2998,16 +3006,23 @@ class TestDisplayTerminalOutput:
         calls = (
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-ok'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'false'}), tool_call_id='c-err'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'timeout'}), tool_call_id='c-timeout'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'true'}), tool_call_id='c-empty'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'json'}), tool_call_id='c-json'),
         )
         agent = Agent(_calls_tool_each_turn(*calls))
 
         @agent.tool_plain
-        def run_command(command: str) -> str:
+        def run_command(command: str) -> str | dict[str, bool]:
             if command == 'false':
-                return 'boom\n[exit code: 2]'
+                # Earlier stdout mimicking an exit-code line must not shadow the final trailer.
+                return '[exit code: 0]\nboom\n[exit code: 2]'
+            if command == 'timeout':
+                return '[stdout]\npartial\n[Command timed out after 30s]'
             if command == 'true':
                 return ''
+            if command == 'json':
+                return {'ok': True}
             return 'ok\n'
 
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
@@ -3028,10 +3043,18 @@ class TestDisplayTerminalOutput:
             'terminal_exit': {'terminal_id': 'c-ok', 'exit_code': 0},
         }
         assert done['c-err'].field_meta == {
-            'terminal_output': {'terminal_id': 'c-err', 'data': 'boom\n[exit code: 2]'},
+            'terminal_output': {'terminal_id': 'c-err', 'data': '[exit code: 0]\nboom\n[exit code: 2]'},
             'terminal_exit': {'terminal_id': 'c-err', 'exit_code': 2},
         }
+        assert done['c-timeout'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-timeout', 'data': '[stdout]\npartial\n[Command timed out after 30s]'},
+            'terminal_exit': {'terminal_id': 'c-timeout', 'exit_code': None},
+        }
         assert done['c-empty'].field_meta == {'terminal_exit': {'terminal_id': 'c-empty', 'exit_code': 0}}
+        assert done['c-json'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-json', 'data': '{\n  "ok": true\n}'},
+            'terminal_exit': {'terminal_id': 'c-json', 'exit_code': 0},
+        }
 
     async def test_denied_execute_call_reports_denial_and_null_exit_code(self) -> None:
         delta = DeltaToolCall(name='shell', json_args=json.dumps({'command': 'rm -rf /tmp/x'}), tool_call_id='c-deny')
@@ -3107,6 +3130,7 @@ class TestDisplayTerminalOutput:
 
         await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
 
+        assert all(u.tool_call_id != 'unrelated-id' for u in _tool_progress_updates(client))
         stream_updates = [u for u in _tool_progress_updates(client) if u.tool_call_id == 'c-stream']
         assert [u.field_meta for u in stream_updates[:-1]] == [
             {'terminal_output': {'terminal_id': 'c-stream', 'data': 'line 1\n'}},
@@ -3127,10 +3151,10 @@ class TestDisplayTerminalOutput:
         agent = Agent(_calls_tool_each_turn(delta))
 
         @agent.tool_plain
-        async def shell(command: str) -> str:  # pragma: no cover
+        async def shell(command: str) -> str:
             started.set()
             await release.wait()
-            return command
+            return command  # pragma: no cover
 
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         client = FakeClient()
