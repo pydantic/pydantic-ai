@@ -1526,7 +1526,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.
 
         It is bound only for a `CodeMode` with an `id` that was on the agent when it was built, so one a
-        `DynamicCapability` returns has none. It also needs one of the run's durability capabilities to be
+        `DynamicCapability` returns has none. It also needs the run's durability capability to be
         executing this code: another engine's dispatcher, such as an inner agent's `TemporalDurability` in an
         Azure Durable Task orchestration, runs the turn inline outside its own durable container.
         """

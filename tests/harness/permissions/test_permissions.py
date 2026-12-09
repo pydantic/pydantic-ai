@@ -1407,7 +1407,11 @@ async def _held(
     )
     with pytest.MonkeyPatch.context() as patch:
         if spoof_durable:
-            patch.setattr('pydantic_ai_harness.permissions._capability.in_durable_context', lambda ctx: True)
+
+            def in_durable_context(ctx: RunContext[None]) -> bool:
+                return True
+
+            patch.setattr('pydantic_ai_harness.permissions._capability.in_durable_context', in_durable_context)
         await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]

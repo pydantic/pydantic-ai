@@ -2057,10 +2057,12 @@ class TestDurableExecution:
     async def test_durable_capable_agent_outside_its_container_is_judged(self) -> None:
         """Outside its durable container the judge still runs as a background task, not a durable operation."""
 
-        class DBOSDurability(AbstractCapability[None]):
-            in_durable_context = False
+        class OutsideRecordingDurability(RecordingDurability):
+            """The recording engine's durability capability on a run outside its journal."""
 
-        DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+            @property
+            def in_durable_context(self) -> bool:
+                return False
 
         delivered = asyncio.Event()
         verdicts: list[TrajectoryVerdict] = []
@@ -2079,7 +2081,7 @@ class TestDurableExecution:
             return _text_response('done')
 
         capabilities: list[AbstractCapability[None]] = [
-            DBOSDurability(),
+            OutsideRecordingDurability(name='durable'),
             TrajectoryJudge(model=_all_good_model(), every=1, on_verdict=on_verdict),
         ]
         agent = Agent(FunctionModel(main_fn), deps_type=type(None), capabilities=capabilities)

@@ -53,7 +53,12 @@ def raise_retry(result: T | RetryRequest) -> T:
 # `_monty_exec.in_temporal_workflow` asks Temporal directly, because only Temporal needs Monty
 # called through a portal. This one covers every engine.
 def in_durable_context(ctx: RunContext[Any]) -> bool:
-    """Whether this code runs inside the durable workflow or flow of the run's durability capability."""
+    """Whether this code runs inside the durable workflow or flow of the run's durability capability.
+
+    Unlike [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context], which looks only at
+    the agent's own durability capability, this uses the run's (`ctx.durability`), so an engine passed for the run
+    counts too.
+    """
     return durable_engine_spec(ctx) is not None
 
 
