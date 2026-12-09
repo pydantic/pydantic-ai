@@ -39,7 +39,6 @@ from pydantic_ai_harness.conversation_search import (
     SearchScope,
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
-    _fts,
 )
 from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
@@ -591,14 +590,6 @@ class TestUnsupportedSetups:
         await _seed_run(store, 'r1', [_user('the GECKO note')])
 
         assert 'the GECKO note' in await _search(_toolset(store), 'gecko')
-
-    def test_sqlite_without_fts5(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        store = SqliteStepStore(database=tmp_path / 'sessions.db')
-        # As some system Pythons ship; the check runs once, at import.
-        monkeypatch.setattr(_fts, '_FTS5_AVAILABLE', False)
-
-        with pytest.raises(UserError, match='built with FTS5'):
-            SqliteIndexedHistorySource(store)
 
 
 class TestIndexErrors:

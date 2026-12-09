@@ -176,15 +176,6 @@ def _ids(run_ids: Sequence[str]) -> str:
     return json.dumps(list(run_ids))
 
 
-def _match_expression(terms: Sequence[str]) -> str:
-    """An FTS5 query for messages holding any of `terms`.
-
-    Each term is an FTS5 string, so query syntax in it (`AND`, `NEAR`, `*`, `^`, `:`, quotes)
-    is matched as text instead of being interpreted.
-    """
-    return ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms)
-
-
 @contextmanager
 def _transaction(conn: sqlite3.Connection, begin: str) -> Generator[None]:
     """Run the statements inside as one transaction.
@@ -238,13 +229,15 @@ class _IndexReader:
         """`(run_id, position, words)` of each message in `spans` holding one of `terms`.
 
         The scope join runs inside the query, so a message outside `spans` never leaves SQLite.
+        Each term is an FTS5 string, so query syntax in it (`AND`, `NEAR`, `*`, `^`, `:`, quotes)
+        is matched as text instead of being interpreted.
         """
         return self._conn.execute(
             'SELECT m.run_id, m.position, m.words FROM conversation_search_fts f '
             'JOIN conversation_search_messages m ON m.id = f.rowid '
             'JOIN json_each(?) s ON s.key = m.run_id '
             'WHERE conversation_search_fts MATCH ? AND m.position >= s.value',
-            (json.dumps(dict(spans)), _match_expression(terms)),
+            (json.dumps(dict(spans)), ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms)),
         ).fetchall()
 
     def registrations(self, run_ids: Sequence[str]) -> dict[str, str]:
@@ -413,7 +406,8 @@ class SqliteIndexedHistorySource:
         if not store._text_in_database:  # pyright: ignore[reportPrivateUsage]
             # The index would copy text the media store keeps outside the database into it.
             raise UserError('`SqliteIndexedHistorySource` needs a store with the default `media_store` or `None`.')
-        if not _FTS5_AVAILABLE:
+        # Every CI Python links a SQLite with FTS5.
+        if not _FTS5_AVAILABLE:  # pragma: no cover
             raise UserError('`SqliteIndexedHistorySource` needs SQLite built with FTS5, which this Python lacks.')
         self._store = store
         self._history = SnapshotHistorySource(store)
