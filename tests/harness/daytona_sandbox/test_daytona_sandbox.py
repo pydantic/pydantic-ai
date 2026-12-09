@@ -390,7 +390,8 @@ def test_from_spec_forwards_the_spec_fields() -> None:
 
 def test_auto_stop_interval_is_a_deprecated_form_of_idle_timeout() -> None:
     with pytest.warns(
-        HarnessDeprecationWarning, match=r'`DaytonaSandbox\(auto_stop_interval=\.\.\.\)` has been renamed'
+        HarnessDeprecationWarning,
+        match=r'`DaytonaSandbox\(auto_stop_interval=30\)` is deprecated: pass `idle_timeout=1800`, in seconds\.',
     ):
         assert DaytonaSandbox[None](auto_stop_interval=30).idle_timeout == 1800
     with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
