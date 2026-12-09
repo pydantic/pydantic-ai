@@ -136,12 +136,20 @@ completed results from history. This shapes how you write agents for it:
 - **Orchestrator-side code runs on every replay.** Hooks, instruction functions, output validators and
   inline tools must be deterministic and do no network, file or thread I/O. Put I/O in tools or a
   capability's `@durable_operation` method.
+- **Code Mode runs each turn as an activity.** Nothing would stop a snippet that computes forever in
+  orchestrator code, so `CodeMode` needs a remote `monty_sandbox` and refuses configurations whose
+  turns can't run as activities; see [Code Mode's Azure Durable Task
+  section](../code_mode/README.md#azure-durable-task-durability). `DynamicWorkflow` isn't supported
+  ([#14974](https://github.com/pydantic/pydantic-ai/issues/14974)).
 - **Names are persisted.** Activity names come from the agent's `name`, toolset IDs and tool names.
   Don't rename them while orchestrations that use them are still running.
 - **Token counts are activities.** With `count_tokens_before_request=True`, the token count before
   each model request runs as an activity.
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
   `ModelResponseRejectedEvent` is delivered to it in an activity.
+- **A retried model activity doesn't report its attempt.** The SDK doesn't tell a running activity
+  which attempt it is, so the [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events stays `1`.
 - **Drain running orchestrations before upgrading.** A release can change which operations run as
   activities, which breaks replay for orchestrations already in flight.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so

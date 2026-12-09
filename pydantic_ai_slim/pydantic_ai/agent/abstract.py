@@ -46,7 +46,7 @@ from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
 from .._run_context import check_realtime_durability, set_current_run_context
 from .._run_conversation import failed_run_conversation
-from ..capabilities import AgentCapability
+from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
 from ..conversation import Conversation
 from ..exceptions import RunCancelled
@@ -403,16 +403,39 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
 
 @dataclass
 class _FinalResultCut:
-    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
+    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
+    When a handler can resolve deferred tool calls, a `FinalResultEvent` set off by a deferred tool call doesn't cut
+    the stream: the run goes on to the tool calls, so the handlers get the call first, as in `run()`. A durability
+    capability can keep the cut for a run its engine recorded while `run_stream()` ended there.
+    """
+
+    capability: AbstractCapability[Any]
+    run_context: RunContext[Any]
     final_result_event: _messages.FinalResultEvent | None = None
 
     async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
+        started_part: _messages.ModelResponsePart | None = None
         async for event in stream:
             yield event
-            if isinstance(event, _messages.FinalResultEvent):
+            if isinstance(event, _messages.PartStartEvent):
+                started_part = event.part
+            elif isinstance(event, _messages.FinalResultEvent):
+                # A deferred tool call is the only tool call part whose `FinalResultEvent` names no tool.
+                if (
+                    event.tool_name is None
+                    and isinstance(started_part, _messages.ToolCallPart)
+                    and await self._defers_to_handlers()
+                ):
+                    continue
                 self.final_result_event = event
                 break
+
+    async def _defers_to_handlers(self) -> bool:
+        capability, ctx = self.capability, self.run_context
+        if not capability._handles_deferred_tool_calls(ctx):  # pyright: ignore[reportPrivateUsage]
+            return False
+        return await capability._hands_streamed_deferred_calls_to_handlers(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
@@ -1297,7 +1320,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
                         # final result without hiding later events from capabilities: the rest of the stream still
                         # flows through them as it's consumed.
-                        cut = _FinalResultCut()
+                        cut = _FinalResultCut(cap, run_ctx)
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
                         await self._hand_events_to(event_stream_handler, run_ctx, truncated)
