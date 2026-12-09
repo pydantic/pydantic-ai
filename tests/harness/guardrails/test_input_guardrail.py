@@ -799,6 +799,29 @@ class TestInputGuardrailRedaction:
         assert 'also the secret' not in sent[0]
         assert steering.content == '[redacted]'
 
+    async def test_a_copied_user_prompt_next_to_a_delegated_message_is_redacted_as_sent(self):
+        """A user prompt has no `record_id`, so its copy is found by its timestamp, as the prompt's copies are."""
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+        prompt = UserPromptPart(content='the secret')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[prompt, ParentMessagePart(content='the task', source=source)]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert 'the secret' not in sent[0]
+        assert prompt.content == '[redacted]'
+
     async def test_a_copied_delegated_task_is_screened_as_sent_and_its_stored_original_redacted(self):
         """A task copied by saving and loading the history is found by `record_id`, like a user prompt's copy."""
         sent: list[str] = []
@@ -2249,11 +2272,11 @@ class _AppendSecretToPrompt(AbstractCapability[Any]):
         return await handler(request_context)
 
 
-class _RoundTripHistory(AbstractCapability[Any]):
+class _RoundTripHistory(AbstractCapability[None]):
     """Replaces this request's messages with a copy made by saving and loading them, as a durable resume would."""
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         request_context.messages = ModelMessagesTypeAdapter.validate_json(
             ModelMessagesTypeAdapter.dump_json(request_context.messages)
