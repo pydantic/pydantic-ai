@@ -4406,7 +4406,10 @@ pax = "pax"
 ```
 
 Then `aoe add --tool pax -l`. The plugin does nothing outside an AoE session.
-See [the plugin guide](../PLUGINS.md#agent-of-empires-integration) for details and limitations.
+For a script that restarts Pax, it also writes an `idle` file beside AoE's status file: `true`
+only while restarting loses nothing, queued input and background work counted, which AoE's
+`idle` status does not count; see [the plugin guide](../PLUGINS.md#agent-of-empires-integration) for
+details and limitations.
 
 ### Telemetry and references
 

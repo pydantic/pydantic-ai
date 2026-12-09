@@ -493,6 +493,24 @@ failed turn until the next prompt's agent run starts, and `idle` otherwise. Back
 Other approval prompts are not tracked. The file is removed when
 Pax exits; AoE removes the directory when it stops the session.
 
+**Idle check.** `idle` beside the status file holds `true` only while restarting the
+pane loses nothing: no session of this Pax, browser-opened ones included, has a turn,
+command, queued prompt or command, background `/fork`, or delegated task
+(`host.process_idle`). It is `false` otherwise, rechecked every second, and removed when
+Pax exits. Unlike the `idle` *status*, which ignores queued input and background work, it
+is safe to restart on. It is a sample: input typed after it was written is not counted,
+so read it just before restarting. It is also advisory: commands the agent runs as your
+user can write it too, so isolate them, as in a sandbox, if that matters. Check the
+directories as Pax does before trusting it (GNU `stat`):
+
+```sh
+base=/tmp/aoe-hooks-$(id -u); dir=$base/<id>
+for d in "$base" "$dir"; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u:%a "$d")" = "$(id -u):700" ] || exit 1
+done
+[ -f "$dir/idle" ] && [ ! -L "$dir/idle" ] && [ "$(cat "$dir/idle")" = true ] && echo safe to restart
+```
+
 **Conversation.** The current conversation ID goes to `session_id` beside the status
 file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
 `~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600). When AoE restarts the session,
@@ -3292,7 +3310,7 @@ in a test, unless you pass `submit_prompt=` to `PluginHost`.
 `host.append_to_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
 `False` when no editor holds a draft, as in a headless run, or when the draft is a `!` or `/` line.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.idle`, `host.process_idle`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3321,6 +3339,11 @@ prompt the keyboard does:
   a wake was signalled, and `False` when the host cannot wake an idle prompt: a headless `-p` run,
   a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
   before exposing tools or instructions that depend on waking an idle prompt.
+- `self.host.idle` is `True` only while nothing runs or waits in the session: no turn, command,
+  queued input, background `/fork`, or delegated task, so restarting it loses nothing.
+  `self.host.process_idle` is `True` only while every live session of the process is idle, as
+  restarting Pax needs. Nothing notifies a change; read them when needed. A `PluginHost` built
+  without `idle=` is always idle.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without
@@ -4597,7 +4620,7 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`,
-  `interrupt`, `full_screen`, and `ask_in_composer` act on
+  `idle`, `interrupt`, `full_screen`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin, or the
@@ -4637,6 +4660,7 @@ A `LiveSession` is one live session:
 | `forks` | its background `/fork` runs, oldest first, each a `ForkInfo` as `/forks` lists it |
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
+| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
