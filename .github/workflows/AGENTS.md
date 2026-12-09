@@ -339,12 +339,17 @@ merge.
 
 Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
 secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
-merge driver or attributes from fetched content, and passes git no token. It outputs, for each carried pull request
-that changes a protected path, the revisions it merged and the merged protected files. `review-statuses` runs no git
-on those objects. It decides which carried pull requests need a merge from its own read of their files, recomputes the
-base, head and merge base through the API, and uses the job's output only when all three match. A missing entry, a
-mismatch, a merge that conflicts or fails, or a verification job that failed or was skipped fails the gate for a pull
-request that needs a merge, and only for it.
+merge driver or attributes from fetched content, and passes git no token. It writes, for each carried pull request
+that changes a protected path, the revisions it merged and the merged protected files to a JSON file. The file goes to
+`review-statuses` as an artifact, because it outgrows the 128 KB Linux allows one environment variable. The job's only
+output is the artifact's id, and `review-statuses` downloads that artifact of its own run and no other. The artifact
+service can list a finished upload late, so after a failed download of a successful verification, the job waits 30 s
+and downloads once more; the last download's outcome counts.
+`review-statuses` runs no git on those objects. It decides which carried pull requests need a merge from its own read
+of their files, recomputes the base, head and merge base through the API, and uses the file's entry only when all three
+match. A missing entry, a mismatch, a merge that conflicts or fails, a verification job that failed or was skipped, a
+download that did not succeed, even one that left a file, or a file that is missing, unreadable or invalid fails the
+gate for a pull request that needs a merge, and only for it.
 
 The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
 of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
@@ -395,7 +400,9 @@ reflects them only from the next wake-up.
 
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
-review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
+review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. A wake-up waits
+15 seconds before it completes, and a newer event on the PR cancels it, so a burst of reviews and replies wakes the gates once.
+Each evaluation spends the repository's `GITHUB_TOKEN` API budget. Its completion wakes
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
@@ -705,6 +712,7 @@ outside this table makes the whole value invalid:
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
+| `opencode-go`, a second OpenCode Go subscription | `OPENCODE_API_KEY_2` | `OpenCode Go 2` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |

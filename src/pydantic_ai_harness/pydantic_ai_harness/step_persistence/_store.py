@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -30,6 +30,7 @@ from pydantic_ai_harness.media import (
     externalize_media,
     restore_media,
 )
+from pydantic_ai_harness.step_persistence._context import incremental_save_hint
 from pydantic_ai_harness.step_persistence._messages import keyed_messages
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
@@ -357,6 +358,8 @@ _STR_STR_DICT_ADAPTER: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
 _OBJECT_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 _STRING_ADAPTER: TypeAdapter[str] = TypeAdapter(str)
 _OBJECT_LIST_ADAPTER: TypeAdapter[list[object]] = TypeAdapter(list[object])
+# How many runs' last snapshots a `SqliteStepStore` remembers, so a long-lived store doesn't grow with its runs.
+_LAST_SAVED_RUNS = 64
 
 
 class _StoredMessages(TypedDict):
@@ -368,13 +371,36 @@ class _StoredMessages(TypedDict):
 _STORED_MESSAGES_ADAPTER: TypeAdapter[_StoredMessages] = TypeAdapter(_StoredMessages)
 
 
-def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[object]) -> None:
-    """Store the messages `snapshot_messages` lacks and reference each from the snapshot, in order."""
+def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[object], offset: int = 0) -> None:
+    """Store the messages `snapshot_messages` lacks and reference each from the snapshot, in order.
+
+    `messages` start at position `offset`; the snapshot's earlier references are written separately.
+    """
     keyed = keyed_messages(messages)
     conn.executemany('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', keyed)
     conn.executemany(
         'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) VALUES (?, ?, ?)',
-        [(snapshot_seq, position, sha256) for position, (sha256, _) in enumerate(keyed)],
+        [(snapshot_seq, offset + position, sha256) for position, (sha256, _) in enumerate(keyed)],
+    )
+
+
+def _has_message_refs(conn: sqlite3.Connection, run_id: str, parent_seq: int, count: int) -> bool:
+    """Whether the run's `parent_seq` snapshot still references at least `count` messages."""
+    row = conn.execute(
+        'SELECT COUNT(*) FROM snapshot_message_refs r JOIN snapshots s ON s.seq = r.snapshot_seq '
+        'WHERE r.snapshot_seq = ? AND s.run_id = ? AND r.position < ?',
+        (parent_seq, run_id, count),
+    ).fetchone()
+    return row[0] == count
+
+
+def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: int, count: int) -> None:
+    """Reference from `seq` the first `count` messages of the run's `parent_seq` snapshot."""
+    conn.execute(
+        'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) '
+        'SELECT ?, r.position, r.sha256 FROM snapshot_message_refs r '
+        'JOIN snapshots s ON s.seq = r.snapshot_seq WHERE r.snapshot_seq = ? AND s.run_id = ? AND r.position < ?',
+        (seq, parent_seq, run_id, count),
     )
 
 
@@ -1263,7 +1289,9 @@ class SqliteStepStore:
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
         self._text_in_database = media_store in ('auto', None)
-        """Whether restored message text already lives in this database, so `conversation_search` may index it here."""
+        """Whether restored message text already lives in this database, so `SqliteIndexedHistorySource` may index it here."""
+        # Per run, the committed `seq` and idempotency key of the last incremental save, whose refs the next may copy.
+        self._last_saved: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
 
     def _open(self) -> sqlite3.Connection:
         if self._connection is not None:
@@ -1287,7 +1315,7 @@ class SqliteStepStore:
     def _connect(self) -> Generator[sqlite3.Connection]:
         """A connection to the store's database with the schema in place, closed afterwards if the store opened it.
 
-        `conversation_search` keeps its full-text index in the same database through this.
+        `SqliteIndexedHistorySource` keeps its full-text index in the same database through this.
         """
         conn = self._open()
         try:
@@ -1491,28 +1519,84 @@ class SqliteStepStore:
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        """Save `snapshot`.
+
+        Its messages are shared with the run, so an override that changes them must pass a copy
+        (`dataclasses.replace`) rather than edit them in place.
+        """
+        hint = incremental_save_hint.get()
+        if (
+            hint is not None
+            and hint.store is self
+            and hint.snapshot is snapshot
+            and len(snapshot.messages) == len(hint.messages)
+            and all(actual is expected for actual, expected in zip(snapshot.messages, hint.messages))
+        ):
+            parent = self._last_saved.get(snapshot.run_id)
+            if parent is not None and parent[1] == hint.parent_idempotency_key:
+                await self._save(snapshot, hint.unchanged_prefix, parent[0])
+            else:
+                await self._save(snapshot, 0, 0)
+            return
+        await self._save(snapshot, 0, 0)
+        # Only a hinted save's snapshot may be built on, as `StepPersistence` knows its prefix.
+        self._last_saved.pop(snapshot.run_id, None)
+
+    async def _save(self, snapshot: ContinuableSnapshot, shared: int, parent_seq: int) -> None:
+        run_id = snapshot.run_id
+        try:
+            messages_json = await self._serialize(snapshot.messages[shared:])
+            seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, shared, parent_seq)
+            if seq == 'parent_gone':
+                # Pruned or deleted elsewhere: store the prefix afresh, serialized like any other save.
+                messages_json = await self._serialize(snapshot.messages)
+                seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, 0, 0)
+        except BaseException:
+            # The next save's unchanged prefix is relative to this one, which isn't saved: build on nothing.
+            self._last_saved.pop(run_id, None)
+            raise
+        if seq is None or seq == 'parent_gone':
+            self._last_saved.pop(run_id, None)
+            return
+        self._last_saved[run_id] = (seq, snapshot.idempotency_key)
+        self._last_saved.move_to_end(run_id)
+        while len(self._last_saved) > _LAST_SAVED_RUNS:
+            self._last_saved.popitem(last=False)
+
+    async def _serialize(self, messages: list[ModelMessage]) -> object:
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
         if self._media_store is not None:
             messages_json = await externalize_media(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
             )
-        await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json)
+        return messages_json
 
-    def _sync_save_snapshot(self, snapshot: ContinuableSnapshot, messages_json: object) -> None:
+    def _sync_save_snapshot(
+        self, snapshot: ContinuableSnapshot, messages_json: object, shared: int, parent_seq: int
+    ) -> int | Literal['parent_gone'] | None:
         messages = _OBJECT_LIST_ADAPTER.validate_python(messages_json)
         conn = self._open()
         try:
             self._ensure_schema(conn)
             with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                self._sync_insert_snapshot(conn, snapshot, messages)
+                seq = self._sync_insert_snapshot(conn, snapshot, messages, shared, parent_seq)
+            # Only cache a committed `AUTOINCREMENT` seq: a rolled-back outer transaction can free it for reuse.
+            return None if conn.in_transaction and isinstance(seq, int) else seq
         finally:
             self._maybe_close(conn)
 
     def _sync_insert_snapshot(
-        self, conn: sqlite3.Connection, snapshot: ContinuableSnapshot, messages: list[object]
-    ) -> None:
+        self,
+        conn: sqlite3.Connection,
+        snapshot: ContinuableSnapshot,
+        messages: list[object],
+        shared: int,
+        parent_seq: int,
+    ) -> int | Literal['parent_gone'] | None:
+        if shared and not _has_message_refs(conn, snapshot.run_id, parent_seq, shared):
+            return 'parent_gone'
         cursor = conn.execute(
             'INSERT INTO snapshots ('
             'run_id, step_index, conversation_id, parent_run_id, agent_name, timestamp, state, messages, '
@@ -1525,15 +1609,21 @@ class SqliteStepStore:
                 snapshot.agent_name,
                 snapshot.timestamp.isoformat(),
                 snapshot.state,
-                json.dumps(_StoredMessages(stored_messages=len(messages))),
+                json.dumps(_StoredMessages(stored_messages=shared + len(messages))),
                 snapshot.idempotency_key,
             ),
         )
+        seq: int | None = None
         # The idempotency trigger ignores a retried save's row, leaving `lastrowid` at an earlier one.
         if cursor.rowcount == 1:
             assert cursor.lastrowid is not None
-            _store_messages(conn, cursor.lastrowid, messages)
+            seq = cursor.lastrowid
+            if shared:
+                _copy_message_refs(conn, seq, snapshot.run_id, parent_seq, shared)
+            _store_messages(conn, seq, messages, shared)
+        # After the references are copied: pruning the parent would release the messages they share.
         self._sync_prune_snapshots(conn, snapshot.run_id)
+        return seq
 
     def _sync_prune_snapshots(self, conn: sqlite3.Connection, run_id: str) -> None:
         """Delete this run's snapshot rows outside the retain set when bounded.

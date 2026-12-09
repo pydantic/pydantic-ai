@@ -213,10 +213,8 @@ and callable namespaces need Python. Keep the default `id='memory'` for durable 
 ## ConversationSearch
 
 Adds one tool, `search_conversation_history(query, run_id=None)`, that BM25-ranks history a
-persistence capability already stored. It persists no history itself. Pair it with `StepPersistence`
-on the same store instance via `SnapshotHistorySource`. Over a `SqliteStepStore` it keeps an FTS5
-index (`conversation_search_*` tables) in the same database file, refreshed on each search; it
-scans instead when SQLite lacks FTS5 or the index cannot be used, with the same answers either way.
+persistence capability already stored. It persists nothing itself. Pair it with `StepPersistence`
+on the same store instance via `SnapshotHistorySource`.
 
 ```python
 from pydantic_ai import Agent
@@ -240,9 +238,17 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
+
+To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
+`search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
+own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+(FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
+`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
+scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
@@ -259,10 +265,8 @@ Gotchas:
   populate
   `conversation_id` on its `RunRecord`s.
 - Recovery of compaction-dropped messages depends on pre-compaction snapshots still being
-  retained (`max_snapshots_per_run` can prune them). Without the full-text index (non-SQLite
-  stores, a `SqliteStepStore` with a non-default `media_store`, custom sources, subclasses) the corpus is rebuilt on every call, so cost grows with
-  in-scope history; with it, a search re-renders only runs whose `complete` snapshots changed,
-  though every run record is still listed to apply the scope.
+  retained (`max_snapshots_per_run` can prune them). The corpus is rebuilt on every call, so cost
+  grows with in-scope history.
 - One search scores only the newest `max_scanned_messages` in-scope messages and says so in its
   result when it skipped older ones; a `run_id` search reaches an older run. Queries over 1,000
   characters or 32 unique terms raise `ModelRetry`.

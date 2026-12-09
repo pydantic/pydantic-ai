@@ -64,6 +64,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -123,6 +124,15 @@ async def folder_authority(directory: str | Path) -> Authority:
     return authority if str(resolved) == session_folder else 'operator'
 
 
+def run_folder_authority() -> Authority:
+    """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
+
+    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    """
+    folder = _FOLDER_AUTHORITY.get()
+    return 'operator' if folder is None else folder[1]
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 
@@ -174,6 +184,29 @@ def supports_local_workspace() -> bool:
 def local_workspace_provider() -> str:
     """The `WorkspaceRef.provider` of the folder workspace Pax gives runs on this platform."""
     return 'local' if supports_local_workspace() else 'windows'
+
+
+@dataclass
+class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
+    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
+
+    # No `id`, so core never lets this replace an agent-level or late-bound capability under `wrap_up_at_limits`.
+    id: str | None = field(default=None, kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if 'wrap_up_at_limits' in ctx.active_capability_ids:
+            return request_context
+        return await super().before_model_request(ctx, request_context)
+
+
+def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
+    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
+    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
+        return False
+    sole = cast('AbstractCapability[DepsT]', capabilities[0])
+    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
 def _supplies_workspace(
@@ -254,6 +287,18 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """
         return None
 
+    def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
+        """What wraps the session's directory wherever Pax attaches it, such as a bubblewrap wrapper; `None` for nothing.
+
+        Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
+        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        """
+        return None
+
+
+LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
+"""Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellLineWorkspace:
@@ -275,16 +320,39 @@ def shell_line_workspace(
     `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
     not asked, and its `!` lines run on this machine.
     """
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            return supplier.shell_line_workspace(messages)
+    return None
+
+
+def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
+    """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
     leaves: list[AbstractCapability[DepsT]] = []
     for plugin in plugins:
         if isinstance(plugin, AbstractCapability):
             cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
-    for leaf in leaves:
-        if leaf.defer_loading:
-            continue
-        if isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace) and supplier.supplies(messages):
-            return supplier.shell_line_workspace(messages)
-    return None
+    return [
+        supplier
+        for leaf in leaves
+        if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
+    ]
+
+
+def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['LocalWrapper[DepsT]']:
+    """What wraps the session's directory where Pax attaches it, innermost first."""
+    return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
+
+
+def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
+
+    True when Pax attaches the directory and nothing wraps it, and when only a capability function might
+    supply the workspace instead, since what it supplies is known only once the run starts.
+    """
+    return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
+        configured
+    )
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
@@ -528,9 +596,10 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
-    added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
-    sandbox. When only a capability function might, the local one defers to it.
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
+    `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
+    the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
+    the local one defers to it.
     """
     if _supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -539,13 +608,20 @@ def local_workspace(
         if supports_local_workspace()
         else (WindowsWorkspace[DepsT], _WindowsFallback[DepsT])
     )
+    wrappers = _local_wrappers(configured)
+
+    def wrapped(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+        for wrapper in wrappers:
+            capability = wrapper(capability)
+        return capability
+
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(
-            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        fallback = wrapped(
+            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
+    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -629,14 +705,19 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
 
 
+def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the history's latest response worked in, if it names one."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response.workspace_ref if response is not None else None
+
+
 def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
     """Whether the history's latest response names a local directory other than `workspace`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
-    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    ref = response.workspace_ref if response is not None else None
+    ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
     return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
 
@@ -647,6 +728,13 @@ def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[in
         if isinstance(message, ModelResponse) and message.usage.input_tokens:
             report(context_tokens(message))
             return
+
+
+def _steering_text(part: UserPromptPart) -> str:
+    """Steering's text, with `[image]` for each image."""
+    if isinstance(part.content, str):
+        return part.content
+    return ' '.join(item if isinstance(item, str) else '[image]' for item in part.content)
 
 
 def _first_title(text: str | None) -> str:
@@ -789,7 +877,11 @@ class Session(Generic[DepsT, OutputT]):
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
         self._run_context: RunContext[DepsT] | None = None
+        self._last_context: RunContext[DepsT] | None = None
+        """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self.unread_steering: list[str] = []
+        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, str]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
@@ -912,6 +1004,7 @@ class Session(Generic[DepsT, OutputT]):
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -971,6 +1064,7 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = saved
             self._messages = copied
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1147,6 +1241,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
+            self.unread_steering = []
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1346,6 +1441,7 @@ class Session(Generic[DepsT, OutputT]):
                     event_stream_handler=self._stream,
                 )
         finally:
+            self._run_context = self._last_context = None
             self._running = False
         self._monty_notes.append((self.summary.id, cell.note()))
         return cell
@@ -1388,14 +1484,26 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @contextmanager
+    def shell_line_scope(self) -> Generator[None]:
+        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        with self._folder_authority():
+            self._set_folder_authority()
+            yield
+
+    def _set_folder_authority(self) -> Authority:
+        """Set the folder and level `folder_authority` reports for the run, and return the level."""
+        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        return authority
+
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        authority = self._set_folder_authority()
         path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
         if (
             local := local_workspace(
@@ -1425,7 +1533,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory.
+        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
+        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
+        would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -1440,6 +1551,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
+        if self.usage_limits is not None and not _would_flatten_group(capabilities):
+            capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
@@ -1519,11 +1632,23 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._accepting_steering = False
-                self._run_context = None
+                self.unread_steering = self._unread_steering()
+                self._run_context = self._last_context = None
                 self._pending_steering.clear()
                 self._running = False
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    def _unread_steering(self) -> list[str]:
+        pending = self._last_context.pending_messages if self._last_context is not None else None
+        queued = [message for entry in pending or () for message in entry.messages]
+        return [
+            _steering_text(part)
+            for request in (*self._pending_steering, *queued)
+            if isinstance(request, ModelRequest) and (request.metadata or {}).get(STEERING)
+            for part in request.parts
+            if isinstance(part, UserPromptPart)
+        ]
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
@@ -1543,7 +1668,7 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _stream(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
         self._accepting_steering = True
-        self._run_context = ctx
+        self._run_context = self._last_context = ctx
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()

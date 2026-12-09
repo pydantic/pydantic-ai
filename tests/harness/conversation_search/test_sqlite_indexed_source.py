@@ -1,13 +1,12 @@
-"""Tests for the SQLite FTS5 index `ConversationSearch` keeps beside a `SqliteStepStore`.
+"""Tests for `SqliteIndexedHistorySource`, driven through the search tool.
 
-The index must give the same answers as the scan it replaces, so most tests compare a
-search over a `SqliteStepStore` with the same search over an `InMemoryStepStore` seeded
-identically, which always scans.
+It must find what the scan finds, so the parity test compares it with a `SnapshotHistorySource`
+over an `InMemoryStepStore` seeded identically.
 """
 
 from __future__ import annotations
 
-import logging
+import re
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -16,11 +15,8 @@ from typing import Any
 
 import anyio
 import pytest
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import NoOpTracer, Tracer
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
     InstructionDeltaPart,
@@ -36,11 +32,15 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.conversation_search import ConversationSearchToolset, SearchScope, SnapshotHistorySource
+from pydantic_ai_harness.conversation_search import (
+    ConversationSearchToolset,
+    SearchScope,
+    SnapshotHistorySource,
+    SqliteIndexedHistorySource,
+    _fts,
+)
 from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
-
-_LOGGER = 'pydantic_ai_harness.conversation_search._toolset'
 
 
 def _user(content: str) -> ModelRequest:
@@ -107,25 +107,16 @@ async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
 
 
 def _toolset(
-    store: InMemoryStepStore | SqliteStepStore,
-    *,
-    scope: SearchScope = 'all',
-    context_lines: int = 5,
-    max_scanned_messages: int = 2_000,
+    store: InMemoryStepStore | SqliteStepStore, *, scope: SearchScope = 'all', context_lines: int = 5
 ) -> ConversationSearchToolset[None]:
+    """Indexed search over a `SqliteStepStore`, the scan over an `InMemoryStepStore`."""
+    source = SqliteIndexedHistorySource(store) if isinstance(store, SqliteStepStore) else SnapshotHistorySource(store)
     return ConversationSearchToolset(
-        SnapshotHistorySource(store),
-        tool_id='conversation-search',
-        max_matches=10,
-        context_lines=context_lines,
-        bm25_k1=1.5,
-        bm25_b=0.75,
-        scope=scope,
-        max_scanned_messages=max_scanned_messages,
+        source, tool_id='conversation-search', max_matches=10, context_lines=context_lines, scope=scope
     )
 
 
-def _ctx(conversation_id: str | None = None, tracer: Tracer | None = None) -> RunContext[None]:
+def _ctx(conversation_id: str | None = None) -> RunContext[None]:
     return RunContext[None](
         deps=None,
         model=TestModel(),
@@ -134,7 +125,6 @@ def _ctx(conversation_id: str | None = None, tracer: Tracer | None = None) -> Ru
         messages=[],
         run_step=0,
         conversation_id=conversation_id,
-        tracer=tracer if tracer is not None else NoOpTracer(),
     )
 
 
@@ -144,9 +134,16 @@ async def _search(
     *,
     conversation_id: str | None = None,
     run_id: str | None = None,
-    tracer: Tracer | None = None,
 ) -> str:
-    return await toolset.search_conversation_history(_ctx(conversation_id, tracer), query, run_id=run_id)
+    return await toolset.search_conversation_history(_ctx(conversation_id), query, run_id=run_id)
+
+
+def _excerpts(rendered: str) -> list[str]:
+    """The result blocks of either kind of search, without scores or the header."""
+    if not rendered.startswith('Found'):
+        return []
+    body = rendered.split(':\n\n', 1)[1]
+    return re.sub(r'\[score: [\d.]+ \| ', '[', body).split('\n\n---\n\n')
 
 
 def _rows(database: Path, sql: str, parameters: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
@@ -167,13 +164,6 @@ async def _write(database: Path, sql: str, parameters: tuple[object, ...] = ()) 
         conn.close()
 
     await anyio.to_thread.run_sync(write)
-
-
-def _recording_tracer() -> tuple[Tracer, InMemorySpanExporter]:
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    return provider.get_tracer('test'), exporter
 
 
 _QUERIES = (
@@ -204,9 +194,9 @@ _QUERIES = (
 )
 
 
-class TestFullTextIndex:
-    async def test_index_answers_match_the_scan(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        """Every query, scope, `run_id`, context width, and scan cut answers exactly as the scan does.
+class TestSqliteIndexedHistorySource:
+    async def test_finds_what_the_scan_finds(self, tmp_path: Path) -> None:
+        """Every query, scope, `run_id`, and context width gives the scan's excerpts in its order.
 
         The queries include FTS5 query syntax, which must be searched as text, not interpreted.
         """
@@ -223,19 +213,33 @@ class TestFullTextIndex:
             ('conversation', 'c1', 'other'),
             ('all', None, 'empty'),
         ]
-        with caplog.at_level(logging.WARNING, logger=_LOGGER):
-            for scope, conversation_id, run_id in cases:
-                for context_lines, limit in ((0, 2_000), (2, 2_000), (2, 3)):
-                    scanned = _toolset(memory, scope=scope, context_lines=context_lines, max_scanned_messages=limit)
-                    indexed = _toolset(sqlite, scope=scope, context_lines=context_lines, max_scanned_messages=limit)
-                    for query in _QUERIES:
-                        expected = await _search(scanned, query, conversation_id=conversation_id, run_id=run_id)
-                        actual = await _search(indexed, query, conversation_id=conversation_id, run_id=run_id)
-                        assert actual == expected, (scope, conversation_id, run_id, context_lines, limit, query)
+        for scope, conversation_id, run_id in cases:
+            for context_lines in (0, 2):
+                scanned = _toolset(memory, scope=scope, context_lines=context_lines)
+                indexed = _toolset(sqlite, scope=scope, context_lines=context_lines)
+                for query in _QUERIES:
+                    expected = await _search(scanned, query, conversation_id=conversation_id, run_id=run_id)
+                    actual = await _search(indexed, query, conversation_id=conversation_id, run_id=run_id)
+                    assert _excerpts(actual) == _excerpts(expected), (scope, conversation_id, run_id, query)
 
-        assert caplog.records == []
         indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
         assert indexed_runs == [('decomposed',), ('empty',), ('other',), ('r1',), ('r2',), ('r3',)]
+
+    async def test_searches_past_the_scan_limit(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        await _seed_run(store, 'r1', [_user('the OKAPI note'), *[_user(f'turn {i}') for i in range(2_000)]])
+
+        assert 'the OKAPI note' in await _search(_toolset(store, context_lines=0), 'okapi')
+
+    async def test_a_zero_limit_returns_nothing(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        await _seed_run(store, 'r1', [_user('the OKAPI note')])
+
+        matches = await SqliteIndexedHistorySource(store).search(
+            'okapi', conversation_id=None, run_id=None, limit=0, context_lines=0
+        )
+
+        assert matches == []
 
     async def test_other_conversations_neither_appear_nor_move_the_scores(self, tmp_path: Path) -> None:
         """FTS5's own `bm25()` would take statistics from every conversation in the table."""
@@ -260,7 +264,7 @@ class TestFullTextIndex:
         out_of_scope = await _search(
             _toolset(shared, scope='conversation'), 'heron', conversation_id='c1', run_id='theirs'
         )
-        assert out_of_scope == "No persisted history for run 'theirs'."
+        assert out_of_scope == "No matches for 'heron' in persisted history."
 
     async def test_new_snapshots_and_runs_reach_the_next_search(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
@@ -274,7 +278,7 @@ class TestFullTextIndex:
         await _seed_run(store, 'r2', [_user('another pelican')], minute=2)
 
         rendered = await _search(toolset, 'pelican', run_id=None)
-        assert rendered.count('[score:') == 2
+        assert rendered.count('[run:') == 2
         assert 'a PELICAN' in rendered
         assert 'another pelican' in rendered
 
@@ -293,7 +297,7 @@ class TestFullTextIndex:
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('a private LYNX detail')], conversation_id='c1', minute=1)
         await _seed_run(store, 'r2', [_user('a public lynx detail')], conversation_id='c2', minute=2)
-        assert (await _search(_toolset(store), 'lynx')).count('[score:') == 2
+        assert (await _search(_toolset(store), 'lynx')).count('[run:') == 2
 
         conn = sqlite3.connect(database)
         with conn:
@@ -314,12 +318,12 @@ class TestFullTextIndex:
         await _seed(SqliteStepStore(database=database))
         memory = InMemoryStepStore()
         await _seed(memory)
-        expected = await _search(_toolset(memory), 'zebra')
+        expected = _excerpts(await _search(_toolset(memory), 'zebra'))
 
         # Each toolset over its own store instance stands in for another process on the same file.
-        assert await _search(_toolset(SqliteStepStore(database=database)), 'zebra') == expected
+        assert _excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra')) == expected
         rows = _rows(database, 'SELECT id, run_id, position FROM conversation_search_messages ORDER BY id')
-        assert await _search(_toolset(SqliteStepStore(database=database)), 'zebra') == expected
+        assert _excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra')) == expected
         assert _rows(database, 'SELECT id, run_id, position FROM conversation_search_messages ORDER BY id') == rows
 
         # Rows written by a build with another rendering are rebuilt.
@@ -327,7 +331,7 @@ class TestFullTextIndex:
         with conn:
             conn.execute('UPDATE conversation_search_runs SET format_version = 0')
         conn.close()
-        assert await _search(_toolset(SqliteStepStore(database=database)), 'zebra') == expected
+        assert _excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra')) == expected
         rebuilt = _rows(database, 'SELECT id, run_id, position FROM conversation_search_messages ORDER BY id')
         assert [row[1:] for row in rebuilt] == [row[1:] for row in rows]
         assert rebuilt != rows
@@ -337,11 +341,11 @@ class TestFullTextIndex:
         await _seed(SqliteStepStore(database=database))
         memory = InMemoryStepStore()
         await _seed(memory)
-        expected = await _search(_toolset(memory), 'zebra ok')
-        results: list[str] = []
+        expected = _excerpts(await _search(_toolset(memory), 'zebra ok'))
+        results: list[list[str]] = []
 
         async def search() -> None:
-            results.append(await _search(_toolset(SqliteStepStore(database=database)), 'zebra ok'))
+            results.append(_excerpts(await _search(_toolset(SqliteStepStore(database=database)), 'zebra ok')))
 
         async with anyio.create_task_group() as tg:
             for _ in range(4):
@@ -394,7 +398,7 @@ class TestFullTextIndex:
         await _seed_run(store, 'r1', [user, call, tool_return], minute=1)
         await _seed_run(store, 'r2', [user, call, changed, _reply('all set')], minute=2)
         toolset = _toolset(store, context_lines=0)
-        assert (await _search(toolset, 'ok')).count('[score:') == 2
+        assert (await _search(toolset, 'ok')).count('[run:') == 2
 
         def later_repr(part: InstructionDeltaPart) -> str:
             return 'InstructionDeltaPart(<a later release>)'
@@ -403,7 +407,7 @@ class TestFullTextIndex:
         assert repr(changed.parts[-1]) == 'InstructionDeltaPart(<a later release>)'
         await _seed_run(store, 'r3', [user, call, changed, _reply('all set'), _user('next step')], minute=3)
 
-        assert (await _search(toolset, 'ok')).count('[score:') == 2
+        assert (await _search(toolset, 'ok')).count('[run:') == 2
 
     async def test_a_newer_index_is_not_overwritten_by_an_older_load(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -444,7 +448,7 @@ class TestFullTextIndex:
 
         monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
 
-        assert 'No persisted conversation history' in await _search(_toolset(store), 'bison')
+        assert 'No matches' in await _search(_toolset(store), 'bison')
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
 
     async def test_a_run_id_reused_in_another_conversation_stays_out_of_scope(
@@ -471,7 +475,7 @@ class TestFullTextIndex:
 
         rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
         assert 'secret' not in rendered
-        assert 'secret' in str(_rows(database, 'SELECT text FROM conversation_search_messages'))
+        assert 'secret' in str(_rows(database, 'SELECT message FROM conversation_search_messages'))
 
     async def test_a_run_reregistered_while_indexing_keeps_none_of_the_old_text(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -494,106 +498,56 @@ class TestFullTextIndex:
         rendered = await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c2')
         assert 'secret' not in rendered
 
-    async def test_a_run_id_holding_a_nul_scans(self, tmp_path: Path) -> None:
+    async def test_a_run_id_holding_a_nul_raises(self, tmp_path: Path) -> None:
         """Older SQLite cuts a JSON string at a NUL, which would let `other\x00x` select `other`'s rows."""
-        database = tmp_path / 'sessions.db'
-        store = SqliteStepStore(database=database)
-        await _seed_run(store, 'other', [_user('their HYENA secret')], conversation_id='c2', minute=1)
-        await _seed_run(store, 'other\x00x', [_user('my HYENA note')], conversation_id='c1', minute=2)
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        await _seed_run(store, 'other\x00x', [_user('my HYENA note')])
 
-        rendered = await _search(_toolset(store, scope='conversation'), 'hyena', conversation_id='c1')
+        with pytest.raises(ValueError, match='NUL'):
+            await _search(_toolset(store), 'hyena')
 
-        assert 'my HYENA note' in rendered
-        assert _rows(database, "SELECT name FROM sqlite_master WHERE name = 'conversation_search_messages'") == []
 
-    async def test_a_subclassed_source_or_store_scans(self, tmp_path: Path) -> None:
-        """A subclass can change what a run's history holds, so it never shares the index."""
-        database = tmp_path / 'sessions.db'
-        store = SqliteStepStore(database=database)
-        await _seed_run(store, 'r1', [_user('the OTTER password is hunter2')], minute=1)
-        assert 'hunter2' in await _search(_toolset(store), 'otter')
-
-        class _RedactingSource(SnapshotHistorySource):
-            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-                return [_user('the OTTER password is [redacted]') for _ in await super().run_history(run_id=run_id)]
-
+class TestUnsupportedSetups:
+    def test_a_store_subclass(self, tmp_path: Path) -> None:
         class _Store(SqliteStepStore):
             pass
 
-        redacting = ConversationSearchToolset[None](
-            _RedactingSource(store), tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75, scope='all'
-        )
-        assert '[redacted]' in await _search(redacting, 'otter')
-        assert 'hunter2' not in await _search(redacting, 'otter')
+        with pytest.raises(UserError, match='needs a `SqliteStepStore`, not `_Store`'):
+            SqliteIndexedHistorySource(_Store(database=tmp_path / 'sessions.db'))
 
-        other = _Store(database=tmp_path / 'other.db')
-        await _seed_run(other, 'r1', [_user('an OTTER')], minute=1)
-        assert 'an OTTER' in await _search(_toolset(other), 'otter')
-        assert (
-            _rows(tmp_path / 'other.db', "SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'") == []
-        )
+    def test_a_callers_connection(self, tmp_path: Path) -> None:
+        conn = sqlite3.connect(tmp_path / 'sessions.db', check_same_thread=False)
+        with pytest.raises(UserError, match='not `connection=`'):
+            SqliteIndexedHistorySource(SqliteStepStore(connection=conn))
+        conn.close()
 
-    @pytest.mark.parametrize('media', ['file', None])
-    async def test_text_kept_outside_the_database_is_not_copied_in(self, tmp_path: Path, media: str | None) -> None:
-        """Large text a separate media backend holds stays out of the index; inline text is indexed."""
-        database = tmp_path / 'sessions.db'
-        media_store = FileMediaStore(tmp_path / 'media') if media else None
-        store = SqliteStepStore(database=database, media_store=media_store, media_threshold_bytes=16)
-        await _seed_run(store, 'r1', [_user('the GECKO note ' + 'x' * 64)], minute=1)
+    def test_an_external_media_store(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_store=FileMediaStore(tmp_path / 'media'))
+        with pytest.raises(UserError, match='default `media_store` or `None`'):
+            SqliteIndexedHistorySource(store)
+
+    async def test_inline_media_is_supported(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_store=None)
+        await _seed_run(store, 'r1', [_user('the GECKO note')])
 
         assert 'the GECKO note' in await _search(_toolset(store), 'gecko')
-        tables = _rows(database, "SELECT name FROM sqlite_master WHERE name = 'conversation_search_messages'")
-        assert tables == ([] if media else [('conversation_search_messages',)])
+
+    def test_sqlite_without_fts5(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        # As some system Pythons ship; the check runs once, at import.
+        monkeypatch.setattr(_fts, '_FTS5_AVAILABLE', False)
+
+        with pytest.raises(UserError, match='built with FTS5'):
+            SqliteIndexedHistorySource(store)
 
 
-def _option_unused(_name: str) -> int:
-    return 0
-
-
-class TestIndexFallback:
-    async def test_sqlite_without_fts5_scans_instead(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+class TestIndexErrors:
+    async def test_a_locked_database_raises_and_the_next_search_works(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed(store)
-        memory = InMemoryStepStore()
-        await _seed(memory)
-        toolset = _toolset(store)
-        tracer, exporter = _recording_tracer()
-        connect = sqlite3.connect
-
-        def connect_without_fts5(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-            conn = connect(*args, **kwargs)
-            # Report a build without FTS5, as some system Pythons ship.
-            conn.create_function('sqlite_compileoption_used', 1, _option_unused)
-            return conn
-
-        monkeypatch.setattr(sqlite3, 'connect', connect_without_fts5)
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER):
-            assert await _search(toolset, 'zebra', tracer=tracer) == await _search(_toolset(memory), 'zebra')
-            assert await _search(toolset, 'ocelot', tracer=tracer) == await _search(_toolset(memory), 'ocelot')
-
-        # Detected once per toolset, not retried on every search.
-        assert [record.getMessage() for record in caplog.records] == [
-            'Conversation search index unavailable, scanning persisted history instead: '
-            'the SQLite library was built without FTS5'
-        ]
-        (span,) = exporter.get_finished_spans()
-        assert span.name == 'conversation_search index fallback'
-        assert dict(span.attributes or {}) == {'conversation_search.fallback_reason': 'Fts5Unavailable'}
-        assert _rows(database, "SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'") == []
-
-    async def test_a_locked_database_scans_instead(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        database = tmp_path / 'sessions.db'
-        store = SqliteStepStore(database=database)
-        await _seed(store)
-        memory = InMemoryStepStore()
-        await _seed(memory)
-        expected = await _search(_toolset(memory), 'zebra')
         toolset = _toolset(store)
         writer = sqlite3.connect(database, isolation_level=None)
         writer.execute('BEGIN IMMEDIATE')
@@ -602,76 +556,33 @@ class TestIndexFallback:
         def connect_without_waiting(*args: Any, **kwargs: Any) -> sqlite3.Connection:
             return connect(*args, **{**kwargs, 'timeout': 0})
 
-        monkeypatch.setattr(sqlite3, 'connect', connect_without_waiting)
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER):
-            assert await _search(toolset, 'zebra') == expected
-        assert [record.getMessage() for record in caplog.records] == [
-            'Conversation search index unavailable, scanning persisted history instead: database is locked'
-        ]
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, 'connect', connect_without_waiting)
+            with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                await _search(toolset, 'zebra')
         writer.execute('ROLLBACK')
         writer.close()
 
-        # Once the lock is gone the same toolset builds and uses the index.
-        assert await _search(toolset, 'zebra') == expected
-        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_runs') == [(6,)]
+        assert 'ZEBRA' in await _search(toolset, 'zebra')
 
-    async def test_a_broken_index_scans_instead(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        """A failed index write rolls back, leaving nothing half-written."""
-        database = tmp_path / 'sessions.db'
-        # Occupies the FTS5 table's name, so writing to the index fails.
-        await _write(database, 'CREATE TABLE conversation_search_fts (unrelated TEXT)')
-        store = SqliteStepStore(database=database)
-        await _seed(store)
-        memory = InMemoryStepStore()
-        await _seed(memory)
+    @pytest.mark.parametrize('action', ['ABORT', 'ROLLBACK'])
+    async def test_a_failed_index_write_raises_its_own_error(self, tmp_path: Path, action: str) -> None:
+        """On a full disk or an I/O error SQLite rolls the whole transaction back itself (`ROLLBACK`).
 
-        toolset = _toolset(store)
-        with caplog.at_level(logging.WARNING, logger=_LOGGER):
-            for _ in range(2):
-                assert await _search(toolset, 'zebra') == await _search(_toolset(memory), 'zebra')
-
-        # Retried on each search, since the cause may pass.
-        assert len(caplog.records) == 2
-        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
-        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_fts') == [(0,)]
-
-    async def test_an_error_sqlite_rolled_back_itself_is_the_one_reported(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """On a full disk or an I/O error SQLite rolls the whole transaction back itself.
-
-        The rollback that follows must not replace that error with its own "no transaction is
-        active", which would hide the cause in the fallback warning.
+        The rollback that follows must not replace that error with its own "no transaction is active".
         """
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the GECKO note')], minute=1)
         toolset = _toolset(store)
         assert 'the GECKO note' in await _search(toolset, 'gecko')
-        # Answers the next index write the way SQLite answers a full disk: by rolling back itself.
+        # Fails the next index write, leaving the transaction open or already rolled back.
         await _write(
             database,
             'CREATE TRIGGER full_disk BEFORE INSERT ON conversation_search_messages '
-            "BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END",
+            f"BEGIN SELECT RAISE({action}, 'database or disk is full'); END",
         )
         await _seed_run(store, 'r2', [_user('another GECKO note')], minute=2)
 
-        with caplog.at_level(logging.WARNING, logger=_LOGGER):
-            assert 'the GECKO note' in await _search(toolset, 'gecko')
-
-        assert [record.getMessage() for record in caplog.records] == [
-            'Conversation search index unavailable, scanning persisted history instead: database or disk is full'
-        ]
-
-    async def test_a_callers_connection_scans_without_an_index(self, tmp_path: Path) -> None:
-        """On a shared `connection=` the index's transactions would take in other runs' snapshot saves."""
-        conn = sqlite3.connect(tmp_path / 'sessions.db', check_same_thread=False, isolation_level=None)
-        store = SqliteStepStore(connection=conn)
-        await _seed(store)
-        memory = InMemoryStepStore()
-        await _seed(memory)
-
-        assert await _search(_toolset(store), 'zebra') == await _search(_toolset(memory), 'zebra')
-        assert conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'").fetchall() == []
-        conn.close()
+        with pytest.raises(sqlite3.DatabaseError, match='database or disk is full'):
+            await _search(toolset, 'gecko')
