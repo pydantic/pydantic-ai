@@ -131,11 +131,12 @@ def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> N
 
 
 async def test_output_tokens_limit_refuses_compact_history_before_compaction() -> None:
-    """Not a VCR test: a declined compaction sends no request, so there is no provider exchange to record."""
+    """Not a VCR test: the refusal happens before the compaction hook, so there is no provider exchange to record."""
+    compacted: list[CompactionRequest] = []
 
     class DeclineCompaction(AbstractCapability[object]):
         async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
-            """Decline compaction."""
+            compacted.append(request)  # pragma: no cover
 
     agent = Agent(TestModel(), capabilities=[DeclineCompaction()])
     history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('a')]), ModelResponse(parts=[TextPart('b')])]
@@ -147,6 +148,8 @@ async def test_output_tokens_limit_refuses_compact_history_before_compaction() -
         await agent.compact_history(
             history, usage=RunUsage(output_tokens=11), usage_limits=UsageLimits(output_tokens_limit=5)
         )
+
+    assert compacted == []
 
 
 class SubmittedValue(BaseModel):
