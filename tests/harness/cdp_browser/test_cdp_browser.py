@@ -641,21 +641,28 @@ class TestCDPBrowser:
         sent = commands(chrome, PAGE_SESSION)
         assert sent.index('Runtime.terminateExecution') < len(sent) - 1 - sent[::-1].index('Runtime.evaluate')
 
+    @pytest.mark.parametrize(
+        'kept_profile, lost', [(False, 'page, history and sign-ins are'), (True, 'page and history are')]
+    )
     async def test_agent_scope_replaces_a_browser_that_exited(
-        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kept_profile: bool, lost: str
     ):
         """A lost connection kills Chrome at once, and the next call launches another instead of failing every call."""
         monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
-        async with CDPBrowser(session_scope='agent') as browser:
+        profile = tmp_path / 'profile' if kept_profile else None
+        async with CDPBrowser(session_scope='agent', user_data_dir=profile) as browser:
             with pytest.raises(ConnectionError):
                 await Agent(calls_then_reply(evaluate('disconnect')), capabilities=[browser]).run('go')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await chrome.processes[0].wait()
             assert chrome.killed_groups == [chrome.processes[0].pid]
+            if profile is not None:
+                # The killed Chrome's port file stays behind, but its port no longer answers.
+                (profile / 'DevToolsActivePort').write_text(f'{reserve_loopback_port()}\n/devtools/browser/gone\n')
             title = evaluate('document.title')
             result = await Agent(calls_then_reply(title, title), capabilities=[browser]).run('again')
             assert tool_returns(result.all_messages()) == [
-                'Chrome exited and was relaunched: the previous page, history and sign-ins are gone, so navigate again',
+                f'Chrome exited and was relaunched: the previous {lost} gone, so navigate again',
                 {'result': {'type': 'string', 'value': 'Example Domain'}},
             ]
             assert len(chrome.launches) == 2
