@@ -12,9 +12,8 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
 from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai_harness.shell import CommandStartedEvent, Shell
+from pydantic_ai_harness.shell import CommandStartedEvent, Shell, ShellToolset
 from pydantic_ai_harness.shell._jobs import Job
-from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import scripted_model
@@ -101,9 +100,14 @@ async def test_run_ends_without_waiting_for_a_background_command(tmp_path: Path)
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     ]
-    registry = InFlightRegistry([])
+    # The run ended without cancelling the job: a later run still finds it running, and can stop it.
+    ctx = _ctx(tmp_path, InFlightRegistry([]))
     toolset = _toolset()
-    await toolset.stop_command(_ctx(tmp_path, registry), _command_id(returns[0]))
+    command_id = _command_id(returns[0])
+    try:
+        assert (await toolset.check_command(ctx, command_id)).endswith('[status: running]')
+    finally:
+        assert '[stopped]' in await toolset.stop_command(ctx, command_id)
 
 
 async def test_check_command_settles_an_exited_command(tmp_path: Path) -> None:
