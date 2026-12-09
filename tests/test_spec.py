@@ -1387,13 +1387,15 @@ class TestBuildSchemaTypes:
     def test_variadic_keyword_dataclass_target_omits_classvar(self):
         """A class target whose `__init__` takes `**kwargs` keeps every field in its schema, `init=False` included.
 
-        `**kwargs` can take any field, but never a `ClassVar`. Each field is required, since the signature gives no
-        defaults: https://github.com/pydantic/pydantic-ai/issues/13490.
+        `**kwargs` can take any field, but never a `ClassVar`, which is left unevaluated as it may name a
+        `TYPE_CHECKING`-only type. Each field is required, since the signature gives no defaults:
+        https://github.com/pydantic/pydantic-ai/issues/13490.
         """
 
         @dataclass
         class Stateful:
             kind: ClassVar[str] = 'stateful'
+            rate: ClassVar['Decimal']
             threshold: int
             derived: str = field(default='', init=False)
 
@@ -1430,12 +1432,13 @@ class TestBuildSchemaTypes:
 
         def my_factory(name: str, count: int, **kwargs: Any) -> None: ...  # pragma: no cover
 
-        types = build_schema_types({'MyClass': object}, get_schema_target=lambda c: functools.partial(my_factory, 'x'))
+        types = build_schema_types(
+            {'MyClass': object}, get_schema_target=lambda c: functools.partial(my_factory, count=1)
+        )
         params = TypeAdapter(types[-1]).json_schema()['$defs']['spec_params_MyClass']
-        assert params['properties'] == {
-            'name': {'title': 'Name', 'type': 'string'},
-            'count': {'title': 'Count', 'type': 'integer'},
-        }
+        assert params['properties'] == snapshot(
+            {'name': {'title': 'Name', 'type': 'string'}, 'count': {'title': 'Count', 'type': 'integer'}}
+        )
 
     def test_custom_schema_target(self):
         def my_factory(name: str, count: int = 1) -> None: ...  # pragma: no cover
