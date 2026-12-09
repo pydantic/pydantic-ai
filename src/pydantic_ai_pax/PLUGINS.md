@@ -446,10 +446,12 @@ this integration, not the agent.
 
 The pane title follows the persisted conversation title, including background
 naming and manual renames in `/resume`, as `on_conversation_changed` reports
-them. Each metadata update keeps the current title. Only single-pane tabs are
-renamed. The original tab label is restored on session changes or clean unload,
-but a manually renamed or shared tab is left alone. An abrupt exit may leave the
-last tab label in place.
+them. Each metadata update keeps the current title. Only unnamed single-pane
+tabs (where the tab label still matches its tab number) are renamed; a tab that
+already has a custom name is left alone, while the pane metadata title still
+updates. For a tab Pax renamed, the original tab label is restored on session
+changes or clean unload, unless the tab was later renamed manually or split into
+multiple panes. An abrupt exit may leave the last tab label in place.
 
 Socket IO uses a plugin-owned daemon worker with bounded, latest-wins mailboxes.
 State and session reports take priority over activity and metadata. Requests
