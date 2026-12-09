@@ -822,6 +822,8 @@ class Session(Generic[DepsT, OutputT]):
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
         self._resolved: dict[str, Model] = {}
         """The models `resolve_model` built for the running turn, by name, entered on `_models_stack`."""
+        self._in_turn = False
+        """Whether a prompt or Monty cell is running, whose requests and delegated tasks share `_resolved`."""
         self._models_stack = AsyncExitStack()
         self._retired_models: list[AsyncExitStack] = []
         self._models_lock = Lock()
@@ -1279,10 +1281,12 @@ class Session(Generic[DepsT, OutputT]):
         """The selected model after `resolve_model`, else the agent's own (Pax's default).
 
         A capability that selects a model can replace that default per request, so a run may use another.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them.
         """
         if self.model is None:
             return self.agent.model
-        return await self._session_model(self.model) or self.model
+        model = self.resolve_model(self.model)
+        return await model if isinstance(model, Awaitable) else model
 
     def _run_settings(self, models: Sequence[str]) -> AgentModelSettings[DepsT] | None:
         """`model_settings` for requests on this session's model only: any of `models`, else the agent's own."""
@@ -1360,13 +1364,16 @@ class Session(Generic[DepsT, OutputT]):
         return await self._session_model(model_id)
 
     async def _session_model(self, model_id: str) -> Model | None:
-        """What `resolve_model_name` makes of `model_id`, entered until the turn ends; the running turn reuses it."""
+        """What `resolve_model_name` makes of `model_id`, entered until the turn ends; the running turn reuses it.
+
+        Outside a turn, as for `prompt_task`, it's built afresh and closes with the next turn or the session.
+        """
         async with self._models_lock:
             if (model := self._resolved.get(model_id)) is None:
                 if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
                     return None
                 model = await self._models_stack.enter_async_context(model)
-                if self._running:
+                if self._in_turn:
                     self._resolved[model_id] = model
             return model
 
@@ -1376,6 +1383,7 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _end_turn_models(self) -> None:
         """Retire the models resolved so far, closing them, and any retired before, once no delegated task can run on them."""
+        self._in_turn = False
         self._retire_models()
         # `delegations` is the process-wide owner: any session's running task keeps these open, as a task
         # started before a `/new` or `/resume` belongs to another conversation yet may run on them.
@@ -1420,7 +1428,7 @@ class Session(Generic[DepsT, OutputT]):
         if self._running:
             raise RuntimeError('A turn is running. Run Monty cells between turns.')
         cell = MontyCell(code=code)
-        self._running = True
+        self._running = self._in_turn = True
         try:
             with session_context(self.summary.id), self._folder_authority():
                 _, capabilities = self._bind(await self._models())
@@ -1540,7 +1548,7 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('A conversation can only run one prompt at a time')
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
-        self._running = True
+        self._running = self._in_turn = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
             try:

@@ -10,6 +10,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks
 from pydantic_ai_pax.app import create_stock_agent
@@ -40,10 +41,13 @@ class _Builder:
     def __init__(self, failing: str = '') -> None:
         self.built: list[_EnteredModel] = []
         self.failing = failing
+        self.call_tools: list[str] = []
 
     def __call__(self, name: str) -> _EnteredModel:
         self.built.append(
-            (_FailingClose if name == self.failing else _EnteredModel)(call_tools=[], custom_output_text=name)
+            (_FailingClose if name == self.failing else _EnteredModel)(
+                call_tools=self.call_tools, custom_output_text=name
+            )
         )
         return self.built[-1]
 
@@ -87,18 +91,33 @@ async def test_each_turn_closes_the_models_it_resolved() -> None:
     assert build.entries == [0, 0]
 
 
-async def test_models_resolved_between_turns_are_not_reused_and_close_with_the_next_turn() -> None:
+async def test_a_turn_shares_its_model_with_what_it_delegates() -> None:
+    """A delegated task resolving the session's model mid-turn gets the turn's, not another client."""
     build = _Builder()
     session = _session(build)
-    first, second = await session.resolved_model(), await session.resolved_model()
-    assert first is not second
-    assert build.entries == [1, 1]
-    await session.prompt('hello')
-    assert build.entries == [0, 0, 0]
+    build.call_tools = ['delegate']
+    seen: list[object] = []
 
-    await session.resolved_model()
-    await session.close_models()
-    assert build.entries == [0, 0, 0, 0]
+    async def delegate() -> str:
+        seen.append(await session._resolve_model_id(None, 'a:x'))  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+        return 'done'
+
+    session.plugins = (Capability(tools=[delegate]),)
+    await session.prompt('hello')
+    assert seen == build.built
+    assert build.entries == [0]
+
+
+async def test_a_request_outside_a_turn_owns_its_model_across_a_turn_end() -> None:
+    """`/compact` and naming enter the model `resolved_model` builds, so a turn ending meanwhile can't close it."""
+    build = _Builder()
+    session = _session(build)
+    model = await session.resolved_model()
+    assert isinstance(model, _EnteredModel)
+    async with model:
+        await session.prompt('hello')
+        assert build.entries == [1, 0]
+    assert build.entries == [0, 0]
 
 
 async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
@@ -145,8 +164,13 @@ async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
     build = _Builder()
     shell = _shell(tmp_path, build)
     shell.session.model = 'a:x'
-    await shell.session.resolved_model()
-    assert build.entries == [1]
+    async with DelegationTasks().opened() as shell.session.delegations:
+        shell.session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
+        )
+        await shell.session.prompt('hello')
+        assert build.entries == [1]  # The task may still run on it.
+        del shell.session.delegations.records['task']
     await shell.close('exit')
     assert build.entries == [0]
 
