@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Sequence
-from contextlib import AsyncExitStack, nullcontext
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
@@ -164,7 +164,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     In `'run'` scope each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred
     `CDPBrowser`, on the first tool call) and closed when it ends. In `'agent'` scope every run shares one Chrome until
-    `aclose()`. Every request any of its targets makes is paused until `policy` allows or refuses it.
+    `aclose()`, which closes the toolset for good. Every request any of its targets makes is paused until `policy` allows or refuses it.
     """
 
     def __init__(
@@ -203,6 +203,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._start_lock = anyio.Lock()
         self._tab_lock = anyio.Lock()
         self._active_driver: PageDriver | None = None
+        self._closed = False
+        self._calls = 0
+        self._idle = anyio.Event()
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
@@ -256,6 +259,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return self._tab is not None and self._client is not None and not self._client.closed
 
     async def _ensure_tab(self) -> CDPSession:
+        if self._closed:
+            raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
         if self._open():
             assert self._tab is not None
             return self._tab
@@ -272,10 +277,24 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             assert self._tab is not None
             return self._tab
 
+    @asynccontextmanager
+    async def _using_tab(self) -> AsyncGenerator[CDPSession]:
+        """The tab, counted as in use until the block ends, so `aclose()` waits for the call."""
+        tab = await self._ensure_tab()
+        self._calls += 1
+        try:
+            yield tab
+        finally:
+            self._calls -= 1
+            if self._calls == 0:
+                self._idle.set()
+
     async def __aenter__(self) -> Self:
-        if self._entered == 0 and not self._lazy and self._exit_stack is None:
-            await self._start()
-        self._entered += 1
+        # Under the lock, so concurrent runs of an `'agent'`-scoped toolset start one Chrome.
+        async with self._start_lock:
+            if self._entered == 0 and not self._lazy and self._exit_stack is None and not self._closed:
+                await self._start()
+            self._entered += 1
         return self
 
     async def __aexit__(self, *args: object) -> bool | None:
@@ -285,7 +304,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return None
 
     async def aclose(self) -> None:
-        """Close the shared Chrome of an `'agent'`-scoped toolset; the next run that uses the tool starts another."""
+        """Close the toolset for good, once its in-flight calls finish: a later call raises instead of starting Chrome."""
+        self._closed = True
+        while self._calls:
+            self._idle = anyio.Event()
+            await self._idle.wait()
         async with self._start_lock:
             await self._close_browser()
 
@@ -401,9 +424,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
-        tab = await self._ensure_tab()
         # Only `browser_drive` needs the tab to itself, so without a driver concurrent calls go through as before.
-        async with self._tab_lock if self.driver is not None else nullcontext():
+        async with self._using_tab() as tab, self._tab_lock if self.driver is not None else nullcontext():
             result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
         if method == 'Page.captureScreenshot':
             return screenshot_return(result, params)
@@ -459,9 +481,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         assert self.driver is not None
         if url is not None:
             await self._check_navigation(url)
-        tab = await self._ensure_tab()
-        assert self._client is not None
-        async with self._tab_lock:
+        async with self._using_tab() as tab, self._tab_lock:
+            assert self._client is not None
             runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
             self._active_driver = runner
             try:

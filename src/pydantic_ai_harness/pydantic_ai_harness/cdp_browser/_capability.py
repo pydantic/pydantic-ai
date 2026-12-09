@@ -30,8 +30,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
     Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
-    throwaway profile and closes it when the run ends, unless `session_scope='agent'`. Raw CDP is a low-level API, so models do best with it when they
-    write code that calls the tool in loops: combine it with `CodeMode`.
+    throwaway profile and closes it when the run ends, unless `session_scope='agent'`. Raw CDP is a low-level API, so
+    models do best with it when they write code that calls the tool in loops: combine it with `CodeMode`.
 
     ```python
     from pydantic_ai import Agent
@@ -121,8 +121,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     `'run'` (the default) launches one per run and closes it when the run ends. `'agent'` keeps one Chrome, and its
     tab, signed-in sites and page state, across every run of the agent, concurrent ones included, until `aclose()` is
-    called (or the capability is used as an async context manager). A Chrome that exits between runs, such as a
-    window someone closed, is replaced by the next call.
+    called (or the capability's `async with` block ends). A Chrome that exits between runs, such as a window someone
+    closed, is replaced by the next call. After `aclose()` the capability is closed for good, as `BrowserUse`'s is: a
+    later browser call raises rather than start a Chrome nothing would close.
     """
 
     id: str | None = 'cdp_browser'
@@ -193,7 +194,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return toolset
 
     async def aclose(self) -> None:
-        """Close the Chrome an `'agent'`-scoped capability keeps; a no-op in `'run'` scope or before one started."""
+        """Close an `'agent'`-scoped capability's Chrome for good, once in-flight calls finish; a no-op in `'run'` scope.
+
+        A later browser call raises. Before any run, there is no Chrome to close, but the capability still closes.
+        """
         if self._shared is not None:
             await self._shared.aclose()
 

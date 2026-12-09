@@ -87,7 +87,8 @@ async def launch_chrome(
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome with a throwaway profile and yield a `CDPClient` connected to it.
 
-    Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
+    Downloads are denied, since they would write to the host filesystem. If the DevTools connection is lost, Chrome
+    is killed at once, since its requests would no longer pass the egress guard. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is the profile removed: removing it while a child process is still
     writing fails with "Directory not empty".
     """
@@ -117,10 +118,14 @@ async def launch_chrome(
             async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
                 client = CDPClient(ws)
                 async with client.run():
+                    watchdog = asyncio.create_task(kill_when_lost(client, process), name='cdp-watchdog')
                     try:
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
+                        watchdog.cancel()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.gather(watchdog, return_exceptions=True)
                         await close_browser(client, process)
         finally:
             await kill_process_group(process)
@@ -169,6 +174,12 @@ async def read_devtools_url(profile: Path, process: Process) -> str:
                 await anyio.sleep(0.05)
     except TimeoutError:
         raise RuntimeError(f'Chrome did not open its DevTools port within {STARTUP_TIMEOUT_SECONDS:g}s') from None
+
+
+async def kill_when_lost(client: CDPClient, process: Process) -> None:
+    """Kill Chrome once its DevTools connection closes: Chrome resumes paused requests when the debugger detaches."""
+    await client.wait_closed()
+    await kill_process_group(process)
 
 
 async def close_browser(client: CDPClient, process: Process) -> None:
@@ -226,6 +237,11 @@ class CDPClient:
     def closed(self) -> bool:
         """Whether the connection is gone, as when Chrome exited or its window was closed."""
         return self._reader is not None and self._reader.done()
+
+    async def wait_closed(self) -> None:
+        """Wait until the connection is gone; call it inside `run()`."""
+        assert self._reader is not None
+        await asyncio.wait({self._reader})
 
     @asynccontextmanager
     async def run(self) -> AsyncGenerator[None]:

@@ -476,11 +476,15 @@ agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']),
 Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
 `chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
-`pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
+`pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`, `session_scope='run'`.
 
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
+- `session_scope='agent'` shares one Chrome (tab, sign-ins, page state) across all the agent's runs, relaunching one
+  that exited between runs, until `aclose()` or the end of `async with CDPBrowser(...)`. `aclose()` waits for
+  in-flight calls and closes the capability for good: a later browser call raises. A lost DevTools connection kills
+  Chrome at once in either scope.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`

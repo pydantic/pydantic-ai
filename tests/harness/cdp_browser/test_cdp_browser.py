@@ -28,7 +28,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -519,24 +519,55 @@ class TestCDPBrowser:
             await agent.run('again')
             assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
         assert commands(chrome, None).count('Browser.close') == 1 and not profile_of(chrome).exists()
-        await agent.run('after closing')
-        assert len(chrome.launches) == 2
-        await browser.aclose()
-        assert commands(chrome, None).count('Browser.close') == 2
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('after closing')
+        assert len(chrome.launches) == 1
+
+    async def test_agent_scope_starts_one_browser_for_concurrent_runs(self, chrome: FakeChrome):
+        async with CDPBrowser(session_scope='agent') as browser:
+            agent = Agent(TestModel(call_tools=[]), capabilities=[browser])
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(agent.run, 'one')
+                tg.start_soon(agent.run, 'two')
+            assert len(chrome.launches) == 1
+        assert chrome.process.returncode is not None
+
+    async def test_aclose_waits_for_an_in_flight_call(self, chrome: FakeChrome):
+        toolset = CDPBrowserToolset[None](session_scope='agent')
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+
+                async def hung_call() -> None:
+                    with pytest.raises(ModelRetry):
+                        await toolset.browser_cdp('Runtime.evaluate', {'expression': 'hang'}, timeout=0.05)
+
+                tg.start_soon(hung_call)
+                await chrome.hanging.wait()
+                await toolset.aclose()
+        methods = [method for _, method, _ in chrome.received]
+        assert methods.index('Runtime.terminateExecution') < methods.index('Browser.close')
+
+    async def test_aclose_is_a_no_op_before_a_browser_starts(self, chrome: FakeChrome):
         async with CDPBrowser[None]():
             pass
+        async with CDPBrowser[None](session_scope='agent'):
+            pass
+        assert chrome.launches == []
 
     async def test_agent_scope_replaces_a_browser_that_exited(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
     ):
-        """A window someone closed between runs is relaunched by the next call instead of failing every call."""
+        """A lost connection kills Chrome at once, and the next call launches another instead of failing every call."""
         monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
         async with CDPBrowser(session_scope='agent') as browser:
             with pytest.raises(ConnectionError):
                 await Agent(calls_then_reply(evaluate('disconnect')), capabilities=[browser]).run('go')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await chrome.processes[0].wait()
+            assert chrome.killed_groups == [chrome.processes[0].pid]
             result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('again')
             assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
-            assert len(chrome.launches) == 2 and chrome.processes[0].returncode is not None
+            assert len(chrome.launches) == 2
 
     @pytest.mark.parametrize(
         ('allowed_domains', 'block_private_addresses'),
