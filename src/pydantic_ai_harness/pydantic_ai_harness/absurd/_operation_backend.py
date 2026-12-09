@@ -21,10 +21,17 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
-from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, Step, step_waiting_retry_after
+from .._retry_after import (
+    MINIMUM_RETRY_AFTER_CAP,
+    MODEL_OPERATION_IDS,
+    Step,
+    step_waiting_retry_after,
+    waits_before_attempt,
+)
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value; a `ToolReturn` has no raw form, so it goes under this key.
+# A tool-call checkpoint holds the raw return value; a `ToolReturn` or a result carrying `side_effects` has no raw
+# form, so it goes under this key.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is not checkpointed, so the call runs again on replay.
@@ -57,6 +64,7 @@ def _to_checkpoint(payload: dict[str, object]) -> object:
     if (
         _is_envelope(result)
         or is_recorded_failure(result)
+        or payload.get('side_effects') is not None
         or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
     ):
         return {_ENVELOPE_KEY: payload}
@@ -114,6 +122,16 @@ def _retry_after_limits(task_ctx: AsyncTaskContext) -> tuple[int | None, float]:
 class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
     def __init__(self, *, agent_name: str, default_model_id: str | None) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=_NO_CONFIG)
+
+    def execution_attempt(self) -> int:
+        task_ctx = current_async_task_context()
+        # Durable capabilities only wrap model requests inside a task.
+        if task_ctx is None:  # pragma: no cover
+            return 1
+        # Absurd has no public accessor for the claimed task's attempt. It counts attempts of the whole task (a durable
+        # sleep keeps the attempt), so a model step may skip numbers, and a `retry_after` wait adds to it.
+        attempt = task_ctx._task['attempt']  # pyright: ignore[reportPrivateUsage]
+        return attempt + waits_before_attempt()
 
     async def execute(
         self,

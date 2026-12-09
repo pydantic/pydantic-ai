@@ -220,7 +220,7 @@ async def run_evaluation():
 
 Track execution to optimize settings:
 
-```python {test="skip"}
+```python {test="skip - prints wall-clock timings, which vary from run to run"}
 import time
 
 from pydantic_evals import Case, Dataset
