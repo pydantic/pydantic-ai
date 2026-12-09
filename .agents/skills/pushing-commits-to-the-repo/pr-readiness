@@ -11,7 +11,7 @@ With `--cache DIR`, it reads `DIR/<pr>.json`, written by a poller as this script
 that the live head still matches: a moved head is reported as STALE. It reads GitHub afresh before reporting READY.
 
 Run `main`'s copy, not one from a PR's checkout:
-    git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 - <pr>
+    git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>
 
 The verdict follows the merge bar in `SKILL.md`:
 - every status check the base branch's ruleset requires passes on the head, published by the app it is pinned to;
@@ -31,6 +31,7 @@ Exit codes: 0 READY, 1 NOT_READY, 2 STALE or UNKNOWN, 3 QUEUED, MERGED or CLOSED
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -170,7 +171,8 @@ def read_contexts(owner: str, name: str, oid: str) -> list[dict[str, Any]]:
 
 def required_contexts(owner: str, name: str, branch: str) -> dict[str, int | None]:
     """The status checks the rulesets active on `branch` require, each with the app that must publish it, if pinned."""
-    rules = json.loads(gh('api', f'repos/{owner}/{name}/rules/branches/{branch}'))
+    pages = json.loads(gh('api', '--paginate', '--slurp', f'repos/{owner}/{name}/rules/branches/{branch}?per_page=100'))
+    rules = [rule for page in pages for rule in page]
     return {
         check['context']: check.get('integration_id')
         for rule in rules
@@ -202,8 +204,10 @@ def snapshot(repo: str, number: int) -> dict[str, Any]:
         raise GhError(f'{repo}#{number} is not a pull request.')
     head = pull['headRefOid']
     default = data['repository']['defaultBranchRef']['name']
-    lists = {key: read_list(owner, name, number, field, selection) for key, (field, selection) in LISTS.items()}
+    # Statuses first: a publisher posts its findings before its status, so findings read after a status include
+    # every finding that status accounts for.
     contexts = read_contexts(owner, name, head)
+    lists = {key: read_list(owner, name, number, field, selection) for key, (field, selection) in LISTS.items()}
     required = required_contexts(owner, name, pull['baseRefName'])
     runs = {
         match[1]
@@ -279,6 +283,11 @@ def visible_text(body: str | None) -> str:
     return '\n'.join(line for line in lines if not line.lstrip().startswith('Reviewer: ')).strip()
 
 
+def digest(body: str | None) -> str:
+    """What an acknowledgement is bound to: an edited body needs reading again."""
+    return hashlib.sha256((body or '').encode()).hexdigest()[:16]
+
+
 def has_content(body: str | None) -> bool:
     return visible_text(body) not in EMPTY_BODIES
 
@@ -301,8 +310,8 @@ def is_bot(node: dict[str, Any]) -> bool:
     return (node.get('author') or {}).get('__typename') == 'Bot'
 
 
-def evaluate(snap: dict[str, Any], acked: set[int]) -> dict[str, Any]:
-    """The verdict for one snapshot, given the ids of review bodies and comments already acknowledged."""
+def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
+    """The verdict for one snapshot, given the acknowledged review bodies and comments, each id with its body digest."""
     pull = snap['pull']
     head = pull['headRefOid']
     result: dict[str, Any] = {
@@ -422,7 +431,8 @@ def evaluate(snap: dict[str, Any], acked: set[int]) -> dict[str, Any]:
             'head': (node.get('commit') or {}).get('oid', ''),
             'url': node['url'],
             'first_line': first_line(node['body']),
-            'acked': node['databaseId'] in acked,
+            'digest': digest(node['body']),
+            'acked': acked.get(node['databaseId']) == digest(node['body']),
         }
         result['to_read'].append(item)
     unacked = [item for item in result['to_read'] if not item['acked']]
@@ -438,25 +448,40 @@ def ack_path(repo: str, number: int) -> Path:
     return base / f'{repo.replace("/", "_")}_{number}.json'
 
 
-def load_acks(repo: str, number: int) -> set[int]:
+def load_acks(repo: str, number: int) -> dict[int, str]:
     path = ack_path(repo, number)
     if not path.exists():
-        return set()
-    return set(json.loads(path.read_text())['acked'])
+        return {}
+    acked = json.loads(path.read_text())['acked']
+    # Acknowledgements without a digest predate digests and count as unread.
+    return {int(key): value for key, value in acked.items()} if isinstance(acked, dict) else {}
 
 
-def save_acks(repo: str, number: int, ids: set[int]) -> None:
+def save_acks(repo: str, number: int, acked: dict[int, str]) -> None:
     path = ack_path(repo, number)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({'acked': sorted(ids)}) + '\n')
+    path.write_text(json.dumps({'acked': {str(key): acked[key] for key in sorted(acked)}}) + '\n')
 
 
-def reapply_acks(result: dict[str, Any], acked: set[int]) -> dict[str, Any]:
+def acknowledge(repo: str, number: int, ids: set[int]) -> dict[int, str]:
+    """Bind each id to the body GitHub serves now, which is the one just read."""
+    owner, name = repo.split('/')
+    bodies = {
+        node['databaseId']: node['body']
+        for key in ('reviews', 'comments')
+        for node in read_list(owner, name, number, *LISTS[key])
+    }
+    if missing := sorted(ids - bodies.keys()):
+        raise GhError(f'no review or top-level comment with id {", ".join(map(str, missing))} on #{number}')
+    return load_acks(repo, number) | {id_: digest(bodies[id_]) for id_ in ids}
+
+
+def reapply_acks(result: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
     """Refresh a cached result's acknowledgements, which may have changed since it was written."""
     if result['verdict'] not in ('READY', 'NOT_READY'):
         return result
     for item in result['to_read']:
-        item['acked'] = item['id'] in acked
+        item['acked'] = acked.get(item['id']) == item.get('digest')
     result['blocking'] = [item for item in result['blocking'] if item['check'] != 'acks']
     if unacked := [item for item in result['to_read'] if not item['acked']]:
         result['blocking'].append(
@@ -517,9 +542,13 @@ def main(argv: list[str] | None = None) -> int:
         if len(options.args) < 3 or not all(arg.isdigit() for arg in options.args[1:]):
             parser.error('usage: ack <pr> <id>...')
         number = int(options.args[1])
-        ids = load_acks(options.repo, number) | {int(arg) for arg in options.args[2:]}
-        save_acks(options.repo, number, ids)
-        print(f'#{number}: {len(ids)} acknowledged')
+        try:
+            acked = acknowledge(options.repo, number, {int(arg) for arg in options.args[2:]})
+        except GhError as error:
+            print(f'#{number}: {safe(error)}', file=sys.stderr)
+            return EXIT['UNKNOWN']
+        save_acks(options.repo, number, acked)
+        print(f'#{number}: {len(acked)} acknowledged')
         return 0
     if len(options.args) != 1 or not options.args[0].isdigit():
         parser.error('give one PR number')

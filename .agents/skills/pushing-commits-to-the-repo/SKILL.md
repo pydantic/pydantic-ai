@@ -537,14 +537,15 @@ if the head changes, capture the new SHA and restart the loop.
    Recommend yes.
 3. **Meet the merge bar on the captured SHA.**
    Check it with [`pr-readiness`](pr-readiness), always `main`'s copy, never the one in the PR's checkout, which a
-   contributor could change: `git fetch -q origin main && git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 - <pr>`.
+   contributor could change: `git fetch -q origin main && git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>`.
    Run `ack` the same way.
    It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
    It applies the `main` ruleset's required checks, from the app each is pinned to, `Gate: review findings dispositioned`,
    douwebot on the head (a receipt from a successful PR Bots run),
    the size label, `needs-*` labels, unresolved threads and human requests for changes.
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
-   acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies.
+   acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies,
+   and are bound to the body read: an edited body is listed again.
    `--json` prints the full result, `--full` adds the bodies, and `--cache DIR` reads a poller's saved `--json`
    output, checks that the head has not moved, and reads GitHub afresh before it reports READY. Exit codes: 0 READY, 1 NOT READY, 2 STALE or unknown,
    3 queued, merged or closed. Run it when something changes, not in a loop: never poll with `gh pr checks --watch`.

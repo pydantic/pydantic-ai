@@ -101,12 +101,18 @@ def snap(**changes: Any) -> dict[str, Any]:
     return data | changes
 
 
+def acks(data: dict[str, Any], *ids: int) -> dict[int, str]:
+    """Acknowledgements of `ids` as they read in `data`."""
+    bodies = {node['databaseId']: node['body'] for node in data['reviews'] + data['comments']}
+    return {id_: pr_readiness.digest(bodies[id_]) for id_ in ids}
+
+
 def checks(result: dict[str, Any]) -> list[str]:
     return [item['check'] for item in result['blocking']]
 
 
 def test_a_clean_head_is_ready():
-    result = pr_readiness.evaluate(snap(), set())
+    result = pr_readiness.evaluate(snap(), {})
     assert result['verdict'] == 'READY'
     assert result['blocking'] == [] and result['to_read'] == []
     assert result['manual'] == pr_readiness.MANUAL
@@ -114,11 +120,11 @@ def test_a_clean_head_is_ready():
 
 @pytest.mark.parametrize('state', ['MERGED', 'CLOSED'])
 def test_a_finished_pull_request_is_terminal(state: str):
-    assert pr_readiness.evaluate(snap(pull={'state': state}), set())['verdict'] == state
+    assert pr_readiness.evaluate(snap(pull={'state': state}), {})['verdict'] == state
 
 
 def test_a_queued_pull_request_is_terminal():
-    assert pr_readiness.evaluate(snap(pull={'isInMergeQueue': True}), set())['verdict'] == 'QUEUED'
+    assert pr_readiness.evaluate(snap(pull={'isInMergeQueue': True}), {})['verdict'] == 'QUEUED'
 
 
 @pytest.mark.parametrize(
@@ -157,7 +163,7 @@ def test_a_queued_pull_request_is_terminal():
     ],
 )  # fmt: skip
 def test_each_unmet_requirement_blocks(changes: dict[str, Any], expected: str):
-    result = pr_readiness.evaluate(snap(**changes), set())
+    result = pr_readiness.evaluate(snap(**changes), {})
     assert result['verdict'] == 'NOT_READY'
     assert expected in checks(result)
 
@@ -171,7 +177,7 @@ def test_a_rerun_replaces_the_failure_it_reran():
         status(pr_readiness.DISPOSITIONS, 'SUCCESS', '2026-12-08T09:30:00Z'),
         review_checks(),
     ]
-    assert pr_readiness.evaluate(snap(contexts=contexts), set())['verdict'] == 'READY'
+    assert pr_readiness.evaluate(snap(contexts=contexts), {})['verdict'] == 'READY'
 
 
 def test_another_publisher_cannot_shadow_a_pinned_failure():
@@ -180,7 +186,7 @@ def test_another_publisher_cannot_shadow_a_pinned_failure():
         check('check', 'SUCCESS', '2026-12-08T10:30:00Z', app=99),
         *CONTEXTS[1:],
     ]
-    result = pr_readiness.evaluate(snap(contexts=contexts), set())
+    result = pr_readiness.evaluate(snap(contexts=contexts), {})
     assert checks(result) == ['required_checks']
     assert "ignored 'check' results from another publisher than the one the ruleset names" in result['notes']
 
@@ -198,14 +204,14 @@ def test_an_unfinished_review_checks_run_is_a_note_not_a_blocker():
             "'PR Review Checks' did not finish (not required)",
         ),
     ]:
-        result = pr_readiness.evaluate(snap(contexts=contexts), set())
+        result = pr_readiness.evaluate(snap(contexts=contexts), {})
         assert result['verdict'] == 'READY'
         assert any(item.startswith(note) for item in result['notes'])
 
 
 def test_a_red_check_the_ruleset_does_not_require_is_a_note():
     contexts = [*CONTEXTS[:3], review_checks('FAILURE', 'Blocking findings: 1'), check('wake', 'CANCELLED')]
-    result = pr_readiness.evaluate(snap(contexts=contexts), set())
+    result = pr_readiness.evaluate(snap(contexts=contexts), {})
     assert result['verdict'] == 'READY'
     assert result['notes'] == [
         "non-required check 'PR Review Checks' is FAILURE: triage it (infra or real)",
@@ -216,13 +222,16 @@ def test_a_red_check_the_ruleset_does_not_require_is_a_note():
 def test_a_human_request_for_changes_blocks_until_their_later_approval():
     asks = review(2, user('maintainer'), 'CHANGES_REQUESTED', when='2026-12-08T11:00:00Z')
     reviews = snap()['reviews'] + [asks]
-    result = pr_readiness.evaluate(snap(reviews=reviews), {2})
+    result = pr_readiness.evaluate(snap(reviews=reviews), acks(snap(reviews=reviews), 2))
     assert checks(result) == ['human_changes']
     approves = review(3, user('maintainer'), 'APPROVED', when='2026-12-08T12:00:00Z')
-    assert pr_readiness.evaluate(snap(reviews=[*reviews, approves]), {2})['verdict'] == 'READY'
+    assert (
+        pr_readiness.evaluate(snap(reviews=[*reviews, approves]), acks(snap(reviews=reviews), 2))['verdict'] == 'READY'
+    )
     # A bot asking for changes is douwebot's or a finding's business, not a human's.
     bot_asks = review(4, bot('veria-ai'), 'CHANGES_REQUESTED', 'Medium: x')
-    assert 'human_changes' not in checks(pr_readiness.evaluate(snap(reviews=[*snap()['reviews'], bot_asks]), {4}))
+    with_bot = snap(reviews=[*snap()['reviews'], bot_asks])
+    assert 'human_changes' not in checks(pr_readiness.evaluate(with_bot, acks(with_bot, 4)))
 
 
 def test_review_bodies_and_comments_must_be_acknowledged_once_read():
@@ -236,22 +245,40 @@ def test_review_bodies_and_comments_must_be_acknowledged_once_read():
         {'databaseId': 11, 'body': '<!-- marker only -->', 'url': 'https://c/11', 'createdAt': '', 'author': user('someone')},
         {'databaseId': 12, 'body': 'Can you also x?', 'url': 'https://c/12', 'createdAt': '', 'author': None},
     ]  # fmt: skip
-    result = pr_readiness.evaluate(snap(reviews=reviews, comments=comments), set())
+    result = pr_readiness.evaluate(snap(reviews=reviews, comments=comments), {})
     assert checks(result) == ['acks']
     assert [(item['kind'], item['id'], item['author'], item['first_line']) for item in result['to_read']] == [
         ('review_body', 5, 'macroscopeapp', 'Looks fine, but x.'),
         ('top_level', 8, 'veria-ai', 'One issue.'),
         ('top_level', 12, 'ghost', 'Can you also x?'),
     ]
-    assert pr_readiness.evaluate(snap(reviews=reviews, comments=comments), {5, 8, 12})['verdict'] == 'READY'
+    data = snap(reviews=reviews, comments=comments)
+    assert pr_readiness.evaluate(data, acks(data, 5, 8, 12))['verdict'] == 'READY'
+    # An edited body is unread again, though its id is unchanged.
+    edited = snap(reviews=reviews, comments=[{**comments[0], 'body': '### PR overview\n\nTwo issues.'}, *comments[1:]])
+    assert [
+        item['id'] for item in pr_readiness.evaluate(edited, acks(data, 5, 8, 12))['to_read'] if not item['acked']
+    ] == [8]
 
 
-def test_acknowledgements_persist_per_pull_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_acknowledgements_persist_per_pull_request_bound_to_the_body_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    data = snap()
+    data['comments'] = [
+        {'databaseId': n, 'body': f'note {n}', 'url': f'u{n}', 'createdAt': '', 'author': user('x')} for n in (5, 8, 12)
+    ]
+    monkeypatch.setattr(pr_readiness, 'gh', FakeGh(data))
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path))
     assert pr_readiness.main(['-R', 'o/r', 'ack', '7', '5', '8']) == 0
     assert pr_readiness.main(['-R', 'o/r', 'ack', '7', '12']) == 0
-    assert pr_readiness.load_acks('o/r', 7) == {5, 8, 12}
-    assert pr_readiness.load_acks('o/r', 8) == set()
+    assert pr_readiness.load_acks('o/r', 7) == acks(data, 5, 8, 12)
+    assert pr_readiness.load_acks('o/r', 8) == {}
+    assert pr_readiness.main(['-R', 'o/r', 'ack', '7', '99']) == 2
+    assert 'no review or top-level comment with id 99 on #7' in capsys.readouterr().err
+    # Acknowledgements from before digests count as unread.
+    pr_readiness.ack_path('o/r', 9).write_text(json.dumps({'acked': [5]}))
+    assert pr_readiness.load_acks('o/r', 9) == {}
     with pytest.raises(SystemExit):
         pr_readiness.main(['ack', '7'])
 
@@ -265,6 +292,7 @@ def cached(tmp_path: Path, **result: Any) -> Path:
         'head': '',
         'url': 'u',
         'first_line': 'x',
+        'digest': 'd8',
         'acked': False,
     }
     data = {'schema': 1, 'repo': 'o/r', 'number': 7, 'verdict': 'NOT_READY', 'head': HEAD, 'checked_at': '2026-12-08T10:00:00Z',
@@ -274,15 +302,16 @@ def cached(tmp_path: Path, **result: Any) -> Path:
 
 
 def test_a_cached_verdict_on_the_live_head_picks_up_new_acknowledgements(tmp_path: Path):
-    result = pr_readiness.reapply_acks(pr_readiness.from_cache(cached(tmp_path), 'o/r', 7, HEAD), {8})
+    result = pr_readiness.reapply_acks(pr_readiness.from_cache(cached(tmp_path), 'o/r', 7, HEAD), {8: 'd8'})
     assert result['verdict'] == 'READY' and result['source'] == 'cache'
-    assert pr_readiness.reapply_acks(result, set())['verdict'] == 'NOT_READY'
+    assert pr_readiness.reapply_acks(result, {})['verdict'] == 'NOT_READY'
+    assert pr_readiness.reapply_acks(result, {8: 'edited'})['verdict'] == 'NOT_READY'
 
 
 def test_a_cached_verdict_for_another_head_is_stale(tmp_path: Path):
     result = pr_readiness.from_cache(cached(tmp_path), 'o/r', 7, OLD)
     assert result['verdict'] == 'STALE'
-    assert pr_readiness.reapply_acks(result, {8})['verdict'] == 'STALE'
+    assert pr_readiness.reapply_acks(result, {8: 'd8'})['verdict'] == 'STALE'
     assert pr_readiness.from_cache(cached(tmp_path, verdict='MERGED'), 'o/r', 7, OLD)['verdict'] == 'MERGED'
     assert pr_readiness.from_cache(tmp_path, 'o/r', 8, HEAD)['verdict'] == 'UNKNOWN'
 
@@ -321,12 +350,12 @@ class FakeGh:
             }
             assert variables['oid'] == HEAD
             return json.dumps({'data': {'repository': {'object': {'statusCheckRollup': {'contexts': contexts}}}}})
-        if args[1].endswith('/rules/branches/main'):
-            return json.dumps([
-                {'type': 'pull_request', 'parameters': {}},
+        if args[1:4] == ('--paginate', '--slurp', 'repos/o/r/rules/branches/main?per_page=100'):
+            # Two pages, the required checks on the second.
+            return json.dumps([[{'type': 'pull_request', 'parameters': {}}], [
                 {'type': 'required_status_checks', 'parameters': {'required_status_checks': [
                     {'context': name, 'integration_id': app} for name, app in self.data['required'].items()]}},
-            ])  # fmt: skip
+            ]])  # fmt: skip
         if args[1].endswith('/pulls/7'):
             return self.heads.pop(0) if self.heads else HEAD + '\n'
         if args[1] == 'repos/o/r/actions/runs/7':
