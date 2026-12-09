@@ -1,4 +1,5 @@
 import importlib
+import re
 from typing import NoReturn
 
 import pytest
@@ -109,7 +110,13 @@ def test_researcher_appends_instructions_to_the_defaults() -> None:
 
 
 def test_researcher_instructions_with_the_defaults_prefix_warns_and_drops_it() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match='now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`'):
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`Researcher` now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`: pass only your extra text as '
+            '`instructions`. Stripping the defaults from the start of `instructions` will stop in a future release.'
+        ),
+    ):
         researcher = Researcher(instructions=DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n')
 
     capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))

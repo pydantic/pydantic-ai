@@ -69,7 +69,8 @@ class Researcher(CombinedCapability[AgentDepsT]):
             sub_agents = subagents
         if instructions and instructions.startswith(DEFAULT_RESEARCHER_INSTRUCTIONS):
             warnings.warn(
-                '`Researcher` now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`: pass only your extra text as `instructions`.',
+                '`Researcher` now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`: pass only your extra text as '
+                '`instructions`. Stripping the defaults from the start of `instructions` will stop in a future release.',
                 HarnessDeprecationWarning,
                 stacklevel=2,
             )
