@@ -212,7 +212,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages = history()
         one_off = SystemPromptPart('Only for this request.', scope='request')
-        messages[0].parts = [messages[0].parts[0], one_off, *messages[0].parts[1:]]
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        first.parts = [first.parts[0], one_off, *first.parts[1:]]
 
         result = await agent.run('Book it.', message_history=messages, compact=True)
 

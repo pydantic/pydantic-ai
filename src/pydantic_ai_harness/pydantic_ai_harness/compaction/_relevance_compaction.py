@@ -16,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 import anyio
 from pydantic import BaseModel, Field
@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
+    SystemPromptPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -840,7 +841,7 @@ def _summary_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
     return [part for message in messages for part in message.parts if _is_earlier_summary(part)]
 
 
-def _is_earlier_summary(part: ModelRequestPart | ModelResponsePart) -> bool:
+def _is_earlier_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[CompactionPart | SystemPromptPart]:
     return is_summary_part(part) or is_legacy_summary(part)
 
 

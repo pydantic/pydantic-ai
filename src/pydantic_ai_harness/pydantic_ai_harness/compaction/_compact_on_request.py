@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from pydantic_ai.capabilities import ValidatedToolArgs
     from pydantic_ai.toolsets import AgentToolset
 
-_T = TypeVar('_T')
+_ClassT = TypeVar('_ClassT', bound=type)
 
 _COMPACT_CONTEXT_KIND = ToolKind('compaction', 'compact_context')
 """The kind of the `compact_context` tool, so the capability recognizes it under any name."""
@@ -58,7 +58,7 @@ def _is_strategy(value: object) -> bool:
     return isinstance(value, AbstractCapability) or callable(getattr(value, 'compact', None))
 
 
-def _reject_strategy(cls: type[_T]) -> type[_T]:
+def _reject_strategy(cls: _ClassT) -> _ClassT:
     """Make the constructor raise a `TypeError` that explains the removed `strategy` argument, when one is passed.
 
     The strategy was the first positional argument, or `strategy=`. Any other positional argument goes to the
@@ -66,7 +66,6 @@ def _reject_strategy(cls: type[_T]) -> type[_T]:
     """
     init = cls.__init__
 
-    @functools.wraps(init)
     def __init__(self: object, *args: Any, **kwargs: Any) -> None:
         if 'strategy' in kwargs or (args and _is_strategy(args[0])):
             raise TypeError(
@@ -76,6 +75,7 @@ def _reject_strategy(cls: type[_T]) -> type[_T]:
             )
         init(self, *args, **kwargs)
 
+    functools.update_wrapper(__init__, init)
     register_init_shim(__init__.__code__)
     setattr(cls, '__init__', __init__)
     return cls

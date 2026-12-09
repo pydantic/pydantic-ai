@@ -282,6 +282,7 @@ class TestReportContextUsageInARun:
         monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append, context_window=20_000)
         agent = Agent(
             FunctionModel(respond),
+            deps_type=type(None),
             capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
         )
 
@@ -297,6 +298,7 @@ class TestReportContextUsageInARun:
         )
         agent = Agent(
             TestModel(),
+            deps_type=type(None),
             capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
         )
 

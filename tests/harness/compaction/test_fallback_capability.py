@@ -50,7 +50,7 @@ class Fail(AbstractCapability[None]):
 
 async def test_compacts_only_when_asked() -> None:
     tail = Tail()
-    agent = Agent(TestModel(), capabilities=[FallbackCompaction(fallback_chain=[tail])])
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[FallbackCompaction(fallback_chain=[tail])])
     result = await agent.run('new', message_history=history())
     assert tail.calls == []
     assert len(result.all_messages()) == 4
@@ -65,7 +65,9 @@ async def test_compacts_only_when_asked() -> None:
 async def test_a_declining_strategy_leaves_the_request_to_the_next() -> None:
     decline, tail = Decline(), Tail()
     agent = Agent(
-        TestModel(), capabilities=[CompactionThreshold(tokens=1), FallbackCompaction(fallback_chain=[decline, tail])]
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[CompactionThreshold(tokens=1), FallbackCompaction(fallback_chain=[decline, tail])],
     )
     result = await agent.run('new', message_history=history())
     assert decline.calls == 1
@@ -76,7 +78,7 @@ async def test_a_declining_strategy_leaves_the_request_to_the_next() -> None:
 async def test_a_failing_strategy_falls_back_and_the_last_error_is_raised() -> None:
     tail = Tail()
     chain = FallbackCompaction(fallback_chain=[Fail(ModelAPIError('test', 'unavailable')), tail])
-    result = await Agent(TestModel(), capabilities=[CompactionThreshold(tokens=1), chain]).run(
+    result = await Agent(TestModel(), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), chain]).run(
         'new', message_history=history()
     )
     assert len(tail.calls) == 1

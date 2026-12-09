@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import functools
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -60,7 +60,7 @@ _spent_earlier: ContextVar[RequestUsage | None] = ContextVar(
 
 
 @contextmanager
-def spent_earlier(usages: Sequence[RequestUsage]) -> Iterator[None]:
+def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
     """Check the nested runs of the handlers run within it against the run's limits with *usages* counted too.
 
     For a compaction that runs handlers one after another, such as `TieredCompaction`: what the earlier ones spent
@@ -79,7 +79,7 @@ def spent_earlier(usages: Sequence[RequestUsage]) -> Iterator[None]:
 
 
 @contextmanager
-def untraced() -> Iterator[None]:
+def untraced() -> Generator[None]:
     """Run handlers without their own `compact_messages` spans, for a compaction that's recorded when it's applied."""
     token = _traced.set(True)
     try:
@@ -89,7 +89,7 @@ def untraced() -> Iterator[None]:
 
 
 @contextmanager
-def measured_by_caller() -> Iterator[None]:
+def measured_by_caller() -> Generator[None]:
     """Run handlers whose result the caller measures, against the anchored history, before it's used.
 
     A background compaction's result is measured when it's taken, against the history's reported usage, which the
@@ -139,7 +139,6 @@ def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None
     def decorate(cls: _ClassT) -> _ClassT:
         init = cls.__init__
 
-        @functools.wraps(init)
         def __init__(self: object, *args: Any, **kwargs: Any) -> None:
             if given := [name for name in fields if name in kwargs]:
                 raise trigger_fields_removed(type(self).__name__, given)
@@ -150,6 +149,7 @@ def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None
                     raise TypeError(message)
             init(self, *args, **kwargs)
 
+        functools.update_wrapper(__init__, init)
         register_init_shim(__init__.__code__)
         setattr(cls, '__init__', __init__)
         return cls

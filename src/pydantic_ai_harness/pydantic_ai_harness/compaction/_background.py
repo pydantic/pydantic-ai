@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
+from pydantic_ai.models import AbstractModel
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._handler import measured_by_caller, untraced
@@ -40,9 +40,11 @@ class BackgroundCompaction:
         strategy: AbstractCapability[AgentDepsT],
         messages: Sequence[ModelMessage],
         ctx: RunContext[AgentDepsT],
+        conversation: CompactionModelRequest,
     ) -> BackgroundCompaction:
+        """Start *strategy*'s compaction of *messages* for the request *conversation* describes."""
         snapshot = copy.deepcopy(list(messages))
-        task = asyncio.create_task(_compact_traced(strategy, list(snapshot), ctx), name=_SPAN_NAME)
+        task = asyncio.create_task(_compact_traced(strategy, list(snapshot), ctx, conversation), name=_SPAN_NAME)
         task.add_done_callback(_retrieve)
         return cls(snapshot=snapshot, model_id=ctx.model.model_id, task=task)
 
@@ -74,7 +76,10 @@ class BackgroundCompaction:
 
 
 async def _compact_traced(
-    strategy: AbstractCapability[AgentDepsT], messages: list[ModelMessage], ctx: RunContext[AgentDepsT]
+    strategy: AbstractCapability[AgentDepsT],
+    messages: list[ModelMessage],
+    ctx: RunContext[AgentDepsT],
+    conversation: CompactionModelRequest,
 ) -> CompactionResult | None:
     with ctx.tracer.start_as_current_span(
         _SPAN_NAME,
@@ -84,14 +89,7 @@ async def _compact_traced(
         # compaction, so `'threshold'`: a strategy declines one that would spend the run's last turn, and a reset one
         # with nothing new to clear. A failure is recorded and only leaves it unused. Whether the result is smaller is
         # left to `FallbackCompaction`, which measures it against the anchored history when it takes it.
-        assert isinstance(ctx.model, Model), 'a realtime session never compacts'
-        request = CompactionRequest(
-            reason='threshold',
-            messages=messages,
-            conversation_request=CompactionModelRequest(
-                model=ctx.model, settings=ctx.model_settings, parameters=ModelRequestParameters()
-            ),
-        )
+        request = CompactionRequest(reason='threshold', messages=messages, conversation_request=conversation)
         # The span of the compaction that applies it records it.
         with untraced(), measured_by_caller():
             result = await strategy.compact_history(ctx, request)

@@ -30,7 +30,6 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.system_one import SystemOneModel
@@ -1207,20 +1206,6 @@ Say more.
         )
         # The judge's own runs are not instrumented, so the transcript never reaches a trace through them.
         assert not any(span['name'] == 'agent run' and 'relevance_compaction' in str(span) for span in spans)
-
-
-class _FakeRealtimeModel(AbstractModel):
-    """A realtime model, which has no token window to compact toward."""
-
-    # Required by the ABC, never read here.
-    @property
-    def model_name(self) -> str:  # pragma: no cover
-        return 'gpt-4o-realtime-preview'
-
-    # Required by the ABC, never read here.
-    @property
-    def system(self) -> str:  # pragma: no cover
-        return 'openai'
 
 
 def _system_one(answer: Callable[[dict[str, object]], tuple[float, float]], requests: list[dict[str, object]]):

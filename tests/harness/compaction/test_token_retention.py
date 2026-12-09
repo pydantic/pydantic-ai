@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
 
 import pytest
 
@@ -48,11 +48,23 @@ def strategy_type(request: pytest.FixtureRequest) -> StrategyType:
     return SummarizingCompaction
 
 
-def _make(strategy_type: StrategyType, **kwargs: Any) -> SlidingWindowCompaction[None] | SummarizingCompaction[None]:
-    """*strategy_type* configured with *kwargs*; a summary carries the first user message, so it isn't kept."""
+def _make(
+    strategy_type: StrategyType,
+    *,
+    keep_tokens: int | None,
+    tokenizer: Callable[[str], int] | None = None,
+    receipts: bool = False,
+    preserve_first_user_message: bool = True,
+) -> SlidingWindowCompaction[None] | SummarizingCompaction[None]:
+    """*strategy_type* configured with these; a summary carries the first user message, so it isn't kept."""
     if strategy_type is SummarizingCompaction:
-        kwargs.pop('preserve_first_user_message', None)
-    return strategy_type(**kwargs)
+        return SummarizingCompaction[None](keep_tokens=keep_tokens, tokenizer=tokenizer, receipts=receipts)
+    return SlidingWindowCompaction[None](
+        keep_tokens=keep_tokens,
+        tokenizer=tokenizer,
+        receipts=receipts,
+        preserve_first_user_message=preserve_first_user_message,
+    )
 
 
 def response(text: str) -> ModelResponse:
@@ -106,7 +118,13 @@ class TestCompactionTokenRetention:
         self, strategy_type: StrategyType, keep_tokens: int | None
     ) -> None:
         history: list[ModelMessage] = [response('older'), response('recent'), response('newest')]
-        strategy = _make(strategy_type, keep_messages=1, keep_tokens=keep_tokens, preserve_first_user_message=False)
+        strategy = (
+            SummarizingCompaction[None](keep_messages=1, keep_tokens=keep_tokens)
+            if strategy_type is SummarizingCompaction
+            else SlidingWindowCompaction[None](
+                keep_messages=1, keep_tokens=keep_tokens, preserve_first_user_message=False
+            )
+        )
 
         result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 

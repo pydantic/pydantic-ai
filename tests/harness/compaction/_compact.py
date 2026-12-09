@@ -3,33 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest
 from pydantic_ai.messages import CompactionReason, ModelMessage
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage
 
 
 async def compacted(
-    strategy: AbstractCapability[Any],
+    strategy: AbstractCapability[None],
     messages: list[ModelMessage],
     *,
     model: Model | None = None,
     focus: str | None = None,
     reason: CompactionReason = 'manual',
-    deps: object = None,
 ) -> list[ModelMessage]:
     """*messages* compacted by an agent with *strategy* as its only capability, or as they were when it declined."""
-    agent = Agent[Any, str](model if model is not None else TestModel(), capabilities=[strategy])
-    result = await agent.compact_history(messages, focus=focus, reason=reason, deps=deps)
+    agent = Agent(model if model is not None else TestModel(), deps_type=type(None), capabilities=[strategy])
+    result = await agent.compact_history(messages, focus=focus, reason=reason)
     return result.all_messages() if result.compactions else messages
 
 
 async def handled(
-    strategy: AbstractCapability[Any],
+    strategy: AbstractCapability[None],
     messages: list[ModelMessage],
     *,
     model: Model | None = None,
@@ -42,7 +41,7 @@ async def handled(
     The hook as core calls it, for tests of exactly which messages a strategy keeps.
     """
     model = model if model is not None else TestModel()
-    ctx = RunContext[Any](deps=None, model=model, usage=usage if usage is not None else RunUsage())
+    ctx = RunContext[None](deps=None, model=model, usage=usage if usage is not None else RunUsage())
     request = CompactionRequest(
         reason=reason,
         focus=focus,
@@ -54,7 +53,7 @@ async def handled(
 
 
 @dataclass
-class CompactPastMessages(AbstractCapability[Any]):
+class CompactPastMessages(AbstractCapability[AgentDepsT]):
     """Requests compaction before a request whose history holds more than `messages` messages.
 
     A test trigger standing in for the `max_messages` the strategies no longer take, to place a compaction exactly.
@@ -63,7 +62,7 @@ class CompactPastMessages(AbstractCapability[Any]):
     messages: int
 
     async def prepare_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if len(request_context.messages) > self.messages:
             ctx.request_compaction(reason='threshold')

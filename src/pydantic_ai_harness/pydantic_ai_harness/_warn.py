@@ -313,8 +313,7 @@ def _check_moved_arguments(
 ) -> None:
     """Raise the `TypeError` a call would get if the positional arguments for `names` were passed by keyword."""
     for name in names:
-        # Reached once #12997 removes a field from a positional slot.
-        if name not in accepted:  # pragma: no cover
+        if name not in accepted:
             other_than = f' other than {", ".join(f"`{p}`" for p in kept)}' if kept else ''
             raise TypeError(
                 f'{owner}() got a positional argument for `{name}`, which it no longer takes. '

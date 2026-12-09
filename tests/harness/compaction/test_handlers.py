@@ -6,7 +6,7 @@ from __future__ import annotations
 import importlib
 import warnings
 from collections.abc import Callable
-from typing import Any
+from functools import partial
 
 import pytest
 from inline_snapshot import snapshot
@@ -48,7 +48,6 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
-from pydantic_ai_harness.compaction._summarizing_compaction import _INCREMENTAL_UPDATE_INSTRUCTION
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
@@ -80,7 +79,9 @@ def _summarizer(prompts: list[str] | None = None) -> FunctionModel:
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        recorded.append(str(request.parts[-1].content))
+        prompt = request.parts[-1]
+        assert isinstance(prompt, UserPromptPart)
+        recorded.append(str(prompt.content))
         return _reply(f'Summary {len(recorded)}.')
 
     return FunctionModel(summarize)
@@ -90,22 +91,26 @@ def _file_key(call: ToolCallPart) -> str | None:
     return str(call.args_as_dict()['path']) if call.tool_name == 'read' else None
 
 
-_TRIGGERED: list[tuple[str, type[AbstractCapability[Any]], dict[str, Any]]] = [
-    ('ClearToolResults', ClearToolResults, {}),
-    ('DeduplicateFileReads', DeduplicateFileReads, {'file_key': _file_key}),
-    ('SlidingWindowCompaction', SlidingWindowCompaction, {}),
-    ('SummarizingCompaction', SummarizingCompaction, {}),
+_TRIGGERED: list[tuple[str, Callable[..., AbstractCapability[None]]]] = [
+    ('ClearToolResults', ClearToolResults[None]),
+    ('DeduplicateFileReads', partial(DeduplicateFileReads[None], file_key=_file_key)),
+    ('SlidingWindowCompaction', SlidingWindowCompaction[None]),
+    ('SummarizingCompaction', SummarizingCompaction[None]),
 ]
+"""Each strategy that took the removed trigger fields, by name, with what builds it apart from them."""
+
+_UPDATE_INSTRUCTION = 'An anchored summary from earlier compaction is provided below in <previous-summary>.'
+"""The opening of the instruction to update the previous summary."""
 
 
 class TestRemovedTriggerFields:
     @pytest.mark.parametrize('field', ['max_messages', 'max_tokens', 'max_fraction', 'context_window'])
-    @pytest.mark.parametrize(('name', 'cls', 'kwargs'), _TRIGGERED, ids=[case[0] for case in _TRIGGERED])
+    @pytest.mark.parametrize(('name', 'build'), _TRIGGERED, ids=[case[0] for case in _TRIGGERED])
     def test_a_trigger_field_points_to_compaction_threshold(
-        self, name: str, cls: type[AbstractCapability[Any]], kwargs: dict[str, Any], field: str
+        self, name: str, build: Callable[..., AbstractCapability[None]], field: str
     ) -> None:
         with pytest.raises(TypeError, match=rf'`{name}` no longer takes `{field}`.*`CompactionThreshold'):
-            cls(**kwargs, **{field: 1})
+            build(**{field: 1})
 
     def test_every_strategy_rejects_its_triggers(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
@@ -121,10 +126,10 @@ class TestRemovedTriggerFields:
     @pytest.mark.parametrize(
         'build',
         [
-            pytest.param(lambda **kwargs: SummarizingCompaction(**kwargs), id='summarizing'),
-            pytest.param(lambda **kwargs: SlidingWindowCompaction(**kwargs), id='sliding_window'),
-            pytest.param(lambda **kwargs: RelevanceCompaction(TestModel(), **kwargs), id='relevance'),
-            pytest.param(lambda **kwargs: ResetCompaction(WorkLog[None](InMemoryWorkLogStore()), **kwargs), id='reset'),
+            pytest.param(SummarizingCompaction[None], id='summarizing'),
+            pytest.param(SlidingWindowCompaction[None], id='sliding_window'),
+            pytest.param(partial(RelevanceCompaction[None], TestModel()), id='relevance'),
+            pytest.param(partial(ResetCompaction[None], WorkLog[None](InMemoryWorkLogStore())), id='reset'),
         ],
     )
     def test_loads_are_always_recorded_again(self, build: Callable[..., AbstractCapability[None]]) -> None:
@@ -190,7 +195,7 @@ class TestHandlers:
         self, strategy: AbstractCapability[None], handler: str
     ) -> None:
         history = _tool_turns(4)
-        result = await Agent(TestModel(), capabilities=[strategy]).compact_history(history)
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[strategy]).compact_history(history)
         [record] = result.compactions
         assert record.handler == handler
         compacted = result.all_messages()
@@ -269,7 +274,9 @@ Earlier work.
 
     async def test_reset_replaces_its_notice_and_needs_a_response_since_the_last(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
-        agent = Agent(TestModel(), capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)])
+        agent = Agent(
+            TestModel(), deps_type=type(None), capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)]
+        )
         first = await agent.compact_history(_tool_turns(3))
         assert [record.handler for record in first.compactions] == ['reset']
         # Nothing new since the reset: an automatic reset would only clear what it kept.
@@ -300,7 +307,7 @@ class TestProviderCompactionInTheTail:
             if handler == 'sliding_window'
             else [work_log, ResetCompaction(work_log, keep_messages=3)]
         )
-        result = await Agent(TestModel(), capabilities=capabilities).compact_history(history)
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(history)
         [record] = result.compactions
         assert record.handler == handler
         compacted = result.all_messages()
@@ -323,7 +330,7 @@ class TestProviderCompactionInTheTail:
             ModelResponse(parts=[CompactionPart(content=None, provider_name='anthropic'), TextPart('ok')]),
             *_tool_turns(3),
         ]
-        result = await Agent(TestModel(), capabilities=[strategy]).compact_history(history)
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[strategy]).compact_history(history)
         assert result.compactions == []
 
     @pytest.mark.parametrize('handler', ['sliding_window', 'reset', 'summarizing'])
@@ -341,12 +348,13 @@ class TestProviderCompactionInTheTail:
             _user('next'),
         ]
         work_log = WorkLog[None](InMemoryWorkLogStore())
-        capabilities: list[AbstractCapability[None]] = {
+        by_handler: dict[str, list[AbstractCapability[None]]] = {
             'sliding_window': [SlidingWindowCompaction(keep_messages=1)],
             'reset': [work_log, ResetCompaction(work_log, keep_messages=1)],
             'summarizing': [SummarizingCompaction(_summarizer(), keep_messages=1)],
-        }[handler]
-        result = await Agent(TestModel(), capabilities=capabilities).compact_history(history)
+        }
+        capabilities = by_handler[handler]
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(history)
         assert result.compactions == []
         latest = next(m for m in reversed(result.all_messages()) if isinstance(m, ModelResponse))
         assert latest.workspace_ref == ref
@@ -383,7 +391,7 @@ class TestMemorySnapshots:
             if handler == 'sliding_window'
             else SummarizingCompaction(_summarizer(), keep_messages=1)
         )
-        result = await Agent(TestModel(), capabilities=[strategy]).compact_history(history)
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[strategy]).compact_history(history)
         [record] = result.compactions
         assert record.handler == handler
         kept = [
@@ -546,8 +554,8 @@ class TestIncrementalSummary:
         first = await agent.compact_history(_tool_turns(2))
         history = [*first.all_messages(), _user('more'), _reply('ok ' * 300)]
         await agent.compact_history(history)
-        assert _INCREMENTAL_UPDATE_INSTRUCTION not in prompts[0]
-        assert _INCREMENTAL_UPDATE_INSTRUCTION in prompts[1]
+        assert _UPDATE_INSTRUCTION not in prompts[0]
+        assert _UPDATE_INSTRUCTION in prompts[1]
         assert '<previous-summary>\nSummary 1.\n</previous-summary>' in prompts[1]
 
     async def test_the_summary_prompt_asks_to_carry_the_original_request(self) -> None:

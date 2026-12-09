@@ -223,7 +223,7 @@ class TestSummarizingCompaction:
             return ModelResponse(parts=[TextPart('done')])
 
         compaction = SummarizingCompaction[None](model=FunctionModel(_imitate_tool_call), keep_messages=2)
-        agent = Agent(FunctionModel(answer), capabilities=[compaction, CompactOnRequest()])
+        agent = Agent(FunctionModel(answer), deps_type=type(None), capabilities=[compaction, CompactOnRequest()])
         agent.instrument = InstrumentationSettings()
 
         result = await agent.run('Next?', message_history=_history())

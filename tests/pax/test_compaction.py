@@ -457,6 +457,7 @@ async def test_threshold_measures_the_window_or_200k(
     threshold = build_threshold(CompactionSettings.model_validate(settings))
     agent = Agent(
         FunctionModel(respond, model_name='primary', profile=ModelProfile(context_window=window)),
+        deps_type=type(None),
         capabilities=[recorder, threshold],
     )
 
@@ -659,6 +660,7 @@ async def test_gauge_marks_its_reading_estimated_until_a_response_reports_usage(
     shell = create_shell(
         Agent(
             FunctionModel(stream_function=stream),
+            deps_type=type(None),
             capabilities=[_AtFirstPart(lambda: readings.append(shell.status.text()))],
         ),
         deps=None,
@@ -704,6 +706,7 @@ async def test_gauge_clears_the_estimate_mark_within_a_turn() -> None:
 
     agent = Agent(
         FunctionModel(stream_function=stream),
+        deps_type=type(None),
         capabilities=[_AtFirstPart(lambda: estimated.append(plugin.host.status.context_estimated))],
     )
 

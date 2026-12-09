@@ -8,12 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 from opentelemetry.trace import NoOpTracer
 
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import AbstractModel, KnownModelName, Model
-from pydantic_ai.realtime.settings import RealtimeModelSettings
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._durable import in_durable_context
@@ -34,7 +32,7 @@ from pydantic_ai_harness.compaction._shared import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 
-    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.run import AgentRunResult
 
 MAX_BACKGROUND_COMPACTIONS = 8
@@ -102,8 +100,8 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     )
     """The background compaction of each conversation, by `RunContext.conversation_id`."""
 
-    _requested_with: dict[str | None, tuple[AbstractModel, ModelSettings | RealtimeModelSettings | None]] = field(
-        default_factory=dict[str | None, tuple[AbstractModel, ModelSettings | RealtimeModelSettings | None]],
+    _requested_with: dict[str | None, CompactionModelRequest] = field(
+        default_factory=dict[str | None, CompactionModelRequest],
         init=False,
         repr=False,
         compare=False,
@@ -111,8 +109,9 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     """The model and settings of each running run's latest request, by `RunContext.run_id`, which an earlier hook may
     have changed.
 
-    `after_run` starts a background compaction with them, as the run's requests would have. By run, not conversation:
-    concurrent runs on one conversation can be routed to different models, and each run's history goes to its own.
+    `after_run` starts a background compaction with them, as the run's requests would have; a run that made no
+    request starts none. By run, not conversation: concurrent runs on one conversation can be routed to different
+    models, and each run's history goes to its own.
     """
 
     def __post_init__(self) -> None:
@@ -273,9 +272,12 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         # The request's model and settings, which an earlier hook may have changed: a background summary is written
         # with them, as a blocking one would be.
         request_ctx = context_for_request(ctx, request_context)
-        self._requested_with[ctx.run_id] = (request_ctx.model, request_ctx.model_settings)
+        conversation = CompactionModelRequest(
+            model=request_context.model, settings=request_context.model_settings, parameters=ModelRequestParameters()
+        )
+        self._requested_with[ctx.run_id] = conversation
         if tokens <= trigger:
-            await self._check_background(messages, tokens, trigger, request_ctx)
+            await self._check_background(messages, tokens, trigger, request_ctx, conversation)
         return request_context
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -289,20 +291,25 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Start a background compaction for the finished history, so it can finish before the next run."""
-        if self.background_start is not None:
-            model, settings = self._requested_with.pop(ctx.run_id, (ctx.model, ctx.model_settings))
-            ctx = replace(ctx, model=model, model_settings=settings)
+        conversation = self._requested_with.pop(ctx.run_id, None)
+        if self.background_start is not None and conversation is not None:
+            ctx = replace(ctx, model=conversation.model, model_settings=conversation.settings)
             trigger = resolve_token_trigger(
                 self.max_tokens, self.max_fraction, ctx.model, self.fallback_context_window, self.context_window
             )
             messages = result.all_messages()
             tokens = estimate_context_tokens(messages, self.tokenizer)
             if trigger is not None and tokens <= trigger:
-                await self._check_background(messages, tokens, trigger, ctx)
+                await self._check_background(messages, tokens, trigger, ctx, conversation)
         return result
 
     async def _check_background(
-        self, messages: list[ModelMessage], tokens: int, trigger: int, ctx: RunContext[AgentDepsT]
+        self,
+        messages: list[ModelMessage],
+        tokens: int,
+        trigger: int,
+        ctx: RunContext[AgentDepsT],
+        conversation: CompactionModelRequest,
     ) -> None:
         """Below the trigger: start a background compaction above `background_start`, and drop a stale one.
 
@@ -325,7 +332,9 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         # Replace and register without awaiting in between, so a concurrent run on the same conversation
         # replaces this one in turn instead of being overwritten untracked.
         replaced = self._background.pop(ctx.conversation_id, None)
-        self._background[ctx.conversation_id] = BackgroundCompaction.start(self.fallback_chain[0], messages, ctx)
+        self._background[ctx.conversation_id] = BackgroundCompaction.start(
+            self.fallback_chain[0], messages, ctx, conversation
+        )
         if replaced is not None:
             await replaced.cancel()
 

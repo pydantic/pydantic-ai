@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
-from typing_extensions import TypedDict
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, RunContext, Tool
@@ -136,7 +135,7 @@ def _describe(part: object) -> str:
             return f'reveal {part.tools_added}'
         case InstructionBaselinePart():
             return 'baseline'
-        case _:  # pragma: no cover
+        case _:
             return type(part).__name__
 
 
@@ -219,13 +218,6 @@ async def _compact_now(
 
 def _agent(script: Script, *capabilities: AbstractCapability[None], work_log: WorkLog[None]) -> Agent[None, str]:
     return Agent(script.model(), deps_type=type(None), tools=[lookup], capabilities=[work_log, *capabilities])
-
-
-class _Trigger(TypedDict, total=False):
-    max_tokens: int
-    max_fraction: float
-    context_window: int
-    fallback_context_window: int
 
 
 _FULL_COVERAGE = (

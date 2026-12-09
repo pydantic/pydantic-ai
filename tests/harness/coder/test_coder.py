@@ -9,7 +9,7 @@ import warnings
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import pytest
 
@@ -564,7 +564,7 @@ def _lookup_then_answer(input_tokens: int, *, window: int | None, name: str = 'p
     return FunctionModel(respond, model_name=name, profile=ModelProfile(context_window=window))
 
 
-def _coder_agent(model: FunctionModel, workspace: Path, *capabilities: AbstractCapability[Any]) -> Agent[object]:
+def _coder_agent(model: FunctionModel, workspace: Path, *capabilities: AbstractCapability[object]) -> Agent[object]:
     agent = Agent[object](
         model, capabilities=[LocalWorkspace(workspace), *capabilities, Coder[object](repo_context=False)]
     )
