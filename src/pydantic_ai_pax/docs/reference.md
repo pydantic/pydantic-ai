@@ -3679,6 +3679,8 @@ earlier checkpoint, and a tool whose completion was skipped is listed under
 unknown effects. Saving the conversation waits up to 30 seconds too. If it is
 still locked out when a turn ends, the turn still finishes, and Pax saves it with
 your next prompt, before switching conversations, or when the session closes.
+A [sandbox](#sandboxes-sandbox) run reads its saved trust there too, and stops
+if it is still locked out.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
 newest available step checkpoint and warns you to inspect external effects. A
@@ -3929,7 +3931,9 @@ untrusted folder, the copy's instruction files and skills reach the model as the
 its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/sandbox` if the
 repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
 rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/sandbox` picks up the
-new decision.
+new decision. The lowest trust a sandbox conversation has run with is kept in `sessions.db`, so rewinding or
+restarting can't raise it either. If that database stays locked (a run waits up to a minute), or another
+session lowered the trust meanwhile, the run stops instead of guessing.
 
 A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes
