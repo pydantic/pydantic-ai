@@ -687,10 +687,16 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """The durability capability this run executes with, like `TemporalDurability`, or `None` if it has none.
 
         Found in the run's own capabilities, so one passed to `run(capabilities=...)` counts too, and through any
-        wrapper around it. Its [`in_durable_context`][pydantic_ai.durable_exec.BaseDurabilityCapability.in_durable_context]
-        says whether this code runs inside its durable container, and its
+        wrapper around it. Its
+        [`in_durable_context`][pydantic_ai.durable_exec.BaseDurabilityCapability.in_durable_context] says whether
+        this code runs inside its durable container, and its
         [`engine_spec`][pydantic_ai.durable_exec.BaseDurabilityCapability.engine_spec] how its engine runs code, so a
         capability can adapt to the engine without checking its name.
+
+        Unlike [`in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context], which only considers the
+        agent's own durability capability, this also finds one passed for the run, so to ask whether this code runs in
+        that engine's durable container, check `ctx.durability.in_durable_context`. A run has at most one: the agent
+        refuses a second before the run starts.
         """
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
