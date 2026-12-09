@@ -87,8 +87,9 @@ DEFAULT_VERSION = '0.1.0'
 
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
-_EXIT_CODE_RE = re.compile(r'(?:^|\n)\[exit code: (-?\d+)\][^\n]*\Z')
-_TIMEOUT_RE = re.compile(r'(?:^|\n)\[Command timed out after [^\]\n]+\]\Z')
+_EXIT_CODE_RE = re.compile(
+    r'(?:^|\n)\[exit code: (-?\d+)\][^\n]*(?:\n\[job directory not removed: permission denied\])?\Z'
+)
 
 
 def _raw_input(call: ToolCallPart) -> object:
@@ -125,17 +126,12 @@ def _terminal_exit_code(
     raw_output: object,
     recorded: dict[str, int | None],
 ) -> int | None:
-    """Return the exit code for a display terminal: recorded event code, parsed trailer, or status default."""
+    """Return a known exit code for a display terminal, or `None` when none was reported."""
     if tool_call_id in recorded:
         return recorded[tool_call_id]
-    if status != 'completed':
-        return None
-    if isinstance(raw_output, str):
-        if match := _EXIT_CODE_RE.search(raw_output):
-            return int(match.group(1))
-        if _TIMEOUT_RE.search(raw_output):
-            return None
-    return 0
+    if status == 'completed' and isinstance(raw_output, str) and (match := _EXIT_CODE_RE.search(raw_output)):
+        return int(match.group(1))
+    return None
 
 
 def _finish_reason_to_stop_reason(finish_reason: FinishReason | None) -> schema.StopReason:

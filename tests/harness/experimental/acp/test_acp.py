@@ -3040,7 +3040,7 @@ class TestDisplayTerminalOutput:
         assert done['c-ok'].content is None
         assert done['c-ok'].field_meta == {
             'terminal_output': {'terminal_id': 'c-ok', 'data': 'ok\n'},
-            'terminal_exit': {'terminal_id': 'c-ok', 'exit_code': 0},
+            'terminal_exit': {'terminal_id': 'c-ok', 'exit_code': None},
         }
         assert done['c-err'].field_meta == {
             'terminal_output': {'terminal_id': 'c-err', 'data': '[exit code: 0]\nboom\n[exit code: 2]'},
@@ -3050,10 +3050,60 @@ class TestDisplayTerminalOutput:
             'terminal_output': {'terminal_id': 'c-timeout', 'data': '[stdout]\npartial\n[Command timed out after 30s]'},
             'terminal_exit': {'terminal_id': 'c-timeout', 'exit_code': None},
         }
-        assert done['c-empty'].field_meta == {'terminal_exit': {'terminal_id': 'c-empty', 'exit_code': 0}}
+        assert done['c-empty'].field_meta == {'terminal_exit': {'terminal_id': 'c-empty', 'exit_code': None}}
         assert done['c-json'].field_meta == {
             'terminal_output': {'terminal_id': 'c-json', 'data': '{\n  "ok": true\n}'},
-            'terminal_exit': {'terminal_id': 'c-json', 'exit_code': 0},
+            'terminal_exit': {'terminal_id': 'c-json', 'exit_code': None},
+        }
+
+    async def test_background_command_tools_report_known_or_null_exit_codes(self) -> None:
+        calls = (
+            DeltaToolCall(name='start_command', json_args=json.dumps({'command': 'serve'}), tool_call_id='c-start'),
+            DeltaToolCall(name='check_command', json_args=json.dumps({'command_id': 'bg1'}), tool_call_id='c-running'),
+            DeltaToolCall(name='check_command', json_args=json.dumps({'command_id': 'bg2'}), tool_call_id='c-done'),
+            DeltaToolCall(name='stop_command', json_args=json.dumps({'command_id': 'bg1'}), tool_call_id='c-stop'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain
+        def start_command(command: str) -> str:
+            return f'Started background command: {command!r}\nID: bg1'
+
+        @agent.tool_plain
+        def check_command(command_id: str) -> str:
+            if command_id == 'bg1':
+                return '[stdout]\nready\n[status: running]'
+            return '[stdout]\ndone\n[status: finished]\n[exit code: 0]'
+
+        @agent.tool_plain
+        def stop_command(command_id: str) -> str:
+            return '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n[job directory not removed: permission denied]'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await self._start_with_terminal_output(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('manage')], session_id=session_id)
+
+        done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
+        assert done['c-start'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-start', 'data': "Started background command: 'serve'\nID: bg1"},
+            'terminal_exit': {'terminal_id': 'c-start', 'exit_code': None},
+        }
+        assert done['c-running'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-running', 'data': '[stdout]\nready\n[status: running]'},
+            'terminal_exit': {'terminal_id': 'c-running', 'exit_code': None},
+        }
+        assert done['c-done'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-done', 'data': '[stdout]\ndone\n[status: finished]\n[exit code: 0]'},
+            'terminal_exit': {'terminal_id': 'c-done', 'exit_code': 0},
+        }
+        assert done['c-stop'].field_meta == {
+            'terminal_output': {
+                'terminal_id': 'c-stop',
+                'data': '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n[job directory not removed: permission denied]',
+            },
+            'terminal_exit': {'terminal_id': 'c-stop', 'exit_code': 143},
         }
 
     async def test_denied_execute_call_reports_denial_and_null_exit_code(self) -> None:
