@@ -1096,3 +1096,30 @@ class TestRealtimeModel:
 
 
 pytestmark = [pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')]
+
+
+class _RealtimeModel(AbstractModel):
+    """A realtime model: an `AbstractModel` that isn't a request-response `Model`."""
+
+    # Required by the ABC, never read here.
+    @property
+    def model_name(self) -> str:  # pragma: no cover
+        return 'gpt-realtime'
+
+    # Required by the ABC, never read here.
+    @property
+    def system(self) -> str:  # pragma: no cover
+        return 'openai'
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        pytest.param(SummarizingCompaction[None](keep_messages=1), id='summarizing'),
+        pytest.param(RelevanceCompaction[None](TestModel(), keep_tokens=1), id='relevance'),
+    ],
+)
+async def test_compact_now_refuses_a_realtime_model(strategy: AbstractCapability[None]) -> None:
+    """A realtime session never compacts, so there's no request to compact a history for."""
+    with pytest.raises(UserError, match='is a realtime model: a realtime session never compacts'):
+        await compact_now(strategy, _history(3), model=_RealtimeModel())  # type: ignore[arg-type]
