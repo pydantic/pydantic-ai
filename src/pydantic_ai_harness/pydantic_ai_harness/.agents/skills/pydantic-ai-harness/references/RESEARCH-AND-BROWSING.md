@@ -482,6 +482,12 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`, `session_scope='run'`.
 
+- Uploads are off by default: `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`, `Page.setInterceptFileChooserDialog`,
+  `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods` and
+  check each call with `await uploads_outside(method, params, root=root)` (e.g. in `before_tool_execute`), since a page
+  can send an uploaded file anywhere it may reach. It returns an `OutsideUpload` per file from outside `root`, following
+  symlinks, retrying relative and NUL paths, and counting network paths as outside without resolving them. Raise
+  `ModelRetry` (refuse) or `ApprovalRequired` (ask) when it is non-empty; the docs page has a `Hooks` example.
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
