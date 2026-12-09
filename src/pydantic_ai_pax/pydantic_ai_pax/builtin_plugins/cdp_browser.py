@@ -8,13 +8,14 @@ or Chromium is unavailable, loading the capability returns a clear, actionable e
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Generic, cast
+from typing import Generic
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
@@ -110,10 +111,10 @@ def _uploaded_files(args: ValidatedToolArgs) -> list[str]:
     method = args.get('method')
     if method not in FILE_UPLOAD_CDP_METHODS:
         return []
-    params: dict[str, object] = args.get('params') or {}
-    holder = params.get('data') if method == 'Input.dispatchDragEvent' else params
-    files = cast(dict[str, object], holder).get('files') if isinstance(holder, dict) else None
-    return [str(file) for file in cast(list[object], files)] if isinstance(files, list) else []
+    params = args.get('params')
+    holder = params.get('data') if is_str_keyed_dict(params) and method == 'Input.dispatchDragEvent' else params
+    files = holder.get('files') if is_str_keyed_dict(holder) else None
+    return [str(file) for file in files] if is_object_list(files) else []
 
 
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
@@ -138,7 +139,13 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         if relative := [file for file in files if not Path(file).is_absolute()]:
             raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
         workspace = await anyio.Path(self.host.workspace).resolve()
-        return [file for file in files if not (await anyio.Path(file).resolve()).is_relative_to(workspace)]
+        outside: list[str] = []
+        for file in files:
+            resolved = await anyio.Path(file).resolve()
+            if not resolved.is_relative_to(workspace):
+                # Name the file Chrome will read, which a symlink can hide.
+                outside.append(file if str(resolved) == file else f'{file} -> {resolved}')
+        return outside
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

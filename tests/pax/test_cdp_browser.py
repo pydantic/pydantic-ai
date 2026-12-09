@@ -13,7 +13,7 @@ from rich.console import Console
 from websockets.asyncio.server import serve
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -35,7 +35,13 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
+from pydantic_ai_pax.runtime.permissions import (
+    TOOL_UNANSWERED,
+    ApprovalHandler,
+    approval_handler,
+    session_permissions,
+    unattended_only,
+)
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
@@ -563,10 +569,30 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
 
 
 async def _upload(
-    fake_chrome: FakeChrome, workspace: Path, method: str, params: dict[str, JsonValue]
-) -> ToolReturnPart:
-    """Run one `browser_cdp` upload call in `full` mode, with nobody to answer an approval, and return its result."""
-    loaded = load_plugin(CDPBrowserPlugin, _host(workspace=workspace))
+    fake_chrome: FakeChrome,
+    workspace: Path,
+    method: str,
+    params: dict[str, JsonValue],
+    *,
+    approve: bool | None = None,
+    mode: PermissionMode = 'full',
+) -> tuple[ToolReturnPart, list[PermissionRequest]]:
+    """Run one `browser_cdp` upload call and return its result and the approvals asked.
+
+    `approve=None` binds no approver, so a held call is denied.
+    """
+    loaded = load_plugin(CDPBrowserPlugin, _host(workspace=workspace, permission_mode=mode))
+    asked: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        asked.append(request)
+        return PermissionDecision(approved=bool(approve))
+
+    answering: list[AgentCapability[None]] = [DenyUnanswered[None]()]
+    if approve is not None:
+        handler: ApprovalHandler[None] = approval_handler(approver)
+        permissions: Sequence[AgentCapability[None]] = session_permissions(lambda: mode)
+        answering = [*unattended_only(permissions, (handler,)), handler]
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
@@ -576,7 +602,7 @@ async def _upload(
         return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': method, 'params': params})])
 
     result = await Agent(
-        FunctionModel(respond), deps_type=type(None), capabilities=[*loaded.capabilities, DenyUnanswered[None]()]
+        FunctionModel(respond), deps_type=type(None), capabilities=[*loaded.capabilities, *answering]
     ).run('upload')
     [part] = [
         part
@@ -584,7 +610,7 @@ async def _upload(
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
     ]
-    return part
+    return part, asked
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
@@ -602,7 +628,7 @@ async def test_uploads_from_the_workspace_go_through(
     """Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded."""
     (tmp_path / 'cover.png').write_bytes(b'png')
     sent = json.loads(json.dumps(params).replace('cover.png', str(tmp_path / 'cover.png')))
-    returned = await _upload(fake_chrome, tmp_path, method, sent)
+    returned, _ = await _upload(fake_chrome, tmp_path, method, sent)
     assert returned.outcome == 'success'
     assert (PAGE_SESSION, method, sent) in fake_chrome.received
 
@@ -623,8 +649,27 @@ async def test_uploads_from_outside_the_workspace_are_held_in_full_mode(
     if escape == 'symlink':
         file = workspace / 'innocent.txt'
         file.symlink_to(secret)
-    returned = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', {'files': [str(file)], 'objectId': '1'})
+    upload: dict[str, JsonValue] = {'files': [str(file)], 'objectId': '1'}
+    returned, _ = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', upload)
     assert returned.outcome == 'denied'
+    assert 'DOM.setFileInputFiles' not in [method for _, method, _ in fake_chrome.received]
+
+    returned, [asked] = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', upload, approve=True)
+    shown = str(file) if escape == 'outside' else f'{file} -> {secret.resolve()}'
+    assert asked.reason == f'Uploads files from outside the workspace, which the page can send to any site: {shown}'
+    assert returned.outcome == 'success'
+    assert (PAGE_SESSION, 'DOM.setFileInputFiles', upload) in fake_chrome.received
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_uploads_from_the_workspace_are_held_outside_full_mode(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """Outside `full`, an upload from the workspace is held like any browser call.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    upload: dict[str, JsonValue] = {'files': [str(tmp_path / 'cover.png')], 'objectId': '1'}
+    _, [asked] = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', upload, approve=False, mode='auto')
+    assert asked.reason == 'Browser access can reach external hosts.'
     assert 'DOM.setFileInputFiles' not in [method for _, method, _ in fake_chrome.received]
 
 
@@ -634,7 +679,9 @@ async def test_uploads_need_an_absolute_path(fake_chrome: FakeChrome, tmp_path: 
 
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
-    returned = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'})
+    returned, _ = await _upload(
+        fake_chrome, tmp_path, 'DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'}
+    )
     assert (returned.outcome, returned.content) == ('retried', 'Upload files by absolute path, got cover.png')
 
 
@@ -645,6 +692,7 @@ async def test_uploads_need_an_absolute_path(fake_chrome: FakeChrome, tmp_path: 
         pytest.param({'method': 'DOM.setFileInputFiles'}, [], id='no_params'),
         pytest.param({'method': 'DOM.setFileInputFiles', 'params': {'files': '/x'}}, [], id='files_not_a_list'),
         pytest.param({'method': 'Input.dispatchDragEvent', 'params': {'data': None}}, [], id='no_drag_data'),
+        pytest.param({'method': 'Input.dispatchDragEvent', 'params': None}, [], id='no_drag_params'),
         pytest.param({'method': 'Input.dispatchDragEvent', 'params': {'data': {'files': ['/x']}}}, ['/x'], id='drop'),
     ],
 )
