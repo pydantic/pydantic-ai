@@ -4317,12 +4317,13 @@ def test_capability_load_delta_otel_message_names_the_capability():
 
 
 def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
-    """The part survives serialization under its own `part_kind`, and a tool reveal serializes as before."""
+    """The part survives serialization under its own `part_kind`, an unload included, and a tool reveal serializes as before."""
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['policy']),
             ]
         )
     ]
@@ -4331,6 +4332,7 @@ def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
         [
             {'loaded': ['refunds'], 'unloaded': [], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
+            {'loaded': [], 'unloaded': ['policy'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'},
         ]
     )
 

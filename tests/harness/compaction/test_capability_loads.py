@@ -674,6 +674,7 @@ class TestCapabilityLoadsAcrossCompaction:
         assert again == compacted
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_capability_from_a_per_step_factory_stays_loaded_across_compaction() -> None:
     """A load of a capability a `DynamicCapability(per_run_step=True)` returns is recorded again after the summary."""
 

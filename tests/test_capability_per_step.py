@@ -1090,6 +1090,9 @@ The following capabilities are deferred and can be loaded using the `load_capabi
     )
 
 
+@pytest.mark.moves_cache_prefix(
+    reason='the last run no longer has the loaded capability, so its tools leave the request'
+)
 async def test_capability_loaded_before_a_compaction_marker_is_unloaded_when_the_factory_drops_it() -> None:
     """A load before a compaction marker can still be honored by a provider that doesn't recognize it, so it's unloaded."""
 
