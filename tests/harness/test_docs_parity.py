@@ -123,6 +123,7 @@ _EXPERIMENTAL_MARKERS = ('HarnessExperimentalWarning', 'removed in any release',
 _LEAD_HOOK_NAMES = ('before_model_request', 'after_model_request', 'before_tool_execute', 'after_tool_execute')
 # ClassName-style headings are a smell, except where the class name IS the name.
 _ALLOWED_CLASSNAME_HEADINGS = {
+    'AgentCore',
     'BoxLite',
     'FileSystem',
     'GitHub',
@@ -147,6 +148,7 @@ _CAPABILITY_DOC_PAGES = _capability_doc_pages()
 # checks page-specific: a page that links the wrong module, or carries a generic
 # or empty heading, fails instead of passing on a substring match.
 _CAPABILITY_PAGE_META = {
+    'adaptive-reasoning.md': ('adaptive_reasoning', 'Adaptive Reasoning'),
     'advisor.md': ('advisor', 'Advisor'),
     'ask-user.md': ('ask_user', 'Ask User'),
     'deny-unanswered.md': ('deny_unanswered', 'Deny Unanswered'),
@@ -176,6 +178,7 @@ _CAPABILITY_PAGE_META = {
     'model-router.md': ('model_router', 'Model Router'),
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
     'boxd-sandbox.md': ('boxd_sandbox', 'boxd Sandbox'),
+    'bedrock-agentcore-sandbox.md': ('bedrock_agentcore_sandbox', 'Bedrock AgentCore Sandbox'),
     'smol-sandbox.md': ('smol_sandbox', 'Smol Sandbox'),
     'boxlite-sandbox.md': ('boxlite_sandbox', 'BoxLite Sandbox'),
     'ssh-workspace.md': ('ssh_workspace', 'SSH Workspace'),
@@ -192,6 +195,7 @@ _CAPABILITY_PAGE_META = {
     'computer-use.md': ('computer_use', 'Computer Use'),
     'youdotcom.md': ('youdotcom', 'You.com'),
     'keenable-search.md': ('keenable', 'Keenable Search'),
+    'firecrawl-search.md': ('firecrawl', 'Firecrawl Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
     'cdp-browser.md': ('cdp_browser', 'CDP Browser'),
@@ -212,6 +216,7 @@ _CAPABILITY_PAGE_META = {
     'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
     'planning.md': ('planning', 'Planning'),
+    'plan-mode.md': ('plan_mode', 'Plan Mode'),
     'system-reminders.md': ('system_reminders', 'System Reminders'),
     'detect-loops.md': ('detect_loops', 'Detect Loops'),
     'tool-budgets.md': ('tool_budgets', 'Tool Budgets'),

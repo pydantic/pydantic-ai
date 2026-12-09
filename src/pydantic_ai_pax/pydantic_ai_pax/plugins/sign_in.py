@@ -194,6 +194,7 @@ def sign_in_command(name: str, method: SignInMethod) -> Command:
         f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
         sign_in_subcommands(method),
         default='status',
+        during_turn=True,
     )
 
 
@@ -218,20 +219,3 @@ async def wait_for_sign_in(method: Signing, dialogs: Dialogs | None = None) -> b
         )
     finally:
         finished()
-
-
-# TODO(v3): remove the `SignInRequired` alias and this `__getattr__`.
-def __getattr__(name: str) -> object:
-    if name == 'SignInRequired':
-        import warnings
-
-        from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
-        warnings.warn(
-            '`SignInRequired` has been renamed to `SignInRequiredError`. '
-            'Update your imports; this deprecated alias will be removed in a future release.',
-            PydanticAIDeprecationWarning,
-            stacklevel=2,
-        )
-        return SignInRequiredError
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

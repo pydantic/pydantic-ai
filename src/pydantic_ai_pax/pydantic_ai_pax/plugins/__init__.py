@@ -1,27 +1,26 @@
 """The declarative plugin API: subclass `Plugin` and override what it contributes, as with `AbstractCapability`."""
 
+import importlib
 import logging
 import re
-import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
 from uuid import uuid4
 
 from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
-from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
+from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
@@ -33,10 +32,19 @@ from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
-from pydantic_ai_pax.plugins.menus import ModelFieldSource as ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.menus import (
+    Action,
+    ChoicePreview,
+    CloseMenu,
+    Dialogs,
+    FieldRow,
+    FieldSource,
+    ModelFieldSource,
+    Option,
+    SettingsMenu,
+)
 from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage as AuxiliaryUsage,
     has_recorded_usage,
@@ -44,8 +52,115 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.spinners import Spinner
-from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
+from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
+from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
+
+if TYPE_CHECKING:
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key
+    from pydantic_ai_pax.mcp.tokens import OAuthSignIn
+    from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
+    from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
+    from pydantic_ai_pax.plugins.sign_in import (
+        SignInMethod,
+        SignInRequiredError,
+        is_signed_in,
+        run_subcommand,
+        sign_in_command,
+        sign_in_now,
+        sign_in_subcommands,
+        warn_if_signed_out,
+    )
+    from pydantic_ai_pax.ui.prompt.line_input import read_line
+
+__all__ = (
+    'COMPLETION_LIMIT',
+    'AccountUsage',
+    'Action',
+    'AuxiliaryUsage',
+    'ChoicePreview',
+    'CloseMenu',
+    'Command',
+    'CommandEnd',
+    'ComposerAnswerer',
+    'Conversation',
+    'ConversationChanged',
+    'ConversationDeleted',
+    'ConversationDeletedReason',
+    'DepsT',
+    'Dialogs',
+    'FieldRow',
+    'FieldSource',
+    'ForkEnd',
+    'ForkInfo',
+    'ForkStatus',
+    'FullScreen',
+    'HostEvent',
+    'InstallProgress',
+    'KeyReference',
+    'KeySlot',
+    'LiveSession',
+    'LiveSessions',
+    'LoadedPlugin',
+    'ModelFieldSource',
+    'ModelProvider',
+    'NoSettings',
+    'OAuthSignIn',
+    'Option',
+    'PKCESignIn',
+    'PanelIcon',
+    'PanelView',
+    'Plugin',
+    'PluginCatalog',
+    'PluginHost',
+    'PluginInfo',
+    'PluginLoadFailed',
+    'PluginLogin',
+    'PluginOrigin',
+    'PluginScope',
+    'PluginStatus',
+    'PublicClient',
+    'QueuedInput',
+    'Renderer',
+    'SavedKey',
+    'SendInput',
+    'SessionCatalog',
+    'SessionEnd',
+    'SessionEndReason',
+    'SessionStart',
+    'SettingsMenu',
+    'SettingsProvider',
+    'SettingsT',
+    'SidePanel',
+    'SignInMethod',
+    'SignInRequiredError',
+    'Spinner',
+    'Status',
+    'StatusLink',
+    'StatusSegment',
+    'TaskCatalog',
+    'TaskInfo',
+    'TaskProgress',
+    'TaskRenderer',
+    'Transcript',
+    'TurnEnd',
+    'TurnOutcome',
+    'TurnStart',
+    'UpdateStage',
+    'UsageWindow',
+    'browser_sign_in',
+    'build_spinner',
+    'choose_key',
+    'collect',
+    'is_signed_in',
+    'load_plugin',
+    'read_line',
+    'resolve_key',
+    'run_subcommand',
+    'sign_in_command',
+    'sign_in_now',
+    'sign_in_subcommands',
+    'warn_if_signed_out',
+)
 
 DepsT = DefaultTypeVar('DepsT', default=None)
 ModelT = TypeVar('ModelT', bound=BaseModel)
@@ -110,6 +225,8 @@ class Conversation(Protocol):
         """The model Pax or the user selected for the next run; `None` when neither has chosen one.
 
         A capability that selects a model can replace Pax's default per request, so a run may use another.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them, unless
+        no model is chosen: the agent's own may be in use by a run or task, so never enter that one.
         """
         ...
 
@@ -246,6 +363,8 @@ class PluginInfo:
     status: PluginStatus
     included_in: str | None = None
     """The loaded plugin that includes this one, when `status` is `included`."""
+    yielded_to: str | None = None
+    """Another loaded plugin (or `the agent`) that already provides a capability listed in `YIELDS` for this plugin, so enabling that capability here yields to it."""
     error: str | None = None
     """Why it failed to load, when `status` is `failed`."""
     notice: str | None = None
@@ -385,6 +504,11 @@ class LiveSession(Protocol):
     @property
     def busy(self) -> bool:
         """Whether the session handles input now (a turn, a command, or the terminal's rewind) or has input queued."""
+        ...
+
+    @property
+    def idle(self) -> bool:
+        """Whether nothing runs or waits in the session, background `/fork` runs and delegated tasks included."""
         ...
 
     @property
@@ -670,7 +794,6 @@ class SessionStart:
     """Pax is ready for prompts. Each plugin receives this once, when it loads."""
 
     agent: AbstractAgent[Never, object]
-    settings: Settings
     conversation_chosen: bool = False
     """Whether launch options (`--resume`, `--continue`, `--session-id`, `--fork-session`) picked `host.conversation`.
 
@@ -806,6 +929,8 @@ class TurnStart:
     """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it."""
 
     text: str
+    automated: bool = False
+    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -834,10 +959,13 @@ class ModelProvider:
     """Models a plugin runs under its own `PREFIX:`; return it from `Plugin.get_model_providers`.
 
     `resolve` gets NAME without the prefix. Pax calls it in a worker thread before every run with
-    one of these models, so it may read the keyring; raise `UserError` saying how to set up when it
-    cannot build the model. A prefix Pydantic AI or Pax already runs is rejected; when two plugins
-    offer one prefix, the later one wins. Unloading the plugin removes the prefix, and a run with
-    a model under it then fails as an unknown provider until the plugin is enabled again.
+    one of these models, so it may read the keyring, and closes the model it returns when the run
+    ends, or, while tasks the run delegated still run, after a later run or when the session ends;
+    one built for `/compact` or session naming closes when that request ends. Raise `UserError`
+    saying how to set up when it cannot build the model. A prefix Pydantic AI or Pax already runs is
+    rejected; when two plugins offer one prefix, the later one wins. Unloading the plugin removes
+    the prefix, and a run with a model under it then fails as an unknown provider until the plugin
+    is enabled again.
 
     When `resolve` returns that provider's model class, such as an `AnthropicModel` subclass, set
     `settings_from` so `/model settings` offers its controls (thinking, effort) for these models.
@@ -978,6 +1106,8 @@ HostEvent = (
 )
 Renderer = Callable[[AgentStreamEvent], RenderableType | None]
 """Draws an event, or returns `None` to fall back to the default display; see `Plugin.render`."""
+TaskRenderer = Callable[[TaskProgress], RenderableType | None]
+"""Draws a delegated task's stream event in the transcript, or returns `None` to leave it out; see `Plugin.render_task`."""
 FullScreen = Callable[[], AbstractAsyncContextManager[None]]
 """Enter it to own the whole terminal for a widget while the agent runs; see `PluginHost.full_screen`."""
 
@@ -1019,8 +1149,10 @@ class PluginHost(Generic[DepsT]):
         send_input: SendInput | None = None,
         wake: Callable[[], bool] | None = None,
         can_wake: Callable[[], bool] | None = None,
+        idle: Callable[[], bool] | None = None,
+        process_idle: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
-        commands: Commands | None = None,
+        commands: Commands | Callable[[], Commands | None] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
         plugins: PluginCatalog | None = None,
@@ -1032,6 +1164,7 @@ class PluginHost(Generic[DepsT]):
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
+        append_to_draft: Callable[[str], bool] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
@@ -1039,13 +1172,14 @@ class PluginHost(Generic[DepsT]):
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
         and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
-        check automated idle wake-up turns with no user prompt; see the methods and properties of the
-        same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
+        check automated idle wake-up turns with no user prompt, and `idle` and `process_idle` read the
+        session's and the process's full idle checks; see the methods and properties of the same names.
+        `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
-        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`.
+        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` backs the method of the same name.
 
         The shell passes its own `conversation` and `status`; a host built elsewhere gets a
         `Transcript` and a detached status row, so a plugin needs no special case for either.
@@ -1071,8 +1205,10 @@ class PluginHost(Generic[DepsT]):
         self._send_input = send_input
         self._wake = wake
         self._can_wake = can_wake
+        self._idle = idle
+        self._process_idle = process_idle
         self._interrupt = interrupt
-        self._commands = commands
+        self._commands = commands if callable(commands) else lambda: commands
         self.sessions = sessions
         """The saved conversations `/resume` lists; `None` on a host without session persistence."""
         self._setting = setting
@@ -1085,14 +1221,18 @@ class PluginHost(Generic[DepsT]):
         self._resolve_model = resolve_model
         self._model_settings = model_settings
         self._composer = composer
+        self._append_to_draft = append_to_draft
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
-        `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
-        else the session that loaded it (once that one has closed, the oldest live session). Its other
-        attributes, such as `conversation` and `status`, always name the session that loaded it.
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `idle`,
+        `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
+        or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
+        `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
+        session holding the plugin. While none holds it, `console`, `conversation`, `status`, `sessions`, `complete`
+        and `command_menu` are detached (output dropped, an empty `Transcript`, no catalog or commands) and the rest act
+        on the oldest live session outside a handled one. The next session to load the plugin takes them all back.
         """
 
     def warn(self, message: str) -> None:
@@ -1148,6 +1288,13 @@ class PluginHost(Generic[DepsT]):
             raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
         self._submit_prompt(text)
 
+    def append_to_draft(self, text: str, /) -> bool:
+        """Append `text` to the prompt's draft, after any text already there.
+
+        Returns `False`, changing nothing, when no editor holds a draft or the draft is a `!` shell or `/` command line.
+        """
+        return self._append_to_draft is not None and self._append_to_draft(text)
+
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the prompt as Enter does, as if it was typed there, at any time from the shell's event loop.
 
@@ -1174,6 +1321,19 @@ class PluginHost(Generic[DepsT]):
     def can_wake(self) -> bool:
         """Whether this host has an interactive prompt loop that `wake()` can trigger."""
         return self._wake is not None and (self._can_wake is None or self._can_wake())
+
+    @property
+    def idle(self) -> bool:
+        """Whether nothing runs or waits: no turn, command, queued input, background `/fork`, or delegated task.
+
+        When it is `True`, restarting the session loses nothing. A host built outside the shell is always idle.
+        """
+        return self._idle is None or self._idle()
+
+    @property
+    def process_idle(self) -> bool:
+        """Whether every live session of this Pax process is `idle`, so restarting the process loses nothing."""
+        return self.idle if self._process_idle is None else self._process_idle()
 
     def wake(self) -> bool:
         """Wake an idle prompt loop to run an automated turn with no user prompt.
@@ -1218,7 +1378,7 @@ class PluginHost(Generic[DepsT]):
     ) -> AskUserResponse | None:
         """Ask `request` in the session's terminal composer: it waits above the draft until it is answered.
 
-        It never takes the composer's focus: F2 does. With `approval`, the request asks whether a held tool call
+        It never takes the composer's focus: the configured question key (F2 by default) does. With `approval`, the request asks whether a held tool call
         may run, so only a choice made with that focus answers it; text sent from the composer never does.
         `preamble` is printed in the session's transcript first, as `TerminalAnswerer` prints a held command.
 
@@ -1247,7 +1407,7 @@ class PluginHost(Generic[DepsT]):
         editor, they are computed in a worker thread, since `@` paths read the disk, at most
         `COMPLETION_LIMIT` of them, and none when a completer fails. A host without a shell offers nothing.
         """
-        commands = self._commands
+        commands = self._commands()
         if commands is None:
             return []
 
@@ -1267,7 +1427,8 @@ class PluginHost(Generic[DepsT]):
         instead of opening it in the terminal. `None` for a command that declares none, an unknown or
         unavailable one, and on a host without a shell.
         """
-        command = None if self._commands is None else self._commands.get(name)
+        commands = self._commands()
+        command = None if commands is None else commands.get(name)
         return None if command is None or command.menu is None else command.menu()
 
     @property
@@ -1360,10 +1521,6 @@ def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[s
     return declared
 
 
-_RENAMED_HANDLERS = {'on_task_event': 'on_task_progress', 'on_update_progress': 'on_install_progress'}
-"""Deprecated `on_*` names a plugin may still define, each routed to the hook that replaced it."""
-
-
 class Plugin(Generic[SettingsT, DepsT]):
     """A Pax plugin, declared by overriding what it contributes, as an `AbstractCapability` is.
 
@@ -1402,20 +1559,6 @@ class Plugin(Generic[SettingsT, DepsT]):
             cls.settings_type = settings
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
-        for old, new in _RENAMED_HANDLERS.items():
-            # The nearest class defining either name decides, so a legacy handler a mixin brings is routed too.
-            owner = next(base for base in cls.__mro__ if old in base.__dict__ or new in base.__dict__)
-            renamed = new in owner.__dict__
-            if owner is Plugin or old not in owner.__dict__ or (renamed and owner is not cls):
-                continue
-            warnings.warn(
-                f'`{cls.__name__}.{old}` is deprecated; rename it to `{new}`. '
-                'The old name will be removed in a future release.',
-                PydanticAIDeprecationWarning,
-                stacklevel=2,
-            )
-            if not renamed:
-                setattr(cls, new, owner.__dict__[old])
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1490,6 +1633,10 @@ class Plugin(Generic[SettingsT, DepsT]):
         """Draw an event yourself; return `None` to fall back to the default display."""
         return None
 
+    def render_task(self, event: TaskProgress) -> RenderableType | None:
+        """Draw a delegated task's stream event in the transcript; return `None` to leave it out."""
+        return None
+
     def settings_menu(self) -> SettingsMenu | None:
         """This plugin's settings menu, declared rather than run, so any surface can show it; `None` for none.
 
@@ -1553,32 +1700,6 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_install_progress(self, event: InstallProgress) -> None:
         """`/update` started installing a newer Pax, uv printed a line, or the install ended."""
 
-    @deprecated('`on_task_event` has been renamed to `on_task_progress`.', category=PydanticAIDeprecationWarning)
-    async def on_task_event(self, event: TaskProgress) -> None:
-        """The former name of `on_task_progress`; a plugin that defines it still receives `TaskProgress`."""
-
-    @deprecated(
-        '`on_update_progress` has been renamed to `on_install_progress`.', category=PydanticAIDeprecationWarning
-    )
-    async def on_update_progress(self, event: InstallProgress) -> None:
-        """The former name of `on_install_progress`; a plugin that defines it still receives `InstallProgress`."""
-
-    @property
-    def has_configure(self) -> bool:
-        """Whether this plugin offers a settings menu, by overriding `settings_menu` or `configure`."""
-        cls = type(self)
-        return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
-
-    @property
-    def has_render(self) -> bool:
-        """Whether this plugin overrides `render`."""
-        return type(self).render is not Plugin.render
-
-    @property
-    def hook_count(self) -> int:
-        """How many host events this plugin overrides a handler for."""
-        return sum(getattr(type(self), name) is not getattr(Plugin, name) for name in _HANDLERS.values())
-
 
 _HANDLERS: dict[type[HostEvent], str] = {
     SessionStart: 'on_session_start',
@@ -1595,19 +1716,33 @@ _HANDLERS: dict[type[HostEvent], str] = {
 }
 
 
-_RENAMED_EVENTS: dict[str, type[HostEvent]] = {'TaskEvent': TaskProgress, 'UpdateProgress': InstallProgress}
-"""Deprecated names of host events, kept importable."""
+# Re-exported lazily to avoid import cycles (e.g. `mcp` imports `plugins`) and keep UI/keyring/HTTP modules off startup.
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    'KeyReference': ('pydantic_ai_pax.config.api_keys', 'KeyReference'),
+    'KeySlot': ('pydantic_ai_pax.plugins.keys', 'KeySlot'),
+    'OAuthSignIn': ('pydantic_ai_pax.mcp.tokens', 'OAuthSignIn'),
+    'PKCESignIn': ('pydantic_ai_pax.pkce', 'PKCESignIn'),
+    'PublicClient': ('pydantic_ai_pax.pkce', 'PublicClient'),
+    'SavedKey': ('pydantic_ai_pax.config.api_keys', 'SavedKey'),
+    'SignInMethod': ('pydantic_ai_pax.plugins.sign_in', 'SignInMethod'),
+    'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
+    'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
+    'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
+    'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
+    'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
+    'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
+    'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
+    'sign_in_command': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_command'),
+    'sign_in_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_now'),
+    'sign_in_subcommands': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_subcommands'),
+    'warn_if_signed_out': ('pydantic_ai_pax.plugins.sign_in', 'warn_if_signed_out'),
+}
 
 
 def __getattr__(name: str) -> object:
-    if event := _RENAMED_EVENTS.get(name):
-        warnings.warn(
-            f'`pydantic_ai_pax.plugins.{name}` has been renamed to `{event.__name__}`. '
-            'Update your imports; this deprecated alias will be removed in a future release.',
-            PydanticAIDeprecationWarning,
-            stacklevel=2,
-        )
-        return event
+    if target := _LAZY_EXPORTS.get(name):
+        module_name, attr_name = target
+        return getattr(importlib.import_module(module_name), attr_name)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
@@ -1640,11 +1775,15 @@ class LoadedPlugin(Generic[DepsT]):
 
     def summary(self) -> str:
         """One line for the `/plugins` menu, naming only what the plugin contributes."""
+        hook_count = sum(self.handles(event) for event in _HANDLERS)
+        has_render = (
+            type(self.plugin).render is not Plugin.render or type(self.plugin).render_task is not Plugin.render_task
+        )
         counts = (
             (len(list(self.commands)), 'command', 'commands'),
-            (self.plugin.hook_count, 'hook', 'hooks'),
+            (hook_count, 'hook', 'hooks'),
             (len(self.capabilities), 'capability', 'capabilities'),
-            (int(self.plugin.has_render), 'renderer', 'renderers'),
+            (int(has_render), 'renderer', 'renderers'),
             (len(self.status_segments), 'status segment', 'status segments'),
         )
         parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
