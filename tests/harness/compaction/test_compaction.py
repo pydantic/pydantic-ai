@@ -5408,6 +5408,20 @@ class TestTranscriptHandleDiscovery:
         assert 'Persisted run handle' not in receipt
         assert 'New rule' not in receipt
 
+    @pytest.mark.parametrize('handle', ['sp-AbC_dEf-123', 'thread.42:a/b', 'x' * 200])
+    async def test_identifier_handle_is_stated_in_the_receipt(self, handle: str):
+        """The identifier alphabet (`_ . : /`) and the 200 character limit are kept in the receipt.
+
+        Not a VCR test: the handle is injected through a synthetic `RunContext`, and no provider exchange exists.
+        """
+        receipt = await _receipt_for(_CtxWith.capabilities(sp=_FakeTranscriptStore(handle)))
+        assert f'Persisted run handle: {handle}.' in receipt
+
+    async def test_handle_over_200_characters_stays_out_of_the_receipt(self):
+        """Not a VCR test: the handle is injected through a synthetic `RunContext`, and no provider exchange exists."""
+        receipt = await _receipt_for(_CtxWith.capabilities(sp=_FakeTranscriptStore('x' * 201)))
+        assert 'Persisted run handle' not in receipt
+
     async def test_hostile_step_persistence_run_id_stays_out_of_the_receipt(self):
         """An app that takes `run_id` from a client's thread id can't put the client's text in the receipt.
 
@@ -5612,8 +5626,10 @@ class TestSlidingWindowCompactionReceipts:
 
 
 def _receipt_event_attributes(capfire: CaptureLogfire) -> dict[str, object]:
-    events = _compact_spans(capfire)[0].get('events') or []
-    return next(e['attributes'] for e in events if e['name'] == 'compaction.receipt')
+    attributes: dict[str, object] = next(
+        e['attributes'] for e in _compact_spans(capfire)[0]['events'] if e['name'] == 'compaction.receipt'
+    )
+    return attributes
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
