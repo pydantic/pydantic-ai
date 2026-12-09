@@ -1422,6 +1422,7 @@ class RealtimeSession:
         # Drop the manager's run context, whose `realtime_session` points back here. `realtime_session` itself
         # stays set, since `after_run` hooks still read it; `ctx.tool_manager.ctx` is `None` from here on.
         self._tool_manager.ctx = None
+        self._run_context = None
         # The instruction resolver closes over that run context too, and the last refresh over the session.
         self._resolve_instructions = None
         self._appending_system_prompts = {}
