@@ -7685,24 +7685,37 @@ def _strip_dangling_tail_tool_calls(
     dispatches them.
 
     Mutates `sanitized` (dropping/rewriting trailing responses) and the `sources` lined up with it, and appends
-    stripped tool names to `dangling_names` in place.
+    stripped tool names to `dangling_names` in place. The responses to drop are marked on the walk and dropped in one
+    pass after it, so a tail alternating them with lowered prompts is stripped in linear time.
     """
-    end = len(sanitized)
-    while end:
-        tail = sanitized[end - 1]
+    dropped = _strip_tail_responses(sanitized, resolved_tool_call_ids, dangling_names)
+    if dropped:
+        sanitized[:] = [message for index, message in enumerate(sanitized) if index not in dropped]
+        sources[:] = [source for index, source in enumerate(sources) if index not in dropped]
+
+
+def _strip_tail_responses(
+    sanitized: list[ModelMessage], resolved_tool_call_ids: set[str], dangling_names: list[str]
+) -> set[int]:
+    """Strip unresolved tool calls from the tail of `sanitized`, returning the indices of the responses left empty.
+
+    A response keeping other parts is rewritten in place. One left empty is only marked, for the caller to drop.
+    """
+    dropped: set[int] = set()
+    for index in range(len(sanitized) - 1, -1, -1):
+        tail = sanitized[index]
         if isinstance(tail, ModelRequest):
-            if not all(_is_lowered_system_prompt(part) for part in tail.parts):
-                return
-            end -= 1
-            continue
+            if all(_is_lowered_system_prompt(part) for part in tail.parts):
+                continue
+            break
         kept_parts = _without_unresolved_tool_calls(tail, resolved_tool_call_ids, dangling_names)
         if len(kept_parts) == len(tail.parts):
-            return
+            break
         if kept_parts:
-            sanitized[end - 1] = replace(tail, parts=kept_parts)
-            return
-        end -= 1
-        del sanitized[end], sources[end]
+            sanitized[index] = replace(tail, parts=kept_parts)
+            break
+        dropped.add(index)
+    return dropped
 
 
 def _without_unresolved_tool_calls(

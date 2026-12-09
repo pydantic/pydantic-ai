@@ -14,7 +14,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, SupportsIndex, TypeGuard
 
 import pytest
 from pydantic_core import ErrorDetails
@@ -92,6 +92,7 @@ from pydantic_ai.messages import (
     WorkspaceSource,
     _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
+    _strip_dangling_tail_tool_calls,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestParameters
@@ -282,6 +283,41 @@ def test_sanitize_messages_strips_dangling_call_followed_only_by_a_lowered_syste
 
     assert result.output == 'ok'
     assert dispatched == []
+
+
+class _ShiftCountingMessages(list[ModelMessage]):
+    """A history that counts the messages its deletions shift, which is quadratic when a long tail is deleted from."""
+
+    shifted: int = 0
+
+    def __delitem__(self, index: SupportsIndex | slice) -> None:
+        if not isinstance(index, slice):
+            self.shifted += len(self) - index.__index__() - 1
+        super().__delitem__(index)
+
+
+@pytest.mark.parametrize('pairs', [8, 16])
+def test_stripping_a_tail_of_dangling_calls_and_lowered_prompts_shifts_no_messages(pairs: int):
+    """A tail alternating unresolved calls with lowered system prompts is stripped in one pass, in linear time.
+
+    Deleting each stripped response from the middle of the history would shift every message after it, which a client
+    sending many such pairs could make quadratic.
+    """
+    history = _ShiftCountingMessages([ModelRequest(parts=[UserPromptPart('hi')])])
+    for index in range(pairs):
+        history.append(ModelResponse(parts=[ToolCallPart(tool_name='t', tool_call_id=f'call-{index}')]))
+        history.append(
+            ModelRequest(parts=[_CapabilityInstructionPart(content=OperatorText('note'), source=UserSource())])
+        )
+    sources = list(range(len(history)))
+    dangling: list[str] = []
+
+    _strip_dangling_tail_tool_calls(history, sources, set(), dangling)
+
+    assert history.shifted == 0
+    assert dangling == ['t'] * pairs
+    assert [type(message) for message in history] == [ModelRequest] * (pairs + 1)
+    assert sources == [0, *range(2, 2 * pairs + 1, 2)]
 
 
 def test_sanitize_messages_strips_dangling_call_but_keeps_other_tail_parts():
