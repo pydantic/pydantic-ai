@@ -399,6 +399,8 @@ GENERATED_VALUES = [
     (re.compile(r'(Cancelled via cancel scope )[0-9a-f]+'), r'\1ADDRESS'),
     # A `unittest.mock` repr gives the mock's `id()` in decimal.
     (re.compile(r"(<\w*Mock\b[^<>]* id=')\d+'"), r"\1ID'"),
+    # A `ValidationError`'s documentation link names the installed pydantic's minor version.
+    (re.compile(r'(errors\.pydantic\.dev/)\d+\.\d+(/v/)'), r'\1VERSION\2'),
     (re.compile(r'pyd_ai_[0-9a-f]{32}'), 'pyd_ai_ID'),
     (re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'), 'UUID'),
     # Also in JSON a value holds as text, like a Temporal workflow's result.
