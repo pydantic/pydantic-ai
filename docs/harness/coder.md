@@ -469,7 +469,7 @@ agent = Agent(
 
 ```yaml
 # agent.yaml
-model: {{ anthropic:medium }}
+model: {{ anthropic:large }}
 capabilities:
   - LocalWorkspace: .
   - Coder:
