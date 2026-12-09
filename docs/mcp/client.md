@@ -59,7 +59,7 @@ A stdio server's subprocess starts with the toolset's first connection. FastMCP'
 
 Note that a shared `MCPToolset` instance connects to the server as a single identity; if your users have their own credentials for the MCP server, see [per-user authentication](#per-user-authentication).
 
-If the server doesn't handle `logging/setLevel` (it answers "method not found"), `MCPToolset` warns and connects without applying `log_level`.
+If you set [`log_level`][pydantic_ai.mcp.MCPToolset.log_level] and the server doesn't handle `logging/setLevel` (it answers "method not found"), `MCPToolset` warns and connects without applying it.
 
 ### Streamable HTTP
 
