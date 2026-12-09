@@ -33,6 +33,8 @@ Run it in your project with Pax and talk to it:
 pax --agent coding_agent:agent
 ```
 
+Pax loads the nearest `.env` file, which can set model base URLs and keys, so run it only in a checkout you trust (or set `PYTHON_DOTENV_DISABLED=1`).
+
 Give it a real task, such as "Find out why `tests/test_parser.py` fails, fix the cause without weakening the test, and rerun it." The agent explores the repository, reads and edits files, and runs the test to check its fix; review the diff before you keep it. To run one task from code instead, call `agent.run_sync('Fix the failing test in tests/test_parser.py.')` and print `result.output`.
 
 [`LocalWorkspace('.')`][pydantic_ai.capabilities.LocalWorkspace] is where the agent works ([workspaces](workspace.md)): its file tools and commands run on your machine, in this directory, as you. It is not a sandbox; [Run it in a sandbox](#run-it-in-a-sandbox) shows how to isolate it.
@@ -275,7 +277,7 @@ from coding_agent import agent
 app = agent.to_web()
 ```
 
-Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. It has no authentication, so keep it on your own machine. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser. By default the client sends the history back, so a caller could submit a `shell` call already marked approved: in a shared app, keep pending calls on the server and resume only once an authorized person approves that exact call.
+Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. It has no authentication, so keep it on your own machine. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser. By default the client sends the history back, so a caller could submit a `shell` call already marked approved: in a shared app, keep pending calls on the server and resume only once an authorized person approves that exact call. If users should have private files, have the server pick a sandbox scoped to the signed-in user: separate `LocalWorkspace` directories don't confine `shell`.
 
 ### In CI
 
