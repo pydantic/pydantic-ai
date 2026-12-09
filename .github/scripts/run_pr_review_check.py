@@ -43,7 +43,7 @@ from pr_review_checks import (
 )
 from publish_pr_review_checks import AreaClaim, CheckResult, ReviewFinding, Severity
 from pydantic import BaseModel, Field, ValidationError
-from review_areas import AREAS, prompt_table
+from review_areas import AREA_IDS, AREAS, prompt_table
 
 PROMPTS = Path('.github/pr-review-checks/prompts')
 REVIEW_CONTEXT = Path('.github/.review-context')
@@ -74,7 +74,8 @@ class ModelResult(BaseModel):
 
     outcome: Literal['COMPLETE', 'INCOMPLETE']
     findings: list[ReviewFinding] = Field(max_length=MAX_FINDINGS)
-    areas: list[AreaClaim] = Field(default_factory=list[AreaClaim], max_length=MAX_CLAIMS)
+    # Unbounded here so a stray entry can't fail any check's answer; the labeler keeps at most MAX_CLAIMS known ids.
+    areas: list[AreaClaim] = Field(default_factory=list[AreaClaim])
     coverage: str
     private_report: str
 
@@ -332,7 +333,7 @@ def check_result(
                     dropped[finding.severity] += 1
             coverage, private_report = result.coverage, result.private_report
             if check.name == AREA_LABELER.name:
-                areas, private_report = result.areas, ''
+                areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
             # OpenCode withdraws the tools at the step budget, so a review that reached it may have stopped short.
             if at_step_budget:
                 coverage = f'Review reached its step budget of {check.max_steps}. {coverage}'

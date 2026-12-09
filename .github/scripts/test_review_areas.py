@@ -67,6 +67,12 @@ def test_the_table_has_exactly_the_fourteen_areas() -> None:
         ('docs/evals/index.md', 'evals-graph'),
         ('tests/graph/test_x.py', 'evals-graph'),
         ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'tools-mcp'),
+        ('tests/test_mcp.py', 'tools-mcp'),
+        ('tests/test_mcp_apps.py', 'tools-mcp'),
+        ('tests/test_ag_ui.py', 'ui-adapters'),
+        ('tests/test_vercel_ai.py', 'ui-adapters'),
+        ('tests/test_ui_tool_visibility.py', 'ui-adapters'),
+        ('tests/temporal_utils.py', 'durable-exec'),
     ],
 )
 def test_floor_areas_by_path(path: str, area: str) -> None:

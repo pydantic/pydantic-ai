@@ -51,7 +51,9 @@ class ReviewFinding(BaseModel):
 class AreaClaim(BaseModel):
     """One review area the labeler says the pull request touches. The id is model output, so the publisher validates it."""
 
-    area: str = Field(max_length=100)
+    # Not length-checked either: every check's answer carries this field, and one odd id must not invalidate a
+    # security check's answer. Ids outside the table are dropped (`run_pr_review_check` and `valid_claims`).
+    area: str
     # Not length-checked: one over-long line must not invalidate the answer. `_one_line` truncates it when rendered.
     evidence: str
 

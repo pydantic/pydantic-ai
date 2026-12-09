@@ -1593,6 +1593,24 @@ def test_other_checks_drop_areas(tmp_path: Path) -> None:
     assert result.areas == []
 
 
+def test_odd_areas_never_invalidate_an_answer(tmp_path: Path) -> None:
+    """Every check's answer carries `areas`, so a made-up id or a long list must not reject a security check's answer."""
+    junk = [{'area': 'x' * 500, 'evidence': 'y'}] * 100
+    answer = json.loads(_result()) | {'areas': junk}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert (result.outcome, result.areas) == ('COMPLETE', [])
+
+
+def test_labeler_keeps_only_known_areas(tmp_path: Path) -> None:
+    """The labeler drops ids outside the table rather than failing its answer."""
+    claims = [{'area': 'x' * 500, 'evidence': 'y'}, {'area': 'pax', 'evidence': 'Edits Pax.'}]
+    answer = json.loads(_result('a.py')) | {'areas': claims}
+    result, _ = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert [claim.area for claim in result.areas] == ['pax']
+
+
 def test_labeler_prompt_lists_every_area() -> None:
     """The prompt carries the area table, so the model can only pick ids the publisher accepts."""
     workspace = Path(__file__).parents[2]

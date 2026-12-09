@@ -4,7 +4,8 @@ A pull request carries `area-review:<id>` for every area whose owner should sign
 labels, and nothing removes them. The path floor below is the part of the claim that needs no model.
 
 One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
-subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed.
+subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed. Where an
+area's tests sit flat in `tests/` (MCP, UI adapters, Temporal helpers), the floor names those files.
 """
 
 from __future__ import annotations
@@ -93,7 +94,7 @@ AREAS: tuple[Area, ...] = (
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
             rf'|_ssrf|_tool_search|_json_schema[^/]*)\.py'
             rf'|{_SLIM}(toolsets|native_tools|common_tools)/.*'
-            r'|docs/mcp/.*'
+            r'|docs/mcp/.*|tests/(test_mcp|test_mcp_apps)\.py'
         ),
     ),
     Area(
@@ -117,7 +118,7 @@ AREAS: tuple[Area, ...] = (
         floor=_floor(
             rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)|docs/durable_execution/.*|tests/durable_exec/.*'
             rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*)'
-            r'|scripts/durable_exec_contract\.(json|py)'
+            r'|scripts/durable_exec_contract\.(json|py)|tests/temporal_utils\.py'
         ),
     ),
     Area(
@@ -133,7 +134,10 @@ AREAS: tuple[Area, ...] = (
             'boundary, and their round trips.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/ui/AGENTS.md',
-        floor=_floor(rf'{_SLIM}ui/.*|docs/ui/.*|tests/ui_roundtrip/.*'),
+        floor=_floor(
+            rf'{_SLIM}ui/.*|docs/ui/.*|tests/ui_roundtrip/.*'
+            r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web|test_ui_tool_visibility)\.py'
+        ),
     ),
     Area(
         id='instrumentation',
