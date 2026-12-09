@@ -493,7 +493,7 @@ class Tasks:
         return any(asking is record for asking in self.owner.questions(conversation_id=record.conversation_id))
 
     def focused(self) -> Status | None:
-        """The newest subagent the main run is waiting on, whose figures the status row shows until it settles.
+        """The newest sub-agent the main run is waiting on, whose figures the status row shows until it settles.
 
         A background task, or one below a background ancestor, leaves the row to the main run.
         """

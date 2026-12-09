@@ -146,6 +146,15 @@ def folder_lowered_paths() -> dict[str, Authority]:
     return {} if folder is None else folder[2]
 
 
+def run_folder_authority() -> Authority:
+    """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
+
+    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    """
+    folder = _FOLDER_AUTHORITY.get()
+    return 'operator' if folder is None else folder[1]
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 
@@ -847,6 +856,13 @@ def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[in
             return
 
 
+def _steering_text(part: UserPromptPart) -> str:
+    """Steering's text, with `[image]` for each image."""
+    if isinstance(part.content, str):
+        return part.content
+    return ' '.join(item if isinstance(item, str) else '[image]' for item in part.content)
+
+
 def _first_title(text: str | None) -> str:
     """A new conversation's title: its first prompt's printable text on one line, cut to 64 characters."""
     printable = ''.join(c for c in (text or '') if c.isprintable() or c.isspace())
@@ -989,7 +1005,11 @@ class Session(Generic[DepsT, OutputT]):
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
         self._run_context: RunContext[DepsT] | None = None
+        self._last_context: RunContext[DepsT] | None = None
+        """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self.unread_steering: list[str] = []
+        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, str]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
@@ -1112,6 +1132,7 @@ class Session(Generic[DepsT, OutputT]):
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -1171,6 +1192,7 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = saved
             self._messages = copied
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1347,6 +1369,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
+            self.unread_steering = []
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1546,6 +1569,7 @@ class Session(Generic[DepsT, OutputT]):
                     event_stream_handler=self._stream,
                 )
         finally:
+            self._run_context = self._last_context = None
             self._running = False
         self._monty_notes.append((self.summary.id, cell.note()))
         return cell
@@ -1588,13 +1612,23 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @contextmanager
+    def shell_line_scope(self) -> Generator[None]:
+        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        with self._folder_authority():
+            set_folder_authority(self.workspace, self._authority(), None)
+            yield
+
+    def _authority(self) -> Authority:
+        return 'operator' if self.trust is None else self.trust.authority
+
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        authority = self._authority()
         path_authority = await to_thread.run_sync(
             partial(
                 workspace_path_authority,
@@ -1732,11 +1766,23 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._accepting_steering = False
-                self._run_context = None
+                self.unread_steering = self._unread_steering()
+                self._run_context = self._last_context = None
                 self._pending_steering.clear()
                 self._running = False
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    def _unread_steering(self) -> list[str]:
+        pending = self._last_context.pending_messages if self._last_context is not None else None
+        queued = [message for entry in pending or () for message in entry.messages]
+        return [
+            _steering_text(part)
+            for request in (*self._pending_steering, *queued)
+            if isinstance(request, ModelRequest) and (request.metadata or {}).get(STEERING)
+            for part in request.parts
+            if isinstance(part, UserPromptPart)
+        ]
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
@@ -1756,7 +1802,7 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _stream(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
         self._accepting_steering = True
-        self._run_context = ctx
+        self._run_context = self._last_context = ctx
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()
