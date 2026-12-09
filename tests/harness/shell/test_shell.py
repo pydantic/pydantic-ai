@@ -1147,6 +1147,7 @@ class TestRunCommand:
         assert 'timed out after 0.5s' in result
 
     def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        """Not a VCR test: it asserts the published argument schema and its validation alias, which no recording pins."""
         toolset = Shell[None]().get_toolset()
         assert isinstance(toolset, ShellToolset)
         schema = toolset.tools['run_command'].function_schema
