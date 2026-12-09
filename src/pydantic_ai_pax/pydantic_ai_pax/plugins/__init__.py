@@ -225,6 +225,8 @@ class Conversation(Protocol):
         """The model Pax or the user selected for the next run; `None` when neither has chosen one.
 
         A capability that selects a model can replace Pax's default per request, so a run may use another.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them, unless
+        no model is chosen: the agent's own may be in use by a run or task, so never enter that one.
         """
         ...
 
@@ -957,10 +959,13 @@ class ModelProvider:
     """Models a plugin runs under its own `PREFIX:`; return it from `Plugin.get_model_providers`.
 
     `resolve` gets NAME without the prefix. Pax calls it in a worker thread before every run with
-    one of these models, so it may read the keyring; raise `UserError` saying how to set up when it
-    cannot build the model. A prefix Pydantic AI or Pax already runs is rejected; when two plugins
-    offer one prefix, the later one wins. Unloading the plugin removes the prefix, and a run with
-    a model under it then fails as an unknown provider until the plugin is enabled again.
+    one of these models, so it may read the keyring, and closes the model it returns when the run
+    ends, or, while tasks the run delegated still run, after a later run or when the session ends;
+    one built for `/compact` or session naming closes when that request ends. Raise `UserError`
+    saying how to set up when it cannot build the model. A prefix Pydantic AI or Pax already runs is
+    rejected; when two plugins offer one prefix, the later one wins. Unloading the plugin removes
+    the prefix, and a run with a model under it then fails as an unknown provider until the plugin
+    is enabled again.
 
     When `resolve` returns that provider's model class, such as an `AnthropicModel` subclass, set
     `settings_from` so `/model settings` offers its controls (thinking, effort) for these models.

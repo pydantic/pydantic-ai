@@ -4092,7 +4092,9 @@ recorded as `ConversationSummary.model`, for comparing against saved summaries),
 is what the next prompt actually runs on. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
-`sessions.naming_model`) run on it. `conversation_id` is the ID `--resume` restores it by, and
+`sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
+so its client closes after them, unless `model` is `None`: the agent's own model may be in use by a
+run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
 `title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
 when either changes. `await resume(conversation_id)` switches to a saved conversation and
 shows its history, as `/resume ID` does, returning the notice to show: it only restores
@@ -4317,8 +4319,11 @@ class MyService(Plugin):
 and `/model add`; any other `my-service:NAME` can still be typed. `resolve` gets
 `NAME` without the prefix. Pax calls it in a worker thread before every run with
 one of these models, so reading the keyring there is fine, and a sign-in made
-since the last run applies. Raise `UserError` naming the setup step when it cannot
-build the model; the run fails with that message.
+since the last run applies. Pax enters the model it returns and closes it when
+the run ends, or, while tasks the run delegated still run, after a later run or
+when the session ends; one built for `/compact` or session naming closes when
+that request ends. Raise `UserError` naming the setup step when it cannot build
+the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
