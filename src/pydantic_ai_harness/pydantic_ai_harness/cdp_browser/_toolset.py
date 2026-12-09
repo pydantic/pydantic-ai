@@ -25,7 +25,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
-from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
@@ -72,9 +72,19 @@ FILE_UPLOAD_CDP_METHODS: tuple[str, ...] = (
 """The CDP commands that upload host files: setting a file input, answering the file chooser, dropping files.
 
 Left out of `DEFAULT_ALLOWED_CDP_METHODS`, since a page can send an uploaded file to any host it may reach. Add them
-to `allowed_methods` to allow uploads, and check the paths in `files` (`DOM.setFileInputFiles`) and `data.files`
-(`Input.dispatchDragEvent`) before the call, such as in a `before_tool_execute` hook.
+to `allowed_methods` to allow uploads, and check the paths `upload_paths` returns before the call, such as in a
+`before_tool_execute` hook.
 """
+
+
+def upload_paths(method: str, params: object) -> list[str]:
+    """The host files a `browser_cdp` call uploads: `files`, or the `data.files` of a drag event."""
+    if method not in FILE_UPLOAD_CDP_METHODS:
+        return []
+    holder = params.get('data') if is_str_keyed_dict(params) and method == 'Input.dispatchDragEvent' else params
+    files = holder.get('files') if is_str_keyed_dict(holder) else None
+    return [str(file) for file in files] if is_object_list(files) else []
+
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 """How long one `browser_cdp` call waits for its command and its awaited event, unless the model passes `timeout`."""

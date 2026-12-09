@@ -24,6 +24,7 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
+from pydantic import JsonValue
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
@@ -49,6 +50,7 @@ from pydantic_ai_harness.cdp_browser import (
     _client as client_module,
     _toolset as toolset_module,
     _websocket_proxy as proxy_module,
+    upload_paths,
 )
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -1162,3 +1164,19 @@ class TestDeferredLoading:
         toolset = CDPBrowser[None](defer_loading=True).get_toolset()
         with pytest.raises(RuntimeError, match='must be entered'):
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
+
+
+@pytest.mark.parametrize(
+    ('method', 'params', 'files'),
+    [
+        pytest.param('Runtime.evaluate', {'files': ['/x']}, [], id='not_an_upload'),
+        pytest.param('DOM.setFileInputFiles', None, [], id='no_params'),
+        pytest.param('DOM.setFileInputFiles', {'files': '/x'}, [], id='files_not_a_list'),
+        pytest.param('Input.dispatchDragEvent', {'data': None}, [], id='no_drag_data'),
+        pytest.param('Input.dispatchDragEvent', None, [], id='no_drag_params'),
+        pytest.param('Input.dispatchDragEvent', {'data': {'files': ['/x']}}, ['/x'], id='drop'),
+        pytest.param('DOM.setFileInputFiles', {'files': ['/x', 2]}, ['/x', '2'], id='file_input'),
+    ],
+)
+def test_upload_paths(method: str, params: JsonValue, files: list[str]):
+    assert upload_paths(method, params) == files

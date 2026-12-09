@@ -15,8 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
-from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, CDPBrowser
+from pydantic_ai_harness.cdp_browser import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    FILE_UPLOAD_CDP_METHODS,
+    CDPBrowser,
+    upload_paths,
+)
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
@@ -106,17 +110,6 @@ def _check_chrome_available(chrome_path: str | None) -> None:
         )
 
 
-def _uploaded_files(args: ValidatedToolArgs) -> list[str]:
-    """The host files a `browser_cdp` call uploads: `files`, or the `data.files` of a drag event."""
-    method = args.get('method')
-    if method not in FILE_UPLOAD_CDP_METHODS:
-        return []
-    params = args.get('params')
-    holder = params.get('data') if is_str_keyed_dict(params) and method == 'Input.dispatchDragEvent' else params
-    files = holder.get('files') if is_str_keyed_dict(holder) else None
-    return [str(file) for file in files] if is_object_list(files) else []
-
-
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check.
 
@@ -134,13 +127,17 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         return None
 
     async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
-        if not (files := _uploaded_files(args)):
+        if not (files := upload_paths(str(args.get('method')), args.get('params'))):
             return []
         if relative := [file for file in files if not Path(file).is_absolute()]:
             raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
         workspace = await anyio.Path(self.host.workspace).resolve()
         outside: list[str] = []
         for file in files:
+            if file.startswith(('\\', '//')):
+                # A network path: resolving it would contact the server before anyone approved.
+                outside.append(file)
+                continue
             resolved = await anyio.Path(file).resolve()
             if not resolved.is_relative_to(workspace):
                 # Name the file Chrome will read, which a symlink can hide.

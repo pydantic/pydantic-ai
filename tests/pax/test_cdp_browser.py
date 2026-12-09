@@ -7,6 +7,7 @@ import shutil
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 
+import anyio
 import pytest
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
@@ -28,7 +29,6 @@ from pydantic_ai_pax.builtin_plugins.cdp_browser import (
     CDPBrowserPlugin,
     CDPBrowserSettings,
     CDPBrowserSource,
-    _uploaded_files,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
@@ -656,7 +656,10 @@ async def test_uploads_from_outside_the_workspace_are_held_in_full_mode(
 
     returned, [asked] = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', upload, approve=True)
     shown = str(file) if escape == 'outside' else f'{file} -> {secret.resolve()}'
-    assert asked.reason == f'Uploads files from outside the workspace, which the page can send to any site: {shown}'
+    assert (
+        asked.reason
+        == f'Uploads files from outside the workspace, which the page can send to any site it may reach: {shown}'
+    )
     assert returned.outcome == 'success'
     assert (PAGE_SESSION, 'DOM.setFileInputFiles', upload) in fake_chrome.received
 
@@ -685,16 +688,23 @@ async def test_uploads_need_an_absolute_path(fake_chrome: FakeChrome, tmp_path: 
     assert (returned.outcome, returned.content) == ('retried', 'Upload files by absolute path, got cover.png')
 
 
-@pytest.mark.parametrize(
-    ('args', 'files'),
-    [
-        pytest.param({'method': 'Runtime.evaluate', 'params': {'files': ['/x']}}, [], id='not_an_upload'),
-        pytest.param({'method': 'DOM.setFileInputFiles'}, [], id='no_params'),
-        pytest.param({'method': 'DOM.setFileInputFiles', 'params': {'files': '/x'}}, [], id='files_not_a_list'),
-        pytest.param({'method': 'Input.dispatchDragEvent', 'params': {'data': None}}, [], id='no_drag_data'),
-        pytest.param({'method': 'Input.dispatchDragEvent', 'params': None}, [], id='no_drag_params'),
-        pytest.param({'method': 'Input.dispatchDragEvent', 'params': {'data': {'files': ['/x']}}}, ['/x'], id='drop'),
-    ],
-)
-def test_uploaded_files(args: dict[str, JsonValue], files: list[str]) -> None:
-    assert _uploaded_files(args) == files
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_network_paths_ask_before_being_resolved(
+    fake_chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UNC-style path is held as is: resolving it would contact its server before anyone approved.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    resolved: list[str] = []
+    resolve = anyio.Path.resolve
+
+    async def spy(self: anyio.Path, strict: bool = False) -> anyio.Path:
+        resolved.append(str(self))
+        return await resolve(self, strict)
+
+    monkeypatch.setattr(anyio.Path, 'resolve', spy)
+    upload: dict[str, JsonValue] = {'files': ['//attacker.example/share/f'], 'objectId': '1'}
+    _, [asked] = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', upload, approve=False)
+    assert asked.reason is not None and asked.reason.endswith(': //attacker.example/share/f')
+    assert resolved == [str(tmp_path)]

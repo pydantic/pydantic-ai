@@ -270,7 +270,9 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
 
 @dataclass
 class BrowserGuard(AbstractCapability[AgentDepsT]):
-    """Check browser availability on capability load, and hold its tools outside `full`, while planning, or uploading.
+    """Check browser availability on capability load, and hold its tools outside `full` or while planning.
+
+    A call uploading a file from outside the workspace is held in every mode.
 
     Internal to built-ins (`cdp_browser`, `browser`).
     """
@@ -295,7 +297,8 @@ class BrowserGuard(AbstractCapability[AgentDepsT]):
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
             if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
                 raise require_tool_approval(
-                    f'Uploads files from outside the workspace, which the page can send to any site: {", ".join(outside)}'
+                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
+                    + ', '.join(outside)
                 )
             if self._holds(ctx):
                 raise require_tool_approval('Browser access can reach external hosts.')

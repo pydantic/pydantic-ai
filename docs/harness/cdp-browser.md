@@ -77,7 +77,8 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
   `Input` commands. They leave out `Browser.*` and `Target.*`, which reach beyond the tab, `Fetch.*` and
   `Network.*`, which could lift the egress guard, and `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`,
   `Page.setInterceptFileChooserDialog`, `Input.dispatchDragEvent`), which upload host files a page can then send
-  anywhere it may reach. Add those to `allowed_methods` to allow uploads, and check the paths each call passes.
+  anywhere it may reach. Add those to `allowed_methods` to allow uploads, and check the paths each call passes, which
+  `upload_paths(method, params)` returns.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
