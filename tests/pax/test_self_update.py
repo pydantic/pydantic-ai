@@ -283,8 +283,6 @@ def test_latest_reads_pypi_and_the_bleeding_release(monkeypatch: pytest.MonkeyPa
 
 
 def _registry(request: httpx.Request) -> httpx.Response:
-    if str(request.url) == PYPI_URL:
-        return httpx.Response(200, json={'info': {'version': '0.53.0'}})
     return httpx.Response(
         200,
         json={
