@@ -128,6 +128,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.nebius import NebiusProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
     from pydantic_ai.providers.openrouter import (
@@ -197,6 +198,7 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_supports_reasoning': False,
     'openai_supports_reasoning_effort_none': False,
     'openai_chat_function_tools_require_reasoning_off': False,
+    'openai_responses_rejects_cut_off_reasoning': False,
     'openai_supports_minimal_reasoning_effort': True,
     'openai_responses_supports_reasoning_mode': False,
     'openai_responses_supports_reasoning_context': False,
@@ -493,6 +495,7 @@ def test_openai_gpt_5_4():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -577,6 +580,7 @@ def test_openai_gpt_5_6():
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -642,6 +646,7 @@ def test_openai_gpt_6_astra():
             'openai_chat_supports_allowed_tools': True,
             'supports_mid_conversation_effort': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -696,10 +701,60 @@ def test_openrouter_gpt_6_sol_luna(model_name: str):
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['gpt-6.1-sol', 'gpt-6.1-sol-2026-09-29'])
 def test_openai_gpt_6_1_sol(model_name: str):
-    """GPT-6.1 Sol resolves GPT-6 Astra's capabilities, not GPT-6 Sol's: it rejects `effort='none'`."""
+    """GPT-6.1 Sol resolves GPT-6 Astra's capabilities, not GPT-6 Sol's: it rejects `effort='none'`.
+
+    It differs from GPT-6 Astra only in its mid-conversation system prompts: sealed `<system>` blocks, not the native role.
+    """
 
     profile = OpenAIProvider.model_profile(model_name)
-    assert _normalize(profile) == _normalize(OpenAIProvider.model_profile('gpt-6-astra'))
+    astra = _normalize(OpenAIProvider.model_profile('gpt-6-astra'))
+    del astra['supports_inline_system_prompts']
+    assert _normalize(profile) == {**astra, 'needs_sealed_system_blocks': True}
+
+
+@pytest.mark.skipif(not openai_imports() or not bedrock_imports(), reason='openai or bedrock not installed')
+def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
+    """Every route to GPT-6.1 Sol sends sealed `<system>` blocks instead of a native mid-conversation system role."""
+
+    routes = {
+        'openai': OpenAIProvider.model_profile('gpt-6.1-sol'),
+        'openai pro': OpenAIProvider.model_profile('gpt-6.1-sol-pro'),
+        'azure': AzureProvider.model_profile('gpt-6.1-sol'),
+        'openai-codex': OpenAICodexProvider.model_profile('gpt-6.1-sol'),
+        'chatgpt': OpenAIChatGPTProvider.model_profile('gpt-6.1-sol'),
+        'openrouter': OpenRouterProvider.model_profile('openai/gpt-6.1-sol'),
+        'vercel': VercelProvider.model_profile('openai/gpt-6.1-sol'),
+        'litellm': LiteLLMProvider.model_profile('openai/gpt-6.1-sol'),
+        'github-copilot': GitHubCopilotProvider.model_profile('gpt-6.1-sol'),
+        'bedrock-mantle': BedrockMantleProvider.model_profile('openai.gpt-6.1-sol'),
+        'bedrock converse': BedrockProvider.model_profile('openai.gpt-6.1-sol'),
+    }
+    assert {
+        route: (
+            profile.get('supports_inline_system_prompts', False) if profile else None,
+            profile.get('needs_sealed_system_blocks', False) if profile else None,
+        )
+        for route, profile in routes.items()
+    } == snapshot(
+        {
+            'openai': (False, True),
+            'openai pro': (False, True),
+            'azure': (False, True),
+            'openai-codex': (False, True),
+            'chatgpt': (False, True),
+            'openrouter': (False, True),
+            'vercel': (False, True),
+            'litellm': (False, True),
+            'github-copilot': (False, True),
+            'bedrock-mantle': (False, True),
+            'bedrock converse': (False, True),
+        }
+    )
+    # The rest of the family keeps the native role.
+    terra_profile = OpenAIProvider.model_profile('gpt-6.1-terra')
+    assert terra_profile is not None and terra_profile.get('supports_inline_system_prompts') is True
+    openrouter_sol_profile = OpenRouterProvider.model_profile('openai/gpt-6-sol')
+    assert openrouter_sol_profile is not None and openrouter_sol_profile.get('supports_inline_system_prompts') is True
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -739,6 +794,28 @@ def test_openai_gpt_6_2(model_name: str):
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
+    ('model_name', 'expected'),
+    [
+        ('gpt-6.2-sol', True),
+        ('gpt-6.2-astra', True),
+        ('GPT-6.2-Sol', True),
+        ('gpt-6-astra', False),
+        ('gpt-6.1-sol', False),
+    ],
+)
+def test_azure_gpt_6_2(model_name: str, expected: bool):
+    """Azure OpenAI takes GPT-6.2's static instructions as leading input messages, as OpenAI does.
+
+    Measured on a `gpt-6.2-sol` deployment: the top-level `instructions` cached nothing, leading messages did.
+    The deployment name is the model name, matched case-insensitively.
+    """
+    profile = AzureProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is expected
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
     'model_name', ['openai/gpt-6.2-sol', 'openai/gpt-6.2-sol-pro', 'openai/gpt-6.2-astra', 'openai/gpt-6.2-astra-pro']
 )
 def test_openrouter_gpt_6_2(model_name: str):
@@ -759,23 +836,20 @@ def test_openrouter_gpt_6_2(model_name: str):
 @pytest.mark.parametrize(
     ('provider', 'model_name'),
     [
-        ('azure', 'gpt-6.2-sol'),
-        ('azure', 'gpt-6.2-astra'),
         ('bedrock-mantle', 'openai.gpt-6.2-sol'),
         ('openrouter', 'openai/gpt-6.2-sol'),
         ('vercel', 'openai/gpt-6.2-sol'),
     ],
 )
-def test_gpt_6_2_stable_instructions_as_input_off_beyond_openai(provider: str, model_name: str):
-    """Providers other than OpenAI's own API don't set GPT-6.2's leading-input instructions flag.
+def test_gpt_6_2_stable_instructions_as_input_off_beyond_openai_and_azure(provider: str, model_name: str):
+    """Providers other than OpenAI's own API and Azure don't set GPT-6.2's leading-input instructions flag.
 
-    `test_openai_gpt_6_2` pins the flag on `OpenAIProvider`, where the uncached top-level field was measured.
+    `test_openai_gpt_6_2` and `test_azure_gpt_6_2` pin the flag where the uncached top-level field was measured.
     Other providers serving the same model keep the instructions in the top-level field until measured there.
 
     Not a VCR test: this validates local provider-profile capability resolution.
     """
     provider_class = {
-        'azure': AzureProvider,
         'bedrock-mantle': BedrockMantleProvider,
         'openrouter': OpenRouterProvider,
         'vercel': VercelProvider,
@@ -869,6 +943,7 @@ def test_openai_gpt_4o():
             'supports_audio_file_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -906,6 +981,7 @@ def test_openai_o3_mini():
             'supports_audio_file_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -959,6 +1035,7 @@ def test_openai_codex_gpt_5_6():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': False,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': False,
             'compaction_instructions': 'system_prompt',
@@ -1278,7 +1355,13 @@ def test_gateway_gpt_oss_inline_defs():
         {'json_schema_transformer': _GptOssJsonSchemaTransformer, 'supports_json_schema_output': True}
     )
     assert _normalize(SambaNovaProvider.model_profile('gpt-oss-120b')) == snapshot(
-        {'json_schema_transformer': _GptOssJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'openai_supports_strict_tool_definition': False,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
     assert _normalize(HuggingFaceProvider.model_profile('openai/gpt-oss-120b')) == snapshot(
         {
@@ -1888,6 +1971,8 @@ def test_bedrock_openai_gpt_converse():
             'supports_thinking': True,
             'default_cache_retention': timedelta(seconds=1800),
             'supports_video_input': False,
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
+            'supports_document_input': False,
         }
     )
     assert {
@@ -4093,7 +4178,13 @@ def test_together_vendor_family(model_name: str, expected: dict[str, Any]):
 def test_sambanova_llama():
     profile = SambaNovaProvider.model_profile('Meta-Llama-3.3-70B-Instruct')
     assert _normalize(profile) == snapshot(
-        {'json_schema_transformer': InlineDefsJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'openai_supports_strict_tool_definition': False,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
 
 
@@ -4228,6 +4319,9 @@ def test_openai_compatible_qwen3_next():
                 'json_schema_transformer': InlineDefsJsonSchemaTransformer,
                 'ignore_streamed_leading_whitespace': True,
                 'needs_json_string_tool_returns': True,
+                'openai_supports_strict_tool_definition': False,
+                'supports_json_schema_output': True,
+                'supports_json_object_output': True,
                 'may_tokenize_special_tokens_in_content': True,
             },
         }
@@ -5042,6 +5136,26 @@ def test_crusoe_deepseek():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_crusoe_qwen():
+    """Qwen on Crusoe takes a system message only at index 0, so its leading system messages are merged into one.
+
+    It rejects any non-leading system message too, so `supports_inline_system_prompts` stays unset and mid-conversation
+    system prompts stay in the user turn.
+    """
+    profile = CrusoeProvider.model_profile('Qwen/Qwen3.8-27B')
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'ignore_streamed_leading_whitespace': True,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'openai_chat_supports_multiple_system_messages': False,
             'may_tokenize_special_tokens_in_content': True,
         }
     )

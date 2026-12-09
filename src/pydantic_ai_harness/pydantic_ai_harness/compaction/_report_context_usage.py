@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._events import ContextUsageMeasuredEvent
 from pydantic_ai_harness.compaction._shared import (
@@ -54,6 +54,7 @@ class ContextUsage:
         return self.used_tokens / self.window_tokens
 
 
+@positional_args_deprecated('on_usage', 'context_window', 'fallback_context_window', 'tokenizer')
 @dataclass
 class ReportContextUsage(AbstractCapability[AgentDepsT]):
     """Report context usage to the application before each model request.
@@ -85,6 +86,7 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     on_usage: Callable[[ContextUsage], None | Awaitable[None]] | None = None
     """Deprecated callback with a fresh reading before every model request.
 

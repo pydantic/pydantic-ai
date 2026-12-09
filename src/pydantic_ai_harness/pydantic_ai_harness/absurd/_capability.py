@@ -12,6 +12,7 @@ except ImportError as _import_error:
 
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 from weakref import WeakKeyDictionary
@@ -26,11 +27,13 @@ from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     conversation_id_from_run_id,
 )
+from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from ._context import ENGINE_NAME, current_async_task_context
+from ._external_events import AbsurdExternalEventWaiter
 from ._operation_backend import AbsurdOperationBackend
 
 AbsurdParallelExecutionMode = Literal['sequential', 'parallel_ordered_events']
@@ -77,6 +80,11 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(SuspendTask,),
+        # A retried run re-runs the task handler, which finds each step's checkpoint by name and occurrence count.
+        replays_orchestrator_code=True,
+        # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
+        # suspends the task by ending the run.
+        _steps_identified_by_start_order=True,
     )
     # Absurd has no non-retryable error type, so a serialization failure retries under the task's `RetryStrategy`.
 
@@ -134,8 +142,11 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         return AbsurdOperationBackend(agent_name=self.name, default_model_id=self.default_model_id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, inside a task or not."""
+        """Apply the configured parallel-execution mode to every run, and wait for external events durably in a task."""
         agent = self.agent
         assert agent is not None
-        with agent.parallel_tool_call_execution_mode(self._parallel_execution_mode):
+        with ExitStack() as stack:
+            stack.enter_context(agent.parallel_tool_call_execution_mode(self._parallel_execution_mode))
+            if self.in_durable_context:
+                stack.enter_context(external_event_scope(AbsurdExternalEventWaiter(self.name)))
             return await super().wrap_run(ctx, handler=handler)

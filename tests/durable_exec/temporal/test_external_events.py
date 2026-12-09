@@ -21,9 +21,9 @@ import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -31,6 +31,7 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 try:
     from temporalio import workflow
+    from temporalio.api.enums.v1 import EventType
     from temporalio.api.history.v1 import MarkerRecordedEventAttributes
     from temporalio.client import Client, WorkflowHandle, WorkflowHistory
     from temporalio.common import RetryPolicy
@@ -82,6 +83,8 @@ class Records:
     """The agent each handler call saw on its context, as the worker's copy of this module saw it."""
     handler_calls: int = 0
     model_calls: int = 0
+    log: list[str] = field(default_factory=list[str])
+    """What the model and the run's in-flight work did, in order."""
 
 
 _records: list[Records] = []
@@ -184,6 +187,98 @@ class TwoApprovalsWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         return (await _two_approvals_agent.run(prompt)).output
+
+
+def _logged_delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _current().log.append('model request')
+    return _delete_then_report(messages, info)
+
+
+@dataclass
+class _StartsWork(AbstractCapability[None]):
+    """Starts in-flight work from `before_run`, in workflow code: a `'cancel'` piece and a `'drain'` piece."""
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        log = _current().log
+
+        async def never_finishes() -> None:
+            try:
+                await workflow.wait_condition(lambda: False)
+            finally:
+                log.append('cancel work stopped')
+
+        async def reports_once_the_wait_began() -> None:
+            # Workflow state, so a replay reaches it at the same point: the wait cancels this work as it begins.
+            await workflow.wait_condition(lambda: cancel_work.state == 'cancelled')
+            # A durable timer, which the time-skipping server only fires once the workflow has nothing else to do:
+            # a run that went on past the wait would reach its next model request first.
+            await workflow.sleep(timedelta(hours=1))
+            log.append('drain work finished')
+            ctx.enqueue('background result')
+
+        cancel_work = ctx.in_flight.start(
+            never_finishes, kind='test', name='never finishes', id='cancel-work', on_end='cancel'
+        )
+        ctx.in_flight.start(reports_once_the_wait_began, kind='test', name='reports', id='drain-work')
+
+
+_in_flight_approvals_agent = Agent(
+    FunctionModel(_logged_delete_then_report),
+    name='temporal_in_flight_approvals',
+    deps_type=type(None),
+    capabilities=[
+        _StartsWork(),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        HandleDeferredToolCalls[None](_approve_all, timeout=timedelta(minutes=5)),
+    ],
+)
+_in_flight_approvals_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn
+class InFlightApprovalsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        result = await _in_flight_approvals_agent.run(prompt)
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and part.content != prompt
+        ]
+
+
+def _waits_for_the_background_result(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    texts = [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+    return ModelResponse(parts=[TextPart('got it' if 'background result' in texts else 'waiting')])
+
+
+@dataclass
+class _StartsDrainWork(AbstractCapability[None]):
+    """Starts `'drain'` work in workflow code that queues its result after the run's first model request."""
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        async def report_later() -> None:
+            # Fired by the time-skipping server once the model request's activity has completed.
+            await workflow.sleep(timedelta(hours=1))
+            ctx.enqueue('background result')
+
+        ctx.in_flight.start(report_later, kind='test', name='reports later', id='drain-work')
+
+
+_in_flight_end_agent = Agent(
+    FunctionModel(_waits_for_the_background_result),
+    name='temporal_in_flight_end',
+    deps_type=type(None),
+    capabilities=[_StartsDrainWork(), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class InFlightEndWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _in_flight_end_agent.run(prompt)).output
 
 
 _worker_approvals_agent = Agent(
@@ -310,9 +405,16 @@ async def _until_asked(handle: WorkflowHandle[Any, str], records: Records) -> st
     """Wait until `ask` handed the token on and the history recorded it, and return the token."""
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         token = await records.receive_token.receive()
-    # Temporal answers a query once the workflow task in progress, which ran `ask`, has completed.
-    await handle.query('__stack_trace')
+        # Temporal answers a query once the workflow task in progress, which ran `ask`, has completed. A workflow
+        # task that fails, such as on a result it can't decode, is retried without end, so the wait is bounded.
+        await handle.query('__stack_trace')
     return token
+
+
+async def _result(handle: WorkflowHandle[Any, str]) -> str:
+    """The workflow's result, bounded: a workflow task that keeps failing would otherwise leave the test waiting."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.result()
 
 
 async def test_the_run_waits_for_the_decision_and_a_new_worker_resumes_it_without_asking_again(
@@ -339,7 +441,7 @@ async def test_the_run_waits_for_the_decision_and_a_new_worker_resumes_it_withou
     decision = {'approvals': {'call-1': {'kind': 'tool-approved', 'override_args': {'path': 'b.txt'}}}}
     await resolve_external_event(client, token, decision)
     async with _worker(client, task_queue, ApprovalsWorkflow, _approvals_agent):
-        assert await handle.result() == 'success: deleted b.txt'
+        assert await _result(handle) == 'success: deleted b.txt'
 
     assert records.deleted == ['b.txt']
     assert records.asked_about == [['call-1']], 'the replay does not ask again'
@@ -366,7 +468,7 @@ async def test_a_denial_reaches_the_model_without_running_the_tool(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             token = await records.receive_token.receive()
         await resolve_external_event(client, token, DeferredToolResults(approvals={'call-1': ToolDenied('Not today.')}))
-        assert await handle.result() == 'denied: Not today.'
+        assert await _result(handle) == 'denied: Not today.'
 
     assert records.deleted == []
 
@@ -378,7 +480,7 @@ async def test_a_failed_wait_denies_the_call(temporal_env: WorkflowEnvironment, 
         handle = await _start(client, task_queue)
         token = await _until_asked(handle, records)
         await fail_external_event(client, token, 'The approver is away.')
-        assert await handle.result() == 'denied: No decision on this tool call arrived: The approver is away.'
+        assert await _result(handle) == 'denied: No decision on this tool call arrived: The approver is away.'
 
     assert records.deleted == []
 
@@ -389,7 +491,7 @@ async def test_a_wait_that_times_out_denies_the_call(temporal_env: WorkflowEnvir
     task_queue = f'approvals-{uuid.uuid4()}'
     async with _worker(client, task_queue, ApprovalsWorkflow, _approvals_agent):
         handle = await _start(client, task_queue)
-        assert await handle.result() == (
+        assert await _result(handle) == (
             'denied: No decision on this tool call arrived: No resolution arrived within 0:30:00.'
         )
 
@@ -409,7 +511,7 @@ async def test_answers_from_ask_are_recorded_and_the_run_continues_without_waiti
         handle = await client.start_workflow(
             ApprovalPolicyWorkflow.run, args=['clean up'], id=f'approval-policy-{uuid.uuid4()}', task_queue=task_queue
         )
-        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+        assert await _result(handle) == 'deleted a.txt, deleted b.txt'
 
     history = await handle.fetch_history()
     # One local activity per wait called `ask`, and nothing was signalled.
@@ -441,10 +543,70 @@ async def test_a_resolution_for_a_wait_that_ended_is_discarded(
         second = await _until_asked(handle, records)
         await fail_external_event(client, first, 'Sent too late.')
         await resolve_external_event(client, second, {'approvals': {'call-b.txt': True}})
-        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+        assert await _result(handle) == 'deleted a.txt, deleted b.txt'
 
     assert records.asked_about == [['call-a.txt'], ['call-b.txt']]
     assert records.deleted == ['a.txt', 'b.txt']
+
+
+async def test_the_wait_cancels_cancel_work_and_returns_once_drain_work_has_finished(
+    temporal_env: WorkflowEnvironment, records: Records
+) -> None:
+    """In-flight work started in workflow code keeps running across the wait, which applies each piece's `on_end`."""
+    client = temporal_env.client
+    task_queue = f'in-flight-approvals-{uuid.uuid4()}'
+    async with _worker(client, task_queue, InFlightApprovalsWorkflow, _in_flight_approvals_agent):
+        handle = await client.start_workflow(
+            InFlightApprovalsWorkflow.run,
+            args=['clean up'],
+            id=f'in-flight-approvals-{uuid.uuid4()}',
+            task_queue=task_queue,
+        )
+        assert await handle.result() == ['background result']
+
+    assert records.log == [
+        'model request',
+        'cancel work stopped',
+        'drain work finished',
+        'model request',
+    ]
+    assert records.deleted == ['a.txt']
+
+    await Replayer(
+        workflows=[InFlightApprovalsWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(await handle.fetch_history())
+
+
+async def test_the_run_waits_to_end_for_drain_work_started_in_workflow_code(temporal_env: WorkflowEnvironment) -> None:
+    """The model ends the run before the work queued its result: the run waits, then gives the model a turn on it."""
+    client = temporal_env.client
+    task_queue = f'in-flight-end-{uuid.uuid4()}'
+    async with _worker(client, task_queue, InFlightEndWorkflow, _in_flight_end_agent):
+        handle = await client.start_workflow(
+            InFlightEndWorkflow.run, args=['go'], id=f'in-flight-end-{uuid.uuid4()}', task_queue=task_queue
+        )
+        assert await handle.result() == 'got it'
+
+    history = await handle.fetch_history()
+    completions = [
+        name
+        for event in history.events
+        if (name := EventType.Name(event.event_type))
+        in ('EVENT_TYPE_ACTIVITY_TASK_COMPLETED', 'EVENT_TYPE_TIMER_FIRED')
+    ]
+    # The work queued its result between the two model requests: after the first had ended the run, so it waited.
+    assert completions[-3:] == [
+        'EVENT_TYPE_ACTIVITY_TASK_COMPLETED',
+        'EVENT_TYPE_TIMER_FIRED',
+        'EVENT_TYPE_ACTIVITY_TASK_COMPLETED',
+    ]
+    await Replayer(
+        workflows=[InFlightEndWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
 
 
 async def test_a_token_from_elsewhere_is_refused(temporal_env: WorkflowEnvironment) -> None:
@@ -492,7 +654,7 @@ async def test_ask_runs_on_the_workers_agent_not_the_sandboxes_copy(
         )
         token = await _until_asked(handle, records)
         await resolve_external_event(client, token, DeferredToolResults(approvals={'call-1': ToolDenied('Not today.')}))
-        assert await handle.result() == 'denied: Not today.'
+        assert await _result(handle) == 'denied: Not today.'
 
     assert records.tokens == [token]
     assert records.ran_on == [_worker_approvals_agent], "the handler ran on the worker's agent"
@@ -529,7 +691,7 @@ async def test_an_in_flight_wait_recorded_in_the_local_activity_replays_there(
         token = await _until_asked(handle, records)
     await resolve_external_event(client, token, {'approvals': {'call-1': True}})
     async with _worker(client, task_queue, UpgradedInFlightWorkflow, _upgraded_agent):
-        assert await handle.result() == 'success: deleted a.txt'
+        assert await _result(handle) == 'success: deleted a.txt'
 
     assert records.asked_about == [['call-1']], 'the upgraded worker does not ask again'
     history = await handle.fetch_history()
@@ -563,7 +725,7 @@ async def test_an_answer_from_the_operation_is_recorded_and_reused(
             id=f'operation-policy-{uuid.uuid4()}',
             task_queue=task_queue,
         )
-        assert await handle.result() == 'deleted a.txt, deleted b.txt'
+        assert await _result(handle) == 'deleted a.txt, deleted b.txt'
 
     history = await handle.fetch_history()
     markers, activities = _event_names(history)
