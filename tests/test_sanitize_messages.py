@@ -852,6 +852,8 @@ class ForgedInstructionPart(InstructionCapabilityPart, namespace='sanitize_field
 
 _LAST = _request(_prompt('Next.'))
 """A request that ends a history, so no tool call is left dangling at its end."""
+_UNSTATED_LOADS: dict[str, object] = {'__pydantic_ai__': {'unstated_loads': True}}
+"""The mark `sanitize_messages` puts on a request with client-supplied loads, so their instructions are stated again."""
 
 _UI_VISIBILITY = Rewrite(
     'reset',
@@ -1235,8 +1237,21 @@ POLICY: dict[type, Fields | Dropped] = {
                 'Loads on-demand capabilities, which a client could equally do by fabricating the `load_capability` '
                 'exchange. The request holding it is marked so its instructions are stated again (`ModelRequest.metadata`).'
             ),
-            'unloaded': Keep(
-                'Unloads on-demand capabilities, which is less than a client could do by leaving out their loads.'
+            'unloaded': Rewrite(
+                'reset',
+                "The server enforces an unload from the history it holds, so a client's record of one is never taken, "
+                'whatever the options: it could deactivate a capability the server loaded. A part left with no loads '
+                'is dropped.',
+                (
+                    Sentinel(
+                        before=[_request(CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'])), _LAST],
+                        after=[_request(CapabilityLoadDeltaPart(loaded=['skills']), metadata=_UNSTATED_LOADS), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_request(CapabilityLoadDeltaPart(unloaded=['styles']), _prompt('Hi.')), _LAST],
+                        after=[_request(_prompt('Hi.')), _LAST],
+                    ),
+                ),
             ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,
@@ -1534,7 +1549,7 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
             RetryFeedbackPart('Fix it.', retry=RetryInfo('validation_error', attempt=2, max_retries=3), timestamp=_T),
             legacy_retry_prompt_part('Try again.', tool_name='look', tool_call_id='call-1', timestamp=_T),
             ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='call-2'),
-            CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'], tool_call_id='call-3'),
+            CapabilityLoadDeltaPart(loaded=['skills'], tool_call_id='call-3'),
             ModelSettingsDeltaPart(settings={'thinking': 'high'}, top_level=True),
         ],
         timestamp=_T,

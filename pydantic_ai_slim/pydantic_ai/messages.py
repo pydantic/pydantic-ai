@@ -7141,8 +7141,10 @@ def sanitize_messages(
       `strip_system_prompts=False`). The system prompt is the server's to own; a client that can inject one can
       override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
       dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
-      isn't checked like a user prompt's. If stripping leaves a `ModelRequest` with no
-      parts, the request is dropped from history entirely.
+      isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
+      always has `unloaded` reset, and is dropped if it loads nothing: the server enforces an unload from the history
+      it holds, so a client can't unload a capability. If stripping leaves a `ModelRequest` with no parts, the
+      request is dropped from history entirely.
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
       sees why it corrected itself: feedback that reaches the model in the user voice is kept as
       sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
@@ -7639,6 +7641,8 @@ def _sanitize_request_parts(
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
+        if (part := _without_client_unload(part)) is None:
+            continue
         if strip_system_prompts and isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart):
             stripped_system_prompt = True
             continue
@@ -7674,6 +7678,17 @@ def _sanitize_request_parts(
         else:
             new_parts.append(part)
     return new_parts, stripped_system_prompt, dropped_capability_part
+
+
+def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
+    """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
+
+    The server enforces an unload from the history it holds, so a client's record of one is never taken, whatever the
+    options: it could otherwise deactivate a capability the server loaded, a guardrail included.
+    """
+    if not isinstance(part, CapabilityLoadDeltaPart) or not part.unloaded:
+        return part
+    return replace(part, unloaded=[]) if part.loaded else None
 
 
 def _filter_user_content(
