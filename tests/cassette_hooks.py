@@ -74,6 +74,7 @@ FILTERED_HEADERS = {
     'via',
     'set-cookie',
     'api-key',
+    'dg-project-id',
     'xi-api-key',
 }
 ALLOWED_HEADER_PREFIXES = {

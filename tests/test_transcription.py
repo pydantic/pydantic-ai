@@ -817,7 +817,7 @@ async def test_openai_verbose_json_segments():
 
 @requires_openai
 async def test_openai_verbose_json_words_and_duration_fallback():
-    """Word timestamps are mapped when `segments` is absent, and top-level `duration` populates usage when `usage` is omitted (e.g. Groq)."""
+    """Not a VCR test: pins synthetic `verbose_json` responses with `words` but no `segments` and omitted `usage` (as returned by OpenAI-compatible servers)."""
     model = _openai_model(
         'whisper-1',
         _json_response(
@@ -881,7 +881,7 @@ async def test_openai_verbose_json_without_timestamps_or_duration():
     ],
 )
 async def test_openai_usage_variants(usage: dict[str, Any] | None, expected: RequestUsage):
-    """OpenAI-compatible providers can omit `usage`, and token usage can come without the per-modality breakdown."""
+    """Not a VCR test: pins synthetic usage payload variants (omitted `usage` or missing per-modality breakdown) returned by OpenAI-compatible endpoints."""
     model = _openai_model('gpt-4o-mini-transcribe', _json_response({'text': 'Hi.', 'usage': usage}), [])
 
     result = await model.transcribe(AUDIO)
@@ -949,6 +949,7 @@ async def test_openai_downloads_media_urls(
 
 @requires_openai
 async def test_openai_rejects_uploaded_file():
+    """Not a VCR test: pre-request validation guard raises `UserError` before any HTTP request is sent."""
     model = _openai_model('gpt-transcribe', _json_response({'text': 'unreachable'}), [])
     with pytest.raises(UserError, match='OpenAI transcription does not support `UploadedFile` inputs'):
         await model.transcribe(UploadedFile(file_id='file-123', provider_name='openai'))
@@ -1041,6 +1042,7 @@ async def test_openai_names_the_upload_after_the_media_type(media_type: str, exp
 
 @requires_openai
 async def test_openai_rejects_unsupported_media_type_before_requesting():
+    """Not a VCR test: pre-request media-type guard raises `UserError` before any HTTP request is sent."""
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'unreachable'}), requests)
 
@@ -1097,7 +1099,7 @@ async def test_openai_http_errors_are_categorized(
 
 @requires_openai
 async def test_openai_retrying_transport_http_status_error():
-    """A retrying transport can raise `httpx2.HTTPStatusError` directly, which is mapped like `APIStatusError`."""
+    """Not a VCR test: simulates a retrying transport raising `httpx2.HTTPStatusError` directly, which cannot be provoked reliably via a live VCR recording."""
 
     def give_up(request: httpx2.Request) -> httpx2.Response:
         response = httpx2.Response(
@@ -1149,6 +1151,7 @@ async def test_openai_non_json_response():
 
 @requires_openai
 async def test_openai_respects_allow_model_requests():
+    """Not a VCR test: pre-request `allow_model_requests=False` guard raises before any HTTP request is sent."""
     model = _openai_model('gpt-4o-transcribe', _json_response({'text': 'unreachable'}), [])
 
     with override_allow_model_requests(False):

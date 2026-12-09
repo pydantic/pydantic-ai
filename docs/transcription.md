@@ -148,7 +148,7 @@ provider serves the transcription model you want to use: a provider that doesn't
 [`MistralTranscriptionModel`][pydantic_ai.transcription.mistral.MistralTranscriptionModel] supports Mistral's Voxtral
 transcription models (install `pydantic-ai-slim[mistral]`, set `MISTRAL_API_KEY`):
 
-```python {title="mistral_transcription.py" test="skip"}
+```python {title="mistral_transcription.py" test="skip - requires MISTRAL_API_KEY"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('mistral:voxtral-mini-transcribe-3-0')
@@ -162,7 +162,7 @@ speaker diarization (`diarize=True`), segment timestamps, and `keyterms` (mapped
 [`GroqTranscriptionModel`][pydantic_ai.transcription.groq.GroqTranscriptionModel] calls Groq's native Whisper API
 (install `pydantic-ai-slim[groq]`, set `GROQ_API_KEY`):
 
-```python {title="groq_transcription.py" test="skip"}
+```python {title="groq_transcription.py" test="skip - requires GROQ_API_KEY"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('groq:whisper-large-v3-turbo')
@@ -176,7 +176,7 @@ It supports remote URL passthrough, word and segment timestamps, `groq_prompt`, 
 [`ElevenLabsTranscriptionModel`][pydantic_ai.transcription.elevenlabs.ElevenLabsTranscriptionModel] calls ElevenLabs'
 Scribe API directly over HTTP (no extra dependency required; set `ELEVENLABS_API_KEY`):
 
-```python {title="elevenlabs_transcription.py" test="skip"}
+```python {title="elevenlabs_transcription.py" test="skip - requires ELEVENLABS_API_KEY"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('elevenlabs:scribe_v2')
@@ -192,7 +192,7 @@ It supports remote URL passthrough (`cloud_storage_url`), speaker diarization, w
 `/v1/listen` API directly over HTTP via [`DeepgramProvider`][pydantic_ai.providers.deepgram.DeepgramProvider] (no extra
 dependency required; set `DEEPGRAM_API_KEY`):
 
-```python {title="deepgram_transcription.py" test="skip"}
+```python {title="deepgram_transcription.py" test="skip - requires DEEPGRAM_API_KEY"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('deepgram:nova-3')
@@ -214,7 +214,7 @@ timestamps, `keyterms` (`nova-3`), smart formatting, multichannel billing, and P
 asynchronous `/v2/transcript` API via [`AssemblyAIProvider`][pydantic_ai.providers.assemblyai.AssemblyAIProvider] (no
 extra dependency required; set `ASSEMBLYAI_API_KEY`):
 
-```python {title="assemblyai_transcription.py" test="skip"}
+```python {title="assemblyai_transcription.py" test="skip - requires ASSEMBLYAI_API_KEY"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('assemblyai:assemblyai-stt-3-7')
@@ -229,7 +229,7 @@ job, and polls until completion.
 Speech-to-Text v2 using [`GoogleCloudProvider`][pydantic_ai.providers.google_cloud.GoogleCloudProvider] (install
 `pydantic-ai-slim[google]`, configure Application Default Credentials and `GOOGLE_CLOUD_PROJECT`):
 
-```python {title="google_cloud_transcription.py" test="skip"}
+```python {title="google_cloud_transcription.py" test="skip - requires Google Cloud ADC and GOOGLE_CLOUD_PROJECT"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('google-cloud:chirp_3')
@@ -251,7 +251,7 @@ omitted; legacy models (`long`, `short`) require explicit BCP-47 `languages` suc
 `/v2/audio/transcriptions` API using [`CohereProvider`][pydantic_ai.providers.cohere.CohereProvider] (install
 `pydantic-ai-slim[cohere]`, set `CO_API_KEY`):
 
-```python {title="cohere_transcription.py" test="skip"}
+```python {title="cohere_transcription.py" test="skip - requires CO_API_KEY"}
 from pydantic_ai import Transcriber
 
 transcriber = Transcriber('cohere:cohere-transcribe-2.0')
@@ -303,7 +303,7 @@ emits [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWar
 You can override a model's profile — for example, when an Azure OpenAI deployment uses a custom name that serves a
 multi-language model:
 
-```python {title="transcription_profile_override.py" test="skip"}
+```python {title="transcription_profile_override.py" test="skip - requires Azure OpenAI credentials"}
 from pydantic_ai import Transcriber
 from pydantic_ai.transcription.openai import OpenAITranscriptionModel
 

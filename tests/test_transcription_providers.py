@@ -2105,7 +2105,7 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
 
 
 async def test_case_insensitive_extra_headers_override_auth():
-    """Differently-cased auth keys in `extra_headers` replace defaults instead of sending duplicate headers."""
+    """Not a VCR test: asserts exact outbound header casing and deduplication across providers, which cassette playback does not inspect."""
     # AssemblyAI
     aai_reqs: list[httpx2.Request] = []
     aai_provider = AssemblyAIProvider(
@@ -2240,7 +2240,7 @@ async def test_deepgram_nova3_vcr(deepgram_api_key: str, audio_content: BinaryCo
         ]
     )
     assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
-    assert result.provider_response_id == snapshot('01a258ec-7c78-717e-a21a-e6436f10dbe0')
+    assert result.provider_response_id == snapshot('01a2590d-3c6f-72a0-8d58-dc23ac4911cd')
 
 
 @requires_cohere

@@ -30,10 +30,8 @@ interactions:
         dg-model-name,dg-model-uuid,dg-additional-model-uuids,dg-char-count,dg-request-id,dg-project-id,dg-error,dg-breaks-applied,dg-pronunciations-applied,dg-pronunciation-warnings,dg-engine-instance
       content-type:
       - application/json
-      dg-project-id:
-      - c7c5e953-2cc3-44a6-9ac1-a9df7a6dbe42
       dg-request-id:
-      - 01a258ec-7c78-717e-a21a-e6436f10dbe0
+      - 01a2590d-3c6f-72a0-8d58-dc23ac4911cd
       transfer-encoding:
       - chunked
       vary:
@@ -44,9 +42,9 @@ interactions:
       content:
         metadata:
           transaction_key: deprecated
-          request_id: 01a258ec-7c78-717e-a21a-e6436f10dbe0
+          request_id: 01a2590d-3c6f-72a0-8d58-dc23ac4911cd
           sha256: 320a252417d27f0154347d3e8bc217a3c1299bad09afb877df43a1d670d69340
-          created: 2026-12-09T03:50:23.453Z
+          created: 2026-12-09T04:26:09.733Z
           duration: 4.488
           channels: 1
           models:
@@ -120,4 +118,4 @@ interactions:
                   num_words: 5
                   start: 1.5999999
                   end: 4.08
-  recorded_at: 2026-12-09T03:50:23.594683+00:00
+  recorded_at: 2026-12-09T04:26:09.861285+00:00
