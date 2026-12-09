@@ -75,12 +75,12 @@ Everything in the first group is your own Python process, so it scales and fails
 
 | Piece | Where it runs | Who operates it | Answered in |
 |---|---|---|---|
-| The agent loop, tools, output validation | Your process | Built in | the table above |
+| The agent loop, tools, output validation | Your process | Built in | [tools](tools.md) and [structured output](output.md) |
 | File and shell access | Your process, or a sandbox you point it at | [`LocalWorkspace`](workspace.md#supported-workspaces) is built in; the sandboxes, from Docker and a micro-VM to Modal and E2B, are in the Harness behind their own extras, and the container or account each one talks to is **yours** to run or pay for | [limiting what the agent can touch](#safety) |
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | The database is **yours**; [`ConversationStore`](persistence.md#using-a-conversation-store) is built in, with SQLite, PostgreSQL and MongoDB backends in the Harness, or store the `Conversation` yourself | [keeping conversation state](#state) |
-| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process, and its journal is either a database you already run or a server that is **yours** to run or to buy as that engine's own cloud; [when the process crashes](#crash) says which engine needs which | [when the process crashes](#crash) |
+| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process, and its journal is either a database you already run or a server that is **yours** to run or to buy as that engine's own cloud, and the section at right says which engine needs which | [when the process crashes](#crash) |
 | Cost and loop bounds | Your process | [`UsageLimits`][pydantic_ai.usage.UsageLimits] is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
 | Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
