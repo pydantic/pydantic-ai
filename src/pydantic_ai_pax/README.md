@@ -94,7 +94,10 @@ uv tool install pydantic-ai-pax
 ```
 
 This gives you the `pax` command (and `pydantic-ai-pax`, which does the same).
-If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`), or run it as `pydantic-ai-pax`.
+If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`).
+Some systems (including macOS and the BSDs) ship a `pax` archiver that can come first on your `PATH`:
+if `pax` prints archiver errors or waits for input, run `pydantic-ai-pax` instead,
+or the full path to the installed binary (`uv tool dir --bin` prints its directory).
 That is a `uv tool install` of an application, not a library you add to a project. To try Pax
 without installing it, run `uvx pydantic-ai-pax`.
 
@@ -660,10 +663,9 @@ in the reference for the details.
 ## Legacy CLI
 
 Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
-**New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
-two things: it serves the [Web Chat UI](https://pydantic.dev/docs/ai/guides/web/) with `clai web`, and it is what
-`agent.to_cli_sync()` opens from your own code. For a single question, use `pax "..."` or `pax -p ...`,
-which runs one prompt and prints only the answer.
+It is deprecated and will be removed in Pydantic AI v3. Pax replaces it: `pax --agent module:agent --web`
+serves your agent in the browser like `clai web`, `agent.to_cli_sync()` opens Pax when it is installed,
+and `pax "..."` or `pax -p ...` runs one prompt and prints only the answer.
 
 Run it without installing anything:
 

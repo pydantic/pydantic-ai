@@ -123,7 +123,7 @@ Canonical guidance: [UI deployment](docs/ui/overview.md) and [web interface](doc
 
 A browser on a WebRTC call can send provider-native control events and read the shared conversation, including seeded history and its tool results. A client-secret flow also gives it a short-lived provider credential. Authorize tools against trusted dependencies, and seed a call only with history its participants may read.
 
-Seeded `message_history` is trusted server-side state, as in a standard run, and history-processing capabilities do not run on it. Sanitize client-supplied history before seeding.
+Seeded `message_history` is trusted server-side state, as in a standard run. History processors (`ProcessHistory` and other `process_history` hooks) run on it once before the session connects, as they do before a standard run's request ([processing seeded history](docs/realtime/capabilities.md#processing-seeded-history)), but that is not a substitute for sanitizing client-supplied history before seeding.
 
 A sideband does not own the call. Closing it detaches the server while the browser's call stays up, and billed, until the browser hangs up or, where the provider supports it, the server does.
 
@@ -176,6 +176,8 @@ A `HandleDeferredToolCalls` handler that takes a resume token takes a decision f
 `PlanMode` is a tool-category filter, not a security boundary. While active, it checks `FileSystem` write tool kinds, shell-declared commands, `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task`) against `read_only=True`, and downgrades `CodeMode` `'read-write'` mounts to `'read-only'`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with side effects are not checked automatically, and approving `exit_plan_mode` hands normal permissions back to the run. Static `PlanMode()` records its approval marker under `ModelRequest.metadata['__pydantic_ai__']`, which `sanitize_messages` strips from untrusted client-supplied history.
 
 Prompt injection is not a vulnerability by itself. That covers untrusted content steering the model, including text that imitates the application's instructions or voice, a framework frame, or a chat-template turn. The notes that mark who wrote a part, and the breaking of chat-template special tokens, are best-effort hardening, not boundaries. Prompt injection becomes a vulnerability only when it gets past a control this model documents, such as running a tool the application requires approval for.
+
+`PromptInjectionDefender` is a classifier, not a security boundary.
 
 A `wrap_*` hook that short-circuits skips that stage's `before_*` hooks, including policy hooks. Review where a mandatory control sits in the hook order.
 
