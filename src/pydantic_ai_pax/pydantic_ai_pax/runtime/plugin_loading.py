@@ -16,12 +16,13 @@ Agent-written code runs as the user, so unless every bound `Permissions` is in `
 call is held for approval (`require_tool_approval`), ahead of any `Permissions` rule: the TUI asks, and a headless run, which nobody can ask, denies it.
 """
 
+import asyncio
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic
 
 from anyio import to_thread
 
@@ -44,13 +45,48 @@ LOAD_TOOL = 'load_plugin'
 
 
 @dataclass
+class _Owned(Generic[DepsT]):
+    """A toolset entered and exited in a task of its own, so one owning a task group closes from any later step."""
+
+    entered: AbstractToolset[DepsT]
+    _stop: asyncio.Event
+    _task: asyncio.Task[None]
+
+    @classmethod
+    async def enter(cls, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT]) -> '_Owned[DepsT]':
+        stop = asyncio.Event()
+        ready: asyncio.Future[AbstractToolset[DepsT]] = asyncio.get_running_loop().create_future()
+
+        async def hold() -> None:
+            entered = await toolset.for_run(ctx)
+            async with entered:
+                ready.set_result(entered)
+                await stop.wait()
+
+        task = asyncio.create_task(hold())
+        try:
+            await asyncio.wait([ready, task], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if not ready.done():
+                # The start failed, or this call was cancelled: either way the task holds nothing.
+                task.cancel()
+        if not ready.done():
+            task.result()  # Raises what failed the start.
+        return cls(ready.result(), stop, task)
+
+    async def close(self) -> None:
+        self._stop.set()
+        await self._task
+
+
+@dataclass
 class _Served(AbstractToolset[DepsT]):
     """A run's served toolsets: each prepared and entered as its plugin loads, and exited once withdrawn."""
 
     serving: Callable[[], list[AbstractToolset[DepsT]]]
     # Each served toolset, the instance entered for it, and the one prepared for this step.
-    _active: list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]] = field(
-        default_factory=list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]],
+    _active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]] = field(
+        default_factory=list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]],
         init=False,
         repr=False,
     )
@@ -63,9 +99,8 @@ class _Served(AbstractToolset[DepsT]):
         return self
 
     async def enter(self, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT]) -> None:
-        entered = await toolset.for_run(ctx)
-        await entered.__aenter__()
-        self._active.append((toolset, entered, entered))
+        owned = await _Owned[DepsT].enter(toolset, ctx)
+        self._active.append((toolset, owned, owned.entered))
 
     async def for_run_step(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
         serving = self.serving()
@@ -314,12 +349,12 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
 
 async def _exit_all(
-    active: list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]],
+    active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]],
 ) -> None:
     """Exit each entered toolset, latest first, even if an earlier exit raises."""
     async with AsyncExitStack() as stack:
-        for _, entered, _ in active:
-            stack.push_async_exit(entered)
+        for _, owned, _ in active:
+            stack.push_async_callback(owned.close)
 
 
 def _full_access(ctx: RunContext[DepsT]) -> bool:

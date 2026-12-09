@@ -864,6 +864,41 @@ Fix the file and call load_plugin again.\
     await loader.close('exit')
 
 
+async def test_a_toolset_owning_a_task_group_closes_when_the_run_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    monkeypatch.setitem(sys.modules, 'pax_test_steps', SimpleNamespace(events=events))
+    source = GREETER.replace(
+        'class Greeter',
+        """import anyio
+import pax_test_steps
+from pydantic_ai.toolsets import FunctionToolset
+
+
+class Listening(FunctionToolset):
+    async def __aenter__(self):
+        self.group = anyio.create_task_group()
+        await self.group.__aenter__()
+        return await super().__aenter__()
+
+    async def __aexit__(self, *args):
+        await self.group.__aexit__(None, None, None)
+        pax_test_steps.events.append('closed')
+        return await super().__aexit__(*args)
+
+
+class Greeter""",
+    ).replace(
+        "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
+        'Capability(toolsets=[Listening([greet])])',
+    )
+    script, _, loader = await converse(tmp_path, source=source)
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
+    assert 'closed' in events
+    await loader.close('exit')
+
+
 async def test_a_toolset_started_by_a_load_is_exited_when_the_run_ends_before_its_next_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
