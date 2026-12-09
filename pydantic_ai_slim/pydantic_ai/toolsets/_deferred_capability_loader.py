@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolReturn,
 )
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._instruction_collection import (
     collect_toolset_instructions,
@@ -116,6 +116,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             description=render_loader_text(LOAD_CAPABILITY_TOOL_DESCRIPTION, self.noun),
             parameters_json_schema=_load_capability_schema(self.noun),
             tool_kind=CAPABILITY_LOAD_KIND,
+            annotations=ToolAnnotations(model_facing=True),
         )
 
         load_tool = ToolsetTool(

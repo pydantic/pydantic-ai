@@ -23,6 +23,19 @@ def is_spec_file(path: str) -> bool:
     return Path(path).suffix.lower() in SPEC_SUFFIXES
 
 
+def imported_from(path: str, folder: Path) -> bool:
+    """Whether the `MODULE:ATTR` agent `path` was imported from a file under `folder`, not from an installed package.
+
+    A `MODULE` that nothing installed provides is found in the directory Pax started in, so the same `--agent`
+    imports a different module, or fails, from another directory.
+    """
+    module = sys.modules.get(path.partition(':')[0]) if not is_spec_file(path) else None
+    if module is None or module.__file__ is None:
+        return False
+    file = Path(module.__file__).resolve()
+    return file.is_relative_to(folder) and not file.is_relative_to(Path(sys.prefix).resolve())
+
+
 def import_agent(path: str) -> tuple[AbstractAgent[None, object], str | None]:
     """Import `MODULE:ATTR`, or load an agent spec file, and return `(agent, spec_model)`.
 

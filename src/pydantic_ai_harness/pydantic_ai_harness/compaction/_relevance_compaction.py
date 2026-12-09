@@ -78,11 +78,10 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     bridge_summary,
     extract_previous_summary,
     format_transcript,
-    is_legacy_summary,
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -193,6 +192,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         )
         ```
     """
+
+    strategy_id = 'relevance'
 
     model: Model | KnownModelName | str
     """The judge: the model that judges each step, a decision model or any model that supports structured output."""
@@ -345,7 +346,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='RelevanceCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,
@@ -563,7 +564,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(
-                strategy='RelevanceCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(removed),
                 dropped_tokens=dropped_tokens,
                 by='RelevanceCompaction',
