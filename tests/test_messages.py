@@ -4,6 +4,7 @@ import inspect
 import json
 import mimetypes
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -90,12 +91,14 @@ from pydantic_ai.messages import (
     BaseToolReturnPart,
     CachePoint,
     CapabilityLoadDeltaPart,
+    CompactionKind,
     CompactionPart,
     FileUrl,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
+    _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     narrow_message_parts,
@@ -4427,6 +4430,32 @@ def test_compaction_part_encrypted_content_field_wins_over_the_legacy_key():
     assert field_only.provider_details == {'encrypted_content': 'blob'}
     assert field_only.kind == 'summary'
     assert replace(field_only, encrypted_content='other').provider_details == {'encrypted_content': 'other'}
+
+
+@pytest.mark.parametrize(
+    ('content', 'kind'),
+    [pytest.param(None, 'opaque', id='openai-opaque'), pytest.param('summary', 'summary', id='anthropic-summary')],
+)
+def test_compaction_part_pickled_before_encrypted_content_existed_loads_into_the_field(
+    content: str | None, kind: CompactionKind
+):
+    """A part pickled with the payload only in `provider_details`, as DBOS and Prefect record it, migrates on load."""
+    old = CompactionPart.__new__(CompactionPart)
+    old.__dict__.update(
+        content=content,
+        id='cmp_1',
+        provider_name='openai',
+        provider_details={'encrypted_content': 'blob'},
+        metadata=None,
+        part_kind='compaction',
+    )
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert (loaded.encrypted_content, loaded.kind) == ('blob', kind)
+    response = ModelResponse(parts=[loaded], provider_name='openai')
+    assert _compaction_part_is_wire_boundary(response, loaded, lambda _response, _part: True)
+    assert pickle.loads(pickle.dumps(loaded)) == loaded
 
 
 def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():

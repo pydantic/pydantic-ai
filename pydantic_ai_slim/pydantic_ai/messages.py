@@ -4444,6 +4444,12 @@ class CompactionPart:
         if self.kind == 'summary' and self.encrypted_content and not self.content:
             self.kind = 'opaque'
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
+        # `encrypted_content` and `kind` were fields.
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        self.__post_init__()
+
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
         return bool(self.content)
