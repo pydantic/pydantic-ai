@@ -348,6 +348,7 @@ def test_latest_stable_never_asks_the_version_check_before_it_is_announced(versi
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-slim': {'latest': '2.70.0'}}}), id='no-pax'),
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0\x1b[31m'}}}), id='unsafe'),
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0.0b2'}}}), id='pre-release'),
+        pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '0.1.0'}}}), id='lagging'),
         pytest.param(httpx.Response(200, text='not json'), id='not-json'),
     ],
 )

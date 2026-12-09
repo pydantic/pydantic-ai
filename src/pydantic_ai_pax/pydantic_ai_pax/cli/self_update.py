@@ -187,7 +187,8 @@ def latest(channel: UpdateChannel, *, transport: 'httpx.BaseTransport | None' = 
 
     with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
         if channel == 'stable':
-            if (version := _checked_version(client)) is not None:
+            # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
+            if (version := _checked_version(client)) is not None and Version(version) > Version(running().version):
                 return version
             response = client.get(PYPI_URL).raise_for_status()
             return _PYPI_PROJECT.validate_json(response.content)['info']['version']
@@ -332,7 +333,7 @@ def required_extras(requested: Mapping[str, set[str]]) -> dict[str, set[str]]:
 def find_update(channel: UpdateChannel, current: Installed, target: str) -> Update | None:
     """Offer `target` unless it is what runs, or on `stable` a release no newer than it; a Git install on `stable` is offered the release.
 
-    The version check endpoint can lag PyPI just after a release, so its answer may be older than what runs.
+    PyPI's newest final release can be older than a pre-release that runs.
     A `pydantic-clai2` environment is offered what runs too, as a move to `pax`: its package has no releases
     after the last one that moves it.
     """
