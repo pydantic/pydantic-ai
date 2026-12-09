@@ -2158,11 +2158,11 @@ class _CopyPrompt(AbstractCapability[Any]):
 
 
 @dataclasses.dataclass
-class _CopyEveryPart(AbstractCapability[Any]):
+class _CopyEveryPart(AbstractCapability[None]):
     """Sends a copy of every part of the request, as a capability that rebuilds the request would."""
 
     async def wrap_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
         request_context.messages = [
             dataclasses.replace(m, parts=[copy.copy(part) for part in m.parts]) if isinstance(m, ModelRequest) else m

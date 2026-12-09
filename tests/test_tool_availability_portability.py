@@ -41,7 +41,6 @@ from pydantic_ai.models import (
     Model,
     ModelProfile,
     ModelRequestParameters,
-    _announce_tool_availability_delta_messages,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -1963,9 +1962,14 @@ def test_an_unchecked_tool_name_that_is_not_a_plain_name_is_not_announced() -> N
         )
     ]
 
+    model = FunctionModel(
+        lambda _messages, _info: ModelResponse(parts=[TextPart(content='unused')]),
+        profile=ModelProfile(supports_inline_system_prompts=True),
+    )
+
     announced = [
         part.content
-        for message in _announce_tool_availability_delta_messages(history, None)
+        for message in model.prepare_messages(history)
         for part in message.parts
         if isinstance(part, SystemPromptPart)
     ]
