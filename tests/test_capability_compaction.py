@@ -1961,8 +1961,8 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
     """A block below operator authority that the compaction withdraws explicitly isn't stated again on its request."""
 
     @dataclass
-    class SummarizeWithdrawing(AbstractCapability[Any]):
-        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    class SummarizeWithdrawing(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
             messages, part = summary_window(request, 'summary')
             withdrawal = InstructionDeltaPart(
                 id=InstructionId(CapabilityInstructionSource('weather')), content=None, authority='user'
@@ -1991,10 +1991,10 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
 
 
 @dataclass
-class KeepFromLastLoad(AbstractCapability[Any]):
+class KeepFromLastLoad(AbstractCapability[None]):
     """Summarizes everything before the latest `load_capability` call, keeping the load and what follows it."""
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         start = max(
             index
             for index, message in enumerate(request.messages)
@@ -2054,11 +2054,11 @@ async def test_a_load_a_compaction_keeps_with_its_instructions_is_not_restated()
 
 
 @dataclass
-class KeepLastLoadWithdrawing(AbstractCapability[Any]):
+class KeepLastLoadWithdrawing(AbstractCapability[None]):
     """Summarizes everything before the latest `load_capability` exchange, and writes the exchange again after the
     summary with each instruction change on it withdrawn; the messages after it are kept."""
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         start = max(
             index
             for index, message in enumerate(request.messages)
@@ -2116,6 +2116,90 @@ async def test_a_kept_load_whose_instructions_a_compaction_withdraws_is_not_rest
     assert len(result.compactions) == 1
     # Request 2 is the compacted one.
     assert [text for text in texts(sent[2]) if 'Weather runbook.' in text] == []
+
+
+@dataclass
+class KeepLastLoadUnstated(AbstractCapability[None]):
+    """Summarizes everything before the latest `load_capability` call, keeping the load and what follows it without
+    any instruction change on them."""
+
+    given: list[ModelMessage] = field(default_factory=list[ModelMessage])
+    """The history the compaction was given."""
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.given = list(request.messages)
+        start = max(
+            index
+            for index, message in enumerate(request.messages)
+            if any(isinstance(part, LoadCapabilityCallPart) for part in message.parts)
+        )
+        kept = [
+            replace(message, parts=[part for part in message.parts if not isinstance(part, InstructionDeltaPart)])
+            if isinstance(message, ModelRequest)
+            else message
+            for message in request.messages[start:]
+        ]
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *kept], part=part, handler='h')
+
+
+async def test_a_kept_load_whose_instructions_were_withdrawn_before_the_compaction_is_not_restated():
+    """A load whose instructions were withdrawn before a compaction that keeps it has nothing stated again for it.
+
+    The model last received no instructions for the capability, so the compacted request states nothing for it.
+    """
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    withdrawn = False
+
+    def runbook(ctx: RunContext[None]) -> str | None:
+        return None if withdrawn else 'Weather runbook.'
+
+    weather = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions=runbook,
+        tools=[get_forecast],
+        defer_loading=True,
+    )
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal withdrawn
+        step = len(sent)
+        sent.append(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        if step <= 2:
+            withdrawn = True
+            return ModelResponse(parts=[ToolCallPart(['noop', 'compact_now'][step - 1], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    compactor = KeepLastLoadUnstated()
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, compactor])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    weather_id = InstructionId(CapabilityInstructionSource('weather'))
+
+    def weather_changes(messages: list[ModelMessage]) -> list[str | None]:
+        return [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and part.id == weather_id
+        ]
+
+    # Request 1 states the instructions and request 2 withdraws them, before the compaction.
+    assert weather_changes(compactor.given) == ['Weather runbook.', None]
+    # Request 3 is the compacted one: it keeps the load, and states nothing for it.
+    assert weather_changes(result.all_messages()) == []
+    assert [text for text in texts(sent[3]) if 'Weather runbook.' in text] == []
 
 
 async def test_a_load_result_from_client_history_is_never_restated_as_instructions():
