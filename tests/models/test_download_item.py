@@ -8,10 +8,18 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, VideoUrl
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.images.base import ImageGenerationInput, ImageGenerationModel
 from pydantic_ai.images.result import ImageGenerationResult
 from pydantic_ai.images.settings import ImageGenerationSettings
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import (
     ModelRequestContext,
     ModelRequestParameters,
@@ -21,6 +29,8 @@ from pydantic_ai.models import (
     download_item,
 )
 from pydantic_ai.models.batch import BatchRequest
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from ..conftest import IsInstance, IsStr, try_import
 from .conftest import mock_downloads, serve_images
@@ -350,6 +360,77 @@ async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypat
             'downloaded',
         ]
     )
+
+
+async def test_nested_request_download_budget_is_shared_while_top_level_budgets_stay_independent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nested model requests charge an open download budget, while separate top-level requests stay independent."""
+    images = serve_images(monkeypatch)
+    monkeypatch.setattr('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 1024)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    async def download_images(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        for item in part.content:
+            assert isinstance(item, ImageUrl)
+            await _download_item(item, data_format='bytes')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    model = FunctionModel(download_images)
+    req1: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=images[:1])])]
+
+    # Nested calls inside an active budget share it and refuse the 3rd 1024-byte download (3072 > 2560).
+    with _open_request_download_budget():
+        await model.request(req1, None, ModelRequestParameters())
+        await model.request(req1, None, ModelRequestParameters())
+        with pytest.raises(
+            ValueError,
+            match=r'^File URL downloads for one model request exceed the total of 2560 bytes; pass large files as `BinaryContent` instead\.$',
+        ):
+            await model.request(req1, None, ModelRequestParameters())
+
+    # Separate top-level requests (sequential and concurrent) each get a fresh 2560-byte total.
+    req2: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=images[:2])])]
+    await model.request(req2, None, ModelRequestParameters())
+    await model.request(req2, None, ModelRequestParameters())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(model.request, req2, None, ModelRequestParameters())
+        tg.start_soon(model.request, req2, None, ModelRequestParameters())
+
+
+async def test_fallback_model_candidates_keep_independent_download_totals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `FallbackModel` opens no outer budget of its own, so each fallback attempt keeps its own total."""
+    images = serve_images(monkeypatch)
+    monkeypatch.setattr('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 1024)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    async def fail_after_download(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        for item in part.content:
+            assert isinstance(item, ImageUrl)
+            await _download_item(item, data_format='bytes')
+        raise ModelAPIError(model_name='first', message='boom')
+
+    async def succeed_after_download(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        for item in part.content:
+            assert isinstance(item, ImageUrl)
+            await _download_item(item, data_format='bytes')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    fallback = FallbackModel(FunctionModel(fail_after_download), FunctionModel(succeed_after_download))
+    response = await fallback.request(
+        [ModelRequest(parts=[UserPromptPart(content=images[:2])])],
+        None,
+        ModelRequestParameters(),
+    )
+    assert response.parts == [TextPart('ok')]
 
 
 def _round_trip(item: ImageUrl) -> ImageUrl:

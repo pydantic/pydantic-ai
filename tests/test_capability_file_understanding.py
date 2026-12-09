@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx2
 import pytest
 import sniffio
 
@@ -33,7 +34,11 @@ from pydantic_ai._framing import lookalike_frame_note
 from pydantic_ai.capabilities import FileUnderstanding, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import sanitize_messages
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import (
+    ModelRequestContext,
+    ModelRequestParameters,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -44,7 +49,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
-from .models.conftest import scale_download_limits, serve_text_files
+from .models.conftest import mock_downloads, scale_download_limits, serve_images, serve_text_files
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -862,3 +867,86 @@ async def test_a_streamed_run_records_its_descriptions_for_the_next_turn():
     first_sent, again_sent = seen[0][0], seen[-1][0]
     assert isinstance(first_sent, ModelRequest) and isinstance(again_sent, ModelRequest)
     assert again_sent.parts == first_sent.parts
+
+
+async def _download_with_subagent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    part = messages[-1].parts[-1]
+    assert isinstance(part, UserPromptPart)
+    [item] = part.content
+    assert isinstance(item, ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent)
+    if isinstance(item, ImageUrl | DocumentUrl | AudioUrl | VideoUrl):
+        downloaded = await _download_item(item, data_format='bytes')
+        return ModelResponse(parts=[TextPart(f'Described {len(downloaded["data"])} bytes.')])
+    return ModelResponse(parts=[TextPart(f'Described {item.identifier}.')])
+
+
+async def test_fallback_subagent_url_downloads_share_request_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fallback sub-agent URL downloads charge `FileUnderstanding`'s per-request total, while top-level runs don't share one."""
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+
+    images = serve_images(monkeypatch)
+    monkeypatch.setattr('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 1024)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_image_input=False, supports_document_input=False),
+    )
+    agent = Agent(
+        text_only,
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_download_with_subagent))],
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r'^File URL downloads for one model request exceed the total of 2560 bytes; pass large files as `BinaryContent` instead\.$',
+    ):
+        await agent.run(images)
+
+    # Separate top-level requests retain independent budgets (2 * 1024 = 2048 <= 2560 per request).
+    first = await agent.run(images[:2])
+    second = await agent.run(images[:2])
+    assert first.output == 'ok'
+    assert second.output == 'ok'
+
+
+async def test_fallback_subagent_and_text_document_downloads_share_request_total(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inlined text documents and fallback sub-agent downloads count toward the same per-request total."""
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith('.txt'):
+            return httpx2.Response(200, content=b'x' * 900, headers={'content-type': 'text/plain'}, request=request)
+        return httpx2.Response(200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request)
+
+    mock_downloads(monkeypatch, handle_request)
+    monkeypatch.setattr('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 1024)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_image_input=False, supports_document_input=False),
+    )
+    agent = Agent(
+        text_only,
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_download_with_subagent))],
+    )
+
+    doc0 = DocumentUrl('https://93.184.215.14/doc0.txt')
+    doc1 = DocumentUrl('https://93.184.215.14/doc1.txt')
+    img0 = ImageUrl('https://93.184.215.14/img0.png')
+
+    # Within total: 900 + 1024 = 1924 <= 2560.
+    ok_result = await agent.run([doc0, img0])
+    assert ok_result.output == 'ok'
+
+    # Combined total exceeds 2560 (900 + 900 + 1024 = 2824).
+    with pytest.raises(
+        ValueError,
+        match=r'^File URL downloads for one model request exceed the total of 2560 bytes; pass large files as `BinaryContent` instead\.$',
+    ):
+        await agent.run([doc0, doc1, img0])

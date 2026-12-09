@@ -100,8 +100,9 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
     description can differ, which changes earlier requests and costs the cached prefix.
 
     The distinct files a request needs described are described concurrently, while the text documents given by URL
-    are downloaded one after another, within a total of their own of 500 MiB per request (under a durable engine that
-    runs each operation from its serialized inputs, such as Temporal, within the 50 MiB per-file limit only). Each
+    are downloaded one after another. Together with any file URLs `fallback_subagent_model` downloads to describe,
+    all file URL downloads for one request share a single total of 500 MiB (under a durable engine that runs each
+    operation from its serialized inputs, such as Temporal, each download has the 50 MiB per-file limit only). Each
     describing call is a run of its own, but its requests, tokens and cost are added to the agent run's
     [usage][pydantic_ai.usage.RunUsage], and the run's [usage limits][pydantic_ai.usage.UsageLimits] are checked before
     any is sent, as if the describing requests were the run's next ones.

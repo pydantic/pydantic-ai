@@ -265,7 +265,13 @@ _request_download_budget: ContextVar[_DownloadBudget | None] = ContextVar('_requ
 
 @contextmanager
 def _open_request_download_budget() -> Generator[None]:
-    """Give the file URLs downloaded until exit one total of `_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES`."""
+    """Give the file URLs downloaded until exit one total of `_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES`.
+
+    When a budget is already active in this context, nested calls charge that budget instead of opening a fresh one.
+    """
+    if _request_download_budget.get() is not None:
+        yield
+        return
     token = _request_download_budget.set(_DownloadBudget(_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES))
     try:
         yield
@@ -1322,9 +1328,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _budget_downloads_at_the_model_boundary(cls) -> None:
         """Give each call of a method of `cls` that builds one request its own total for the file URLs it downloads.
 
-        Done here, for every model class, so a request that carries many file URLs can't download the per-file limit
-        once per URL. A model that calls another one, like `FallbackModel`, gives each inner request its own total.
+        Done here for classes with `_answers_requests_itself` so a request carrying many file URLs can't download the
+        per-file limit once per URL, while delegating models like `FallbackModel` let each inner attempt get its own
+        total unless an outer budget (such as `FileUnderstanding`'s) is already open.
         """
+        if not cls._answers_requests_itself:
+            return
         for name in ('request', 'count_tokens', 'batch_encode', 'compact_messages'):
             method = cls.__dict__.get(name)
             if inspect.iscoroutinefunction(method):
