@@ -126,10 +126,14 @@ agent = Agent('openai:gpt-5.2')
 store = InMemoryConversationStore()  # a database-backed store in production
 
 
+def authenticated_user_id(request: Request) -> str: ...  # your own authentication
+
+
 async def chat(request: Request) -> Response:  # called from the app's own authenticated route
+    user_id = authenticated_user_id(request)  # the signed-in user's stable ID, never one the client sends
     return await VercelAIAdapter.dispatch_request(
-        request, agent=agent, sdk_version=6, conversation_store=store, conversation_scope='user-123'
-    )  # scope: the authenticated user or tenant
+        request, agent=agent, sdk_version=6, conversation_store=store, conversation_scope=user_id
+    )
 ```
 
 - Keep the history on the server (`conversation_store=`, or `manage_message_history='server'` with your own `message_history`): client-held history, the default, is supported but discouraged. The client can edit or forge it, state that needs trusted history (`__pydantic_ai__` metadata, which `sanitize_messages` drops) is recomputed or lost on the round trip, every request carries the whole conversation, and `ui_visibility` placeholders come back as tool results.

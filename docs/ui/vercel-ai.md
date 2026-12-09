@@ -22,7 +22,7 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
 Besides the request, [`VercelAIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] takes the agent, the same optional arguments as [`Agent.run_stream_events()`](../agent.md#running-agents), an optional `on_complete` callback for successful runs, and an optional `on_cancel` callback for cancelled runs. Both callbacks can optionally yield additional Vercel AI events.
 
 ```py {title="dispatch_request.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -36,9 +36,14 @@ app = FastAPI()
 
 store = InMemoryConversationStore()  # (1)!
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    user_id = 'user-123'  # (2)!
+    user_id = authenticated_user_id(request)  # (2)!
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
@@ -48,7 +53,7 @@ async def chat(request: Request) -> Response:
 ```
 
 1. Use a database-backed store in production; see [Persistence](../persistence.md).
-2. The user your own authentication identified.
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
 
 The `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting `useChat` hold it; see [why](./overview.md#keeping-the-history-on-the-server).
 

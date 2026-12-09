@@ -303,7 +303,7 @@ def test_support_agent():
 A [UI adapter](ui/overview.md) turns a request from your frontend into an agent run and streams its text, thinking and tool calls back over the [AG-UI](ui/ag-ui.md) or [Vercel AI](ui/vercel-ai.md) protocol, from FastAPI or any Starlette app:
 
 ```python {title="production_frontend.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -316,9 +316,14 @@ app = FastAPI()
 store = InMemoryConversationStore()  # use a database-backed store in production
 
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    user_id = 'user-123'  # the user your own authentication identified
+    user_id = authenticated_user_id(request)  # the signed-in user, never an ID the client sends
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,

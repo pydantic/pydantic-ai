@@ -110,7 +110,7 @@ This will expose the agent as an AG-UI server, and your frontend can start sendi
 This example uses [`AGUIAdapter.dispatch_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request] to directly handle a FastAPI request and return a response. Something analogous to this will work with any Starlette-based web framework.
 
 ```py {title="handle_ag_ui_request.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -125,9 +125,14 @@ app = FastAPI()
 store = InMemoryConversationStore()  # (2)!
 
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/')
 async def run_agent(request: Request) -> Response:
-    user_id = 'user-123'  # (3)!
+    user_id = authenticated_user_id(request)  # (3)!
     return await AGUIAdapter.dispatch_request(
         request,
         agent=agent,
@@ -138,7 +143,7 @@ async def run_agent(request: Request) -> Response:
 
 1. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app, and the `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting the frontend hold it.
 2. Use a database-backed store in production; see [Persistence](../persistence.md).
-3. The user your own authentication identified.
+3. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
 
 Since `app` is an ASGI application, it can be used with any ASGI server:
 

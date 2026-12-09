@@ -35,7 +35,7 @@ Besides the request, [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.d
     These examples use the `VercelAIAdapter`, but the same patterns apply to all `UIAdapter` subclasses.
 
 ```py {title="dispatch_request.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -49,9 +49,15 @@ app = FastAPI()
 
 store = InMemoryConversationStore()  # (1)!
 
+
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    user_id = 'user-123'  # (2)!
+    user_id = authenticated_user_id(request)  # (2)!
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
@@ -61,7 +67,7 @@ async def chat(request: Request) -> Response:
 ```
 
 1. Use a database-backed store in production; see [Persistence](../persistence.md).
-2. The user your own authentication identified.
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
 
 Passing a `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which is how we recommend serving a frontend. Without one, the adapter takes the conversation from the client.
 
@@ -389,7 +395,7 @@ Instead of loading and saving the history yourself, you can give the adapter a [
 A store keys conversations by ID alone, and the ID comes from the client, so in a multi-tenant app conversation IDs must be unguessable or prefixed per scope, which you can do by passing your own `conversation_id`. Otherwise, a tenant who creates an ID first holds it, and its owner gets that `404`. A client can also tell from the `404` that an ID it holds exists under another scope, but no tenant reaches another's messages. A [`delete`][pydantic_ai.conversation_store.ConversationStore.delete] that names the owner's scope leaves the conversation as it is, so freeing the ID takes one from your app without a scope.
 
 ```py {title="conversation_store_ui.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -404,9 +410,14 @@ app = FastAPI()
 store = InMemoryConversationStore()  # (1)!
 
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    user_id = 'user-123'  # (2)!
+    user_id = authenticated_user_id(request)  # (2)!
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
@@ -416,7 +427,7 @@ async def chat(request: Request) -> Response:
 ```
 
 1. Use a database-backed store in production; see [Persistence](../persistence.md).
-2. The user your own authentication identified.
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
 
 With a store, the adapter also uses what the store knows that the messages don't:
 
@@ -443,7 +454,7 @@ By default, the adapters stream every tool call to the client, with its argument
 Set it on a tool with the tool decorators, [`Tool`][pydantic_ai.tools.Tool] or a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset], and for every tool without a setting with the adapter's [`default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility], which [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request] and [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] also accept. A public chat widget can then redact every tool and open up the ones the user may see:
 
 ```py {title="tool_visibility.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -470,13 +481,18 @@ app = FastAPI()
 store = InMemoryConversationStore()
 
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
         conversation_store=store,
-        conversation_scope='user-123',
+        conversation_scope=authenticated_user_id(request),
         default_ui_visibility='redacted',
     )
 ```
