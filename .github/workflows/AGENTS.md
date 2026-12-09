@@ -511,7 +511,8 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
 
-`PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection hand a run on in two more cases:
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection (`gh_aw_opencode_detect.py`) also pass
+`restart_errors`:
 
 - An OpenCode Go or Mistral link failed the run with `provider.transport`, `provider.internal`,
   `provider.invalid-output` or `provider.quota`, before or after the run took steps. OpenCode 2.2.5 retries a failed
@@ -520,29 +521,34 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   its error; see [`step.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/step.ts)
   and [`model-retry.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/model-retry.ts). So such an
   error in the stream either outlasted those retries or was one OpenCode does not retry, and another provider can still
-  serve the review. A quota spent mid-review, such as Mistral's Vibe budget, is not the next link's quota, so the next
+  serve the run. A quota spent mid-run, such as Mistral's Vibe budget, is not the next link's quota, so the next
   link can still serve.
   The job log says that model failed the run with that type, and names the link that restarts it.
-- A link other than the last served an answer the review rejects. The job log names the reason and the link that
-  restarts the review. The last link's rejected answer fails the review.
-  - Before a link hands such a review on, an answer that fails the schema (`AnswerInvalid`) gets one correction turn.
+
+`PR Review Checks`, `Community Demand`, and `Feature Digest` also validate each link's answer and hand a run on when:
+
+- A link other than the last served an answer the caller rejects. The job log names the reason and the link that
+  restarts the run. The last link's rejected answer fails the run.
+  - Before a link hands such a run on, an answer that fails the schema (`AnswerInvalid`) gets one correction turn,
+    provided step budget remains (`steps - first_steps > 0`).
     `run_with_fallback` continues the run's session with `opencode run --session`, or a Vibe run's with `vibe --resume`,
-    in the same environment and stream. The turn's message names only the rejection reason, and asks for the same review as only the JSON
+    in the same environment and stream. The turn's message names only the rejection reason, and asks for the same answer as only the JSON
     object.
   - The turn runs with what is left of the run's step budget: its config's `steps`, or Vibe's `--max-turns`, is the
     budget minus the steps the run took, because OpenCode 2.2.5 and Vibe 3.2.0 count each new message's steps from 1.
     It also gets only the rest of the time budget.
-  - The answer the turn returns is validated again. A valid one serves the review on that link. A rejected one hands
-    the review on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
-    error as for any failed run. A turn that reaches the time or step budget ends the review `INCOMPLETE`, as a first
-    run does.
+  - The answer the turn returns is validated again. A valid one serves the run on that link. A rejected one hands
+    the run on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
+    error as for any failed run. A turn that reaches the time or step budget ends `PR Review Checks` as `INCOMPLETE`,
+    as a first run does; `Community Demand` and `Feature Digest` fail the job at the time budget (and hand off on a
+    rejected answer at the step budget).
   - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
-    normally, hands the review on without a turn. The job log says the turn started.
+    normally, hands the run on without a turn. The job log says the turn started.
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
-`PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
-`provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts a run. The chain
-leaves out a link without its key.
+those four callers (`douwebot` and `Category Classify`), no caller passes `restart_errors`, so Go hands a run on only
+before its first step, and a `provider.quota` after a step fails the job. The Coding Plan, the last link there, never
+restarts a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a Z.AI HTTP 429 whose message names a plan, quota or balance limit,
 `provider.quota`. Those 429s include the 5-hour, weekly and monthly windows (`1308`, `1310`, `1316` to `1321`), an
@@ -678,8 +684,8 @@ the `PR Review Checks` cases included:
   only when a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the run's
   Vibe config gives `deepseek-v4-1-flash-1017` `thinking = "high"`, which Vibe sends as `reasoning_effort: "high"`.
   - Vibe runs headless with only `read_file`, which reads a file or lists a directory. Vibe 3.2.0 has no grep or glob
-    tool: it searches through `bash`, which the run never gets. The review prompt names each CLI's own tools (`TOOLS`
-    in `.github/scripts/run_pr_review_check.py`). Vibe still lists its other builtins to the model, but
+    tool: it searches through `bash`, which the run never gets. The prompt names each CLI's own tools (`TOOLS`
+    in `.github/scripts/douwebot_opencode_run.py`). Vibe still lists its other builtins to the model, but
     headless Vibe denies every call to them, and every read outside the working directory, because nobody can approve
     one. Never run it with `--auto-approve`, `--trust` or `--add-dir`.
   - `CONFIG` in `.github/scripts/mistral_vibe.py` turns off telemetry, update checks, the remote model catalog,
@@ -796,8 +802,6 @@ Compile with [gh-aw v1.3.1](https://github.com/github/gh-aw/releases/tag/v1.3.1)
 It is the first release that skips `Parse agent logs for step summary` when the engine step was skipped
 ([gh-aw#78623](https://github.com/github/gh-aw/pull/78623)). A step that fails before the engine then stays the
 run's only failed step, instead of sitting behind a protected-capture error.
-The review failure reporter needs v1.2.1 or newer to read trusted pre-agent eligibility outputs
-after detection errors ([gh-aw#74939](https://github.com/github/gh-aw/pull/74939)).
 v1.3.1 grants `id-token: write` to every lock's `activation` and `conclusion` jobs, for gh-aw's admission steps
 ([gh-aw#78818](https://github.com/github/gh-aw/pull/78818)). The grant does not depend on configuration.
 gh-aw emits admission steps only when `aw.json` sets `"admission": true` or a source sets `on.admission`.
@@ -819,9 +823,8 @@ lock's directory.
 The `quality` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
 the lock leaves out a package the policy needs.
 Each workflow reads its model from the `GH_AW_ZAI_MODEL` repository variable.
-Keep `GH_AW_MODEL` on `glm-5.3-flash`, so a lock from before #14254 cannot reach `glm-5.4`.
-On an approval, `CI Review` runs the PR's merge ref, which keeps its old lock while the PR conflicts with `main`.
-A lock from before #14254 reads `GH_AW_MODEL` and has neither GLM-5.4's pricing nor its low effort.
+Keep `GH_AW_MODEL` on `glm-5.3-flash`, so any historical lock from before #14254 (such as an un-rebased branch lock)
+cannot reach `glm-5.4` without GLM-5.4's pricing or low effort.
 A later lock that reads `GH_AW_MODEL` runs `glm-5.3-flash` at low effort.
 `build_model` in `pydantic_ai_gh_aw_shim/cli.py` sends Z.AI's low effort, `output_config.effort: "low"`, on every request
 unless `ANTHROPIC_BASE_URL` is unset or names `api.anthropic.com`.

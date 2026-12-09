@@ -804,18 +804,19 @@ def run_with_fallback(
                     check(result)
                 except AnswerInvalid as rejection:
                     session = _session_id(output) if vibe_home is None else mistral_vibe.session_id(vibe_home)
-                    if correct is None or session is None:
+                    # OpenCode and Vibe count a new message's steps from 1, so the turn gets what is left of the run's.
+                    first_steps, first_tokens = attempt.steps or 0, Counter(attempt.tokens_by_kind)
+                    remaining_steps = None if steps is None else steps - first_steps
+                    if correct is None or session is None or (remaining_steps is not None and remaining_steps <= 0):
                         raise
                     print(f'{rejection}, from {provider.model}; continuing its session once to correct the answer.')
                     attempt.correction_turn = True
-                    # OpenCode and Vibe count a new message's steps from 1, so the turn gets what is left of the run's.
-                    first_steps, first_tokens = attempt.steps or 0, Counter(attempt.tokens_by_kind)
                     correction = _correction_command(
                         command,
                         session,
                         provider=provider,
                         agent=agent,
-                        steps=None if steps is None else steps - first_steps,
+                        steps=remaining_steps,
                         temp_root=temp_root,
                         vibe_home=vibe_home,
                     )

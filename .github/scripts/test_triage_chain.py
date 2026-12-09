@@ -279,6 +279,69 @@ def test_community_demand_rejects_missing_candidate_without_echoing_text(
     assert not output.exists()
 
 
+@pytest.mark.parametrize('task_name', ['community-demand', 'feature-digest'])
+def test_build_prompt_schema_declares_item_number_as_decimal_string(task_name: run_triage_chain.TaskName) -> None:
+    """Embedded JSON schemas must match `ItemNumber`'s validator (decimal string, never integer)."""
+    task = run_triage_chain.TASKS[task_name]
+    prompt = run_triage_chain.build_prompt(task, cli='opencode')
+    schema = json.loads(prompt.splitlines()[-1])
+    item_schema = next(iter(schema['$defs'].values()))['properties']['item_number']
+    assert item_schema['type'] == 'string'
+    assert item_schema['pattern'] == '^[1-9][0-9]*$'
+
+
+def test_step_budget_exhausted_skips_correction_turn_and_hands_off(
+    triage_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the first link already spent `MAX_STEPS`, skip correction (`steps<=0`) and hand off cleanly."""
+    del triage_env
+    snapshot = _write_snapshot(tmp_path / 'community-candidates.json', [7])
+    output = tmp_path / 'verdicts.json'
+    chain = json.dumps(
+        [
+            {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
+            {'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'},
+        ]
+    )
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', chain)
+    opencode_calls: list[list[str]] = []
+
+    def fake_opencode(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        del prompt, cwd, env, seconds
+        opencode_calls.append(command)
+        # Emit `MAX_STEPS` `step_finish` events plus an invalid answer so remaining_steps == 0.
+        step = json.dumps({'type': 'step_finish', 'sessionID': 'ses_1', 'part': {'tokens': {'input': 1}}})
+        log.write('\n'.join([step] * run_triage_chain.MAX_STEPS) + '\n')
+        log.write(json.dumps({'type': 'text', 'sessionID': 'ses_1', 'part': {'text': '{"verdicts":[]}'}}) + '\n')
+        return Usage(steps=run_triage_chain.MAX_STEPS, tokens=run_triage_chain.MAX_STEPS, seconds=1)
+
+    def fake_vibe(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        del command, prompt, cwd, seconds
+        vibe_home = Path(env['VIBE_HOME'])
+        (vibe_home / 'run').mkdir(exist_ok=True)
+        (vibe_home / 'run' / 'export.json').write_text(json.dumps(vibe_export(1)))
+        answer = json.dumps({'verdicts': [{'item_number': '7', 'verdict': 'genuine', 'confidence': 'high'}]})
+        log.write(_vibe_stream(answer))
+        return Usage(steps=1, tokens=35, seconds=1, cli='vibe')
+
+    monkeypatch.setattr(run_triage_chain, 'run_opencode', fake_opencode)
+    monkeypatch.setattr(run_triage_chain, 'run_vibe', fake_vibe)
+
+    items = run_triage_chain.run_task(
+        run_triage_chain.TASKS['community-demand'], snapshot_path=snapshot, output_path=output
+    )
+
+    assert len(opencode_calls) == 1
+    assert '--session' not in opencode_calls[0]
+    assert items == [
+        {'type': 'record_community_verdict', 'item_number': '7', 'verdict': 'genuine', 'confidence': 'high'}
+    ]
+
+
 @pytest.mark.parametrize(
     ('workflow_file', 'job_name', 'step_name'),
     [
