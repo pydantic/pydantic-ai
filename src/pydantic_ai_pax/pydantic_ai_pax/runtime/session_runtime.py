@@ -331,11 +331,18 @@ def _attach_trust(
     )
 
 
+PINNED_TRUST_NOTE = (
+    "Your agent's own workspace keeps the authority it declares; "
+    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+)
+
+
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
     """`/trust` for `session`: its folder's decision, or for a pinned-root session, the one its derived workspaces get."""
     if session.trust is None:
         assert session.folder_trust is not None, '`_attach_trust` gives every session one or the other'
-        return await process.run_trust_command(session.folder_trust, Path(session.workspace), args)
+        reply = await process.run_trust_command(session.folder_trust, Path(session.workspace), args)
+        return f'{reply}\n{PINNED_TRUST_NOTE}'
     folder = trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder)
     return await process.run_trust_command(session.trust, folder, args)
 

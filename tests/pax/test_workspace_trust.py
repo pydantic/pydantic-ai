@@ -25,7 +25,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings, load_projec
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
@@ -168,7 +168,7 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
         assert undecided_notice(shell.session.trust) is None
         assert terminal.file.getvalue() == ''  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
         # `/trust` changes that decision, for the derived workspaces only.
-        await shell.commands.execute_async('/trust yes')
+        assert (await shell.commands.execute_async('/trust yes')).endswith(f'\n{PINNED_TRUST_NOTE}')
         assert store.workspace_trust(launch.resolve()) is True
         with shell.session.shell_line_scope():
             assert run_folder_authority() == 'operator'
