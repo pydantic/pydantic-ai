@@ -485,6 +485,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
   interception, including navigations page scripts start. DNS rebinding on HTTP requests is not covered.
+- Under any policy, pages lose FedCM, the Reporting API, Network Error Logging, Web Payments and network prediction
+  (prefetch, prerender, preconnect), whose requests the guard does not see. `chrome-headless-shell` keeps network
+  prediction on, so set `chrome_path` only to Chrome or Chromium.
 - `Page.captureScreenshot` returns image content (5 MB cap). Dialogs are dismissed; downloads are denied.
 - WebSocket connections go through a local proxy that applies the egress policy to their host and port.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").
