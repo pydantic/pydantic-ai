@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -326,11 +327,9 @@ def test_history_items() -> None:
     assert (listed.text, listed.images) == ('', [hashlib.sha256(b'png').hexdigest()])
     assert history_items([image_only], image_ids=ids)[0].images == listed.images, 'from the IDs already hashed'
     assert history_items([ModelRequest(parts=[UserPromptPart('plain')])], image_ids=ids)[0].images == []
-    assert ids.find(listed.images[0]) is image
-    ids.keep([image])
-    assert ids.find(listed.images[0]) is image
-    ids.keep([])
-    assert ids.find(listed.images[0]) is None, 'not once the session no longer holds it'
+    freed = weakref.ref(image)
+    del image, image_only, listed
+    assert freed() is None, 'not kept alive by its ID'
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
@@ -530,6 +529,20 @@ def test_the_browser_status_shows_the_known_window_before_a_request_measures_one
     assert (channel.status().context_tokens, channel.status().context_window) == (0, 200_000)
     status.context_window = 100_000
     assert channel.status().context_window == 100_000
+
+
+def test_the_browser_activity_names_the_subagent_it_belongs_to() -> None:
+    child = Status(agent='Explore [abcd1234]', activity='running: run_code')
+    shown: list[Status] = [child]
+    status = Status(activity='running: delegate_task', subagent=lambda: shown[0] if shown else None)
+    host = PluginHost[None](
+        name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript(), status=status
+    )
+    channel = WebPlugin.from_host(host).service.default()
+    channel.running = True
+    assert channel.status().activity == 'running: run_code (Explore [abcd1234])'
+    shown.clear()
+    assert channel.status().activity == 'running: delegate_task'
 
 
 async def test_runs_of_the_held_conversation_are_turns() -> None:
