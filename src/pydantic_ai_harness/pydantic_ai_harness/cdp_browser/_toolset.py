@@ -303,7 +303,10 @@ def egress_owner(policy: EgressPolicy) -> str:
         {
             'class': f'{type(policy).__module__}.{type(policy).__qualname__}',
             'instance': None if type(policy) is EgressPolicy else f'{os.getpid()}:{id(policy)}',
-            **{field.name: getattr(policy, field.name) for field in fields(EgressPolicy)},
+            **{
+                field.name: frozenset(value) if is_object_list(value := getattr(policy, field.name)) else value
+                for field in fields(EgressPolicy)
+            },
         },
         sort_keys=True,
         default=sorted,
