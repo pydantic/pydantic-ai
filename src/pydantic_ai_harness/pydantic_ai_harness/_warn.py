@@ -210,7 +210,7 @@ def tools_from_flag(
         raise TypeError(f'`{owner}.tools` must be a sequence of tool names, got {type(tools).__name__}.')
     if unknown := sorted(set(tools) - set(available)):
         raise ValueError(f'Unknown {owner} tools: {", ".join(unknown)}. Available: {", ".join(available)}.')
-    return tools
+    return tools if isinstance(tools, tuple) else tuple(tools)
 
 
 class _DurationLimit(TypedDict, total=False):

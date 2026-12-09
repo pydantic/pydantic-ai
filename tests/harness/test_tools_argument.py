@@ -87,7 +87,10 @@ def test_spend_limits_expose_tools_names_the_tool() -> None:
         SpendLimits[None](tools=['nope'])
     with pytest.raises(TypeError, match=r'`SpendLimits.tools` must be a sequence of tool names, got dict'):
         SpendLimits[None](tools={'get_spend': False})  # pyright: ignore[reportArgumentType]
-    assert SpendLimits[None].from_spec(tools=['get_spend']).tools == ['get_spend']
+    tools = ['get_spend']
+    capability = SpendLimits[None].from_spec(tools=tools)
+    tools.clear()
+    assert capability.tools == ('get_spend',)
 
 
 @pytest.mark.skipif(not exa_available(), reason='exa-py not installed')
