@@ -20,6 +20,15 @@ __all__ = ('CompactionThreshold',)
 _DEFAULT_FRACTION = 0.85
 
 
+class _DefaultId(str):
+    """The default `id`, told apart from the same string passed explicitly."""
+
+    __slots__ = ()
+
+
+_DEFAULT_ID = _DefaultId('compaction_threshold')
+
+
 @dataclass
 class CompactionThreshold(AbstractCapability[Any]):
     """Requests compaction when the message history fills a share of the context window, or a number of tokens.
@@ -94,12 +103,13 @@ class CompactionThreshold(AbstractCapability[Any]):
     fallback: bool = False
     """Whether the other capabilities may compact past the threshold when `handler` declines. Only valid with `handler`."""
 
-    id: str | None = 'compaction_threshold'
+    id: str | None = _DEFAULT_ID
     """One-off: an agent compacts past one threshold, so the id is fixed by default.
 
     Two of them resolve to the later one via [`combine`][pydantic_ai.capabilities.AbstractCapability.combine],
     which replaces the earlier one whole, as `fraction` and `tokens` can't both be set. One with a `handler` is
-    that handler's own threshold, so it has no default id, and the agent keeps it next to another threshold.
+    that handler's own threshold, so it has no default id, and the agent keeps it next to another threshold; pass
+    `id='compaction_threshold'` to have it replace the agent's other threshold instead.
     """
 
     _warned_unknown_window: bool = field(default=False, init=False, repr=False, compare=False)
@@ -118,14 +128,14 @@ class CompactionThreshold(AbstractCapability[Any]):
             raise UserError('`CompactionThreshold.context_window` only applies to `fraction`, not `tokens`.')
         if self.fallback and self.handler is None:
             raise UserError('`CompactionThreshold.fallback` only applies with a `handler`.')
-        if self.handler is not None and self.id == 'compaction_threshold':
+        if self.handler is not None and isinstance(self.id, _DefaultId):
             self.id = None
 
     @classmethod
     def from_spec(
         cls,
         *,
-        id: str | None = 'compaction_threshold',
+        id: str | None = _DEFAULT_ID,
         description: str | None = None,
         defer_loading: bool = False,
         fraction: float | None = None,

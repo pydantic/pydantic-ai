@@ -1057,6 +1057,32 @@ def _reply_ok() -> ModelResponse:
     return ModelResponse(parts=[TextPart('ok')])
 
 
+def test_a_scoped_threshold_keeps_an_id_passed_explicitly():
+    """Only the default id is left off a scoped threshold; the same id passed explicitly is kept."""
+    handler = Ordered('handler', [])
+    assert CompactionThreshold().id == 'compaction_threshold'
+    assert CompactionThreshold(handler=handler).id is None
+    assert CompactionThreshold(handler=handler, id='compaction_threshold').id == 'compaction_threshold'
+    assert CompactionThreshold(id=None).id is None
+
+
+async def test_a_scoped_threshold_with_the_default_id_passed_explicitly_is_replaced_by_a_later_one():
+    asked: list[str] = []
+    handler = Ordered('handler', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[
+            CompactionThreshold(tokens=1, handler=handler, id='compaction_threshold'),
+            # Same id, so it replaces the scoped one, and doesn't compact.
+            CompactionThreshold(tokens=1_000_000),
+            handler,
+        ],
+    )
+    result = await agent.run('hi', message_history=[ModelRequest(parts=[UserPromptPart('earlier')]), _reply_ok()])
+    assert asked == []
+    assert result.compactions == []
+
+
 async def test_history_written_while_the_compacted_attempt_ran_is_kept():
     """What `after_model_request` writes to the history while a compacted attempt is answered survives the commit."""
     note = ModelRequest(parts=[UserPromptPart('a note from after_model_request')])
