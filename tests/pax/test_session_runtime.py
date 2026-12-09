@@ -102,8 +102,8 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
 
 
-async def test_a_turn_leaves_the_shared_codex_provider_open(tmp_path: Path) -> None:
-    """The process owns each Codex provider: `/accounts` usage still reaches it after a turn on its model ends.
+async def test_exiting_the_codex_model_leaves_the_shared_provider_open(tmp_path: Path) -> None:
+    """Exiting a session's Codex model, as a turn's model stack does, keeps the process-owned provider open for `/accounts`.
 
     Not a VCR test: a cassette records the requests sent, not whether a provider client stayed open.
     """
