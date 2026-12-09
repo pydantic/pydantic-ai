@@ -192,7 +192,6 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
         """
-        check_spec_bools(capture_frontier=capture_frontier)
         return cls._from_store_spec(
             backend=backend,
             directory=directory,
@@ -219,6 +218,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         **kwargs: Any,
     ) -> StepPersistence[Any]:
         """Build the store a spec names, and pass the other arguments on, so a subclass keeps its fields and defaults."""
+        check_spec_bools(**{name: kwargs[name] for name in ('capture_frontier', 'defer_loading') if name in kwargs})
         store: StepStore
         if backend == 'memory':
             store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)

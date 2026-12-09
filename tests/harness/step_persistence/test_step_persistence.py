@@ -2781,6 +2781,7 @@ class TestAtomicFileWrites:
         assert (tmp_path / 'r1' / 'snapshots' / '1.json').exists()
 
 
-def test_spec_refuses_a_non_bool_capture_frontier() -> None:
-    with pytest.raises(TypeError, match="`capture_frontier` must be a bool, got 'false'"):
-        StepPersistence.from_spec(capture_frontier='false')  # pyright: ignore[reportArgumentType]
+@pytest.mark.parametrize('flag', ['capture_frontier', 'defer_loading'])
+def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
+    with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
+        StepPersistence.from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
