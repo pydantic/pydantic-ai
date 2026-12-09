@@ -124,6 +124,15 @@ async def folder_authority(directory: str | Path) -> Authority:
     return authority if str(resolved) == session_folder else 'operator'
 
 
+def run_folder_authority() -> Authority:
+    """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
+
+    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    """
+    folder = _FOLDER_AUTHORITY.get()
+    return 'operator' if folder is None else folder[1]
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 
@@ -1475,14 +1484,26 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @contextmanager
+    def shell_line_scope(self) -> Generator[None]:
+        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        with self._folder_authority():
+            self._set_folder_authority()
+            yield
+
+    def _set_folder_authority(self) -> Authority:
+        """Set the folder and level `folder_authority` reports for the run, and return the level."""
+        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        return authority
+
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        authority = self._set_folder_authority()
         path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
         if (
             local := local_workspace(

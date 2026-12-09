@@ -380,6 +380,11 @@ The sandbox stands in for the launch directory for that conversation, and `/sand
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
+The sandbox's files take the folder trust of the folder you ran `/sandbox` from: in an untrusted
+folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
+its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
+conversation, including resumes and forks; `/trust no` lowers it, and a new `/sandbox` picks up the new decision.
+
 The sandbox gets your branch, its unpushed commits and your uncommitted changes, untracked files
 included. Your own checkout is not changed: the uncommitted files go into a commit made with a
 temporary index that no branch points to. If your checkout is on GitHub, the sandbox clones from

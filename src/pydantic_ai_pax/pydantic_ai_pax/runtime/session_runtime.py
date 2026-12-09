@@ -1866,7 +1866,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
         configured = self._workspace_capabilities()
         try:
-            place = shell_line_workspace(configured, self.session.messages)
+            with self.session.shell_line_scope():
+                place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
