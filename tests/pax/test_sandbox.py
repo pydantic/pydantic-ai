@@ -6,7 +6,6 @@ proxy would send it to GitHub.
 """
 
 import base64
-import contextlib
 import io
 import itertools
 import json
@@ -3306,8 +3305,12 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
         assert ref is not None
         plugin.sandbox(ref).hold('none')
         session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
-    with contextlib.suppress(RuntimeError):
+    if ending == 'responded':
         await session.prompt('go')
+    else:
+        with pytest.raises(RuntimeError, match='failed'):
+            await session.prompt('go')
+        assert not any(isinstance(m, ModelResponse) for m in session.messages[started:])
 
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
 
