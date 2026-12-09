@@ -930,6 +930,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.agent_folder: Path | None = None
+        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to."""
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -977,6 +979,8 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
+        self.folder_trust: WorkspaceTrust | None = None
+        """The saved trust in `workspace` for what Pax derives from it, such as a `/sandbox` copy, when `trust` is `None`."""
         self.untrusted_paths: Callable[[], Sequence[str]] = lambda: ()
         """The `workspace.untrusted_paths` setting: paths, beside the defaults and git submodules, lowered to `'none'`."""
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
@@ -1612,6 +1616,11 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @property
+    def configured_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """The agent's own capabilities and the ones a caller passed as `plugins`: what a run's workspace comes from."""
+        return [*(agent_capabilities(self.agent) or ()), *self.plugins]
+
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
         """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
@@ -1620,14 +1629,15 @@ class Session(Generic[DepsT, OutputT]):
             yield
 
     def _authority(self) -> Authority:
-        return 'operator' if self.trust is None else self.trust.authority
+        trust = self.trust or self.folder_trust
+        return 'operator' if trust is None else trust.authority
 
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
-        configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
+        configured = self.configured_capabilities
         authority = self._authority()
         path_authority = await to_thread.run_sync(
             partial(

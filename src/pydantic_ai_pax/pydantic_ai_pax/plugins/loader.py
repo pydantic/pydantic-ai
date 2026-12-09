@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, Literal
+from typing import Generic, Literal, cast
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
+from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions, is_plain
 from pydantic_ai_pax.plugins.compatibility import (
     AGENT_OWNER,
     INCLUDED,
@@ -73,6 +74,7 @@ from pydantic_ai_pax.plugins.compatibility import (
     binds,
     filter_yielded,
     included_by,
+    parts,
     yielded_to,
 )
 from pydantic_ai_pax.plugins.describe import describe
@@ -272,6 +274,12 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
+        # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the wrapper
+        # built for each of their capabilities, so the snapshot a run binds keeps its identity.
+        self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
+        # The plugin `reload_here` loads and the file it was approved as: a process-scoped plugin is refused before it
+        # joins other sessions, and so is a different file found under the name.
+        self._session_only: tuple[str, Path | None] | None = None
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
@@ -428,7 +436,10 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
         """
-        return [self._guarded(name, capability) for name, capability in self._active_capabilities()]
+        return [
+            self._appended(name, capability, self._guarded(name, capability))
+            for name, capability in self._active_capabilities()
+        ]
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
@@ -445,6 +456,39 @@ class SessionPlugins(Generic[DepsT]):
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
         ]
+
+    def append_instructions(self, name: str) -> None:
+        """Bind `name`'s capabilities with their instructions appended to the conversation from now on."""
+        self._appending.setdefault(name, {})
+
+    def loaded_names(self) -> frozenset[str]:
+        """The plugins loaded now."""
+        return frozenset(self._loaded)
+
+    def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
+        """What `name` contributes while it is loaded, else `None`."""
+        return self._loaded.get(name)
+
+    def _appended(
+        self, name: str, capability: AgentCapability[DepsT], bound: AgentCapability[DepsT]
+    ) -> AgentCapability[DepsT]:
+        """`bound` (the plugin's `capability`, guarded or not) with its instructions appended, when the plugin was model-loaded."""
+        wrappers = self._appending.get(name)
+        # One that hooks the run, has an id its tools are owned by, or an ordering (such as `requires`) keeps its
+        # identity for the checks that look for it.
+        if (
+            wrappers is None
+            or not is_plain(capability)
+            or any(part.id is not None or part.get_ordering() is not None for part in parts(capability))
+        ):
+            return bound
+        kept = wrappers.get(id(bound))
+        if kept is None or kept[0] is not bound:
+            # Keyed by position, so two capabilities' unnamed blocks get distinct ids.
+            own = cast('AbstractCapability[DepsT]', bound)  # `capability` or its guard
+            kept = (bound, AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}'))
+            wrappers[id(bound)] = kept
+        return kept[1]
 
     def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
         return filter_yielded(self._raw_active_capabilities(), self._factory, agent_yields=self._agent_yields)
@@ -565,6 +609,8 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _load_one(self, name: str, *, fresh: bool) -> None:
         entry = self._entry(name)
+        if (here := self._session_only) is not None and here[0] == name and here[1] not in (None, entry.path):
+            raise ValueError(f'The file of {name} changed after it was approved.')
         if entry.loaded is not None:
             return
         _check_not_included(entry)
@@ -580,6 +626,8 @@ class SessionPlugins(Generic[DepsT]):
             module = self._process.import_module(name, entry.declaration, fresh=fresh)
             activating = True
             process = scope(module, declaration) == 'process'
+            if process and self._session_only is not None:
+                raise _SharedOnly(name)
             plugin = build(module, declaration, self._host(entry, declaration, process=process))
             built = settings_capability(plugin)
             if built is not None:
@@ -841,6 +889,8 @@ class SessionPlugins(Generic[DepsT]):
         self._suspended.pop(entry.name, None)
         self._from_settings.pop(entry.name, None)
         self._guards.pop(entry.name, None)
+        if entry.name in self._appending:
+            self._appending[entry.name] = {}
 
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
@@ -1021,6 +1071,37 @@ class SessionPlugins(Generic[DepsT]):
     async def reload(self, name: str) -> None:
         """Unload, re-import the module, and load again, in every live session."""
         await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
+
+    async def reload_here(
+        self,
+        name: str,
+        *,
+        by: AgentCapability[DepsT] | None = None,
+        refuse: Callable[[], str | None] | None = None,
+        path: Path | None = None,
+    ) -> None:
+        """`reload` in this session only, for a load the model asked for through capability `by`.
+
+        A process-scoped plugin is refused, and so is the load once `by`'s plugin is unloaded, when `refuse`,
+        checked under the same lock, returns a reason, or when the file found as `name` is no longer `path`.
+        """
+        async with self._process.changing:
+            if refuse is not None and (reason := refuse()) is not None:
+                raise ValueError(reason)
+            # Under the lock, so a user's reload of a shared plugin, or disable of `by`'s, can't be mid-way.
+            if by is not None and not any(by in loaded.capabilities for loaded in self._loaded.values()):
+                raise ValueError('The plugin that asked for this load was unloaded.')
+            if self._process.shared(name) is not None:
+                raise _SharedOnly(name)
+            self._session_only = (name, path)
+            try:
+                await self._reload(name)
+            except PluginError as exc:
+                if isinstance(exc.__cause__, _SharedOnly):
+                    raise exc.__cause__ from None
+                raise
+            finally:
+                self._session_only = None
 
     async def _reload(self, name: str) -> None:
         if not self.wanted(self._entry(name)):
@@ -1264,6 +1345,13 @@ class _HerePlugins(Generic[DepsT]):
 
     async def edit_settings(self, name: str, edit: Callable[[SettingsMenu], Awaitable[ResultT]]) -> ResultT:
         return await self._here().edit_settings(name, edit)
+
+
+class _SharedOnly(ValueError):
+    """`reload_here` refused a process-scoped plugin, which only the user reloads."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.')
 
 
 def _save(
