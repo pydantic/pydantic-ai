@@ -2827,11 +2827,10 @@ narrows it further, to the sites you list and their subdomains:
 
 Neither is a security boundary. The allowlist bounds navigation and the requests a
 page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the
-images, scripts, styles and frames a page loads, so a page can still send data
-out in those URLs. A name is checked on the address this process gets, and
-Chromium looks it up again before it connects, so DNS rebinding gets past the
-private-address block; HTTP redirects from a public page can also reach a private
-address before the post-action check bounces the tab. See
+images, scripts, styles and frames a page loads, so a page can still send data out
+in those URLs. A name is checked on the address this process gets, and Chromium
+looks it up again before it connects, so DNS rebinding gets past the
+private-address block. See
 [Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md#egress-and-ssrf)
 for everything the guard covers and what it leaves open.
 
