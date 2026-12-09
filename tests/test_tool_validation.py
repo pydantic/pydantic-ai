@@ -95,3 +95,9 @@ def test_mixed_type_and_unknown():
 def test_not_json(raw: str):
     error = _validation_error(_args_ta.validate_json, raw)
     assert classify_tool_args_validation_failure(error) == ToolArgsValidationFailure(kind='not_json')
+
+
+def test_unknown_key_error_without_a_location():
+    """An args validator can raise a hand-built `extra_forbidden` error with no `loc`; it still classifies."""
+    error = ValidationError.from_exception_data('args', [{'type': 'extra_forbidden', 'loc': (), 'input': 1}])
+    assert classify_tool_args_validation_failure(error) == ToolArgsValidationFailure(kind='unknown_keys_only')

@@ -66,5 +66,5 @@ def classify_tool_args_validation_failure(error: ValidationError) -> ToolArgsVal
 
     # Bounded to keep the telemetry small: the first few invented keys identify the pattern.
     max_unknown_keys = 5
-    unknown_keys = tuple(dict.fromkeys(str(err['loc'][-1]) for err in errors))
+    unknown_keys = tuple(dict.fromkeys(str(err['loc'][-1]) for err in errors if err['loc']))
     return ToolArgsValidationFailure(kind=kind, unknown_keys=unknown_keys[:max_unknown_keys])
