@@ -30,6 +30,10 @@ SETUP_TIMEOUT_SECONDS = 10.0
 """How long a connection gets to name its destination and reach it."""
 STAGGER_SECONDS = 0.25
 """How long a connection attempt runs alone before the next address is tried alongside it (RFC 8305)."""
+# A page picks the name it asks for, so the resolver's answer can hold thousands of addresses. These two bound the
+# sockets one connection holds open while its attempts stall.
+_MAX_ADDRESSES = 8
+_MAX_OPEN_ATTEMPTS = 4
 CLOSE_GRACE_SECONDS = 1.0
 """How long a closed connection's unsent data gets to reach its peer before it is dropped."""
 READ_SIZE = 65_536
@@ -165,22 +169,24 @@ async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.Strea
 
     The addresses are the IP literals the policy checked, so no attempt looks the name up again. They are tried in
     the resolver's order, alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for
-    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it. The first to connect wins and the rest are
+    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at once
+    and `_MAX_ADDRESSES` tried in all. The first to connect wins and the rest are
     cancelled, so an address that drops packets does not hold up the ones behind it.
     """
-    remaining = interleave_families(addresses)
+    remaining = interleave_families(addresses)[:_MAX_ADDRESSES]
     attempts: list[asyncio.Task[Connection]] = []
     pending: set[asyncio.Task[Connection]] = set()
     winner: Connection | None = None
     error: BaseException = OSError('no address to connect to')
     try:
         while remaining or pending:
-            if remaining:
+            if remaining and len(pending) < _MAX_OPEN_ATTEMPTS:
                 attempt = asyncio.ensure_future(asyncio.open_connection(remaining.pop(0), port))
                 attempts.append(attempt)
                 pending.add(attempt)
+            starts_next = bool(remaining) and len(pending) < _MAX_OPEN_ATTEMPTS
             done, pending = await asyncio.wait(
-                pending, timeout=STAGGER_SECONDS if remaining else None, return_when=asyncio.FIRST_COMPLETED
+                pending, timeout=STAGGER_SECONDS if starts_next else None, return_when=asyncio.FIRST_COMPLETED
             )
             for attempt in done:
                 failure = attempt.exception()
