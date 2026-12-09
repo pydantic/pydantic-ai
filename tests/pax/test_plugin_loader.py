@@ -86,10 +86,12 @@ class Harness:
         self.output = io.StringIO()
         self.commands = Commands()
         self.commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
+        self.conversation = Transcript()
         self.loader: PluginLoader[None] = PluginLoader(
             store=None if process is not None else self.store,
             process=process,
             console=Console(file=self.output, width=200),
+            conversation=self.conversation,
             commands=self.commands,
             session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
@@ -1310,17 +1312,23 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     await d.loader.fire(TurnEnd(text='hi', outcome='completed'))
     assert (c.text, d.text, off.text) == ('turn in d for conversation-d\n', '', ''), 'older holder c, not d or off'
     assert host.status is c.loader.live_session.host.status, 'the status row follows the adopting session'
+    assert host.conversation is c.conversation
     await c.loader.close('exit')
     await d.loader.close('exit')
     host.console.print('fallback')
-    assert (off.text, off2.text) == ('fallback\n', ''), 'no holder left: the oldest live session'
-    assert isinstance(host.conversation, Transcript), 'a session not holding the plugin lends no conversation'
-    closed = weakref.ref(c.loader), weakref.ref(d.loader), weakref.ref(off2.loader), weakref.ref(off.loader)
-    await off2.loader.close('eof')
-    await off.loader.close('eof')
-    del a, off, c, d, off2, session, in_a, host
+    assert (off.text, off2.text) == ('', ''), 'no holder left: a session not holding the plugin lends nothing'
+    assert host.conversation is not off.conversation and host.status is not off.loader.live_session.host.status
+    e = Harness(tmp_path, process=process, name='e')
+    await e.loader.load_all()
+    host.console.print('back')
+    assert (e.text, off.text) == ('back\n', ''), 'a session that loads it takes the host back'
+    assert host.conversation is e.conversation
+    closed = tuple(weakref.ref(s.loader) for s in (c, d, off2, off, e))
+    for s in (off2, off, e):
+        await s.loader.close('eof')
+    del a, off, c, d, off2, e, s, session, in_a, host
     gc.collect()
-    assert [ref() for ref in closed] == [None] * 4, 'process keeps no closed session'
+    assert [ref() for ref in closed] == [None] * 5, 'process keeps no closed session'
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:

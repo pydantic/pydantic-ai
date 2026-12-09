@@ -426,7 +426,7 @@ _OPENS_NONE = 'This Pax opens no other live sessions.'
 
 @dataclass
 class HostBinding(Generic[DepsT]):
-    """The session a process-scoped plugin's host acts for outside a handled one; `ProcessPlugins.leave` moves it."""
+    """The session a process-scoped plugin's host acts for outside a handled one; `leave` and `claim` move it."""
 
     session: 'SessionPlugins[DepsT]'
 
@@ -697,6 +697,13 @@ class ProcessPlugins(Generic[DepsT]):
         holder = next((joined for joined in self._sessions if joined.holds(name, loaded)), None)
         binding.session = holder or self._sessions[0]
         binding.session.adopt(loaded, holding=holder is not None)
+
+    def claim(self, name: str, session: 'SessionPlugins[DepsT]') -> None:
+        """Move `name`'s host to `session`, which now holds it, if it is bound to a session that doesn't."""
+        binding, loaded = self._bound.get(name), self._shared.get(name)
+        if binding is not None and loaded is not None and not binding.session.holds(name, loaded):
+            binding.session = session
+            session.adopt(loaded, holding=True)
 
     def loading(self, name: str) -> Lock:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""

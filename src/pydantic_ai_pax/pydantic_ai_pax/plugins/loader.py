@@ -690,17 +690,21 @@ class SessionPlugins(Generic[DepsT]):
         entry.loaded = loaded
         entry.error = None
         self._loaded[name] = loaded
+        self._process.claim(name, self)
         await self._unload_included(entry, loaded)
 
     def adopt(self, loaded: LoadedPlugin[DepsT], *, holding: bool) -> None:
-        """Take over a process-scoped plugin's host from the session it was bound to, which has closed.
+        """Take over a process-scoped plugin's host from the session it was bound to.
 
         Its routed callbacks, such as `full_screen` and the command registry, already follow the session being handled.
-        A session not `holding` the plugin lends no conversation, only a detached `Transcript`.
+        A session not `holding` the plugin lends it nothing: a detached console, `Transcript` and status row.
         """
         host, base = loaded.host, self._base
-        host.console, host.conversation = base.console, base.conversation if holding else Transcript()
-        host.status, host.sessions = base.status, base.sessions
+        if holding:
+            host.console, host.conversation, host.status = base.console, base.conversation, base.status
+        else:
+            host.console, host.conversation, host.status = Console(quiet=True), Transcript(), Status()
+        host.sessions = base.sessions
 
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
         """Whether this session has `loaded` as its plugin `name`."""
