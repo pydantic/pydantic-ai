@@ -1260,7 +1260,8 @@ class TestSpeculationInFlight:
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
-            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
 
         async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
             run_capability,
@@ -1297,7 +1298,8 @@ class TestSpeculationInFlight:
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
-            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
 
         works: list[InFlightWork] = []
         with anyio.CancelScope() as scope:
@@ -1334,7 +1336,8 @@ class TestSpeculationInFlight:
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
-            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
             if len(messages) > 1:
@@ -1373,7 +1376,8 @@ class TestSpeculationInFlight:
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
-            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
 
         capability = CodeMode[None](speculate=['search'])
         agent = failed_attempt_agent(Tool(search), capability, started)

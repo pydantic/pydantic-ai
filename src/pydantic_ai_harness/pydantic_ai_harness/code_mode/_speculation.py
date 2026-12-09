@@ -770,8 +770,9 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 id=launch_id,
                 on_end='cancel',
             )
-        except UserError:  # pragma: no cover - speculation is off under every durable engine, and a run's stream
-            # events arrive before its registry closes, so no run reaches this
+        # Speculation is off under every durable engine, and a run's stream events arrive before its registry
+        # closes, so no run reaches this.
+        except UserError:  # pragma: no cover
             return
         watch.launched += 1
         self.stats.launched += 1
