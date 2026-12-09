@@ -180,7 +180,7 @@ class LivePrompt:
         self._animate = asyncio.Event()
         """Set to cut short the timed repaint's idle sleep, as work starts."""
         self._wake_pending = False
-        self._suspended = False
+        self._suspended = 0
         self._completions: list[Completion] = []
         self._selection = -1
         self._completion_pending = False
@@ -1407,13 +1407,23 @@ class LivePrompt:
         # A menu owning the screen leaves the last frame behind; nothing is due until it closes.
         return min(due if due > 0 else IDLE_REPAINT, self.images.notice_remaining())
 
+    def _resume(self) -> None:
+        self._suspended -= 1
+        if self._suspended == 0:
+            self.refresh_completions()
+            self.paint()
+            self.keys.start()
+
     @asynccontextmanager
     async def suspended(self) -> AsyncGenerator[None]:
         """Hand input and terminal margins to a menu without losing the draft."""
-        if self._suspended:
-            yield
+        self._suspended += 1
+        if self._suspended > 1:
+            try:
+                yield
+            finally:
+                self._resume()
             return
-        self._suspended = True
         self._last_escape = None
         self.keys.stop()
         self.dismiss_completions()
@@ -1425,10 +1435,7 @@ class LivePrompt:
                 self.output.release(turn_running=self.interrupts.active)
                 yield
         finally:
-            self._suspended = False
-            self.refresh_completions()
-            self.paint()
-            self.keys.start()
+            self._resume()
 
     @asynccontextmanager
     async def opened(self) -> AsyncGenerator[None]:

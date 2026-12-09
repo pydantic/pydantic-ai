@@ -361,6 +361,8 @@ class PluginInfo:
     status: PluginStatus
     included_in: str | None = None
     """The loaded plugin that includes this one, when `status` is `included`."""
+    yielded_to: str | None = None
+    """Another loaded plugin (or `the agent`) that already provides a capability listed in `YIELDS` for this plugin, so enabling that capability here yields to it."""
     error: str | None = None
     """Why it failed to load, when `status` is `failed`."""
     notice: str | None = None
@@ -1210,7 +1212,7 @@ class PluginHost(Generic[DepsT]):
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `interrupt`,
-        and `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
+        `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
         else the session that loaded it (once that one has closed, the oldest live session). Its other
         attributes, such as `conversation` and `status`, always name the session that loaded it.
         """
