@@ -380,8 +380,12 @@ async def test_a_statement_round_trips_and_older_history_loads_unchanged():
 
 
 def test_instruction_delta_authority_and_source_are_one_fact():
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
-    with pytest.warns(PydanticAIDeprecationWarning, match='`authority=` on `InstructionDeltaPart` is deprecated'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match='`authority=` on `InstructionDeltaPart` is deprecated.*pass `source=` instead',
+    ):
         lowered = InstructionDeltaPart(id=instruction_id, content='Note.', authority='user')  # pyright: ignore[reportDeprecated]
     assert lowered.source == CapabilitySource(capability_id='mcp', authority='user')
     assert lowered.authority == 'user'
@@ -401,6 +405,7 @@ def test_instruction_delta_authority_and_source_are_one_fact():
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_validated(authority: Authority):
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': authority}
     source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
 
@@ -414,6 +419,7 @@ def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_val
 
 
 def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': 'invalid'}
 
     for adapter in (TypeAdapter(InstructionDeltaPart), TypeAdapter(ModelRequestPart)):
@@ -424,6 +430,7 @@ def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Authority):
+    """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
     source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
     part = InstructionDeltaPart(id=instruction_id, content='Note.', source=source)
