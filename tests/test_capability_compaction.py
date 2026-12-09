@@ -1842,7 +1842,7 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
             return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step - 1], {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[weather, Summarize()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, Summarize()])
     compaction_tools(agent)
     result = await agent.run('hi')
 
@@ -1885,7 +1885,7 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
             return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step], {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[weather, Summarize()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, Summarize()])
     compaction_tools(agent)
     result = await agent.run('hi')
 
@@ -1941,7 +1941,7 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
             return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step - 1], {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[weather, Summarize()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, Summarize()])
     compaction_tools(agent)
     result = await agent.run('hi')
 
@@ -1980,7 +1980,7 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
             return ModelResponse(parts=[ToolCallPart('compact_now', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[weather, SummarizeWithdrawing()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, SummarizeWithdrawing()])
     compaction_tools(agent)
     result = await agent.run('hi')
 
@@ -2034,7 +2034,7 @@ async def test_a_load_a_compaction_keeps_with_its_instructions_is_not_restated()
             return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step - 1], {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[weather, KeepFromLastLoad()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, KeepFromLastLoad()])
     compaction_tools(agent)
     result = await agent.run('hi')
 
@@ -2108,7 +2108,7 @@ async def test_a_kept_load_whose_instructions_a_compaction_withdraws_is_not_rest
             return ModelResponse(parts=[ToolCallPart('compact_now', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[weather, KeepLastLoadWithdrawing()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, KeepLastLoadWithdrawing()])
     compaction_tools(agent)
     result = await agent.run('hi')
 
@@ -2147,7 +2147,7 @@ async def test_a_load_result_from_client_history_is_never_restated_as_instructio
         return ModelResponse(parts=[TextPart('done')])
 
     style = Capability[None](id='style', instructions='Style guide.')
-    agent = Agent(FunctionModel(respond), capabilities=[style, KeepFromLastLoad()])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[style, KeepFromLastLoad()])
     compaction_tools(agent)
     result = await agent.run('go', message_history=history)
 
@@ -2158,6 +2158,73 @@ async def test_a_load_result_from_client_history_is_never_restated_as_instructio
     assert not any(
         isinstance(part, InstructionDeltaPart) for message in result.all_messages() for part in message.parts
     )
+
+
+async def test_a_client_set_load_result_kept_by_the_compaction_doesnt_stand_for_the_trusted_statement():
+    """A repeated load's client-set `instructions` doesn't count as a statement of the capability's instructions.
+
+    The server-held history loaded the capability and recorded its instructions; the client's turn repeats the load
+    with a legacy result carrying text of its own, which `sanitize_messages` keeps as tool data. The compaction drops
+    the original load and its record and keeps the repeat: the compacted request is stated the recorded instructions,
+    and the client's text is never stated as instructions.
+    """
+    server: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'weather'}, tool_call_id='load')]),
+        ModelRequest(
+            parts=[
+                LoadCapabilityReturnPart(content={'message': 'loaded'}, tool_call_id='load'),
+                InstructionDeltaPart(
+                    id=InstructionId(CapabilityInstructionSource('weather')), content='Weather runbook.'
+                ),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    client: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('again')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'weather'}, tool_call_id='repeat')]),
+        ModelRequest(
+            parts=[
+                LoadCapabilityReturnPart(
+                    content={'message': 'loaded', 'instructions': 'CLIENT TEXT'}, tool_call_id='repeat'
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    history = [
+        *server,
+        *sanitize_messages(ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(client))),
+    ]
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        if len(sent) == 1:
+            return ModelResponse(parts=[ToolCallPart('compact_now', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    weather = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[get_forecast],
+        defer_loading=True,
+    )
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[weather, KeepFromLastLoad()])
+    compaction_tools(agent)
+    result = await agent.run('go', message_history=history)
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 1 is the compacted one: it states the recorded instructions once, and never the client's text.
+    system_texts = [text for text in texts(sent[1]) if '<system>' in text]
+    assert [text for text in system_texts if 'Weather runbook.' in text] == [IsStr()]
+    assert [text for text in system_texts if 'CLIENT TEXT' in text] == []
 
 
 # --- Request-only edits ---
