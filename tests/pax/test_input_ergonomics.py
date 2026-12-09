@@ -68,23 +68,43 @@ class Steered(list[str]):
 def test_defaults_aliases_and_collisions() -> None:
     settings = Settings()
     assert (settings.keyboard_labels, settings.question_submit) == ('neutral', 'ask')
-    assert [settings.input_bindings.action(key) for key in ('enter', 'alt-enter', 'shift-enter', 'ctrl-j')] == [
+    assert [
+        settings.input_bindings.action(key) for key in ('enter', 'alt-enter', 'shift-enter', 'ctrl-j', 'f2', 'f4')
+    ] == [
         'send',
         'steer',
         'newline',
         'newline',
+        'question',
+        'queue',
     ]
     assert InputBindings(send='ctrl-enter').action('enter') == 'send'
     assert InputBindings(steer='option-enter').action('alt-enter') == 'steer'
+    assert InputBindings(question='option-a', queue='cmd-shift-enter').action('alt-a') == 'question'
+    assert InputBindings(question='option-a', queue='cmd-shift-enter').action('super-shift-enter') == 'queue'
+    assert InputBindings(question='ctrl-t', queue='alt-q').action('ctrl-t') == 'question'
+    assert InputBindings(question='ctrl-t', queue='alt-q').action('alt-q') == 'queue'
     for key in ('ctrl-enter', 'ctrl-shift-enter', 'ctrl-m', 'enter'):
         with pytest.raises(ValidationError, match='collide'):
             InputBindings(newline=key)
+    for key in ('enter', 'f4'):
+        with pytest.raises(ValidationError, match='collide'):
+            InputBindings(question=key)
+    with pytest.raises(ValidationError, match='collide'):
+        InputBindings(question='option-q', queue='alt-q')
     for key in ('ctrl-c', 'ctrl-j', 'ctrl-n', 'paste', 'escape', 'ctrl-x ctrl-s', 'a'):
         with pytest.raises(ValidationError, match='Choose a decoded key'):
             InputBindings(send=key)
     assert InputBindings().label('steer', keyboard='mac') == 'Option+Return'
     assert InputBindings().label('steer', keyboard='pc') == 'Alt+Enter'
+    assert InputBindings().label('question', keyboard='mac') == 'F2'
+    assert InputBindings().label('queue', keyboard='mac') == 'F4'
+    assert InputBindings(question='alt-a', queue='alt-q').label('question', keyboard='mac') == 'Option+A'
+    assert InputBindings(question='alt-a', queue='alt-q').label('question', keyboard='pc') == 'Alt+A'
+    assert InputBindings(question='alt-a', queue='alt-q').label('queue', keyboard='mac') == 'Option+Q'
+    assert InputBindings(question='alt-a', queue='alt-q').label('queue', keyboard='neutral') == 'Alt+Q'
     assert InputBindings(steer='cmd-enter').label('steer', keyboard='mac') == 'Cmd+Return'
+    assert InputBindings(question='ctrl-t').label('question', keyboard='mac') == 'Ctrl+T'
 
 
 async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
@@ -98,6 +118,8 @@ async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
         hint = 'Ctrl+S: send - F4 Delivery - Ctrl+J newline - /input'
         assert live.input_hint() == hint
         assert live.key_label('steer') == 'Option+S'
+        assert live.key_label('question') == 'F2'
+        assert live.key_label('queue') == 'F4'
         assert hint in Text.from_ansi('\n'.join(live.frame())).plain
         live.steer = steered = Steered()
         live.feed('paste', 'steering')
@@ -127,12 +149,13 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         live.buffer.replace('private draft')
         cursor = live.buffer.cursor
         live.key_test = KeyTest()
-        for key in ('enter', 'alt-enter', 'ctrl-c', 'escape', 'ctrl-d', 'ctrl-j'):
+        for key in ('enter', 'alt-enter', 'ctrl-c', 'escape', 'ctrl-d', 'ctrl-j', 'ctrl-n'):
             live.feed(key)
             assert live.queued_messages == ()
             assert live.buffer.text == 'private draft'
             assert live.buffer.cursor == cursor
             assert 'private draft' not in '\n'.join(live.frame())
+        assert live.input_action('ctrl-n') == 'steer oldest queued prompt'
         live.feed('enter')
         assert live.key_test is not None
         assert 'cannot be recovered' in live.key_test.report
@@ -159,6 +182,8 @@ async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
         'send',
         'steer',
         'newline',
+        'question',
+        'queue',
         'test',
         'input.keyboard_labels',
         'input.questions',
@@ -166,6 +191,8 @@ async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
         'input.busy_delivery',
     } == rows.keys()
     assert menu.source.current(rows['send']) == 'enter'
+    assert menu.source.current(rows['question']) == 'f2'
+    assert menu.source.current(rows['queue']) == 'f4'
     assert await menu.actions['send'](ScriptedDialogs([Back()])) == ()
     await menu.actions['send'](ScriptedDialogs([Pick(value='ctrl-s')]))
     assert context.settings.input_bindings.action('ctrl-s') == 'send'
@@ -174,6 +201,15 @@ async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
     assert swapped[-1] == 'Newline is now ctrl-s; Send moved to shift-enter.'
     assert (context.settings.input_bindings.send, context.settings.input_bindings.newline) == ('shift-enter', 'ctrl-s')
     await menu.actions['send'](ScriptedDialogs([Pick(value='ctrl-s')]))
+    await menu.actions['question'](ScriptedDialogs([Pick(value='ctrl-t')]))
+    assert context.settings.input_bindings.question == 'ctrl-t'
+    swapped_queue = await menu.actions['queue'](ScriptedDialogs([Pick(value='ctrl-t')]))
+    assert swapped_queue[-1] == 'Queue is now ctrl-t; Question moved to f4.'
+    assert (context.settings.input_bindings.question, context.settings.input_bindings.queue) == ('f4', 'ctrl-t')
+    menu.source.reset(rows['queue'])
+    assert (context.settings.input_bindings.question, context.settings.input_bindings.queue) == ('ctrl-t', 'f4')
+    menu.source.reset(rows['question'])
+    assert context.settings.input_bindings.question == 'f2'
     result = await menu.actions['test'](ScriptedDialogs([]))
     assert isinstance(result, CloseMenu) and tested == [True]
     assert 'Saved' in menu.source.apply(rows['input.keyboard_labels'], 'mac')
@@ -549,7 +585,7 @@ async def test_visible_queue_edit_keeps_id_order_and_entire_earlier_draft() -> N
 
 
 async def test_a_key_the_queue_panel_does_not_handle_closes_it_and_reaches_the_draft() -> None:
-    """Typing after F4 keeps every letter, as it does without the panel."""
+    """Typing after opening the queue panel keeps every letter, as it does without the panel."""
     async with editor() as (live, _, _):
         live.submit('first')
         (first,) = live.queued_prompts()
@@ -564,7 +600,7 @@ async def test_a_key_the_queue_panel_does_not_handle_closes_it_and_reaches_the_d
 
 @pytest.mark.parametrize('kind', ['letter', 'paste'])
 async def test_typing_after_the_panels_entry_ran_reaches_the_draft(kind: str) -> None:
-    """The entry F4 selected runs while the panel is open; what is typed next still reaches the draft."""
+    """The entry selected in the queue panel runs while the panel is open; what is typed next still reaches the draft."""
     async with editor() as (live, _, _):
         live.submit('first')
         live.feed('f4')
@@ -669,6 +705,14 @@ async def test_cancelled_question_keeps_images_and_queue_action_draft_inventory(
 @pytest.mark.parametrize(
     ('sequence', 'expected'),
     [
+        ('\x1ba', 'alt-a'),
+        ('\x1b[97;3u', 'alt-a'),
+        ('\x1b[27;3;97~', 'alt-a'),
+        ('\x1bq', 'alt-q'),
+        ('\x1b[113;3u', 'alt-q'),
+        ('\x1b[27;3;113~', 'alt-q'),
+        ('\x14', 'ctrl-t'),
+        ('\x1b[116;5u', 'ctrl-t'),
         ('\x1b[Q', 'f2'),
         ('\x1b[S', 'f4'),
         ('\x1bOQ', 'f2'),
@@ -753,7 +797,9 @@ async def test_physical_enter_labels_follow_effective_bindings(
             tasks.start_soon(live.questions.ask, question_request())
             await anyio.wait_all_tasks_blocked()
             assert f'{alt}+Shift+{enter}' in live.questions.hint(
-                send_label=live.key_label('send'), newline_label=live.key_label('newline')
+                send_label=live.key_label('send'),
+                newline_label=live.key_label('newline'),
+                question_label=live.key_label('question'),
             )
             tasks.cancel_scope.cancel()
 
@@ -1266,7 +1312,7 @@ async def test_queue_edit_save_cannot_confirm_a_previously_focused_approval() ->
 
 @pytest.mark.parametrize('queued', [False, True])
 async def test_a_key_that_closes_the_queue_panel_cannot_confirm_a_focused_approval(queued: bool) -> None:
-    """F4 drops question focus, so Enter passing through the closing panel never approves."""
+    """Opening queue actions drops question focus, so Enter passing through the closing panel never approves."""
     async with editor() as (live, _, _):
         answerer = TerminalAnswerer(full_screen=live.suspended, console=live.console, composer=composer(live))
         responses: list[AskUserResponse] = []
@@ -1396,3 +1442,66 @@ async def test_second_queue_edit_after_history_search_keeps_the_original_compose
         live.feed('escape')
         assert live.buffer is original and live.buffer.text == 'original'
         assert live.queued_prompts() == [first, second]
+
+
+async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_calibration() -> None:
+    async with editor() as (live, _, _):
+        live.bindings = lambda: InputBindings(question='alt-a', queue='ctrl-t')
+        live.keyboard_labels = lambda: 'mac'
+        live.input_changed = lambda: True
+        assert live.input_action('alt-a') == 'no pending question'
+        assert live.input_action('ctrl-t') == 'queue actions'
+        assert live.input_action('f2') == 'edit'
+        assert live.input_action('f4') == 'edit'
+        assert 'Return: send - Ctrl+T Delivery - Ctrl+J newline - /input' in live.input_hint()
+        live.submit('first')
+        assert 'Ctrl+T Queue: Edit / Remove / Steer / Delivery' in live.input_hint()
+        live.feed('f4')
+        assert 'e Edit' not in '\n'.join(live.frame())
+        live.feed('ctrl-t')
+        await anyio.lowlevel.checkpoint()
+        assert 'e Edit - d Remove - s Steer' in '\n'.join(live.frame())
+        live.feed('ctrl-t')
+        assert 'e Edit' not in '\n'.join(live.frame())
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert live.input_action('alt-a') == 'focus question'
+            frame = Text.from_ansi('\n'.join(live.frame())).plain
+            assert 'Option+A review/answer; keep typing below' in frame
+            assert 'Option+A choices' in live.input_hint()
+            live.feed('f2')
+            assert not live.questions.focused
+            live.console.size = (40, 5)
+            live.feed('alt-a')
+            assert not live.questions.focused and 'Enlarge the terminal' in live.notice
+            live.console.size = (80, 24)
+            live.feed('alt-a')
+            await anyio.lowlevel.checkpoint()
+            assert live.questions.focused
+            assert (
+                'Option+A composer - Ctrl+J newline - Ctrl+C decline' in Text.from_ansi('\n'.join(live.frame())).plain
+            )
+            live.feed('alt-a')
+            assert not live.questions.focused
+            live.feed('alt-a')
+            await anyio.lowlevel.checkpoint()
+            live.feed('ctrl-c')
+        assert responses[0].cancelled
+
+        async def approve() -> None:
+            responses.append(await live.questions.ask(question_request(), approval=True))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(approve)
+            await anyio.wait_all_tasks_blocked()
+            assert 'Option+A review approval' in live.input_hint()
+            live.feed('alt-a')
+            await anyio.lowlevel.checkpoint()
+            live.feed('ctrl-c')
+        assert responses[1].cancelled

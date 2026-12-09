@@ -395,7 +395,7 @@ async def test_snowflake_response_without_finish_reason(
     """Cortex returns an empty `finish_reason` for Claude models, which is then picked as for a stream without one.
 
     A `null` one is treated the same. Neither is in a recorded response: the OpenAI SDK parses responses leniently,
-    so the strict validation only happens in our `_validate_completion` hook, and Cortex hasn't been seen to send `null`.
+    so the strict validation only happens in our `validate_completion` hook, and Cortex hasn't been seen to send `null`.
     """
     completion = chat.ChatCompletion.model_construct(
         id='chatcmpl-123',
