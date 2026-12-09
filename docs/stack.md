@@ -33,6 +33,6 @@ Every package in the table is MIT licensed. What you can pay for is Logfire and 
 
 ## What `pydantic-ai` pulls in
 
-`pip install pydantic-ai` installs `pydantic-ai-slim` with the libraries for the OpenAI, Anthropic and Google models, plus the [CLI](cli.md), [MCP](mcp/client.md), [Evals](evals.md), [Web UI](ui/overview.md) and [Logfire](logfire.md) integrations. That is the right install for trying things out and for most applications.
+`pip install pydantic-ai` installs `pydantic-ai-slim` with the libraries for the OpenAI, Anthropic and Google models, plus the [CLI](cli.md), [MCP](mcp/client.md), [Evals](evals.md), [Web Chat UI](web.md) and [Logfire](logfire.md) integrations. That is the right install for trying things out and for most applications.
 
 If you ship Pydantic AI inside something else, like a library of your own, a small container image or a tool other people install, depend on `pydantic-ai-slim` with the extras you use: the same code at the same version, and nothing you did not ask for. Pydantic AI Harness and Pydantic Evals do exactly this; both depend on `pydantic-ai-slim` and leave the providers to you. The [installation guide](install.md#slim-install) lists every extra.
