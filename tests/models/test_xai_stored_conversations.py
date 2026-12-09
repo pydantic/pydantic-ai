@@ -171,6 +171,24 @@ async def test_xai_previous_response_id_starts_over_without_a_stored_digest(allo
     )
 
 
+async def test_xai_previous_response_id_starts_over_when_the_stored_digest_is_not_ascii(allow_model_requests: None):
+    """A digest from client-held history that isn't ASCII just fails to match, rather than failing the request."""
+    mock_client = MockXai.create_mock([create_response(content='first'), create_response(content='second')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, instructions='Be brief.', model_settings=XaiModelSettings(xai_store_messages=True))
+
+    first = await agent.run('hello')
+    *history, stored = first.all_messages()
+    assert isinstance(stored, ModelResponse)
+    await agent.run(
+        'again',
+        message_history=[*history, replace(stored, history_digest='d\u00e9j\u00e0 vu')],
+        model_settings=XaiModelSettings(xai_previous_response_id='grok-123'),
+    )
+
+    assert 'previous_response_id' not in get_mock_chat_create_kwargs(mock_client)[1]
+
+
 @pytest.mark.parametrize('stream', [False, True])
 async def test_xai_previous_response_id_starts_over_when_the_stored_responses_id_is_swapped(
     allow_model_requests: None, stream: bool

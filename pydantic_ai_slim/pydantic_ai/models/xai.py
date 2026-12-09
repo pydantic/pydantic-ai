@@ -1,6 +1,7 @@
 """xAI model implementation using [xAI SDK](https://github.com/xai-org/xai-sdk-python)."""
 
 import hashlib
+import hmac
 import json
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
@@ -2078,10 +2079,15 @@ def _continuation(
     for index in range(len(messages) - 1, -1, -1):
         response = messages[index]
         if isinstance(response, ModelResponse) and response.provider_response_id == previous_response_id:
-            if response.history_digest is not None and response.history_digest == continuation_digest(
-                _history_hasher(messages[:index], instruction_parts, history_digest_key),
-                response.parts,
-                previous_response_id,
+            # Compared as bytes in constant time: the digest can come from client-held history, and a non-ASCII `str`
+            # makes `hmac.compare_digest` raise.
+            if response.history_digest is not None and hmac.compare_digest(
+                response.history_digest.encode(),
+                continuation_digest(
+                    _history_hasher(messages[:index], instruction_parts, history_digest_key),
+                    response.parts,
+                    previous_response_id,
+                ).encode(),
             ):
                 return response, messages[index + 1 :], settings
             restarted = {key: value for key, value in settings.items() if key != 'xai_previous_response_id'}
