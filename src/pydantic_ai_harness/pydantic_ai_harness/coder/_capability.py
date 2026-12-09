@@ -433,6 +433,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             detect_loops=detect_loops,
             wrap_up_at_limits=wrap_up_at_limits,
         )
+        if strict is not None:
+            check_spec_bools(strict=strict)
         return cls(
             *args,
             instructions=instructions,

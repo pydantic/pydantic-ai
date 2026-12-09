@@ -347,7 +347,7 @@ def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() ->
     assert isinstance(Coder[None].from_spec(task_control=TaskControl()), Coder)
 
 
-@pytest.mark.parametrize('flag', ['unrestricted_filesystem', 'caching'])
+@pytest.mark.parametrize('flag', ['unrestricted_filesystem', 'caching', 'strict'])
 def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
     with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
         Coder[None].from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
