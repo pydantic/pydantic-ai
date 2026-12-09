@@ -1392,18 +1392,22 @@ async def _held(
 ) -> list[str]:
     """Make `calls` in `auto` under `protected_paths=paths`, and say which a person was asked about."""
     person = _Denier()
+    # A real engine refuses a workspace attached at run time ("no capability supplied workspaces when the agent
+    # was constructed"), so with a run workspace a durable run is spoofed instead of attaching an engine.
+    spoof_durable = durable and workspace is not None
     agent = Agent[None, str](
         _calls(*calls),
         deps_type=type(None),
         tools=[_SHELL_TOOL, _WRITE_TOOL],
         capabilities=[
+            *([_DBOSDurability()] if durable and not spoof_durable else []),
             Permissions('auto', protected_paths=paths, protected_commands=commands),
             HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
         ],
     )
     with pytest.MonkeyPatch.context() as patch:
-        # As inside a durable workflow, without an engine, which would refuse a workspace attached for the run.
-        patch.setattr('pydantic_ai_harness.permissions._capability.in_durable_context', lambda ctx: durable)
+        if spoof_durable:
+            patch.setattr('pydantic_ai_harness.permissions._capability.in_durable_context', lambda ctx: True)
         await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]

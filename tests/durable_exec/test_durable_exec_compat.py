@@ -32,7 +32,7 @@ from pydantic_ai import (
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, WrapperCapability, durable_operation
 from pydantic_ai.durable_exec import (
     IDENTITY_CODEC,
     JSON_CODEC,
@@ -1457,6 +1457,8 @@ async def test_in_flight_follows_an_engine_passed_per_run() -> None:
 async def test_run_context_durability_is_the_engine_on_the_agent_or_the_run() -> None:
     """`ctx.durability` is the run's durability capability, from the agent or passed per run, and `None` without one.
 
+    It's found through a `WrapperCapability` around the engine too, wherever the wrapper is attached.
+
     Not a VCR test: the outcome comes from which stub engine a run hook finds, before any model request, so no provider
     exchange takes part.
     """
@@ -1477,8 +1479,22 @@ async def test_run_context_durability_is_the_engine_on_the_agent_or_the_run() ->
         capabilities=[ReadsDurability(), _StartOrderJournalDurability()],
     )
     await on_agent.run('go')
+    await agent.run('go', capabilities=[WrapperCapability[None](wrapped=JournalDurability())])
+    wrapped_on_agent = Agent(
+        TestModel(),
+        name='wrapped_durability_on_agent',
+        deps_type=type(None),
+        capabilities=[ReadsDurability(), WrapperCapability[None](wrapped=_StartOrderJournalDurability())],
+    )
+    await wrapped_on_agent.run('go')
 
-    assert seen == [None, 'Journal compatibility stub', 'Start-order journal stub']
+    assert seen == [
+        None,
+        'Journal compatibility stub',
+        'Start-order journal stub',
+        'Journal compatibility stub',
+        'Start-order journal stub',
+    ]
 
 
 _NON_USER_CONTENT_ITEMS = [
