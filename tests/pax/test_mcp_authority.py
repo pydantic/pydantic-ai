@@ -1,6 +1,6 @@
 """An MCP server has the `authority` it sets, capped by where it is configured: a project file by its folder's trust.
 
-Each test runs a Pax session against in-process FastMCP servers, and reads the authority of each server's
+Most tests run a Pax session against in-process FastMCP servers, and reads the authority of each server's
 capability as the run registered it.
 """
 
@@ -348,6 +348,7 @@ async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
 
 
 def test_an_invalid_authority_is_a_validation_error() -> None:
+    """Unit-tested: the config file is rejected when it's parsed, before any session or model request exists."""
     with pytest.raises(ValidationError, match="Input should be 'operator', 'user' or 'none'"):
         ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})
 
@@ -382,7 +383,10 @@ async def test_a_project_file_outside_the_session_folder_and_its_parents_gives_i
     tmp_path: Path,
 ) -> None:
     """A file the session found whose folder is no longer the session's folder or one above it, as after a folder was
-    redirected during discovery, is capped at `'none'`, not at the trust of a folder the two happen to share."""
+    redirected during discovery, is capped at `'none'`, not at the trust of a folder the two happen to share.
+
+    Unit-tested: a session only finds files in its folder or above, so it can't reach this guard itself.
+    """
     folder = tmp_path / 'project'
     folder.mkdir()
     elsewhere = tmp_path / 'elsewhere'

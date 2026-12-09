@@ -185,7 +185,8 @@ Without a `description`, the catalog shows the first line of the server's own
 instructions, or its title, once it has connected in this session (after
 `/mcp start`, `/mcp tools`, or a load), and `Tools from the NAME MCP server.`
 before that. A `description` you write is the better choice: the agent decides
-whether to load the server from it. `/mcp tools NAME` lists the tools either way.
+whether to load the server from it. A server below `"operator"` authority is listed
+as `Tools from the NAME MCP server.` instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -246,7 +247,9 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An unrecognized value is an error. Its tool names and descriptions
+instructions. An on-demand server below `"operator"` is listed in the catalog as
+`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
+An unrecognized value is an error. Its tool names and descriptions
 still reach the model as the server wrote them.
 
 Where a server is configured only caps its `authority`, and never raises it. Your

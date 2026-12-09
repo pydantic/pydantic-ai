@@ -364,10 +364,13 @@ async def test_menu_rows_show_the_on_demand_state(tmp_path: Path, monkeypatch: p
         'both-keys',
     ],
 )
-def test_saved_on_demand_servers_are_tagged_for_older_builds(
+def test_servers_saved_with_a_newer_key_are_tagged_for_older_builds(
     servers: dict[str, JsonValue], requirements: dict[str, frozenset[str]]
 ) -> None:
-    """A build without on-demand servers drops tagged plugin-settings servers instead of failing to load `mcp`."""
+    """A server saved with a key an older build doesn't know, on-demand loading or `authority`, is tagged.
+
+    An older build then drops those plugin-settings servers instead of failing to load `mcp`.
+    """
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=io.StringIO()), settings={'servers': servers})
     MCPPlugin.from_host(host)
     assert host.requirements == requirements
