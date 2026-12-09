@@ -840,7 +840,9 @@ runs a snippet in orchestrator code. It runs each turn as an activity, as in [Re
 activities](#remote-turns-as-activities), where `max_duration_seconds` and `max_memory` apply, and
 that needs:
 
-- `monty_sandbox` set to a Monty server that stores sessions.
+- `monty_sandbox` set to a trusted Monty server that stores sessions. Its snapshots can keep tool
+  results and mounted-file contents the snippet never returns, so restrict access to the session
+  store and give it a retention policy fit for that data.
 - No `os_access`.
 - No `mount` in `'overlay'` mode, the default, or with `write_bytes_limit`. The activity worker reads
   `'read-only'` and `'read-write'` mounts, so their directories must exist wherever turn activities
@@ -849,9 +851,11 @@ that needs:
   `DynamicCapability` returns.
 
 Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the
-changes it needs, and so does a server that stores no sessions. Nested tool calls are activities,
-which `asyncio.gather` schedules concurrently, a sandbox sleep is a durable timer, and replay reads
-each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable
+changes it needs, and so does a server that stores no sessions. Nested calls to durable tools are
+activities, which `asyncio.gather` schedules concurrently; a tool that opts out with
+`metadata={'azure_durable_task': False}` runs inline and again on replay, so it must not write or
+have other side effects. A sandbox sleep is a durable timer, and replay reads each turn's result
+from history. Other durable engines are unchanged: this applies to Azure Durable
 Task only, until Monty has a deterministic step budget
 ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the
 `capability_options` retry policy you pass to `AzureDurableTaskDurability`. Durable Task doesn't

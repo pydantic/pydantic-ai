@@ -127,6 +127,7 @@ def test_turns_are_cut_to_their_escaped_payload_size(
     agent = _make_agent([], CodeMode(monty_sandbox=stored_session_pool), 'print("中" * 400)')
     with registered_agent(durable_worker, agent):
         output = completed(durable_worker, schedule_agent(durable_worker, agent, deps=None))
+    assert isinstance(output, str)
     assert '[the rest is not shown: a turn returns at most 2000 bytes]' in output
     assert '中' * 400 not in output
 
