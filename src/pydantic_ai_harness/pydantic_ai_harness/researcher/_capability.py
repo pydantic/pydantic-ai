@@ -73,6 +73,6 @@ class Researcher(CombinedCapability[AgentDepsT]):
             ]
         )
         if delegates:
-            capabilities.append(SubAgents[AgentDepsT](agents=delegates, agent_folders=None))
+            capabilities.append(SubAgents[AgentDepsT](agents=delegates))
         capabilities.append(ToolOutputLimits[AgentDepsT](store=store))
         super().__init__(capabilities)

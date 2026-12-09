@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Sequence
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
 
 import anyio
@@ -25,9 +25,12 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
+from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
-from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
+from pydantic_ai_harness.cdp_browser._driver import PageDriver
+from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
+from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
     'Page.navigate',
@@ -68,8 +71,33 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long Chrome gets to attach its first tab once it is running."""
 
-GUARD_ARGS = ('--disable-features=FedCm',)
-"""Chrome flags `CDPBrowser` always launches with."""
+GUARD_ARGS = ('--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments',)
+"""Chrome flags `CDPBrowser` always launches with, so Chrome matches the egress policy.
+
+Chrome keeps only the last `--disable-features` it is given, so every feature goes in this one.
+"""
+
+GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}}
+"""Profile preferences `CDPBrowser` always launches with, so Chrome matches the egress policy.
+
+`chrome-headless-shell` does not read them.
+"""
+
+
+def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
+    """The Chrome flags that send WebSockets to the proxy on `socket_port`, and `http` and `https` to `http_port`.
+
+    No rule names `ws` or `wss`, so Chrome sends them to the `socks` entry. With no `http_port`, `http` and `https` go
+    direct. `<-loopback>` removes Chrome's implicit exemption for loopback and link-local hosts, and Chrome has no
+    fallback to a direct connection, so a connection a proxy does not relay fails. `scripts/cdp_browser_smoke.py`
+    checks this on a real Chrome.
+    """
+    http = 'direct://' if http_port is None else f'socks5://127.0.0.1:{http_port}'
+    return [
+        f'--proxy-server=http={http};https={http};socks=socks5://127.0.0.1:{socket_port}',
+        '--proxy-bypass-list=<-loopback>',
+    ]
+
 
 MAX_SCREENSHOT_BYTES = 5_000_000
 """Largest screenshot returned as image content, the strictest per-image limit among mainstream model providers.
@@ -104,6 +132,13 @@ so if what you need is missing, wait briefly and evaluate again.
 
 `Page.captureScreenshot` returns the image itself. Page dialogs (`alert`, `confirm`, `prompt`) are dismissed.
 {reach}: {hosts}. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.\
+"""
+
+DRIVE_INSTRUCTIONS = """
+
+The `browser_drive` tool takes a goal (and an optional starting `url`) and clicks, types, selects and scrolls on the
+page step by step until the goal is reached, then reports the steps and the page text. Use `browser_drive` for
+interactive browsing, and `browser_cdp` for exact JavaScript extraction, screenshots, or fine-grained control.\
 """
 
 
@@ -141,10 +176,12 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 
 
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
-    """A toolset with one `browser_cdp` tool, which sends CDP commands to a Chrome tab.
+    """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
-    Each run gets its own throwaway Chrome, launched when the run starts and closed when it ends. Every request
-    any of its targets makes is paused until `policy` allows or refuses it.
+    In `'run'` scope each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred
+    `CDPBrowser`, on the first tool call) and closed when it ends. In `'agent'` scope every run shares one Chrome, one
+    command at a time, until `aclose()`, which closes the toolset for good once its runs end. Every request any of its
+    targets makes is paused until `policy` allows or refuses it.
     """
 
     def __init__(
@@ -155,6 +192,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         chrome_sandbox: bool = True,
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
+        overlay: bool = False,
+        driver: CDPDriver | None = None,
+        session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
@@ -164,59 +204,138 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.allowed_methods = frozenset(allowed_methods)
+        self._lazy = False
+        self.overlay = overlay
+        self.driver = driver
+        self.session_scope: Literal['run', 'agent'] = session_scope
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
+        if driver is not None:
+            self.add_function(self.browser_drive, takes_ctx=True, name='browser_drive')
         self._exit_stack: AsyncExitStack | None = None
         self._entered = 0
         self._client: CDPClient | None = None
         self._tab: CDPSession | None = None
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._targets: dict[str, AttachedTarget] = {}
+        self._start_lock = anyio.Lock()
+        self._tab_lock = anyio.Lock()
+        self._active_driver: PageDriver | None = None
+        self._closed = False
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
         default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        return INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        instructions = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
-        """Give each run a fresh toolset, so concurrent runs never share a browser."""
-        return CDPBrowserToolset(
+        """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        if self._closed:
+            raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
+        if self.session_scope == 'agent':
+            return self
+        toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
+            overlay=self.overlay,
+            driver=self.driver,
             id=self.id,
         )
+        toolset._lazy = self._lazy
+        return toolset
+
+    async def _start(self) -> None:
+        stack = AsyncExitStack()
+        try:
+            socket_port = await stack.enter_async_context(socks_proxy(self.policy))
+            http_port = (
+                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+                if self.policy.block_private_addresses
+                else None
+            )
+            self._client = await stack.enter_async_context(
+                launch_chrome(
+                    extra_args=[*proxy_args(socket_port, http_port), *GUARD_ARGS],
+                    preferences=GUARD_PREFERENCES,
+                    headless=self.headless,
+                    chrome_path=self.chrome_path,
+                    sandbox=self.chrome_sandbox,
+                )
+            )
+            tab = await self._open_tab(self._client)
+            if self.overlay:
+                tab = OverlaySession(tab)
+                stack.push_async_callback(tab.aclose)
+                await tab.install()
+            self._tab = tab
+        except BaseException:
+            await stack.aclose()
+            raise
+        self._exit_stack = stack
+
+    def _open(self) -> bool:
+        return self._tab is not None and self._client is not None and not self._client.closed
+
+    async def _ensure_tab(self) -> CDPSession:
+        if self._open():
+            assert self._tab is not None
+            return self._tab
+        if self._entered == 0:
+            raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        async with self._start_lock:
+            if not self._open():
+                exited = self._exit_stack is not None
+                if exited and self.session_scope == 'run':
+                    raise ConnectionError('Chrome DevTools connection closed')
+                # In `'agent'` scope a Chrome that exited is replaced rather than left failing every later run.
+                await self._close_browser()
+                try:
+                    await self._start()
+                except (OSError, RuntimeError) as e:
+                    raise ModelRetry(f'Could not start Chrome: {e}') from None
+                if exited:
+                    raise ModelRetry(
+                        'Chrome exited and was relaunched: the previous page, history and sign-ins are gone, '
+                        'so navigate again'
+                    )
+            assert self._tab is not None
+            return self._tab
 
     async def __aenter__(self) -> Self:
-        if self._entered == 0:
-            stack = AsyncExitStack()
-            try:
-                proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
-                self._client = await stack.enter_async_context(
-                    launch_chrome(
-                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
-                        headless=self.headless,
-                        chrome_path=self.chrome_path,
-                        sandbox=self.chrome_sandbox,
-                    )
-                )
-                self._tab = await self._open_tab(self._client)
-            except BaseException:
-                await stack.aclose()
-                raise
-            self._exit_stack = stack
-        self._entered += 1
+        # Under the lock, so concurrent runs of an `'agent'`-scoped toolset start one Chrome.
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
+            if self._entered == 0 and not self._lazy and self._exit_stack is None:
+                await self._start()
+            self._entered += 1
         return self
 
     async def __aexit__(self, *args: object) -> bool | None:
         self._entered -= 1
-        if self._entered == 0 and self._exit_stack is not None:
-            stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
-            self._targets.clear()
-            await stack.aclose()
+        if self._entered == 0 and (self.session_scope == 'run' or self._closed):
+            await self._close_browser()
         return None
+
+    async def aclose(self) -> None:
+        """Close the toolset for good: a later run raises instead of starting Chrome.
+
+        Runs already in progress keep the browser, and the last of them to end closes it.
+        """
+        async with self._start_lock:
+            self._closed = True
+            if self._entered == 0:
+                await self._close_browser()
+
+    async def _close_browser(self) -> None:
+        stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
+        self._targets.clear()
+        if stack is not None:
+            await stack.aclose()
 
     async def _open_tab(self, client: CDPClient) -> CDPSession:
         """Guard every target Chrome has or opens, and return the session of the tab it started with."""
@@ -282,9 +401,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _dialog_opening(self, session_id: str | None, params: dict[str, object]) -> None:
         """Dismiss a dialog, which would otherwise block the page until something answers it.
 
-        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through.
+        A `beforeunload` prompt is accepted instead, so the navigation that raised it goes through. While
+        `browser_drive` is running on the tab, its driver answers instead.
         """
         if self._client is None or session_id is None:
+            return
+        if self._active_driver is not None and session_id == self._active_driver.tab.session_id:
+            await self._active_driver.handle_dialog(session_id, params)
             return
         accept = params.get('type') == 'beforeunload'
         await self._client.send('Page.handleJavaScriptDialog', {'accept': accept}, session_id)
@@ -320,9 +443,19 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
-        tab = self._tab
-        if tab is None:
-            raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        # `browser_drive` needs the tab to itself, and runs sharing an `'agent'` tab must not interleave commands.
+        serial = self.driver is not None or self.session_scope == 'agent'
+        tab = await self._ensure_tab()
+        async with self._tab_lock if serial else nullcontext():
+            result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
+        if method == 'Page.captureScreenshot':
+            return screenshot_return(result, params)
+        return result if wait_for_event is None else {'result': result, 'event': event_params}
+
+    async def _send(
+        self, tab: CDPSession, method: str, params: dict[str, object], wait_for_event: str | None, timeout: float
+    ) -> tuple[dict[str, object], dict[str, object] | None]:
+        """Send one command, and wait for `wait_for_event` when given, turning failures into `ModelRetry`."""
         event = tab.wait_for_event(wait_for_event) if wait_for_event is not None else None
         result: dict[str, object] | None = None
         event_params: dict[str, object] | None = None
@@ -333,7 +466,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     event_params = await event
         except TimeoutError:
             if result is None:
-                await self._stop_page_script(tab)
+                await tab.stop_script(SETUP_TIMEOUT_SECONDS)
                 raise ModelRetry(
                     f'{method} did not answer within {timeout:g}s, so the page script was stopped; '
                     'try a simpler command or a longer timeout'
@@ -346,9 +479,41 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         finally:
             if event is not None:
                 event.cancel()
-        if method == 'Page.captureScreenshot':
-            return screenshot_return(result, params)
-        return result if event is None else {'result': result, 'event': event_params}
+        return result, event_params
+
+    async def browser_drive(
+        self,
+        ctx: RunContext[AgentDepsT],
+        goal: str,
+        url: str | None = None,
+        max_steps: Annotated[int | None, Field(ge=MIN_STEPS, le=MAX_STEPS)] = None,
+    ) -> str:
+        """Drive the browser toward a goal, a step at a time, with a decision model picking each action.
+
+        Opens `url` when given, then clicks, types, selects or scrolls until the goal is reached, the driver gets
+        stuck, or `max_steps` actions have been taken. Returns the steps taken and the resulting page text.
+
+        Args:
+            ctx: The run context.
+            goal: What to accomplish on the page.
+            url: An `http://` or `https://` URL to open before driving.
+            max_steps: The most browser actions to take, up to the driver's configured limit, which is the default.
+        """
+        assert self.driver is not None
+        if url is not None:
+            await self._check_navigation(url)
+        tab = await self._ensure_tab()
+        async with self._tab_lock:
+            assert self._client is not None
+            runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
+            self._active_driver = runner
+            try:
+                if isinstance(tab, OverlaySession):
+                    with tab.shown_for(DRIVER_OVERLAY_DELAY):
+                        return await runner.run(url=url, max_steps=max_steps)
+                return await runner.run(url=url, max_steps=max_steps)
+            finally:
+                self._active_driver = None
 
     async def _check_navigation(self, url: str) -> None:
         """Refuse a navigation before it is sent, so the model learns why rather than reading a network error."""
@@ -360,8 +525,3 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'Only http and https URLs can be opened, got {url!r}')
         if (reason := await refusal_reason(self.policy, EgressRequest(url=url, kind='navigation'))) is not None:
             raise ModelRetry(f'{url!r} is refused by the egress policy: {reason}')
-
-    async def _stop_page_script(self, tab: CDPSession) -> None:
-        """Stop the page's running script, such as `while (true) {}`, so the tab answers the next command."""
-        with anyio.move_on_after(SETUP_TIMEOUT_SECONDS), suppress(CDPError):
-            await tab.send('Runtime.terminateExecution')

@@ -9,6 +9,7 @@ import platform
 import re
 import threading
 import time
+from contextlib import suppress
 from importlib import metadata
 from pathlib import Path
 
@@ -120,7 +121,7 @@ def claim_due_check() -> float | None:
         return None
     try:
         _write_cache({'checked_at': now, 'latest': cache['latest']})
-    except Exception:
+    except OSError:
         return None
     return now
 
@@ -128,10 +129,8 @@ def claim_due_check() -> float | None:
 def record_response(checked_at: float, response: object) -> None:
     """Keep the latest versions from an endpoint response in the shared cache, as of the claim at `checked_at`."""
     if (fetched := _latest_from_response(response)) is not None:
-        try:
+        with suppress(OSError):
             _write_cache({'checked_at': checked_at, 'latest': fetched})
-        except Exception:
-            pass
 
 
 def _is_due(cache: VersionCache, now: float) -> bool:

@@ -44,6 +44,9 @@ description: "How Python does AI: agents, realtime voice, image generation, embe
 
 [Pydantic Logfire](https://pydantic.dev/logfire) is the AI engineering platform that sees your whole app, not just the LLM calls, and the [Pydantic AI Gateway](gateway.md) is one key for every model with real-time cost monitoring and budget control; our [instrumentation](logfire.md) is plain OpenTelemetry, so any backend you already run works.
 
+!!! tip "Choosing a model"
+    Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a model: every model Pydantic AI can use, with prices, benchmark scores and a [model selector](https://pydantic.dev/models/select/) that recommends models for your agent. Don't let your coding agent choose from memory. Its training data is months old, so it suggests old models, which usually cost more and are less capable than the newer models that replaced them. It also knows more about its own developer's models than anyone else's, so it leans towards them. See [Choosing a model](models/overview.md#choosing-a-model).
+
 ## What are you building?
 
 From simple typed data extraction to complex, long-running multi-agent collaboration, Pydantic AI and [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/) have got you covered.
@@ -56,14 +59,15 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     pip/uv-add pydantic-ai "pydantic-ai-harness[coder]"
     ```
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - uses Coder from pydantic-ai-harness and opens an interactive CLI" lint="skip"}
     from pydantic_ai import Agent
-    from pydantic_ai.capabilities import WebSearch
+    from pydantic_ai.capabilities import LocalWorkspace, WebSearch
     from pydantic_ai_harness import Advisor, Coder
 
     agent = Agent(
         '{{ anthropic:xlarge }}',
         capabilities=[
+            LocalWorkspace('.'),  # or a sandbox: DockerContainer(), E2BSandbox(), ModalSandbox(), ...
             Coder(),  # files, shell, repo context, sub-agents, context management
             WebSearch(),  # look up docs and error messages on the web
             Advisor('{{ openai:medium }}'),  # a second opinion from another model when stuck
@@ -72,11 +76,16 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     agent.to_cli_sync()
     ```
 
+    The agent needs a workspace: without one a run fails at its start. `LocalWorkspace` works in a directory on this
+    machine; swap it for any of the [supported workspaces](workspace.md#supported-workspaces), from a local Docker
+    container or micro-VM to a Modal, E2B, Daytona or Render sandbox, and the agent's commands run there instead.
+
     [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) is a regular [combined capability](capabilities/custom.md#composition-and-middleware-semantics), not a black box: use it whole, or use the blocks it bundles directly; the two are equivalent:
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - fragment: FileSystem and the other blocks come from pydantic-ai-harness" lint="skip"}
     capabilities = [
-        FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
+        LocalWorkspace('.'),
+        FileSystem(), Shell(), RepoContext(), SubAgents(...),
         ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
     ]
     ```
@@ -178,7 +187,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     pip/uv-add "pydantic-ai[openai-realtime]"
     ```
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - voice session with your microphone and speaker; microphone_chunks and play_audio are placeholders" lint="skip"}
     import asyncio
 
     from pydantic_ai import Agent
@@ -242,7 +251,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
 
 ## Why Pydantic AI
 
-- **Any model, one Python API.** [Virtually every model and provider](models/overview.md) (OpenAI, Anthropic, Google, Bedrock, Azure AI Foundry, Groq, Mistral, xAI, Ollama, and dozens more), swappable with a string, or through the [Pydantic AI Gateway](gateway.md): one key for all of them, with failover and cost monitoring built in. No flagship feature is locked to one vendor.
+- **Any model, one Python API.** [Virtually every model and provider](models/overview.md) (OpenAI, Anthropic, Google, Bedrock, Azure AI Foundry, Groq, Mistral, xAI, Ollama, and dozens more), swappable with a string, or through the [Pydantic AI Gateway](gateway.md): one key for all of them, with failover and cost monitoring built in. No flagship feature is locked to one vendor. Choose a model with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not your coding agent's memory, which is months out of date and leans towards its own developer's models.
 
 - **Typed end to end.** [Structured outputs](output.md), typed [dependency injection](dependencies.md), [typed tools](tools.md): your IDE, type checker, and coding agent all know what your agent returns, moving whole classes of errors from runtime to write-time. When plain control flow isn't enough, [Pydantic Graph](graph.md) brings the same typing to graph-based workflows.
 
@@ -404,7 +413,7 @@ Pydantic AI is [OpenTelemetry](https://opentelemetry.io/)-native: the [Instrumen
 
 Even a simple agent with just a handful of tools can result in a lot of back-and-forth with the LLM, making it nearly impossible to be confident of what's going on just from reading the code. To watch the runs above in action, run `uvx logfire-cli wizard --task pydantic-ai` once from your project. It [sets up Logfire](logfire.md#using-logfire) and has your coding agent add the following instrumentation:
 
-```python {title="bank_support_with_logfire.py" hl_lines="6-10" test="skip" lint="skip"}
+```python {title="bank_support_with_logfire.py" hl_lines="6-10" test="skip - abridged with ... from the bank support example" lint="skip"}
 ...
 from pydantic_ai import Agent, RunContext
 
@@ -470,7 +479,7 @@ pax
 
 Point it at an agent of your own with `pax --agent mymodule:agent`.
 
-Or [install Pydantic AI](install.md), pick a [model](models/overview.md) (the [Pydantic AI Gateway](gateway.md) is one key for all of them), and put your own coding agent to work: install the [Pydantic AI skill](coding-agent-skills.md) to give it up-to-date framework knowledge, point it at the [examples](examples/setup.md) and the [Harness index](https://pydantic.dev/docs/ai/harness/), and tell it what you'd like to build.
+Or [install Pydantic AI](install.md), choose a model with the [Pydantic AI Model Registry](https://pydantic.dev/models/) (the [Pydantic AI Gateway](gateway.md) is one key for all of them), and put your own coding agent to work: install the [Pydantic AI skill](coding-agent-skills.md) to give it up-to-date framework knowledge, point it at the [examples](examples/setup.md) and the [Harness index](https://pydantic.dev/docs/ai/harness/), and tell it what you'd like to build.
 
 **See what your agent did.** Run `uvx logfire-cli wizard --task pydantic-ai` once to [set up instrumentation](logfire.md#using-logfire), and every model call and tool call shows up. It's standard OpenTelemetry: [Pydantic Logfire](https://pydantic.dev/logfire), which has a [free tier](https://pydantic.dev/pricing/) (no credit card; sign up with just a GitHub account), is the easiest way to look, and any OTLP backend works.
 

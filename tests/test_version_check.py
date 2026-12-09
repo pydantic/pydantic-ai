@@ -14,7 +14,6 @@ import os
 from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import httpx2
@@ -169,7 +168,7 @@ def test_future_cache_timestamp_checks(monkeypatch: pytest.MonkeyPatch, cache_fi
 def test_failed_request_is_already_throttled_and_preserves_latest(monkeypatch: pytest.MonkeyPatch, cache_file: Path):
     write_cache(cache_file, checked_at=0, latest={'pydantic-ai': '9.0.0'})
 
-    def fail(*args: Any, **kwargs: Any) -> httpx2.Response:
+    def fail(*args: object, **kwargs: object) -> httpx2.Response:
         checked = json.loads(cache_file.read_text(encoding='utf-8'))
         assert checked == {'checked_at': _NOW, 'latest': {'pydantic-ai': '9.0.0'}}
         raise httpx2.ConnectTimeout('offline')
