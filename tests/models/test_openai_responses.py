@@ -20305,14 +20305,15 @@ async def test_unpromoted_tool_search_replay_item_id(call: ToolCallPart, expecte
 
 
 @pytest.mark.parametrize(
-    ('result_call_id', 'expected_type'),
+    ('call_item_id', 'result_call_id', 'expected_type'),
     [
-        pytest.param('search-a', 'tool_search_output', id='matches-held-call'),
-        pytest.param('other-call', 'function_call_output', id='matches-no-call'),
+        pytest.param('tsc_abc', 'search-a', 'tool_search_output', id='matches-held-call'),
+        pytest.param('tsc_abc', 'other-call', 'function_call_output', id='matches-no-call'),
+        pytest.param('fc_abc', 'search-a', 'function_call_output', id='held-call-stored-as-function-call'),
     ],
 )
 async def test_chained_client_tool_search_result_promotes_only_for_a_held_call(
-    allow_model_requests: None, result_call_id: str, expected_type: str
+    allow_model_requests: None, call_item_id: str, result_call_id: str, expected_type: str
 ) -> None:
     """A chained request trims the stored `tool_search_call`, so only a result whose id matches it is promoted.
 
@@ -20324,7 +20325,7 @@ async def test_chained_client_tool_search_result_promotes_only_for_a_held_call(
     history: list[ModelMessage] = [
         ModelRequest.user_text_prompt('weather?'),
         ModelResponse(
-            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a')],
+            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a', id=call_item_id)],
             provider_name='openai',
             provider_response_id='resp_1',
         ),

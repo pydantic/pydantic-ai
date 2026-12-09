@@ -2803,20 +2803,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _server_stored_tool_search_call_ids(
         self, messages: list[ModelMessage], new_messages: list[ModelMessage]
     ) -> set[str]:
-        """The `search_tools` call IDs the server holds from before `new_messages`.
+        """The `tool_search_call` IDs the server holds from before `new_messages`.
 
         A chained request trims those calls from its input, so a result that answers one can't find it among the
         replayed calls. Only a response this model [`accepts_server_state`][pydantic_ai.models.Model.accepts_server_state]
-        from is held.
+        from is held, and a call a model without native tool search made is skipped: its `fc_*` item ID says the
+        server stored a `function_call`, whose result is a `function_call_output`.
         """
         restored = self._restore_response_scoped_tool_call_ids(messages)
-        return {
-            split_combined_tool_call_id(part.tool_call_id)[0]
-            for message in restored[: len(restored) - len(new_messages)]
-            if isinstance(message, ModelResponse) and self.accepts_server_state(message)
-            for part in message.parts
-            if isinstance(part, ToolSearchCallPart)
-        }
+        held: set[str] = set()
+        for message in restored[: len(restored) - len(new_messages)]:
+            if not (isinstance(message, ModelResponse) and self.accepts_server_state(message)):
+                continue
+            for part in message.parts:
+                if isinstance(part, ToolSearchCallPart):
+                    call_id, item_id = split_combined_tool_call_id(part.tool_call_id)
+                    if not (item_id or part.id or '').startswith('fc_'):
+                        held.add(call_id)
+        return held
 
     def _server_stored_computer_calls(
         self,
