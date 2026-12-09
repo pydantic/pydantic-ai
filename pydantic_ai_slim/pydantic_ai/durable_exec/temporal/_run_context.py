@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from typing_extensions import TypeVar
 
+from pydantic_ai._run_context import CapabilityEventT, CustomEventT
+from pydantic_ai.durable_exec._run_context import DurableRunContext, restore_tracer
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import CapabilityEvent, CustomEvent
 from pydantic_ai.tools import RunContext
+
+from ._spec import TEMPORAL_ENGINE_SPEC
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -14,56 +19,46 @@ AgentDepsT = TypeVar('AgentDepsT', default=object, covariant=True)
 """Type variable for the agent dependencies in `RunContext`."""
 
 
-class TemporalRunContext(RunContext[AgentDepsT]):
+class TemporalRunContext(DurableRunContext[AgentDepsT]):
     """The [`RunContext`][pydantic_ai.tools.RunContext] subclass to use to serialize and deserialize the run context for use inside a Temporal activity.
 
-    By default, only the `deps`, `run_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`, `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `partial_output`, `loaded_capability_ids`, `discovered_tool_names`, and `capability_loaded` attributes will be available.
+    By default, only the `deps`, `run_id`, `conversation_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`, `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`, `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`, `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active` attributes will be available. Reading any other attribute (except `validation_context`, which is rebuilt as described below) raises a `UserError` explaining how to make it available, rather than returning its default value, so a field that didn't cross the boundary can't be mistaken for real run state.
 
-    The `capabilities` registry is intentionally excluded: it holds live capability objects (toolsets, hooks, callables) that aren't serializable across the activity boundary, like `tool_manager`. As a result `available_capability_ids` (which reads `capabilities`) is unavailable inside an activity, while `available_tool_names` still works via its `discovered_tool_names` fallback.
-    To make another attribute available, create a `TemporalRunContext` subclass with a custom `serialize_run_context` class method that returns a dictionary that includes the attribute and pass it to [`TemporalAgent`][pydantic_ai.durable_exec.temporal.TemporalAgent].
+    `agent` and `root_capability` are re-attached from the worker's agent instance, `pending_messages` holds a guard that makes [`enqueue`][pydantic_ai.tools.RunContext.enqueue] raise inside an activity, and `tool_manager` and `realtime_session` are `None`: they hold live run state that isn't serializable (for `tool_manager`, `available_tool_names` returns the resolved snapshot serialized at activity dispatch time, falling back to `discovered_tool_names` if a custom subclass doesn't carry it, and [`tool_name_for_kind`][pydantic_ai.tools.RunContext.tool_name_for_kind] answers from a kind-to-name snapshot taken at the same time; for `realtime_session`, `None` already means "not available here"). The `capabilities` registry is excluded for the same reason — it holds live capability objects (toolsets, hooks, callables) — so `active_capability_ids` likewise returns a snapshot serialized at dispatch time, which is what lets [`is_tool_available`][pydantic_ai.tools.RunContext.is_tool_available] answer for a capability-owned tool inside an activity; reading `capabilities` itself still raises. `model` is excluded as a live object too. `tracer` can't cross the boundary either, so it's resolved from the worker's agent instead: the tracer of its instrumentation settings when it's instrumented, otherwise the no-op tracer an uninstrumented run uses, so a tool that opens spans works inside an activity as it does in-process. `trace_include_content` then stays `True` only if that instrumentation also includes content, since the activity's spans go to it. A subclass whose `deserialize_run_context` sets `tracer` itself keeps that value and its carried `trace_include_content`. `messages` is excluded because the full history would be duplicated into every activity payload, and `prompt` is excluded because a multi-modal prompt can carry large `BinaryContent` that would likewise ride in every activity payload, risking Temporal's 2 MB limit. `model_settings` is excluded because it's only set for model requests, which receive it as their own activity parameter, and `validation_context` because it's an arbitrary user object with no serialization contract: it's rebuilt from the agent's `validation_context` setting the first time it's read. A live `workspace` cannot cross the activity boundary either: only its [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef] is serialized, and the activity rebuilds `workspace` from it through the agent's capabilities (their `get_workspace`, which may read only `deps` and the fields listed here), policy wrappers included. A subclass whose `deserialize_run_context` sets `workspace` itself keeps that value.
+    To make another attribute available, create a `TemporalRunContext` subclass with a custom `serialize_run_context` class method that returns a dictionary that includes the attribute and pass it as the `run_context_type` argument to [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. A subclass can use this escape hatch to opt in to carrying `prompt` if it knows its prompts are text-only.
     """
 
-    def __init__(self, deps: AgentDepsT, **kwargs: Any):
-        self.__dict__ = {**kwargs, 'deps': deps}
-        self.__dict__.setdefault('agent', None)
-        setattr(
-            self,
-            '__dataclass_fields__',
-            {name: field for name, field in RunContext.__dataclass_fields__.items() if name in self.__dict__},
+    def unavailable_field_message(self, name: str) -> str:
+        return (
+            f'{name!r} is not available on {self.__class__.__name__!r} inside a Temporal activity. '
+            'To make the attribute available, create a `TemporalRunContext` subclass with a custom `serialize_run_context` class method that returns a dictionary that includes the attribute and pass it as the `run_context_type` argument to `TemporalDurability`.'
         )
 
-    def __getattribute__(self, name: str) -> Any:
-        try:
-            return super().__getattribute__(name)
-        except AttributeError as e:  # pragma: no cover
-            if name in RunContext.__dataclass_fields__:
-                raise UserError(
-                    f'{self.__class__.__name__!r} object has no attribute {name!r}. '
-                    'To make the attribute available, create a `TemporalRunContext` subclass with a custom `serialize_run_context` class method that returns a dictionary that includes the attribute and pass it to `TemporalAgent`.'
-                )
-            else:
-                raise e
+    @overload
+    async def emit(self, event: CustomEventT, /) -> CustomEventT: ...
 
-    @classmethod
-    def serialize_run_context(cls, ctx: RunContext[Any]) -> dict[str, Any]:
-        """Serialize the run context to a `dict[str, Any]`."""
-        return {
-            'run_id': ctx.run_id,
-            'metadata': ctx.metadata,
-            'retries': ctx.retries,
-            'tool_call_id': ctx.tool_call_id,
-            'tool_name': ctx.tool_name,
-            'tool_call_approved': ctx.tool_call_approved,
-            'tool_call_metadata': ctx.tool_call_metadata,
-            'retry': ctx.retry,
-            'max_retries': ctx.max_retries,
-            'run_step': ctx.run_step,
-            'partial_output': ctx.partial_output,
-            'usage': ctx.usage,
-            'loaded_capability_ids': ctx.loaded_capability_ids,
-            'discovered_tool_names': ctx.discovered_tool_names,
-            'capability_loaded': ctx.capability_loaded,
-        }
+    @overload
+    async def emit(self, event: CapabilityEventT, /) -> CapabilityEventT: ...
+
+    async def emit(self, event: CustomEvent | CapabilityEvent, /) -> CustomEvent | CapabilityEvent:
+        """Record the event in the activity's result, or reject it where nothing carries it back.
+
+        The run's event stream isn't reachable from inside an activity. A tool call's or a capability
+        operation's activity records the event in its result, including a `CapabilityEvent` from a
+        capability's own tool, and the workflow emits it when the activity completes, on replay too. Only
+        the attempt that completes counts. Other activities, such as an event stream handler's, don't carry
+        events, and an event dispatched immediately can't wait for the activity to complete, so those
+        raise: raising beats silently dropping them. Events emitted workflow-side (e.g. from capability hooks) work as
+        usual.
+        """
+        if self._record_in_durable_unit(event, attributed=False):
+            return event
+        raise UserError(
+            'Emitting events inside a Temporal activity is only supported from a tool call or a capability '
+            'durable operation that `TemporalDurability` runs, whose result carries them to the workflow, and '
+            "not for an event that's dispatched immediately or from the deprecated `TemporalAgent`'s activities. "
+            'Emit events from capability hooks, which run in the workflow, instead.'
+        )
 
     @classmethod
     def deserialize_run_context(cls, ctx: dict[str, Any], deps: Any) -> TemporalRunContext[Any]:
@@ -78,14 +73,12 @@ def deserialize_run_context(
     deps: Any,
     agent: AbstractAgent[Any, Any] | None,
 ) -> RunContext[Any]:
-    """Deserialize a run context and attach the agent instance.
+    """Deserialize a run context inside a Temporal activity and attach the agent instance.
 
-    This is a helper used internally by the Temporal wrappers. It calls the
-    (potentially user-overridden) `TemporalRunContext.deserialize_run_context`
-    and then sets `agent` on the result, so custom subclasses don't need to
-    know about the `agent` parameter.
+    See [`DurableRunContext.restore`][pydantic_ai.durable_exec.DurableRunContext.restore]; in
+    addition, `tracer` is resolved from the worker's agent so custom subclasses don't need to
+    know about the agent.
     """
-    ctx = run_context_type.deserialize_run_context(serialized, deps=deps)
-    if agent is not None:
-        ctx.__dict__['agent'] = agent
+    ctx = run_context_type.restore(serialized, deps=deps, agent=agent, engine_spec=TEMPORAL_ENGINE_SPEC)
+    restore_tracer(ctx, agent)
     return ctx

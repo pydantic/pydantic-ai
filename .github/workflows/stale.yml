@@ -1,3 +1,4 @@
+# description: Marks and later closes inactive issues labeled question or more info, and pull requests labeled awaiting author revision.
 name: 'Close stale issues and PRs'
 on:
   schedule:
@@ -12,7 +13,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: actions/stale@b5d41d4e1d5dceea10e7104786b73624c18a190f # v10.2.0
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
 
           any-of-issue-labels: 'question,more info'

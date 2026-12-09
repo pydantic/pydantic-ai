@@ -1,15 +1,36 @@
+from .agentic import (
+    ArgumentCorrectness,
+    ArgumentMatchMode,
+    ArgumentOccurrence,
+    MaxModelRequests,
+    MaxToolCalls,
+    ToolCorrectness,
+    TrajectoryMatch,
+    TrajectoryOrder,
+)
 from .common import (
     Contains,
     Equals,
     EqualsExpected,
+    GEval,
     HasMatchingSpan,
     IsInstance,
     LLMJudge,
     MaxDuration,
     OutputConfig,
+    StructuredJudge,
 )
 from .context import EvaluatorContext
-from .evaluator import EvaluationReason, EvaluationResult, Evaluator, EvaluatorFailure, EvaluatorOutput, EvaluatorSpec
+from .evaluator import (
+    EvaluationReason,
+    EvaluationResult,
+    Evaluator,
+    EvaluatorFailure,
+    EvaluatorFunc,
+    EvaluatorOutput,
+    EvaluatorSpec,
+    FunctionEvaluator,
+)
 from .report_common import (
     ConfusionMatrixEvaluator,
     KolmogorovSmirnovEvaluator,
@@ -26,17 +47,30 @@ __all__ = (
     'IsInstance',
     'MaxDuration',
     'LLMJudge',
+    'StructuredJudge',
+    'GEval',
     'HasMatchingSpan',
     'OutputConfig',
+    # agentic
+    'ToolCorrectness',
+    'TrajectoryMatch',
+    'TrajectoryOrder',
+    'ArgumentCorrectness',
+    'ArgumentMatchMode',
+    'ArgumentOccurrence',
+    'MaxToolCalls',
+    'MaxModelRequests',
     # context
     'EvaluatorContext',
     # evaluator
     'Evaluator',
     'EvaluationReason',
     'EvaluatorFailure',
+    'EvaluatorFunc',
     'EvaluatorOutput',
     'EvaluatorSpec',
     'EvaluationResult',
+    'FunctionEvaluator',
     # report evaluators
     'ReportEvaluator',
     'ReportEvaluatorContext',

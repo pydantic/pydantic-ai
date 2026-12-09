@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
@@ -15,8 +17,6 @@ from pydantic_graph.join import (
     reduce_list_append,
     reduce_null,
 )
-
-pytestmark = pytest.mark.anyio
 
 
 @dataclass
@@ -299,6 +299,64 @@ async def test_reducer_with_deps_access():
     assert result == 60
 
 
+async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | None = None, deps: str = '') -> int:
+    """Join the values 1 and 2 from two parallel steps with `reducer`, starting from 0, in a run with `deps`."""
+    g = GraphBuilder(output_type=int, deps_type=str)
+
+    @g.step
+    async def first(ctx: StepContext[None, str, None]) -> int:
+        return 1
+
+    @g.step
+    async def second(ctx: StepContext[None, str, None]) -> int:
+        return 2
+
+    join = g.join(reducer, initial=0, takes_ctx=takes_ctx)
+
+    g.add(
+        g.edge_from(g.start_node).to(first, second),
+        g.edge_from(first, second).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    return await g.build().run(deps=deps)
+
+
+def _sum_weighted(current: int, value: int, *, weight: int = 1) -> int:
+    return current + weight * value
+
+
+@pytest.mark.parametrize(
+    ('reducer', 'expected'),
+    [(_sum_weighted, 3), (functools.partial(_sum_weighted, weight=10), 30)],
+    ids=['keyword-only', 'partial'],
+)
+async def test_join_plain_reducer_declared_with_takes_ctx_false(reducer: Any, expected: int):
+    """A plain reducer whose keyword-only parameters make its signature look like a context reducer's."""
+    assert await _run_two_parallel_values_through(reducer, takes_ctx=False) == expected
+
+
+async def test_join_infers_a_context_injecting_decorator_by_default():
+    """A `functools.wraps` decorator that injects `ReducerContext` reports the wrapped plain signature.
+
+    Without `takes_ctx`, the reducer is still inferred as a context reducer from its three parameters, as before
+    `takes_ctx` existed, so the decorator keeps receiving the context.
+    """
+
+    def sum_with_deps(current: int, value: int, *, deps: object = None) -> int:
+        assert deps == 'deps'
+        return current + value
+
+    def with_deps(f: Any) -> Any:
+        @functools.wraps(f)
+        def wrapper(ctx: ReducerContext[None, str], current: int, value: int) -> int:
+            return f(current, value, deps=ctx.deps)
+
+        return wrapper
+
+    assert await _run_two_parallel_values_through(with_deps(sum_with_deps), deps='deps') == 3
+
+
 async def test_reduce_list_extend():
     """Test reduce_list_extend that extends a list with iterables"""
     from pydantic_graph.join import reduce_list_extend
@@ -370,3 +428,71 @@ async def test_reduce_first_value():
     # Due to cancellation, not all 5 tasks should complete
     # (though timing can be tricky, so we just verify we got a result)
     assert 'completed-1' in state.results
+
+
+async def test_reduce_first_value_keeps_side_effect_of_cancelled_sibling():
+    """`ReduceFirstValue` cancels still-suspended siblings, but cannot un-run a side effect one already ran.
+
+    Cancellation is dispatched synchronously the instant the winner's value is reduced, so a
+    sibling's fate hinges on *where it is suspended* at that instant:
+
+    - a sibling that recorded its side effect and *then* suspended keeps the effect — the
+      `CancelledError` lands at the later await, after the write has happened;
+    - a sibling still suspended *before* its side-effect line is cancelled without ever recording.
+
+    The three branches pin both halves plus the winner, so the guarantee is exact rather than
+    incidental. `asyncio.Event` gates force a single deterministic winner and a fixed ordering
+    with no reliance on sleeps or timers: the winner only reduces once the effect-then-suspend
+    branch has written and parked, so both losing branches are provably suspended (one after its
+    side effect, one before) when cancellation reaches them.
+    """
+
+    @dataclass
+    class CountingState:
+        completed: list[str] = field(default_factory=list[str])
+
+    effect_recorded = asyncio.Event()  # set once the effect-then-suspend branch has written and is about to park
+    never = asyncio.Event()  # never set: whatever awaits it stays suspended until it is cancelled
+
+    g = GraphBuilder(state_type=CountingState, output_type=str)
+
+    @g.step
+    async def generate(ctx: StepContext[CountingState, None, None]) -> list[str]:
+        return ['winner', 'effect-then-suspend', 'suspend-then-effect']
+
+    @g.step
+    async def process(ctx: StepContext[CountingState, None, str]) -> str:
+        if ctx.inputs == 'winner':
+            # Win only after the losing sibling has recorded its effect and parked, so cancellation
+            # is dispatched while that sibling sits at its post-side-effect await.
+            await effect_recorded.wait()
+            ctx.state.completed.append('winner')
+            return 'result-winner'
+        if ctx.inputs == 'effect-then-suspend':
+            ctx.state.completed.append('effect-then-suspend')  # side effect BEFORE the await
+            effect_recorded.set()
+            await never.wait()  # cancelled here, after the write -> the effect survives
+            return 'unreachable'  # pragma: no cover
+        # 'suspend-then-effect': suspended before its side-effect line -> cancelled without recording.
+        await never.wait()
+        ctx.state.completed.append('suspend-then-effect')  # pragma: no cover
+        return 'unreachable'  # pragma: no cover
+
+    first = g.join(ReduceFirstValue[str](), initial='', node_id='first')
+
+    g.add(
+        g.edge_from(g.start_node).to(generate),
+        g.edge_from(generate).map().to(process),
+        g.edge_from(process).to(first),
+        g.edge_from(first).to(g.end_node),
+    )
+
+    state = CountingState()
+    result = await g.build().run(state=state)
+
+    assert result == 'result-winner'
+    # The effect-then-suspend branch recorded before parking and kept its effect despite being
+    # cancelled at the later await; the suspend-then-effect branch was cancelled before its
+    # side-effect line and never recorded. The winner writes only after the event is set, so it
+    # always trails the surviving side effect.
+    assert state.completed == ['effect-then-suspend', 'winner']

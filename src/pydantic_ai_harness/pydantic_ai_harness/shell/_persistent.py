@@ -1,0 +1,312 @@
+"""Commands that outlive the agent run, with a bounded foreground wait.
+
+A command runs as a detached job inside the run's workspace (see `_jobs.py`): a wrapper shell in
+its own session appends the command's combined stdout and stderr to an output log and publishes
+the exit status as JSON. The tool call returns the PID and the log and status paths, which name
+files inside the same workspace the model's other tools act on; the process is not tied to the
+run or the event loop. There is no completion notification: the agent inspects the status file
+itself.
+"""
+
+from __future__ import annotations
+
+import codecs
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
+from typing import Generic, Literal
+
+import anyio
+
+from pydantic_ai import ModelRetry, RunContext
+from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai_harness._events import event_ctx
+from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
+
+MAX_FOREGROUND_WAIT: float = 270.0
+"""Longest a foreground `shell` call waits before returning handles to the still-running command.
+
+Bounded so a tool call returns before typical provider request timeouts, and so
+the conversation keeps its request/response cadence instead of stalling on one
+long command.
+"""
+
+_OUTPUT_TAIL_BYTES = 16_000
+"""Bytes of the output log returned by a foreground call, and emitted as events per call."""
+
+_UNIT_RESERVE_MIN = 1.0
+_UNIT_RESERVE_POLLS = 4
+"""Time a wait bounded by its durable unit's timeout leaves for the reads after it: this many of its slowest polls,
+and at least `_UNIT_RESERVE_MIN` seconds."""
+
+_EVENT_CHUNK_BYTES = 4096
+_LINE_COUNT_LIMIT = 1_048_576
+
+CommandMode = Literal['foreground', 'background']
+
+
+async def _count_lines(job: Job) -> int | None:
+    """Logical lines in the log, or `None` when it is over `_LINE_COUNT_LIMIT` and not scanned."""
+    size = await job.size(job.output_path)
+    if size > _LINE_COUNT_LIMIT:
+        return None
+    data = await job.read(job.output_path, 0, size)
+    return data.count(b'\n') + int(bool(data) and not data.endswith(b'\n'))
+
+
+async def _output_tail(job: Job, secrets: Sequence[bytes]) -> str:
+    """The last `_OUTPUT_TAIL_BYTES` of the log, from a line start and marked when earlier output is left out."""
+    start, data = await job.read_tail(job.output_path, _OUTPUT_TAIL_BYTES, secrets=secrets)
+    if not start:
+        return data.decode('utf-8', errors='replace')
+    # Drop the cut first line, unless it is the only one.
+    if 0 <= (newline := data.find(b'\n')) < len(data) - 1:
+        # The newline can be inside a multi-line secret, so the moved cut is checked again.
+        cut = past_secrets(data, newline + 1, secrets)
+        start += cut
+        data = data[cut:]
+    return f'[... output truncated, {start} earlier bytes omitted]\n' + data.decode('utf-8', errors='replace')
+
+
+def _handles_start(pid: int) -> str:
+    return f'PID: {pid} ('
+
+
+def command_output(result: str, *, pid: int) -> str:
+    """The command output in a `shell` tool result for job `pid`, without the handles that follow it."""
+    output, handles, _ = result.rpartition(_handles_start(pid))
+    return output if handles else result
+
+
+def _started(text: str, secret: str) -> int:
+    """The length of the longest end of `text` that `secret` starts with, short of the whole secret."""
+    return next((n for n in range(min(len(secret) - 1, len(text)), 0, -1) if text.endswith(secret[:n])), 0)
+
+
+class _CommandOutput(Generic[AgentDepsT]):
+    """Emit at most `_OUTPUT_TAIL_BYTES` of the log as events, decoded incrementally."""
+
+    def __init__(
+        self,
+        job: Job,
+        ctx: RunContext[AgentDepsT] | None,
+        *,
+        log_limited: bool,
+        secrets: Sequence[bytes] = (),
+        redact: Callable[[str], str] = str,
+    ) -> None:
+        self.job = job
+        # `None` where events cannot reach the run's event stream: then nothing is read or emitted.
+        self.ctx = ctx
+        self.log_limited = log_limited
+        """Whether `max_log_bytes` can empty the log, so its clears are checked."""
+        self.offset = 0
+        """Position in the log, which goes back to 0 when `max_log_bytes` empties it."""
+        self.emitted = 0
+        self.clears = 0
+        """The `log_clears` count the last emitted chunk was read under: two per clear."""
+        self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.secrets = [secret.decode() for secret in secrets]
+        self.redact = redact
+        self.held = ''
+        """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
+
+    def _masked(self, text: str, *, final: bool) -> str:
+        """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
+        text = self.held + text
+        # Hold back only the longest end of the text that a secret starts with.
+        cut = len(text) if final else len(text) - max(map(partial(_started, text), self.secrets), default=0)
+        # Back to the start of any secret the cut would split, never past its end: a secret still arriving can
+        # overlap the end of a complete one, and its seen part is in the held text only if the cut stays before it.
+        while (span := next(secret_spans(text, self.secrets, cut), None)) and span[0] < cut:
+            cut = span[0]
+        self.held = text[cut:]
+        return self.redact(text[:cut])
+
+    async def _clears(self) -> int:
+        return await self.job.size(self.job.clears_path) if self.log_limited else 0
+
+    async def _read(self) -> bytes:
+        return await self.job.read(
+            self.job.output_path, self.offset, min(_EVENT_CHUNK_BYTES, _OUTPUT_TAIL_BYTES - self.emitted)
+        )
+
+    async def emit(self) -> bool:
+        """Emit the next chunk of the log, returning whether there was one."""
+        if self.ctx is None or self.emitted >= _OUTPUT_TAIL_BYTES:
+            return False
+        chunk = await self._read()
+        # Checked after the read: a chunk read since a clear began may come from the emptied log, at the
+        # wrong position, so it is dropped. The watcher counts each clear before and after it, so an odd count
+        # means it is under way: the log is read again at the next poll. Once it is done, the log is read again
+        # from its start, in this call so that every chunk emitted counts against `_OUTPUT_TAIL_BYTES`.
+        if (clears := await self._clears()) != self.clears:
+            if clears % 2:
+                return False
+            self.clears = clears
+            self.offset = 0
+            self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            self.held = ''
+            chunk = await self._read()
+            if await self._clears() != clears:
+                # Another clear began during that read too: start again at the next poll.
+                return False
+        self.offset += len(chunk)
+        self.emitted += len(chunk)
+        if chunk and (text := self._masked(self.decoder.decode(chunk), final=False)):
+            await self.ctx.emit(CommandOutputEvent(text=text))
+        return bool(chunk)
+
+    async def drain(self) -> None:
+        while await self.emit():
+            pass
+
+    async def finish(self) -> None:
+        if self.ctx is None:
+            return
+        # Status before size: once the job has exited, a size read after it is final.
+        running, exit_code = await self.job.status()
+        clears = await self._clears()
+        size = await self.job.size(self.job.output_path)
+        line_count = None if clears else await _count_lines(self.job)
+        # Counted again afterwards: a clear that began meanwhile leaves a size and count from two different logs.
+        cleared = clears > 0 or await self._clears() != clears
+        truncated = cleared or size > self.offset
+        # The held text is flushed only when the whole log was read: otherwise it may be the start of a secret
+        # whose rest is unread, so it is dropped, which `truncated` tells consumers.
+        tail = self._masked(self.decoder.decode(b'', final=True), final=not running and not truncated)
+        if tail:
+            await self.ctx.emit(CommandOutputEvent(text=tail))
+        await self.ctx.emit(
+            CommandFinishedEvent(
+                pid=self.job.pid,
+                output_path=self.job.output_path,
+                status_path=self.job.status_path,
+                exit_code=exit_code,
+                truncated=truncated,
+                # An emptied log no longer holds the earlier lines, so their count is unknown.
+                line_count=None if cleared else line_count,
+            )
+        )
+
+
+async def run_persistent_command(
+    ctx: RunContext[AgentDepsT],
+    command: str,
+    *,
+    base: str,
+    job_id: str | None,
+    cwd: str,
+    env: Mapping[str, str] | None,
+    mode: CommandMode,
+    timeout: float,
+    log_limit: int | None = None,
+    secrets: Sequence[bytes] = (),
+    redact: Callable[[str], str] = str,
+) -> str:
+    """Start `command` as a detached job and return its PID, output log, and status file.
+
+    Foreground waits up to `timeout` for the exit status, polling with a backoff from 50 ms to
+    1 s, then returns the handles either way; background returns them immediately.
+
+    The wait is counted in the time slept between polls, not read from a clock: each poll is a
+    workspace call, which a durable engine records, so a replayed call makes the same polls
+    however long each one took the first time. A poll's own round trip adds to the wait.
+    In a durable unit with a timeout of its own (a Temporal activity), nothing is replayed, so the
+    wait is read from the clock instead, and ends in time for the call to return before the unit
+    times out.
+
+    A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
+    except when the engine abandoned the unit to run it again: the next attempt attaches to the job.
+    """
+    if not 0 < timeout <= MAX_FOREGROUND_WAIT:
+        raise ModelRetry(f'timeout must be greater than zero and at most {MAX_FOREGROUND_WAIT:g} seconds.')
+    # Before launching: a toolset used outside its capability fails here, and must not leave a job running.
+    events = event_ctx(ctx, 'Shell')
+    job = await Job.launch(
+        ctx.workspace, command, base=base, cwd=cwd, env=env, combined=True, log_limit=log_limit, job_id=job_id
+    )
+    output = _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
+
+    try:
+        if output.ctx is not None:
+            await output.ctx.emit(CommandStartedEvent(tool_call_id=ctx.tool_call_id, command=command, pid=job.pid))
+        if mode == 'foreground':
+            if (time_left := unit_time_left(ctx)) is None:
+                await _wait_counted(job, output, timeout)
+            else:
+                await _wait_on_clock(job, output, timeout, time_left)
+            await output.drain()
+        await output.finish()
+
+        # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
+        # result, and the PID and paths are what the model must not lose.
+        result = ''
+        if mode == 'foreground':
+            result = await _output_tail(job, secrets)
+            if result and not result.endswith('\n'):
+                result += '\n'
+        result += (
+            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+            f'Output: {job.output_path}\nStatus: {job.status_path}'
+        )
+        if (status := await job.status_text()) is not None:
+            result += f'\n{status}'
+    except BaseException as error:
+        # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
+        # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
+        if not unit_abandoned(ctx):
+            await _stop_failed_call(job, error)
+        raise
+    return result
+
+
+async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
+    """Wait for the job to exit for up to `timeout` seconds slept between polls."""
+    interval = POLL_MIN
+    waited = 0.0
+    while waited < timeout and (await job.status())[0]:
+        emitted = await output.emit()
+        pause = min(interval, timeout - waited)
+        await anyio.sleep(pause)
+        waited += pause
+        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+
+
+async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
+    """Wait for the job to exit for up to `timeout` seconds on the clock, ending in time for a unit with `time_left`.
+
+    The reads that build the result come after the wait, so it ends early by the time they are expected to take. A
+    durable unit's run context emits no events (see `event_ctx`), so those are the output tail and the exit status.
+    """
+    start = anyio.current_time()
+    interval = POLL_MIN
+    slowest = 0.0
+    while True:
+        polled = anyio.current_time()
+        running = (await job.status())[0]
+        emitted = await output.emit()
+        now = anyio.current_time()
+        slowest = max(slowest, now - polled)
+        reserve = max(_UNIT_RESERVE_MIN, _UNIT_RESERVE_POLLS * slowest)
+        left = min(start + timeout, start + time_left - reserve) - now
+        if not running or left <= 0:
+            return
+        await anyio.sleep(min(interval, left))
+        interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+
+
+async def _stop_failed_call(job: Job, error: BaseException) -> None:
+    """Stop and remove the job of a call that is raising `error`.
+
+    A stop or removal that fails too is noted on `error` rather than replacing it; a failed stop leaves the job's
+    directory.
+    """
+    with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
+        try:
+            await job.kill()
+            await job.cleanup()
+        except (WorkspaceError, OSError) as cleanup_error:
+            error.add_note(f'Cleaning up the command also failed: {cleanup_error}')

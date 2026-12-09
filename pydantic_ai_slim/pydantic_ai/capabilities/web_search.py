@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.native_tools import WebSearchTool, WebSearchUserLocation
+from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool, WebSearchUserLocation
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
+from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
 
 WebSearchLocalStrategy = Literal['duckduckgo']
@@ -37,13 +38,26 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
     """Localize search results based on user location. Native-only; ignored by local tools."""
 
     blocked_domains: list[str] | None
-    """Domains to exclude from results. Requires native support."""
+    """Domains to exclude from results. Requires native support. A tool passed as `native` has to set the same value."""
 
     allowed_domains: list[str] | None
-    """Only include results from these domains. Requires native support."""
+    """Only include results from these domains. Requires native support. A tool passed as `native` has to set the same value."""
 
     max_uses: int | None
-    """Maximum number of web searches per run. Requires native support."""
+    """Maximum number of web searches per run. Requires native support. A tool passed as `native` has to set the same value."""
+
+    external_web_access: bool | None
+    """Whether OpenAI Responses may fetch live web content.
+
+    `False` requires native support, and a tool passed as `native` has to set it too.
+    """
+
+    id: str | None = 'web_search'
+    """One-off: an agent searches, fetches or generates one way, so the id is fixed.
+
+    Declared here rather than only as an `__init__` default so the class states it where
+    `_declares_default_id` -- and a reader -- can see it.
+    """
 
     def __init__(
         self,
@@ -57,7 +71,8 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
         blocked_domains: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         max_uses: int | None = None,
-        id: str | None = None,
+        external_web_access: bool | None = None,
+        id: str | None = 'web_search',
         defer_loading: bool = False,
         description: str | None = None,
     ) -> None:
@@ -71,6 +86,7 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
         self.blocked_domains = blocked_domains
         self.allowed_domains = allowed_domains
         self.max_uses = max_uses
+        self.external_web_access = external_web_access
         self.__post_init__()
 
     def _default_native(self) -> WebSearchTool:
@@ -85,6 +101,8 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
             kwargs['allowed_domains'] = self.allowed_domains
         if self.max_uses is not None:
             kwargs['max_uses'] = self.max_uses
+        if self.external_web_access is not None:
+            kwargs['external_web_access'] = self.external_web_access
         return WebSearchTool(**kwargs)
 
     def _native_unique_id(self) -> str:
@@ -108,4 +126,19 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
         )
 
     def _requires_native(self) -> bool:
-        return self.blocked_domains is not None or self.allowed_domains is not None or self.max_uses is not None
+        return bool(self._default_native().restricting_settings)
+
+    def _native_restrictions(
+        self, native: AbstractNativeTool | None
+    ) -> dict[str, tuple[NativeRestriction, NativeRestriction]]:
+        tool = native if isinstance(native, WebSearchTool) else WebSearchTool()
+        return {
+            'allowed_domains': (self.allowed_domains, tool.allowed_domains),
+            'blocked_domains': (self.blocked_domains, tool.blocked_domains),
+            'max_uses': (self.max_uses, tool.max_uses),
+            # Only `False` restricts the search.
+            'external_web_access': (
+                False if self.external_web_access is False else None,
+                False if tool.external_web_access is False else None,
+            ),
+        }

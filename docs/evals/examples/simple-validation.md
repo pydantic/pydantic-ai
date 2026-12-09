@@ -1,3 +1,7 @@
+---
+description: "A worked Pydantic Evals example: test a title-case function with deterministic evaluators, save the dataset to YAML, and run the evaluation from pytest in CI."
+---
+
 # Example: Simple Validation
 
 A proof of concept example of evaluating a simple text transformation function with deterministic checks.
@@ -99,39 +103,40 @@ if __name__ == '__main__':
 
     # Print results
     report.print(include_input=True, include_output=True)
-"""
-                            Evaluation Summary: to_title_case
-┏━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┓
-┃ Case ID          ┃ Inputs               ┃ Outputs              ┃ Assertions ┃ Duration ┃
-┡━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━┩
-│ basic_lowercase  │ hello world          │ Hello World          │ ✔✔✔✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ basic_uppercase  │ HELLO WORLD          │ Hello World          │ ✔✔✔✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ mixed_case       │ HeLLo WoRLd          │ Hello World          │ ✔✔✔✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ empty_string     │ -                    │ -                    │ ✔✔✗✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ single_word      │ hello                │ Hello                │ ✔✔✔✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ with_punctuation │ hello, world!        │ Hello, World!        │ ✔✔✔✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ with_numbers     │ hello 123 world      │ Hello 123 World      │ ✔✔✔✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ apostrophes      │ don't stop believin' │ Don'T Stop Believin' │ ✔✔✗✗       │     10ms │
-├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-│ Averages         │                      │                      │ 68.8% ✔    │     10ms │
-└──────────────────┴──────────────────────┴──────────────────────┴────────────┴──────────┘
-"""
-# Check if all passed
-avg = report.averages()
-if avg and avg.assertions == 1.0:
-    print('\n✅ All tests passed!')
-else:
-    print(f'\n❌ Some tests failed (pass rate: {avg.assertions:.1%})')
     """
-    ❌ Some tests failed (pass rate: 68.8%)
+                                Evaluation Summary: to_title_case
+    ┏━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┓
+    ┃ Case ID          ┃ Inputs               ┃ Outputs              ┃ Assertions ┃ Duration ┃
+    ┡━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━┩
+    │ basic_lowercase  │ hello world          │ Hello World          │ ✔✔✔✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ basic_uppercase  │ HELLO WORLD          │ Hello World          │ ✔✔✔✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ mixed_case       │ HeLLo WoRLd          │ Hello World          │ ✔✔✔✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ empty_string     │ -                    │ -                    │ ✔✔✗✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ single_word      │ hello                │ Hello                │ ✔✔✔✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ with_punctuation │ hello, world!        │ Hello, World!        │ ✔✔✔✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ with_numbers     │ hello 123 world      │ Hello 123 World      │ ✔✔✔✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ apostrophes      │ don't stop believin' │ Don'T Stop Believin' │ ✔✔✗✗       │     10ms │
+    ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
+    │ Averages         │                      │                      │ 68.8% ✔    │     10ms │
+    └──────────────────┴──────────────────────┴──────────────────────┴────────────┴──────────┘
     """
+    # Check if all passed
+    avg = report.averages()
+    assert avg is not None and avg.assertions is not None
+    if avg.assertions == 1.0:
+        print('\n✅ All tests passed!')
+    else:
+        print(f'\n❌ Some tests failed (pass rate: {avg.assertions:.1%})')
+        """
+        ❌ Some tests failed (pass rate: 68.8%)
+        """
 ```
 
 ## Expected Output
@@ -169,7 +174,7 @@ Note: The `empty_string` case has one failed assertion (`has_capitals`) because 
 
 Save the dataset for future use:
 
-```python {test="skip"}
+```python
 from typing import Any
 
 from pydantic_evals import Case, Dataset
@@ -183,7 +188,7 @@ def to_title_case(text: str) -> str:
 
 
 # Create dataset
-dataset: Dataset[str, str, Any] = Dataset(
+dataset = Dataset[str, str, Any](
     name='title_case_tests',
     cases=[Case(inputs='test', expected_output='Test')],
     evaluators=[EqualsExpected()],
@@ -193,7 +198,7 @@ dataset: Dataset[str, str, Any] = Dataset(
 dataset.to_file('title_case_tests.yaml')
 
 # Load later
-dataset = Dataset.from_file('title_case_tests.yaml')
+dataset = Dataset[str, str, Any].from_file('title_case_tests.yaml')
 report = dataset.evaluate_sync(to_title_case)
 ```
 
@@ -201,7 +206,7 @@ report = dataset.evaluate_sync(to_title_case)
 
 As you find bugs or edge cases, add them to the dataset:
 
-```python {test="skip"}
+```python {test="skip - loads title_case_tests.yaml, which the example above saves"}
 from pydantic_evals import Dataset
 
 # Load existing dataset

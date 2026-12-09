@@ -1,3 +1,7 @@
+---
+description: "Synchronize and aggregate results from parallel paths in a pydantic-graph workflow with join nodes and reducers that combine many inputs into one output."
+---
+
 # Joins and Reducers
 
 Join nodes synchronize and aggregate data from parallel execution paths. They use **Reducers** to combine multiple inputs into a single output.
@@ -53,7 +57,7 @@ async def main():
     #> [1, 4, 9, 16, 25]
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ## Built-in Reducers
 
@@ -100,7 +104,7 @@ async def main():
     #> ['value-10', 'value-20', 'value-30']
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ### `reduce_list_extend`
 
@@ -144,7 +148,7 @@ async def main():
     #> [0, 0, 0, 1, 1, 2]
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ### `reduce_dict_update`
 
@@ -188,7 +192,7 @@ async def main():
     #> {'apple': 5, 'banana': 6, 'cherry': 6}
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ### `reduce_null`
 
@@ -239,7 +243,7 @@ async def main():
     #> 15
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ### `reduce_sum`
 
@@ -282,7 +286,7 @@ async def main():
     #> 100
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ### `ReduceFirstValue`
 
@@ -316,7 +320,7 @@ async def main():
         return f'Result from task {ctx.inputs}'
 
     # Use ReduceFirstValue to get the first result and cancel the rest
-    first_result = g.join(ReduceFirstValue[str](), initial=None, node_id='first_result')
+    first_result = g.join(ReduceFirstValue[str](), initial='', node_id='first_result')
 
     g.add(
         g.edge_from(g.start_node).to(generate),
@@ -332,10 +336,10 @@ async def main():
     print(result)
     #> Result from task 1
     print(f'Tasks completed: {state.tasks_completed}')
-    #> Tasks completed: 1
+    #> Tasks completed: ...
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ## Custom Reducers
 
@@ -377,7 +381,7 @@ async def main():
     #> 50
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ## Reducers with State Access
 
@@ -411,7 +415,7 @@ def reduce_metrics_max(current: ReducedMetrics, inputs: ReducedMetrics) -> Reduc
 
 
 async def main():
-    g = GraphBuilder(state_type=MetricsState, output_type=dict[str, int])
+    g = GraphBuilder(state_type=MetricsState, output_type=ReducedMetrics)
 
     @g.step
     async def generate(ctx: StepContext[object, None, None]) -> list[int]:
@@ -459,7 +463,7 @@ async def main():
     #> State total_sum: 275
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ### Canceling Sibling Tasks
 
@@ -469,7 +473,7 @@ Reducers with access to [`ReducerContext`][pydantic_graph.join.ReducerContext] c
 import asyncio
 from dataclasses import dataclass
 
-from pydantic_graph import GraphBuilder, ReducerContext, StepContext
+from pydantic_graph import GraphBuilder, ReducerContext, StepContext, TypeExpression
 
 
 @dataclass
@@ -490,7 +494,7 @@ def reduce_find_match(ctx: ReducerContext[SearchState, None], current: str | Non
 
 
 async def main():
-    g = GraphBuilder(state_type=SearchState, output_type=str | None)
+    g = GraphBuilder(state_type=SearchState, output_type=TypeExpression[str | None])
 
     @g.step
     async def generate_searches(ctx: StepContext[SearchState, None, None]) -> list[str]:
@@ -498,10 +502,10 @@ async def main():
 
     @g.step
     async def search(ctx: StepContext[SearchState, None, str]) -> str:
-        """Simulate a slow search operation."""
-        # make the search artificially slower for 'item4' and 'item5'
-        search_duration = 0.1 if ctx.inputs not in {'item4', 'item5'} else 1.0
-        await asyncio.sleep(search_duration)
+        """Simulate a search that never finishes for 'item4' and 'item5'."""
+        if ctx.inputs in {'item4', 'item5'}:
+            # These searches only ever end by being canceled.
+            await asyncio.Event().wait()
         ctx.state.searches_completed += 1
         return ctx.inputs
 
@@ -524,9 +528,53 @@ async def main():
     #> Searches completed: 3
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 Note that only 3 searches completed instead of all 5, because the reducer canceled the remaining tasks after finding a match.
+
+### Declaring how a reducer is called
+
+A join calls a reducer with two arguments, `(current, inputs)`, when its signature has exactly two parameters, and with a [`ReducerContext`][pydantic_graph.join.ReducerContext] first, `(ctx, current, inputs)`, when it has any other number. A plain reducer that takes extra keyword-only parameters, directly or through [`functools.partial`][functools.partial], has more than two, so pass `takes_ctx=False` to [`join()`][pydantic_graph.graph_builder.GraphBuilder.join] to call it as a plain reducer:
+
+```python {title="keyword_only_reducer.py"}
+from functools import partial
+
+from pydantic_graph import GraphBuilder, StepContext
+
+
+def reduce_weighted_sum(current: int, inputs: int, *, weight: int = 1) -> int:
+    return current + weight * inputs
+
+
+async def main():
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2, 3]
+
+    @g.step
+    async def identity(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    weighted_join = g.join(partial(reduce_weighted_sum, weight=10), initial=0, takes_ctx=False)
+
+    g.add(
+        g.edge_from(g.start_node).to(generate),
+        g.edge_from(generate).map().to(identity),
+        g.edge_from(identity).to(weighted_join),
+        g.edge_from(weighted_join).to(g.end_node),
+    )
+
+    graph = g.build()
+    result = await graph.run()
+    print(result)
+    #> 60
+```
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
+
+`takes_ctx=True` declares a context reducer the same way. Without `takes_ctx`, the parameter count decides.
 
 ## Multiple Joins
 
@@ -599,7 +647,7 @@ async def main():
     #> Group B: [30, 60]
 ```
 
-_(This example is complete, it can be run "as is" — you'll need to add `import asyncio; asyncio.run(main())` to run `main`)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 ## Customizing Join Nodes
 

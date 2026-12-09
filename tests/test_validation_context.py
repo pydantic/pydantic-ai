@@ -105,7 +105,9 @@ def test_agent_tool_call_with_validation_context():
                 ],
                 usage=RequestUsage(input_tokens=50, output_tokens=4),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
+                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -126,7 +128,9 @@ def test_agent_tool_call_with_validation_context():
                 parts=[TextPart(content='{"get_value":10}')],
                 usage=RequestUsage(input_tokens=51, output_tokens=7),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
+                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -160,12 +164,17 @@ def test_agent_output_function_with_validation_context():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__final_result'
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=50, output_tokens=4),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
+                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -175,6 +184,7 @@ def test_agent_output_function_with_validation_context():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -213,12 +223,17 @@ def test_agent_output_validator_with_validation_context():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__final_result'
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=50, output_tokens=4),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
+                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -228,6 +243,7 @@ def test_agent_output_validator_with_validation_context():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -278,7 +294,9 @@ def test_agent_output_validator_with_intermediary_deps_change_and_validation_con
                 ],
                 usage=RequestUsage(input_tokens=50, output_tokens=2),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
+                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -298,12 +316,17 @@ def test_agent_output_validator_with_intermediary_deps_change_and_validation_con
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__final_result'
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=50, output_tokens=6),
                 model_name='test',
+                model_id='test:test',
                 timestamp=IsDatetime(),
+                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -313,6 +336,7 @@ def test_agent_output_validator_with_intermediary_deps_change_and_validation_con
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],

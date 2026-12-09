@@ -9,7 +9,9 @@ callable, then add the `(name, callable, description)` row in
 `_BASE_TOOLS`.
 
 To replace a tool: edit the matching `<tool>.py` file. The signature is
-what gh-aw / Claude pass; the docstring becomes the tool's description.
+what gh-aw / Claude pass; the docstring becomes the tool's description. Tools
+that touch the workspace take a leading `RunContext` (injected by pydantic-ai,
+never shown to the model) and act on its `ctx.workspace`.
 
 Two tools are *not* in this package:
 
@@ -27,6 +29,7 @@ from collections.abc import Awaitable, Callable
 from typing import TypeAlias
 
 from pydantic_ai import RunContext
+from pydantic_ai.messages import BinaryContent
 from pydantic_ai.tools import Tool
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -41,17 +44,21 @@ from .read import read_file
 from .todo_write import todo_write
 from .write import write_file
 
-# All Claude Code tools are sync callables returning `str`. Their argument
-# signatures vary by tool (Claude's `Bash` takes `(command, timeout?)`,
-# `MultiEdit` takes `(file_path, edits)`, etc.), so the precise per-tool
-# shape is enforced at the tool's own definition site — at the registry
-# layer the meaningful contract is "callable that returns a string the
-# model can read".
-ClaudeCodeToolFn: TypeAlias = Callable[..., str]
+# Claude Code tools are callables returning `str`, sync or async: the
+# harness-backed tools (`Bash`, `Read`, `Write`, `Edit`, `Grep`, `Glob`, `LS`
+# awaiting `ShellToolset` / `FileSystemToolset`, and `TodoWrite` awaiting the
+# `planning` capability) are async, while the remaining ones (`MultiEdit`,
+# `ExitPlanMode`) stay sync.
+# Their argument signatures vary by tool (Claude's `Bash` takes
+# `(command, timeout?)`, `MultiEdit` takes `(file_path, edits)`, etc.), so the
+# precise per-tool shape is enforced at the tool's own definition site — at the
+# registry layer the meaningful contract is "callable that returns (or awaits)
+# a string the model can read", or for `Read`, an image or PDF it can view.
+ClaudeCodeToolFn: TypeAlias = Callable[..., str | Awaitable[str | list[str | BinaryContent]]]
 
-# `Task` is the only async tool exposed by the shim. Its signature is
-# fully pinned here so that consumers of `build_claude_code_toolset(task=...)`
-# pass a compatible callable.
+# `Task` is async like the harness-backed file/shell tools, but unlike them its
+# signature is fully pinned here (it takes a `RunContext`) so that consumers of
+# `build_claude_code_toolset(task=...)` pass a compatible callable.
 TaskCallable: TypeAlias = Callable[[RunContext[object], str, str], Awaitable[str]]
 
 __all__ = [

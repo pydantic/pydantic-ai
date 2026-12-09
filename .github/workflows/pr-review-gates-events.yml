@@ -1,0 +1,32 @@
+name: PR Review Gates Events
+run-name: 'PR Review Gates Events #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}'
+
+# Fork PR and review events have read-only tokens. This observer supplies only a wake-up;
+# PR Review Gates evaluates live API metadata using default-branch code and its own token.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+# The wake-up carries no data, so a newer event on the PR replaces its pending run and cancels its
+# running one. A cancelled run still completes and wakes PR Review Gates, which skips it.
+# The wake-up waits before it completes, so a burst of reviews and replies on one PR ends in a single
+# evaluation, of the state after the burst's last event. Each evaluation spends the repository's
+# `GITHUB_TOKEN` API budget, which a burst of evaluations has exhausted.
+concurrency:
+  group: pr-review-gates-events-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  wake:
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    steps:
+      - name: Wait for the rest of a burst
+        run: sleep 15
+      - run: echo 'Pull request or review metadata changed.'

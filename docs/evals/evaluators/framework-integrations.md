@@ -1,3 +1,7 @@
+---
+description: "Use scoring libraries such as Ragas and DeepEval inside Pydantic Evals by wrapping their metrics as evaluators, without a hard dependency on any framework."
+---
+
 # Third-Party Integrations
 
 Pydantic Evals does not take a hard dependency on any particular metrics framework. When a team
@@ -8,7 +12,8 @@ upstream metric and run it inside any Pydantic Evals dataset. This page shows wo
 the common ones.
 
 !!! tip "Prefer a native evaluator where you can"
-    If a rubric-based [`LLMJudge`][pydantic_evals.evaluators.LLMJudge] or a
+    If a rubric-based [`LLMJudge`][pydantic_evals.evaluators.LLMJudge] (see the
+    [standard quality metrics](standard-quality-metrics.md) page for ready-made rubrics) or a
     [custom evaluator](custom.md) covers your use case, that's usually simpler — zero extra
     dependencies and the scores slot into reports cleanly. Reach for the integrations below
     when you specifically want the *exact* upstream implementation (for reproducibility with
@@ -36,7 +41,7 @@ This adapter wraps [`ragas.metrics.Faithfulness`](https://docs.ragas.io/en/stabl
 for a single-turn sample. Each case is expected to provide the retrieved context as part of its
 inputs or metadata.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs Ragas, which the docs tests do not install" lint="skip"}
 from dataclasses import dataclass
 
 from ragas.dataset_schema import SingleTurnSample
@@ -69,7 +74,7 @@ class RagasFaithfulness(Evaluator):
 
 Usage is the same as any built-in evaluator:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs Ragas, which the docs tests do not install" lint="skip"}
 from pydantic_evals import Case, Dataset
 
 dataset = Dataset(
@@ -95,7 +100,7 @@ This adapter wraps [DeepEval's `GEval` metric](https://docs.confident-ai.com/doc
 to score a criterion against a `LLMTestCase`. DeepEval's `measure` is synchronous, so the
 evaluator is synchronous too.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs DeepEval, which the docs tests do not install" lint="skip"}
 from dataclasses import dataclass
 
 from deepeval.metrics import GEval
@@ -131,7 +136,7 @@ class DeepEvalGEval(Evaluator):
         }
 ```
 
-The same wrapper shape works for DeepEval's `FaithfulnessMetric`, `AnswerRelevancyMetric`,
+The same wrapper works for DeepEval's `FaithfulnessMetric`, `AnswerRelevancyMetric`,
 `HallucinationMetric`, and others — swap the metric class and populate the relevant
 `LLMTestCase` fields (for example `retrieval_context` for faithfulness).
 
