@@ -5,8 +5,6 @@ Not VCR tests: a cassette records the requests sent, not how many models were en
 
 import io
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import pytest
 from rich.console import Console
@@ -36,12 +34,21 @@ class _EnteredModel(TestModel):
         self.entries -= 1
 
 
+class _FailingClose(_EnteredModel):
+    async def __aexit__(self, *args: object) -> None:
+        await super().__aexit__(*args)
+        raise RuntimeError('provider cleanup failed')
+
+
 class _Builder:
-    def __init__(self) -> None:
+    def __init__(self, failing: str = '') -> None:
         self.built: list[_EnteredModel] = []
+        self.failing = failing
 
     def __call__(self, name: str) -> _EnteredModel:
-        self.built.append(_EnteredModel(call_tools=[], custom_output_text=name))
+        self.built.append(
+            (_FailingClose if name == self.failing else _EnteredModel)(call_tools=[], custom_output_text=name)
+        )
         return self.built[-1]
 
     @property
@@ -112,8 +119,8 @@ async def test_models_retired_while_a_task_runs_close_once_none_does() -> None:
         await session.prompt('hello')
         assert build.entries == [0, 1]  # No task was running, so nothing could still use the first.
 
-        session.delegations.records['task'] = cast(
-            DelegationTask, SimpleNamespace(id='task', conversation_id='another', status='running')
+        session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
         )
         session.model = 'a:x'
         await session.prompt('hello')
@@ -124,6 +131,26 @@ async def test_models_retired_while_a_task_runs_close_once_none_does() -> None:
         assert build.entries == [0, 0, 1]
     await session.close_models()
     assert build.entries == [0, 0, 0]
+
+
+async def test_a_retired_model_failing_to_close_fails_neither_the_turn_nor_the_others(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    build = _Builder(failing='a:y')
+    session = _session(build)
+    async with DelegationTasks().opened() as session.delegations:
+        await session.prompt('hello')
+        session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
+        )
+        for model in ('a:y', 'a:z'):
+            session.model = model
+            await session.prompt('hello')
+        del session.delegations.records['task']
+        assert (await session.prompt('hello')).output == 'a:z'
+        assert build.entries == [0, 0, 1]
+    assert 'Could not close a retired model' in caplog.text
+    await session.close_models()
 
 
 async def test_plugins_settings_keys_and_environment_rebuild_the_model(

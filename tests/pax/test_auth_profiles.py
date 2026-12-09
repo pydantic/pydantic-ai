@@ -294,6 +294,26 @@ def test_copilot_profiles_use_their_own_login() -> None:
     assert model.client.api_key == 'work-token'
 
 
+async def test_an_expiring_copilot_login_changes_the_revision_once_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached Copilot model is retired at its token's deadline, so the next turn says to sign in again."""
+    connection = github_copilot.Connection(
+        credentials=GitHubCopilotCredentials(access_token='t', token_type='bearer', scope='', expires_in=60),
+        issued_at=time.time(),
+    )
+    save_codex_credentials(account='github-copilot@work', value=connection.model_dump_json())
+    models = resolver(tmp_path)
+    await models.resolve('github-copilot@work:gpt-5')
+    before = await models.revision()
+    assert await models.revision() == before
+    later = time.time() + 61
+    monkeypatch.setattr(time, 'time', lambda: later)
+    assert await models.revision() != before
+    with pytest.raises(UserError, match='Copilot credentials expired'):
+        await models.resolve('github-copilot@work:gpt-5')
+
+
 async def test_copilot_profile_login_saves_to_the_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     class Flow:
         def __init__(self, **kwargs: object) -> None:

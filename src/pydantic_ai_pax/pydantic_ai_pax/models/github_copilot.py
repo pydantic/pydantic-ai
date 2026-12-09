@@ -78,16 +78,31 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
     return f'GitHub login saved. {storage}'
 
 
+def expires_at(name: str) -> float | None:
+    """When the saved login `name`'s account uses expires, if it has one with a lifetime."""
+    connection = _connection(parse_model(name).account)
+    return None if connection is None else _deadline(connection)
+
+
+def _connection(account: str) -> Connection | None:
+    raw = load_codex_credentials(account=account)
+    if raw is None:
+        return None
+    try:
+        return Connection.model_validate_json(raw)
+    except ValidationError:
+        raise UserError(f'Stored Copilot credentials are invalid. Run /login {account}.') from None
+
+
+def _deadline(connection: Connection) -> float | None:
+    lifetime = connection.credentials.expires_in
+    return None if lifetime is None else connection.issued_at + lifetime
+
+
 def token(account: str = ACCOUNT) -> str:
     """Prefer the saved login; the default profile also takes Copilot-specific environment tokens."""
-    raw = load_codex_credentials(account=account)
-    if raw is not None:
-        try:
-            connection = Connection.model_validate_json(raw)
-        except ValidationError:
-            raise UserError(f'Stored Copilot credentials are invalid. Run /login {account}.') from None
-        lifetime = connection.credentials.expires_in
-        if lifetime is not None and time.time() >= connection.issued_at + lifetime:
+    if (connection := _connection(account)) is not None:
+        if (deadline := _deadline(connection)) is not None and time.time() >= deadline:
             raise UserError(f'Copilot credentials expired. Run /login {account}.')
         return connection.credentials.access_token
     if account != ACCOUNT:

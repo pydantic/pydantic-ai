@@ -1393,14 +1393,20 @@ class Session(Generic[DepsT, OutputT]):
         """Retire stale models, closing the retired ones once no delegated task can still run on them."""
         async with self._models_lock:
             await self._retire_stale_models()
+        # `delegations` is the process-wide owner: any session's running task keeps these open, as a task
+        # started before a `/new` or `/resume` belongs to another conversation yet may run on them.
         if self.delegations is None or not any(r.status == 'running' for r in self.delegations.records.values()):
             await self._close_retired_models()
 
     async def _close_retired_models(self) -> None:
+        """Close each retired model, logging a failure: it's housekeeping, never the turn's or the caller's error."""
         async with self._models_lock:
             retired, self._retired_models = self._retired_models, []
             for stack in retired:
-                await stack.aclose()
+                try:
+                    await stack.aclose()
+                except Exception:
+                    logging.getLogger(__name__).warning('Could not close a retired model', exc_info=True)
 
     async def close_models(self) -> None:
         """Close the models this session resolved, as when it ends."""
