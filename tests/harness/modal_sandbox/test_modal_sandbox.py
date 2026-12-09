@@ -6,7 +6,7 @@ import importlib
 import os
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -762,3 +762,39 @@ def test_from_spec_keeps_the_deprecated_arguments_working() -> None:
     with pytest.warns(HarnessDeprecationWarning):
         capability = ModalSandbox[None].from_spec(workdir='/work')
     assert capability.working_dir == '/work'
+
+
+async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_attempt_created(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A durable `ensure` unit builds its backend with `get_workspace(ctx, ref=None)` on every attempt. A
+    # retry in another worker after a crash that followed Modal's create has the same run context, but none
+    # of the crashed backend's state.
+    class _WorkerLost:
+        async def aio(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError('worker lost')
+
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    capability = ModalSandbox()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-1', conversation_id='conversation-1')
+    found_by_name = fake_modal.module.Sandbox.from_name
+    monkeypatch.setattr(fake_modal.module.Sandbox, 'from_name', _WorkerLost())
+    fake_modal.create_reply_error = fake_modal.exception('ConnectionError')('reply lost')
+    crashed = capability.get_workspace(ctx, ref=None)
+    assert crashed is not None
+    with pytest.raises(fake_modal.exception('ConnectionError'), match='reply lost'):
+        await Workspace(crashed).working_dir()
+    assert len(fake_modal.sandboxes) == 1
+
+    monkeypatch.setattr(fake_modal.module.Sandbox, 'from_name', found_by_name)
+    fake_modal.create_reply_error = None
+    retried = capability.get_workspace(ctx, ref=None)
+    assert retried is not None
+    await Workspace(retried).working_dir()
+    assert len(fake_modal.sandboxes) == 1
+    assert retried.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+
+    other_run = capability.get_workspace(replace(ctx, run_id='run-2'), ref=None)
+    assert other_run is not None
+    await Workspace(other_run).working_dir()
+    assert len(fake_modal.sandboxes) == 2

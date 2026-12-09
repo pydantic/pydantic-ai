@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -398,3 +399,39 @@ def test_auto_stop_interval_is_a_deprecated_form_of_idle_timeout() -> None:
         assert DaytonaSandbox[None].from_spec(auto_stop_interval=30).idle_timeout == 1800
     with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
         DaytonaSandbox[None](auto_stop_interval=30, idle_timeout=60)
+
+
+async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_attempt_created(
+    fake_daytona: FakeDaytona,
+) -> None:
+    # A durable `ensure` unit builds its backend with `get_workspace(ctx, ref=None)` on every attempt. A
+    # retry in another worker after a crash that followed Daytona's create has the same run context, but
+    # none of the crashed backend's state.
+    capability = DaytonaSandbox()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-1', conversation_id='conversation-1')
+    fake_daytona.create_gate = gate = asyncio.Event()
+    crashed = capability.get_workspace(ctx, ref=None)
+    assert crashed is not None
+    attempt = asyncio.create_task(Workspace(crashed).working_dir())
+    await fake_daytona.create_started.wait()
+    # The reply is lost, and so is the lookup by name that would recover it.
+    fake_daytona.lose_create_reply = True
+    fake_daytona.get_error = daytona.DaytonaConnectionError('worker lost')
+    gate.set()
+    with pytest.raises(daytona.DaytonaConnectionError, match=r'^create response lost$'):
+        await attempt
+    assert len(fake_daytona.sandboxes) == 1
+
+    fake_daytona.create_gate = None
+    fake_daytona.lose_create_reply = False
+    fake_daytona.get_error = None
+    retried = capability.get_workspace(ctx, ref=None)
+    assert retried is not None
+    await Workspace(retried).working_dir()
+    assert len(fake_daytona.sandboxes) == 1
+    assert retried.ref == WorkspaceRef(provider='daytona', id=fake_daytona.sandboxes[0].id)
+
+    other_run = capability.get_workspace(replace(ctx, run_id='run-2'), ref=None)
+    assert other_run is not None
+    await Workspace(other_run).working_dir()
+    assert len(fake_daytona.sandboxes) == 2

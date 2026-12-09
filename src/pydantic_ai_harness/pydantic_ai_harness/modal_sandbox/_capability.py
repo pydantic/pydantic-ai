@@ -20,6 +20,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    run_create_name,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.modal_sandbox._backend import (
@@ -371,10 +372,9 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build a backend without performing Modal I/O."""
-        del ctx
         if ref is not None and ref.provider != 'modal':
             return None
-        return ModalSandboxBackend(
+        backend = ModalSandboxBackend(
             ref=ref or self._sandbox_id_ref,
             image=self.image,
             app_name=self.app_name,
@@ -387,6 +387,10 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
             client=self.client,
             desktop=self.desktop,
         )
+        # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
+        # earlier attempt created instead of creating a second one.
+        backend._create_name = run_create_name(ctx.run_id, ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
+        return backend
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         # The previous `ModalSandbox` registered its own tools, so `ModalSandbox(image=...)` on its
