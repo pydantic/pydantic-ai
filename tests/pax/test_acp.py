@@ -73,10 +73,10 @@ async def test_a_session_works_in_the_folder_the_client_opens(
 ) -> None:
     """Commands run in the session's folder after the client approves them, with the trust you gave it.
 
-    The launch directory, where the client started `pax acp`, is neither the command's directory nor where
-    the instructions come from. A folder you never trusted, even the launch directory itself, keeps its `AGENTS.md`
-    out of the instructions, and stderr, never stdout, says so, as it names the MCP servers the client offered, which
-    are not connected.
+    The launch directory, where the client started `pax acp`, is the command's directory only when the client opens
+    it, and gives no instructions of its own. A folder you never trusted, even the launch directory itself, keeps its
+    `AGENTS.md` out of the instructions, and stderr, never stdout, says so, as it names the MCP servers the client
+    offered, which are not connected.
     """
     launch, opened = tmp_path / 'launch', tmp_path / opened_name
     for folder in {launch, opened}:
@@ -107,7 +107,7 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     assert client.asked == ['shell']
     assert client.text().splitlines()[0] == f'ran in {opened.resolve()}'
     assert (f'Rules from {opened_name}.' in instructions[0]) is trusted
-    assert ('Rules from launch.' in instructions[0]) is (trusted and opened == launch)
+    assert 'Rules from launch.' not in instructions[0]
     captured = capsys.readouterr()
     assert captured.out == ''
     assert (

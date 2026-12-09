@@ -219,16 +219,17 @@ def test_untrusted_paths_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     # A `.gitmodules` git can't read, or too large, too many submodules or too much output, or no git: the whole
     # folder gets no authority.
-    long_name = 'n' * 60_000
-    for gitmodules in (
-        'not a config',
-        '#' * (1 << 20) + '\n',
-        ''.join(f'[submodule "{n}"]\n\tpath = s{n}\n' for n in range(1001)),
-        f'[submodule "{long_name}"]\n' + '\tpath = s\n' * 30,
-    ):
+    session = 'pydantic_ai_pax.runtime.session'
+    (folder / '.gitmodules').write_text('not a config')
+    assert lowered().get(own('.')) == 'none'
+    monkeypatch.setattr(f'{session}._MAX_SUBMODULES', 2)
+    (folder / '.gitmodules').write_text(''.join(f'[submodule "{n}"]\n\tpath = {n}\n' for n in 'abc'))
+    assert lowered().get(own('.')) == 'none'
+    monkeypatch.setattr(f'{session}._MAX_GITMODULES_BYTES', 64)
+    for gitmodules in ('#' * 64 + '\n', '[submodule "x"]\n' + '\tpath = s\n' * 4):
         (folder / '.gitmodules').write_text(gitmodules)
         assert lowered().get(own('.')) == 'none'
-    monkeypatch.setattr('pydantic_ai_pax.runtime.session.git_executable', lambda: str(tmp_path / 'no-git'))
+    monkeypatch.setattr(f'{session}.git_executable', lambda: str(tmp_path / 'no-git'))
     (folder / '.gitmodules').write_text('[submodule "b"]\n\tpath = real\n')
     assert lowered().get(own('.')) == 'none'
 

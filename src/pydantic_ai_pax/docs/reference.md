@@ -373,8 +373,9 @@ In a trusted folder, Pax gives these paths no authority (`'none'`), so instructi
 skills in them reach the model as the repository's data, as in an untrusted folder:
 
 - `node_modules`, `vendor`, `third_party`, `.venv`, `venv`, and `site-packages`, at the top of the folder.
-- Every git submodule path listed in the folder's own `.gitmodules`. If git can't read that file, or it
-  lists more than 1,000 submodules, the whole folder gets no authority.
+- Every git submodule path listed in the folder's own `.gitmodules`. If git isn't installed or can't read
+  that file within 10 seconds, or the file or its submodule list is too large (over 1 MiB or 1,000
+  submodules), the whole folder gets no authority.
 - Your own entries in `workspace.untrusted_paths`, a JSON list that adds to those and never
   replaces them, so removing every entry never raises a default path's authority:
 
