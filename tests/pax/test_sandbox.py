@@ -3516,14 +3516,14 @@ async def test_a_sandbox_cached_while_its_trust_is_read_is_held_to_it(
     """A sandbox something caches while `sessions.db` is being read still gets the trust read."""
     plugin = plugin_of(load(checkout, database=tmp_path / 'settings.db'))
     ref = WorkspaceRef(provider='fake', id='box')
-    store = SandboxTrustStore(tmp_path / 'sessions.db')
-    await store.lower(ref, 'none')
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    original = SandboxTrustStore.lower
 
-    async def lower(ref: WorkspaceRef, level: Authority) -> Authority:
+    async def lower(self: SandboxTrustStore, ref: WorkspaceRef, level: Authority) -> Authority:
         plugin.sandbox(ref)
-        return await store.lower(ref, level)
+        return await original(self, ref, level)
 
-    monkeypatch.setattr(plugin, '_trust_store', SimpleNamespace(lower=lower))
+    monkeypatch.setattr(SandboxTrustStore, 'lower', lower)
     await plugin.sync_trust(ref)
 
     assert plugin.sandbox(ref).hold() == 'none'

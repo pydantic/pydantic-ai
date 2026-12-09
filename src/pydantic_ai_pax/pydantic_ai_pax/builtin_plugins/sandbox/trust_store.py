@@ -57,7 +57,7 @@ class SandboxTrustStore:
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pax_sandbox_trust'"
                 ).fetchone():
                     return 'operator'
-                row: tuple[int] | None = connection.execute(
+                row: tuple[object] | None = connection.execute(
                     'SELECT level FROM pax_sandbox_trust WHERE provider = ? AND id = ?', (ref.provider, ref.id)
                 ).fetchone()
         except (OSError, sqlite3.Error) as exc:
