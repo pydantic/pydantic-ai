@@ -23,8 +23,8 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   to Pax's settings (/spinner init writes a starter). /spinner picks one; the
   choice persists as display.spinner.
 - React to prompts or session lifecycle: override on_session_start,
-  on_session_end, on_turn_start, on_turn_end, on_conversation_changed, or
-  on_command_end. Follow delegated tasks with on_task_progress, which fires for every
+  on_session_end, on_turn_start, on_turn_end, on_conversation_changed,
+  on_conversation_deleted, or on_command_end. Follow delegated tasks with on_task_progress, which fires for every
   stream event of every task, text deltas included, so keep it cheap. It also gets
   the task's sub_agents events, such as TaskQuestionAskedEvent when a task asks its parent.
 - Drive the prompt from somewhere other than the keyboard, such as a remote UI:
@@ -37,9 +37,9 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   it is None while no task owner runs them, such as in a headless -p run.
 - Configure a plugin: declare a Pydantic settings model as the class's type
   parameter, `Plugin[MySettings]`, and read self.settings.
-- Offer a settings menu: return SettingsMenu(source=..., actions=...) from settings_menu();
-  an action asks through the Dialogs it gets (choose, text, confirm, wait). Override async
-  configure() only for a menu that cannot be declared; it opens in the terminal alone.
+- Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
+  title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
+  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
@@ -127,8 +127,9 @@ class Search(Plugin):
         )
 ```
 
-Restart Pax to discover the drop-in, or use /plugins enable search while running.
-/greet Ada prints Hello Ada. Use /plugins reload search after editing. Or
+The model loads a drop-in it wrote with load_plugin(name), asking unless
+/permissions full, plan mode off; or restart, or /plugins enable|reload search. /greet Ada
+prints Hello Ada. Or
 install a package in Pax's Python environment and run /plugins add search
 my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability
@@ -162,9 +163,8 @@ opt in. An explicit false remains an opt-out. To run without coding tools,
 /plugins disable coder; to stop reading the instruction file,
 /plugins disable repo_context. /plugins remove coder resets the
 built-in to its defaults rather than removing it. A repository's
-.clai/settings.json can declare plugins too; they show as (project), rank
-just above the built-ins, and start off until the user runs /plugins enable
-NAME, so repository code never runs without that approval. Its "hooks" table
+.pax/settings.json (or .clai/) declares plugins; they show as (project), rank
+above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
 project plugin project_hooks, approved the same way; any change to the table,
 or to a program inside the project that a list command runs, such as
@@ -178,7 +178,7 @@ delete its source file yourself to remove it from disk.
 
 ### Repository instruction boundaries
 
-Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.clai/settings.json`; effective next run) configure `repo_context`:
+Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.pax/settings.json`; effective next run) configure `repo_context`:
 
 - `repo_context.walk_up_roots` (default `["~"]`): inclusive stops for `walk_up` (resolved through symlinks; nearest containing the workspace, else repo root).
 - `repo_context.autoload_symlink_roots` (default `[]`): authorized external symlink target directories (trusted instruction dirs only, not `/` or all of home).
@@ -206,23 +206,23 @@ questions somewhere other than the terminal, declare ask_user again with a
 module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
 own async answerer; see PLUGINS.md.
 
-With input.questions set to composer, pending questions and approvals instead leave
-composer focus, cursor, undo history, draft and attachments intact. F2 explicitly focuses
-the question's choices; F2 returns to the composer. Sending a draft while a question waits
-then offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
+With input.questions set to composer, pending questions and approvals keep
+composer focus, cursor, undo history, draft and attachments intact. F2
+(configurable) focuses choices and returns to the composer. Sending a draft while a question waits
+offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
 resets it. Each later question in a batch requires review or an explicit routing
 choice. Generic send, steering, queued prompts, custom text and this preference
-never approve tools. Approvals require explicit F2 focus before choosing an
+never approve tools. Approvals require explicit focus before choosing an
 approval option. The live composer uses one input reader for all these controls;
 standalone answerers keep their exclusive picker handoff.
 
-/input configures send, steer and newline bindings and Mac/PC/neutral labels.
+/input configures send, steer, newline, question and queue bindings and Mac/PC/neutral labels.
 Labels do not detect key transport or recover modifiers lost over SSH. /input test
-explicitly shows decoded keys/actions without submitting, interrupting, or
+shows decoded keys/actions without submitting, interrupting, or
 showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
 fallback in the composer and custom answers, never question confirmation, except
 on Windows, where Ctrl+Enter and Ctrl+J steer.
-F4 shows the queue's Edit, Remove and Steer actions. See the reference's
+F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 
 The inline `ask_user_question` picker also offers `Other (type answer)`.
@@ -317,14 +317,16 @@ for `config/` still provides the `pydantic_ai_pax.config` settings types.
 
 Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
-restarting Python. Conversation history, the agent and its dependencies, selected
-model, and active settings are kept. Enabled plugins unload and load again
-against the refreshed shell types; disabled and unapproved project plugins stay
-off. Plugin instances and their contributions are recreated, but installed module
-globals not overwritten by the new source can survive. Initialize mutable state
-in `__init__`. Failed imports or shell rebuilds restore previous module bindings
-and report the error; correct the source and retry. Import-time side effects
-cannot be undone.
+restarting Python. Conversation history, the agent and its dependencies, and the
+settings the session runs with, `/set` changes included, are kept. A setting saved
+since the session applied it, such as with `/config set`, applies as it would at a
+restart: a launch flag or the project file still wins. Enabled plugins unload and
+load again against the refreshed shell types; disabled and unapproved project
+plugins stay off. Plugin instances and their contributions are recreated, but
+installed module globals not overwritten by the new source can survive. Initialize
+mutable state in `__init__`. Failed imports or shell rebuilds restore previous
+module bindings and report the error; correct the source and retry. Import-time
+side effects cannot be undone.
 
 Reload ordering follows module-scope imports in the current source, including
 newly added dependencies between Pax modules and new local modules. Function-local
@@ -343,11 +345,12 @@ The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
-| on_session_start | SessionStart(agent, settings, conversation_chosen) | Initialize session resources |
+| on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
-| on_turn_start | TurnStart(text) | Rewrite event.text or event.cancel() |
+| on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -446,17 +449,17 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 
 ### Tag the setting
 
-A Plugin subclass declares tags where it reads its settings. Override from_host so
-requirements are recorded before the plugin is built. Keys are the saved names,
-aliases included:
+A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
+them to `host.settings(...)` automatically so requirements are recorded before the plugin
+is built. Keys are the saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
-    @classmethod
-    def from_host(cls, host):
-        settings = host.settings(Options, requires={'mode': ['fancy-mode']})
-        return cls(host, settings)
+    requires = {'mode': ['fancy-mode']}
 ```
+
+When tags depend on the saved settings themselves, override `from_host` and call
+`host.settings(Options, requires=...)` directly.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
@@ -542,10 +545,9 @@ class Writes(Plugin):
         return None
 ```
 
-Return a Rich renderable, or None to let the next renderer/default handle it.
-Pax flushes streaming text before printing it. First matching non-None renderer
-wins. Do not print from an event observer when a renderer can do the job.
-Use self.host.console for plugin-owned console output outside streaming handlers.
+Return a Rich renderable or None; Pax flushes streaming text first and the first
+non-None renderer wins. Override render_task(event: TaskProgress) for delegated
+task events. Do not print from observers; use self.host.console outside streams.
 Resolve pydantic_ai_pax.ui.rendering.theme roles ACCENT, INFO, WARNING, ERROR, MUTED, THINKING
 with theme.color(role) at render time, not hard-coded colours. Raw ANSI uses
 theme.sgr(role), which resolves the selected colours itself. Choices are default
@@ -563,8 +565,7 @@ Add a fragment to the status row with get_status_segments:
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.status import StatusSegment
+from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 
 class Where(Plugin):
@@ -587,8 +588,7 @@ Offer a working animation with get_spinners; the user selects it with /spinner:
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
+from pydantic_ai_pax.plugins import Plugin, Spinner, build_spinner
 
 
 class Wave(Plugin):
@@ -646,20 +646,23 @@ terminal owned until the worker restores its screen. Do not fire-and-forget a
 thread that is still reading input. If a menu key needs an async action, follow
 plugin_menu.py's bridge back to the main event loop.
 
-Pass during_turn=True to Command when the menu is safe to open mid-turn, so the
-bare command opens at once instead of queueing behind the running turn. While
-run_worker runs, Pax leaves the live panel temporarily. The turn's output stays
-in the transcript and paints when the menu closes.
-Only opt in when the running turn cannot observe what the menu changes.
-during_turn_subcommands=('add',) does the same for a bare subcommand such as
-/model add. Pass args_during_turn=True when every form of the command is safe
-mid-turn; it then runs at once with arguments too, ahead of queued follow-ups,
-as /plugins does.
+Pass during_turn=True to Command when the bare command is safe mid-turn:
+read-only status queries, menus whose changes apply next turn, or controls whose
+edits apply to the running turn's next request. While run_worker runs a menu,
+Pax hides the live panel and paints buffered output when it closes.
+during_turn_subcommands=('add',) covers bare subcommands such as /model add or
+/project list. Pass args_during_turn=True when every form is safe mid-turn; it
+then runs with arguments ahead of queued follow-ups, as /plugins, /effort, and
+/fast do.
 
 Pass live=True to Command for a slow handler that only prints, such as /compact,
 so the editor stays live while it runs: the working spinner shows, Esc or Ctrl+C
 cancels it, and Enter queues a follow-up. Leave it off for anything that reads
 keys or opens a menu; those need the suspended editor.
+
+Pass ahead=True for a command that queued prompts should run after, as /compact
+and /auto-compact VALUE do: it queues before the prompts entered since the last
+command or ! line, never before a command.
 
 For named validated fields, reuse FieldSource, FieldMenu and run_flow in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
@@ -717,24 +720,20 @@ pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
 classes for required methods. Supply that Model instance to Agent as above.
-To chat with an Agent instance you already have, skip the launcher and run
-pax --agent MODULE:ATTR (or -a), for example
-pax --agent pydantic_ai.main:my_cool_agent. Pax appends the launch directory to
-sys.path, after installed packages, so a module next to where you start Pax
-resolves without installing it. It does so only when nothing installed has the
-module's top-level name. A module there whose top-level name is also installed
-resolves against the installed package instead, so it usually fails with "module
-not found". ATTR must
-name an Agent instance, not a class or factory; the agent runs with deps=None.
-For that session only, Pax loads no plugins at all: no built-ins (so no stock
-Coder or ask_user), no saved or drop-in user plugins, and no project plugins, and
-/plugins reports that plugins are off. Nothing saved changes, so the next plain
-pax loads plugins as before. The agent keeps its own model unless -m or
-CLAI_MODEL selects another; a saved or project model does not replace it. Code
-mode starts off, whatever is saved, until /set run.code_mode true. -p runs
-the same agent headlessly, --resume and --worktree work as usual, and --agent
-cannot be combined with the config or plugins subcommands. A launcher is still the
-way to pass deps, plugins, or builtin_plugins.
+To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
+-a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
+agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR must
+name an Agent instance, not a class or factory; Pax appends the launch directory
+to sys.path after installed packages only when nothing installed shares the
+module's top-level name (otherwise the installed package wins). Either runs with
+deps=None, so an agent with required deps_type or deps_schema is refused at
+launch. For that session only (without changing saved settings), Pax loads no
+plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
+reports them off. The agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL
+overrides it (saved/project models do not). Code mode starts off until /set
+run.code_mode true. -p, --resume, and --worktree work as usual; --agent cannot
+combine with the config or plugins subcommands. Use a launcher to pass deps,
+plugins, or builtin_plugins.
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -774,7 +773,8 @@ ValueError.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes the native effort override. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. Like `/fast`, `/effort` waits for the current turn to finish.
+control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
+model's next request.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
@@ -802,7 +802,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
@@ -854,16 +854,16 @@ to stderr with a nonzero exit status. `-m` also works in the interactive CLI.
 ## The stock agent from code
 
 `open_stock_agent(workspace=..., model=..., capabilities=..., plugin_settings=...)` from
-pydantic_ai_pax is an async context manager that yields the CLI's stock agent without the
-terminal, for agent.run, run_stream_events, iter, or harness run_acp_stdio. It binds the
-coder, repo_context, and compaction built-ins, then `capabilities`, so delegated tasks carry
-them. The tools work in `workspace` unless a passed capability supplies a workspace, such as
-a sandbox. Model names resolve as in the CLI, with Pax's per-model defaults.
-`plugin_settings` merges settings over a built-in's stock ones, for example
-{'coder': {'sub_agents': False, 'agent_folders': []}}. Saved, drop-in, and project plugins,
-.clai/settings.json, saved model settings, and chain: fallback chains do not apply; nor do
-ask_user, observability, mcp, or this guide. When approvals end the run, as over ACP, set
-coder sub_agents to false: a delegated task's approval fails the run
+pydantic_ai_pax is an async context manager yielding the stock agent without the terminal,
+for agent.run, run_stream_events, iter, or harness run_acp_stdio. It binds coder,
+repo_context, compaction, then `capabilities` (carried to delegated tasks). Tools use
+`workspace` unless a capability supplies one (e.g. a sandbox). Model names resolve with Pax's
+per-model defaults. `plugin_settings` merges over built-in defaults, e.g.
+{'coder': {'sub_agents': False, 'agent_folders': []}}. Saved/drop-in/project plugins,
+.pax/settings.json, saved model settings, chain: fallbacks, ask_user, observability, mcp,
+this guide, and harness `ReportToolErrors` do not apply (pass `ReportToolErrors()` in
+`capabilities` to return tool exceptions to the model instead of ending the run). When
+approvals end the run (e.g. ACP), set coder sub_agents to false: delegated approvals fail
 (https://github.com/pydantic/pydantic-ai/issues/4302).
 
 ## Managed delegation UI

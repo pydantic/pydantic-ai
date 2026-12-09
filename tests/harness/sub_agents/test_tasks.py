@@ -1,15 +1,19 @@
 """Managed child lifetime exercised through real agent runs and native queued messages."""
 
 import asyncio
+import gc
 import json
 import os
 import sys
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from stat import S_IMODE
+from unittest.mock import Mock
+from uuid import uuid4
 
 import anyio
 import pytest
@@ -40,7 +44,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
@@ -1783,16 +1787,12 @@ async def test_close_timeout_with_no_stuck_child_names_none(monkeypatch: pytest.
             monkeypatch.setattr(anyio, 'move_on_after', short)
 
 
-async def test_close_drains_many_children_concurrently(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
-) -> None:
-    """Closing releases 48 children at once within the drain bound, and leaves the saved history alone."""
-    original = anyio.move_on_after
+async def test_close_drains_many_children_concurrently(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+    """Closing releases 48 children at once within the drain bound, and leaves the saved history alone.
 
-    def short(delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
-        return original(1, shield=shield)
-
-    monkeypatch.setattr(anyio, 'move_on_after', short)
+    The drain keeps its own bound: once released, the 48 children write their files, which a busy runner can make
+    take longer than any short bound.
+    """
     history = DelegationTasks(directory=tmp_path)
     for index in range(8):
         record = DelegationTask(
@@ -2018,3 +2018,235 @@ async def test_restore_adds_a_finished_task_unless_it_has_run_since(tmp_path: Pa
     for invalid in (replace(task, status='running'), replace(task, id='bad'), replace(task, run_id='bad')):
         with pytest.raises(ValueError, match='Only a finished task with a valid identity'):
             await memory.restore(invalid)
+
+
+def usage_history() -> list[ModelMessage]:
+    """Two requests and two tool calls, one of which was retried."""
+    return [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(
+            parts=[ToolCallPart('look', {}, tool_call_id='a'), ToolCallPart('look', {}, tool_call_id='b')],
+            usage=RequestUsage(input_tokens=10, output_tokens=2),
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('look', 'ok', tool_call_id='a'),
+                ToolReturnPart('look', 'again', tool_call_id='b', outcome='retried'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=20, output_tokens=3)),
+    ]
+
+
+EXPECTED_USAGE = RunUsage(input_tokens=30, output_tokens=5, requests=2, tool_calls=1)
+
+
+async def test_a_settled_task_carries_its_usage_so_reading_it_needs_no_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner)
+        (record,) = owner.records.values()
+        task_id = record.id
+        record.messages = usage_history()
+        await owner.save(record)
+        assert record.usage == EXPECTED_USAGE and not record.messages
+        # Resuming it clears the usage until it settles again.
+        record.status = 'running'
+        await owner.save(record)
+        assert record.usage is None
+        assert owner.usage(task_id) == EXPECTED_USAGE
+        record.status = 'finished'
+        await owner.save(record)
+
+    async with DelegationTasks(directory=tmp_path).opened() as reopened:
+        assert reopened.records[task_id].messages == []
+        assert reopened.records[task_id].usage == EXPECTED_USAGE
+        monkeypatch.setattr(reopened, 'history', Mock(side_effect=AssertionError('the history was read')))
+        read = reopened.usage(task_id)
+        assert read == EXPECTED_USAGE
+        # Mutating the returned `RunUsage` doesn't corrupt the record's stored usage.
+        read.input_tokens = 0
+        assert reopened.usage(task_id) == EXPECTED_USAGE
+
+
+async def test_a_task_saved_without_usage_reads_it_from_its_history(tmp_path: Path) -> None:
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner)
+        (record,) = owner.records.values()
+        task_id = record.id
+        record.messages = usage_history()
+        await owner.save(record)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    assert data.pop('usage') is not None
+    path.write_text(json.dumps(data))
+
+    async with DelegationTasks(directory=tmp_path).opened() as old:
+        assert old.records[task_id].usage is None
+        assert await anyio.to_thread.run_sync(old.usage, task_id) == EXPECTED_USAGE
+
+
+async def test_settled_tasks_leave_only_their_records(tmp_path: Path) -> None:
+    """A settled task keeps no worker, release event, lock or history in memory, and still resumes and reloads.
+
+    Release events, save locks and the saved-state digests aren't reachable from outside, so they're read directly.
+    """
+    child = Agent(TestModel(custom_output_text='x' * 4096), deps_type=object, name='worker')
+    workers: list[weakref.ref[asyncio.Task[object]]] = []
+
+    async def run(record: DelegationTask) -> str:
+        workers.append(weakref.ref(asyncio.current_task()))  # pyright: ignore[reportArgumentType]
+        return (await child.run(record.prompt, message_history=record.messages)).output
+
+    async def delegate(conversation_id: str, *, background: bool = False, resume: str | None = None) -> str:
+        return await owner.delegate(
+            agent_name='worker',
+            prompt='p' * 512,
+            conversation_id=conversation_id,
+            model=None,
+            background=background,
+            resume=resume,
+            run=run,
+        )
+
+    def assert_retains_only_records(owner: DelegationTasks) -> None:
+        gc.collect()
+        assert [worker() for worker in workers] == [None] * len(workers)
+        assert [record.messages for record in owner.records.values()] == [[]] * 4
+        assert (owner._released, owner._save_locks) == ({}, {})  # pyright: ignore[reportPrivateUsage]
+        digests = owner._history_on_disk  # pyright: ignore[reportPrivateUsage]
+        assert digests.keys() == owner.records.keys() and {len(digest) for digest in digests.values()} == {16}
+
+    owner = DelegationTasks(directory=tmp_path)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with owner.opened():
+            for conversation_id in ('a', 'b'):
+                for background in (False, True):
+                    await delegate(conversation_id, background=background)
+            await owner.wait_children(None)
+            await asyncio.sleep(0)
+            assert_retains_only_records(owner)
+
+            first = next(iter(owner.records.values()))
+            history = await saved_history(owner, first.id)
+            assert (await delegate(first.conversation_id, resume=first.id)).startswith(f'Task {first.id} (ok)')
+            assert first.generation == 2
+            assert (await saved_history(owner, first.id))[: len(history)] == history
+            assert len(workers) == 5
+            assert_retains_only_records(owner)
+
+    async with DelegationTasks(directory=tmp_path).opened() as restored:
+        assert_retains_only_records(restored)
+
+
+RECEIPT_REST = (
+    'This is an acceptance receipt, not a result. Do not claim completion or invent findings. '
+    'A task report will be delivered after it settles.'
+)
+
+
+class GatedSave(DelegationTasks):
+    """Holds the first save `gate` matches until `release` is set."""
+
+    def __init__(self, directory: Path, gate: Callable[[DelegationTask], bool]) -> None:
+        super().__init__(directory=directory)
+        self.gate: Callable[[DelegationTask], bool] | None = gate
+        self.reached = anyio.Event()
+        self.release = anyio.Event()
+
+    async def save(self, record: DelegationTask) -> None:
+        if self.gate is not None and self.gate(record):
+            self.gate = None
+            self.reached.set()
+            await self.release.wait()
+        await super().save(record)
+
+
+async def test_backgrounding_a_delegation_being_accepted_returns_its_receipt(tmp_path: Path) -> None:
+    owner = GatedSave(tmp_path, lambda record: record.status == 'running')
+    task_id = uuid4().hex
+    finish = anyio.Event()
+    outputs: list[str] = []
+
+    async def run(record: DelegationTask) -> str:
+        await finish.wait()
+        return 'done'
+
+    async def delegate() -> None:
+        outputs.append(
+            await owner.delegate(
+                agent_name='worker',
+                prompt='go',
+                conversation_id='c',
+                model=None,
+                background=False,
+                resume=None,
+                task_id=task_id,
+                run=run,
+            )
+        )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with owner.opened():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(delegate)
+                await owner.reached.wait()
+                owner.background(task_id)
+                owner.release.set()
+            assert outputs == [f'Task {task_id} is running in the background. {RECEIPT_REST}']
+            finish.set()
+            await owner.wait_children(None)
+    assert owner.records[task_id].outcome == 'ok'
+
+
+async def test_a_resume_accepted_while_its_last_result_is_delivered_can_be_backgrounded(tmp_path: Path) -> None:
+    """The ending foreground delegation leaves the resumed one's release event in place."""
+    owner = GatedSave(tmp_path, lambda record: record.delivered)
+    task_id = uuid4().hex
+    started, finish, first_done, second_done = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    outputs: list[str] = []
+
+    async def run(record: DelegationTask) -> str:
+        if record.generation == 1:
+            return 'first'
+        started.set()
+        await finish.wait()
+        return 'second'
+
+    async def delegate(resume: str | None, done: anyio.Event) -> None:
+        outputs.append(
+            await owner.delegate(
+                agent_name='worker',
+                prompt='go',
+                conversation_id='c',
+                model=None,
+                background=False,
+                resume=resume,
+                task_id=task_id,
+                run=run,
+            )
+        )
+        done.set()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with owner.opened():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(delegate, None, first_done)
+                await owner.reached.wait()
+                tg.start_soon(delegate, task_id, second_done)
+                await started.wait()
+                owner.release.set()
+                await first_done.wait()
+                owner.background(task_id)
+                await second_done.wait()
+            record = owner.records[task_id]
+            assert outputs == [
+                f'Task {task_id} (ok):\nfirst',
+                f'Task {task_id} is running in the background. {RECEIPT_REST}',
+            ]
+            finish.set()
+            await owner.wait_children(None)
+    assert (record.generation, record.output) == (2, 'second')

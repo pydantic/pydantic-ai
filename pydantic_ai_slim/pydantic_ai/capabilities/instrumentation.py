@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -128,6 +129,31 @@ def _default_settings() -> InstrumentationSettings:
     return InstrumentationSettings()
 
 
+def _run_otel_messages(
+    settings: InstrumentationSettings,
+    message_history: list[ModelMessage],
+    new_messages: list[ModelMessage],
+    mcp_url_ids: frozenset[str],
+) -> tuple[str, int]:
+    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
+
+    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
+    """
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    convert = settings.messages_to_otel_messages
+    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
+        # The built-in conversion converts each message on its own, so the history can be converted in two
+        # pieces, converting each message once.
+        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
+        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
+    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
+    all_messages = safe_to_json(otel_messages).decode()
+    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
+
+
 @dataclass
 class Instrumentation(AbstractCapability[Any]):
     """Capability that instruments agent runs with OpenTelemetry/Logfire tracing.
@@ -235,6 +261,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
         span_metadata_keys: Sequence[str] = (),
@@ -265,6 +292,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_binary_content=include_binary_content,
                 include_content=include_content,
                 include_model_request_parameters=include_model_request_parameters,
+                include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
                 span_metadata_keys=span_metadata_keys,
@@ -426,11 +454,6 @@ class Instrumentation(AbstractCapability[Any]):
             )
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
-        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
-        attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
-        }
 
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the
@@ -450,11 +473,11 @@ class Instrumentation(AbstractCapability[Any]):
                 len(message_history),
             )
             new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
-        # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-        # per role, so a system prompt and a user prompt make two.
-        new_message_index = len(otel_messages) - len(
-            settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
-        )
+        all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
+        attrs: dict[str, Any] = {
+            'pydantic_ai.all_messages': all_messages,
+            **settings.system_instructions_attributes(last_instructions),
+        }
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 

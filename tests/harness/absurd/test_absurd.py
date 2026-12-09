@@ -8,8 +8,9 @@ disambiguation and checkpoint storage are Absurd's own.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -37,28 +38,38 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRet
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CustomEvent,
+    EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.harness._rate_limited_model import rate_limited_once
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
 from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
+
+
+@dataclass(kw_only=True)
+class _ToolProgress(CustomEvent, name='absurd_test_tool_progress'):
+    label: str
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -85,7 +96,17 @@ def _tool_calling_model(*calls: ToolCallPart, counter: dict[str, int] | None = N
             return ModelResponse(parts=[TextPart(content='done')])
         return ModelResponse(parts=list(calls))
 
-    return FunctionModel(fn, model_name='fn')
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        tally['calls'] += 1
+        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            yield 'done'
+            return
+        yield {
+            i: DeltaToolCall(name=c.tool_name, json_args=c.args_as_json_str(), tool_call_id=c.tool_call_id)
+            for i, c in enumerate(calls)
+        }
+
+    return FunctionModel(fn, stream_function=stream_fn, model_name='fn')
 
 
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
@@ -117,6 +138,14 @@ _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with Absurd'
 
 
 class TestDurability:
+    def test_engine_spec_declares_how_task_code_runs(self) -> None:
+        """Task code replays against its checkpoints on an ordinary loop.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = AbsurdDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
             Agent(_make_model(), capabilities=[AbsurdDurability()])
@@ -752,6 +781,56 @@ class TestToolResults:
         assert returned(second.all_messages()) == returned(first.all_messages()) == [value]
         assert calls['calls'] == 1
 
+    async def test_tool_emit_and_enqueue_survive_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool
+        async def notify(ctx: RunContext[object]) -> str:
+            calls['calls'] += 1
+            await ctx.emit(_ToolProgress(label='event:tool'))
+            ctx.enqueue('note from the tool')
+            return 'ok'
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('notify')),
+            name='fx',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async def observe() -> list[str]:
+            seen: list[str] = []
+
+            async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+                async for event in stream:
+                    if isinstance(event, _ToolProgress):
+                        seen.append(event.label)
+                    elif isinstance(event, EnqueuedMessagesEvent):
+                        seen.extend(
+                            f'enqueued:{p.content}'
+                            for m in event.messages
+                            for p in m.parts
+                            if isinstance(p, UserPromptPart)
+                        )
+
+            result = await agent.run('go', event_stream_handler=handler)
+            seen.extend(
+                f'message:{p.content}'
+                for m in result.all_messages()
+                for p in m.parts
+                if isinstance(p, UserPromptPart) and p.content != 'go'
+            )
+            return seen
+
+        async with running_task_context(absurd) as ctx:
+            first = await observe()
+        async with reenter_running_task(absurd, ctx.task_id):
+            replayed = await observe()
+
+        assert first == replayed == ['event:tool', 'enqueued:note from the tool', 'message:note from the tool']
+        assert calls['calls'] == 1
+
 
 class TestCrashMidRun:
     async def test_model_step_served_from_checkpoint_while_failed_tool_reruns(self, absurd: AsyncAbsurd) -> None:
@@ -848,6 +927,31 @@ class TestParallelExecutionMode:
             return [(p.tool_call_id, p.content) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
 
         assert returned(second.all_messages()) == returned(first.all_messages()) == [('r1', 'first'), ('r2', 'second')]
+
+    async def test_background_tools_are_refused_when_tools_run_concurrently(self, absurd: AsyncAbsurd) -> None:
+        # Suspending ends the run, which would cancel a background task and lose its result
+        # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
+            name='bg',
+            capabilities=[AbsurdDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def research() -> str:
+            return 'findings'  # pragma: no cover
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(UserError) as error:
+                await agent.run('go')
+        assert requests == {'calls': 0}
+        assert await checkpoints(absurd, ctx.task_id) == {}
+        assert str(error.value) == snapshot(
+            "`BackgroundTools` cannot run 'research' in the background under Absurd with tools running concurrently: "
+            'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
+            "engine's default `parallel_execution_mode='sequential'`, where background tools run in the foreground."
+        )
 
 
 class TestMcpSessions:
@@ -1146,3 +1250,85 @@ class TestRetryAfter:
             'unlimited__model.request.retry_after#2',
             'unlimited__model.request#3',
         ]
+
+
+class TestExecutionAttempt:
+    """A model request streamed again reports a higher `execution_attempt`.
+
+    These run against real Absurd tasks. There is no provider traffic to record: a `FunctionModel` fails its stream
+    on purpose, the one thing that makes the engine run the request again.
+    """
+
+    @staticmethod
+    def _agent(model: FunctionModel, origins: list[ModelResponseOrigin | None]) -> Agent[None, str]:
+        async def handler(run_ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        return Agent(
+            model, name='attempts', deps_type=type(None), capabilities=[AbsurdDurability(event_stream_handler=handler)]
+        )
+
+    @staticmethod
+    def _assert_later_execution(origins: list[ModelResponseOrigin | None]) -> None:
+        first, second = origins
+        assert first is not None and second is not None
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    async def test_retried_task_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        agent = self._agent(streaming_then_failing_once(RuntimeError('connection lost')), origins)
+
+        async with running_task_context(absurd, 'attempts') as ctx:
+            with pytest.raises(RuntimeError, match='connection lost'):
+                await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+    async def test_retry_after_wait_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        agent = self._agent(streaming_then_failing_once(error), origins)
+
+        # A wait that has already passed, so the sleep doesn't suspend the task.
+        async with running_task_context(absurd, 'attempts'):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+
+@pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
+async def test_in_flight_is_refused(
+    absurd: AsyncAbsurd, mode: Literal['sequential', 'parallel_ordered_events']
+) -> None:
+    """Absurd identifies each step by the order it starts in, so either mode refuses."""
+    errors: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            with pytest.raises(UserError) as exc_info:
+                _ = ctx.in_flight
+            errors.append(str(exc_info.value))
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='in_flight',
+        deps_type=type(None),
+        capabilities=[StartsWork(), AbsurdDurability(parallel_execution_mode=mode)],
+    )
+
+    async with running_task_context(absurd):
+        assert (await agent.run('go')).output == 'done'
+
+    assert errors == [IN_FLIGHT_REFUSALS[mode]]
+
+
+IN_FLIGHT_REFUSALS = {
+    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+}
