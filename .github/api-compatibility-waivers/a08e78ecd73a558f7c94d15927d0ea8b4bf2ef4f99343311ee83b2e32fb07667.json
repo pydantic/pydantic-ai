@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Deprecates `InstructionDeltaPart(authority=...)` in favor of `source=` (#15980). The keyword still works through `InstructionDeltaPart.__init__`, with a `PydanticAIDeprecationWarning`, and maps to the matching source; only the dataclass field is gone.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16521"
+}
