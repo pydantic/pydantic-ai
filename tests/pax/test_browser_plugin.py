@@ -371,13 +371,22 @@ async def test_permissions_hold_browser_tools_outside_full(
 
 @needs_playwright
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.parametrize('narrowed_by', ['plan_mode', 'run_permissions', 'agent_full_permissions_first'])
+@pytest.mark.parametrize(
+    'narrowed_by',
+    ['plan_mode', 'wrapped_plan_mode', 'run_permissions', 'wrapped_read_only', 'agent_full_permissions_first'],
+)
 async def test_browser_tools_held_when_the_run_narrows_full_permissions(chromium: Path, narrowed_by: str) -> None:
     loaded = load_plugin(BrowserPlugin, _host(permission_mode='full'))
-    run_mode: PermissionMode = 'full' if narrowed_by == 'plan_mode' else 'read-only'
+    run_mode: PermissionMode = (
+        'read-only' if narrowed_by in ('run_permissions', 'agent_full_permissions_first') else 'full'
+    )
     extra: list[AbstractCapability[None]] = []
     if narrowed_by == 'plan_mode':
         extra.append(PlanMode[None](planning=False))
+    elif narrowed_by == 'wrapped_plan_mode':
+        extra.append(PlanMode[None](planning=False).prefix_tools('p'))
+    elif narrowed_by == 'wrapped_read_only':
+        extra.append(Permissions[None]('read-only').prefix_tools('p'))
     elif narrowed_by == 'agent_full_permissions_first':
         extra.append(Permissions[None]('full'))
 

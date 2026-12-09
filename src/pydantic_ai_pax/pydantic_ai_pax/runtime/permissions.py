@@ -35,6 +35,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
@@ -46,7 +47,7 @@ from pydantic_ai_harness.permissions import (
     ask_permissions,
     permission_requests,
 )
-from pydantic_ai_harness.plan_mode import PlanApprover, PlanModeGuard, ask_plan_approval, plan_approval_requests
+from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
@@ -214,9 +215,9 @@ class BrowserGuard(AbstractCapability[AgentDepsT]):
         read-only after plan mode is switched on mid-turn) applies here too.
         """
         bound = list(ctx.capabilities.values())
-        if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
+        if any(guard.is_active(ctx) for guard in plan_mode_guards(bound)):
             return True
-        modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
+        modes = [capability.mode_for(ctx) for capability in capabilities_of_type(bound, Permissions)]
         return any(mode != 'full' for mode in modes or [self.permission_mode()])
 
 
