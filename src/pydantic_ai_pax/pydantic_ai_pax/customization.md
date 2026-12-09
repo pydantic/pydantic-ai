@@ -853,16 +853,16 @@ to stderr with a nonzero exit status. `-m` also works in the interactive CLI.
 ## The stock agent from code
 
 `open_stock_agent(workspace=..., model=..., capabilities=..., plugin_settings=...)` from
-pydantic_ai_pax is an async context manager that yields the CLI's stock agent without the
-terminal, for agent.run, run_stream_events, iter, or harness run_acp_stdio. It binds the
-coder, repo_context, and compaction built-ins, then `capabilities`, so delegated tasks carry
-them. The tools work in `workspace` unless a passed capability supplies a workspace, such as
-a sandbox. Model names resolve as in the CLI, with Pax's per-model defaults.
-`plugin_settings` merges settings over a built-in's stock ones, for example
-{'coder': {'sub_agents': False, 'agent_folders': []}}. Saved, drop-in, and project plugins,
-.pax/settings.json, saved model settings, and chain: fallback chains do not apply; nor do
-ask_user, observability, mcp, or this guide. When approvals end the run, as over ACP, set
-coder sub_agents to false: a delegated task's approval fails the run
+pydantic_ai_pax is an async context manager yielding the stock agent without the terminal,
+for agent.run, run_stream_events, iter, or harness run_acp_stdio. It binds coder,
+repo_context, compaction, then `capabilities` (carried to delegated tasks). Tools use
+`workspace` unless a capability supplies one (e.g. a sandbox). Model names resolve with Pax's
+per-model defaults. `plugin_settings` merges over built-in defaults, e.g.
+{'coder': {'sub_agents': False, 'agent_folders': []}}. Saved/drop-in/project plugins,
+.pax/settings.json, saved model settings, chain: fallbacks, ask_user, observability, mcp,
+this guide, and harness `ReportToolErrors` do not apply (pass `ReportToolErrors()` in
+`capabilities` to return tool exceptions to the model instead of ending the run). When
+approvals end the run (e.g. ACP), set coder sub_agents to false: delegated approvals fail
 (https://github.com/pydantic/pydantic-ai/issues/4302).
 
 ## Managed delegation UI

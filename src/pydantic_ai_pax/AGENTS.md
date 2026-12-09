@@ -135,8 +135,11 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `append_to_draft`, `interrupt`, and `ask_in_composer` follow the session being handled (moments,
-  commands, and runs set it); its other attributes are the loading session's.
+  `submit_prompt`, `append_to_draft`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
+  commands, and runs set it); its other attributes are the loading session's,
+  then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
+  `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the
+  rest act on the oldest live session, until a session loads it (`ProcessPlugins.claim`).
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
   `LiveSession`/`LiveSessions` protocols are public: `PLUGINS.md`'s "Several live
@@ -208,7 +211,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
 - **Built-ins are declarations, not code paths.** `DEFAULT_PLUGINS` in
   `config/builtins.py` lists the library's built-ins (re-exported by `app.py`,
   kept apart so `pax plugins` can toggle one without importing the shell); `STOCK_PLUGINS` opts the CLI-owned
-  agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `cdp_browser`, `repo_context`,
+  agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `repo_context`,
   `compaction`, `persistence`, `observability`, `hooks`). The loader treats them like drop-ins with the lowest
   precedence: a store declaration with the same id replaces one, `disable`
   persists an override, `remove` resets it. Do not special-case `Coder`
@@ -278,7 +281,15 @@ including plugin off loads them again. Add a row there; do not special-case ids.
 a supplied agent's own capabilities (`the agent` as owner): when the agent binds
 a capability class listed in `AGENT_INCLUDED` (walked via shared `binds`),
 startup skips the matching plugin once per process with `agent_skip_notice` and
-`/plugins` greys it out and refuses to enable it.
+`/plugins` greys it out and refuses to enable it. `YIELDS`, `filter_yielded`, `yielded_to`, and `agent_yielded`
+handle per-capability overlap when two plugins still run together or when a supplied
+agent binds the capability: a factory listed in `YIELDS` drops those standalone
+capability classes whenever another loaded plugin factory or the supplied agent
+(`the agent`, passed via `SessionPlugins(agent_yields=...)`) already binds them
+(`compaction`'s `search_history` yields `ConversationSearch` to `coder`'s
+`session_recall` or an agent's own `ConversationSearch`), and `yielded_to` surfaces
+that owner on `PluginInfo.yielded_to` so settings menus can report when the option
+is inactive.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
 (or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and
@@ -554,6 +565,15 @@ uv run --no-sync ruff check .
 PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run --no-sync pyright src/pydantic_ai_pax tests/pax
 uv run --no-sync pytest -p no:cacheprovider tests/pax
 ```
+
+## Screenshots in PRs
+
+A Pax PR that changes anything you can see shows it in a screenshot in the PR description. That covers the
+terminal UI, the web UI, a menu, a status or footer field, and a plugin's own panels, renderers, or messages.
+A plugin with any visual part counts too. Reviewers judge a UI change by looking at it, not by reading the diff.
+Show the change itself: the new field, the menu state, the before and after when the PR changes something
+existing. How to capture and publish it: `scripts/screenshots/README.md`. A PR with no visible change says so in
+one line instead ("No visible change.").
 
 ## Docs parity
 
