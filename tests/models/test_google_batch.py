@@ -418,6 +418,30 @@ def test_gemini_batch_error_suggests_a_known_model_for_an_unknown_one() -> None:
 _OK_RESPONSE = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hi!'}]}, 'finishReason': 'STOP'}]}
 
 
+@pytest.mark.parametrize(
+    'usage_metadata',
+    [
+        {'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_STANDARD'},
+        {'promptTokenCount': 6, 'serviceTier': 'standard'},
+        {'promptTokenCount': 6},
+        None,
+    ],
+)
+def test_gemini_batch_decode_service_tier_spellings(usage_metadata: dict[str, object] | None) -> None:
+    """The batch output file's `SERVICE_TIER_<NAME>` spelling decodes without google-genai's `ServiceTier` warning.
+
+    Not a VCR test: the cassette tests in `test_google_batch_vcr.py` replay the real `SERVICE_TIER_STANDARD` body, but google-genai < 3.8 ignores
+    `serviceTier`, so on the locked SDK they pass with or without the rewrite. This one pins each spelling, and the
+    branches the recordings don't reach, on the SDK versions that parse the field.
+    """
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    body: dict[str, object] = {**_OK_RESPONSE}
+    if usage_metadata is not None:
+        body['usageMetadata'] = usage_metadata
+    result = BatchResult(custom_id='item', status='succeeded', body=json.dumps(body))
+    assert model.batch_decode(result, _request()).text == 'Hi!'
+
+
 def _fake_jobs(
     monkeypatch: pytest.MonkeyPatch, model: GoogleModel, job: dict[str, Any], rows: list[dict[str, Any]] | None = None
 ) -> list[str]:
