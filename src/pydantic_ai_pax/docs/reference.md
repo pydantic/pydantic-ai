@@ -4508,6 +4508,12 @@ before these options defaulted to off, and that never set them, now leave conten
 out as well; turn them on again to keep it. Keep tokens out of plugin settings,
 which are saved as plaintext.
 
+Each model request span records only the messages of its own request; the run
+span keeps the stored history, not what compaction or history processors sent.
+At most 512 finished spans wait for export, so a stalled exporter drops the
+oldest spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` sets another
+size, and a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` raises it to that.
+
 ```text
 /plugins configure observability
 /plugins disable observability
