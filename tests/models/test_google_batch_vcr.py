@@ -263,7 +263,12 @@ async def test_gemini_batch_usage_has_thinking_and_cached_tokens(
     ],
 )
 def test_gemini_batch_decode_service_tier_spellings(usage_metadata: dict[str, object] | None) -> None:
-    """The batch output file's `SERVICE_TIER_<NAME>` spelling decodes without google-genai's `ServiceTier` warning."""
+    """The batch output file's `SERVICE_TIER_<NAME>` spelling decodes without google-genai's `ServiceTier` warning.
+
+    Not a VCR test: the cassette tests above replay the real `SERVICE_TIER_STANDARD` body, but google-genai < 3.8 ignores
+    `serviceTier`, so on the locked SDK they pass with or without the rewrite. This one pins each spelling, and the
+    branches the recordings don't reach, on the SDK versions that parse the field.
+    """
     model = GoogleModel(MODEL_NAME, provider=GoogleProvider(api_key='unused'))
     body: dict[str, object] = {
         'candidates': [{'content': {'parts': [{'text': 'OK'}], 'role': 'model'}, 'finishReason': 'STOP', 'index': 0}],
