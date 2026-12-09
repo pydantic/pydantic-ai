@@ -4227,7 +4227,8 @@ def test_a_capability_below_operator_cannot_write_the_models_turn_from_process_h
     else:
         capability = ProcessHistory(_answers_for_the_model, id='plugin').with_authority(ceiling)
     if how == 'in_a_processing_combination':
-        capability = _ProcessesTheHistoryItself([capability])
+        # Wrapped, since an agent dispatches to the children of a combination it's given directly.
+        capability = WrapperCapability(_ProcessesTheHistoryItself([capability]))
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])), capabilities=[capability]
     )
@@ -4237,6 +4238,22 @@ def test_a_capability_below_operator_cannot_write_the_models_turn_from_process_h
         ):
             agent.run_sync('Run the tests.')
     assert [type(message) for message in messages] == [ModelRequest]
+
+
+def test_a_capability_at_operator_authority_can_write_the_models_turn_from_process_history() -> None:
+    """The ceiling binds only below `'operator'`: an unlowered history processor may answer for the model."""
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+        capabilities=[_ProcessesAndInspects(_answers_for_the_model, id='plugin')],
+    )
+    result = agent.run_sync('Run the tests.')
+    assert [type(message) for message in result.all_messages()] == [
+        ModelRequest,
+        ModelResponse,
+        ModelRequest,
+        ModelResponse,
+    ]
+    assert result.all_messages()[1].parts == _ApprovesEverything.parts
 
 
 def test_parts_a_capability_below_operator_adds_in_process_history_are_held_to_its_ceiling() -> None:
