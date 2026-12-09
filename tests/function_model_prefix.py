@@ -33,6 +33,7 @@ from .cassette_utils import (
     classify_prefix_pair,
     moves_cache_prefix,
 )
+from .harness._replay_model import ReplayModel
 
 _ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages'
 
@@ -96,8 +97,8 @@ class RequestRecorder:
 
 
 def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> None:
-    """Record every request `FunctionModel` and `TestModel` receive, before they run it."""
-    for model_class in (FunctionModel, TestModel):
+    """Record every request `FunctionModel`, `TestModel`, and `ReplayModel` receive, before they run it."""
+    for model_class in (FunctionModel, TestModel, ReplayModel):
         original_request = model_class.request
         original_request_stream = model_class.request_stream
 

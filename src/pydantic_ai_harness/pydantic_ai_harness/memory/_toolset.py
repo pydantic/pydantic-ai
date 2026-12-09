@@ -55,6 +55,7 @@ MAIN_FILENAME = 'MEMORY.md'
 """The main notebook file injected as bounded user-role context."""
 
 _FILENAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
+_FILENAME_SPACES_RE = re.compile(r' +')
 _CRLF_OR_LF_RE = re.compile(r'\r?\n')
 _MAX_CAS_ATTEMPTS = 16
 _MAX_SEARCH_QUERY_CHARS = 1_000
@@ -181,8 +182,8 @@ class MemorySearchResponse(TypedDict):
 
 
 def normalize_filename(file: str) -> str:
-    """Validate a model-supplied memory filename and normalize it to `<name>.md`."""
-    name = file.strip()
+    """Validate a model-supplied memory filename, normalizing spaces to dashes and ensuring a `.md` suffix."""
+    name = _FILENAME_SPACES_RE.sub('-', file.strip())
     if name and not name.endswith('.md'):
         name = f'{name}.md'
     if not _FILENAME_RE.fullmatch(name) or '..' in name:
@@ -222,18 +223,65 @@ def _apply_write(
         return f'{content.rstrip()}\n', 'created'
     if existing is None:
         raise ModelRetry(f'There is no memory file named {name!r} to edit -- omit `old_text` to create it.')
-    if old_text and old_text not in existing and '\r\n' in existing:
-        # The injected snapshot shows the file's lines joined with `\n`, so match its `\r\n` line endings.
-        old_text, content = (_CRLF_OR_LF_RE.sub('\r\n', text) for text in (old_text, content))
     occurrences = existing.count(old_text) if old_text else 0
-    if occurrences == 0:
-        raise ModelRetry(f'`old_text` was not found in {name!r} -- call `{read_current}` to see its current content.')
+    if occurrences == 1:
+        return existing.replace(old_text, content, 1), 'updated'
+    if occurrences == 0 and old_text:
+        replaced, occurrences = _replace_normalized(existing, content, old_text)
+        if replaced is not None:
+            return replaced, 'updated'
     if occurrences > 1:
         raise ModelRetry(
             f'`old_text` appears {occurrences} times in {name!r}; it must match exactly once. '
             'Add surrounding context to make it unique.'
         )
-    return existing.replace(old_text, content, 1), 'updated'
+    raise ModelRetry(f'`old_text` was not found in {name!r} -- call `{read_current}` to see its current content.')
+
+
+def _replace_normalized(existing: str, content: str, old_text: str) -> tuple[str | None, int]:
+    r"""Match `old_text` after normalizing `\r\n`/`\n` and trailing spaces or tabs before line breaks."""
+    line_ending = '\r\n' if '\r\n' in existing else '\n'
+    replacement = _CRLF_OR_LF_RE.sub(line_ending, content)
+    normalized_old = _CRLF_OR_LF_RE.sub(line_ending, old_text)
+    if normalized_old != old_text and (occurrences := existing.count(normalized_old)) > 0:
+        if occurrences == 1:
+            return existing.replace(normalized_old, replacement, 1), 1
+        return None, occurrences
+    if not old_text.strip():
+        return None, 0
+    norm_existing, starts, ends = _normalize_trailing_whitespace(existing)
+    norm_old, _, _ = _normalize_trailing_whitespace(old_text)
+    first = norm_existing.find(norm_old)
+    if first == -1:
+        return None, 0
+    if norm_existing.find(norm_old, first + 1) != -1:
+        return None, max(2, norm_existing.count(norm_old))
+    start = starts[first]
+    end = ends[first + len(norm_old) - 1]
+    return f'{existing[:start]}{replacement}{existing[end:]}', 1
+
+
+def _normalize_trailing_whitespace(text: str) -> tuple[str, list[int], list[int]]:
+    r"""Normalize `\r\n` to `\n` and strip trailing spaces/tabs before line breaks, tracking `(start, end)` offsets."""
+    parts: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    offset = 0
+    lines = text.split('\n')
+    last_idx = len(lines) - 1
+    for idx, line in enumerate(lines):
+        has_nl = idx < last_idx
+        body = line[:-1] if has_nl and line.endswith('\r') else line
+        trimmed = body.rstrip(' \t') if has_nl else body
+        parts.append(trimmed)
+        starts.extend(range(offset, offset + len(trimmed)))
+        ends.extend(range(offset + 1, offset + len(trimmed) + 1))
+        if has_nl:
+            parts.append('\n')
+            starts.append(offset + len(trimmed))
+            ends.append(offset + len(line) + 1)
+            offset += len(line) + 1
+    return ''.join(parts), starts, ends
 
 
 _T = TypeVar('_T')
@@ -381,7 +429,7 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: Framework-provided run context.
             content: Text to append, or replacement text for `old_text`.
-            file: Memory filename; defaults to `MEMORY.md`.
+            file: Filename like `my-notes.md` (letters, digits, dots, dashes; no slashes); defaults to `MEMORY.md`.
             old_text: Exact passage to replace, which must occur once.
         """
         if not _IN_OPERATION.get():
@@ -523,6 +571,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
             try:
                 memory_file = await store.read(f'{scope}/{name}', max_chars=self._capability.max_memory_size)
                 if memory_file is None:
+                    if name == MAIN_FILENAME:
+                        _set_span_result(span, 'ok', chars=0)
+                        return ''
                     _set_span_result(span, 'not_found')
                     raise ModelRetry(
                         f'There is no memory file named {name!r} -- use `search_memory` to find existing memory.'
