@@ -2689,6 +2689,20 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return None
         return response_id if response_id and response_id.startswith('resp_') else None
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        settings = cast(OpenAIResponsesModelSettings, merge_model_settings(self.settings, model_settings) or {})
+        # Continuing a stored response or a conversation is resolved from, and recorded with a digest of, the whole
+        # history; a WebSocket request records it too.
+        if (
+            settings.get('openai_previous_response_id') is not None
+            or settings.get('openai_conversation_id') is not None
+            or settings.get('openai_transport') == 'websocket'
+        ):
+            return messages
+        return self._trim_plain_history_before_compaction(messages)
+
     def _is_compaction_boundary(self, response: ModelResponse) -> bool:
         """Keep accepted inline server state chainable; otherwise use the portable compaction boundary."""
         if self.accepts_server_state(response):
@@ -3276,7 +3290,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 pass
             case ThinkingPart():
                 self._map_response_thinking_part(
-                    item, response_context, context, should_send_item_id=should_send_item_id
+                    item,
+                    response_context,
+                    context,
+                    from_same_provider=from_same_provider,
+                    should_send_item_id=should_send_item_id,
                 )
             case CompactionPart():
                 self._map_response_compaction_part(item, response_context, context)
@@ -3637,6 +3655,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
         *,
+        from_same_provider: bool,
         should_send_item_id: bool,
     ) -> None:
         profile = self.profile
@@ -3651,7 +3670,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         synthetic_chat_reasoning = item.id in ('content', 'reasoning', 'reasoning_content')
         native_reasoning = not synthetic_chat_reasoning or bool(item.signature or raw_content)
         # Encrypted reasoning carries its state inline, so it's also sent back to a provider
-        # that accepts this one's encrypted data, with the item ID it was issued under.
+        # that accepts this one's encrypted data. The item ID it was issued under is only sent back when the part is
+        # from this provider at an endpoint that shares its state: another endpoint of the API has the item recorded
+        # under that ID on the first request and rejects a later one that sends it again with an `item_conflict`.
         signature: str | None = None
         if (
             item.signature
@@ -3665,7 +3686,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and item.id not in response_context.unresolvable_reasoning_ids
             and (should_send_item_id or raw_content or (context.send_item_ids and signature))
         ):
-            self._map_thinking_to_reasoning_item(item, item.id, signature, raw_content, response_context, context)
+            self._map_thinking_to_reasoning_item(
+                item, item.id, signature, raw_content, response_context, context, send_id=from_same_provider
+            )
         else:
             thinking_text, carry_in_user_turn = render_replayed_thinking(item.content, profile)
             if not carry_in_user_turn and item.content:
@@ -3682,18 +3705,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         raw_content: list[str] | None,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
+        *,
+        send_id: bool,
     ) -> None:
         reasoning_item = response_context.reasoning_item
-        if (reasoning_item is None or reasoning_item['id'] != item_id) and (
+        if (reasoning_item is None or response_context.reasoning_item_id != item_id) and (
             signature or item.content or raw_content
         ):  # pragma: no branch
-            reasoning_item = responses.ResponseReasoningItemParam(
-                id=item_id,
+            # The SDK types `id` as required, but the API accepts a reasoning item without one: it's left out below
+            # for a part from another provider or endpoint.
+            reasoning_item = responses.ResponseReasoningItemParam(  # pyright: ignore[reportCallIssue]
                 summary=[],
                 encrypted_content=signature,
                 type='reasoning',
             )
+            if send_id:
+                reasoning_item['id'] = item_id
             response_context.reasoning_item = reasoning_item
+            response_context.reasoning_item_id = item_id
             context.openai_messages.append(reasoning_item)
 
         if item.content:
@@ -3913,6 +3942,8 @@ class _ResponsesMapModelResponseContext:
     """IDs of reasoning items OpenAI can't look up, which are sent as text instead."""
     message_item: responses.ResponseOutputMessageParam | None = None
     reasoning_item: responses.ResponseReasoningItemParam | None = None
+    reasoning_item_id: str | None = None
+    """The ID `reasoning_item` was issued under, which it only carries when its endpoint accepts it."""
     web_search_item: responses.ResponseFunctionWebSearchParam | None = None
     file_search_item: responses.ResponseFileSearchToolCallParam | None = None
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None

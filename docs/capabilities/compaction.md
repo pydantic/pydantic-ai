@@ -21,6 +21,8 @@ The provider's compaction item is stored as a [`CompactionPart`][pydantic_ai.mes
 
 A part with neither a summary nor encrypted content is a failed compaction, which Anthropic documents as a no-op: it replaces nothing, so the history before it is still sent. The OpenAI Responses API can only take encrypted content in place of the history, so an OpenAI compaction part with a summary but no encrypted content, which no provider produces, raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of silently sending neither.
 
+A compaction the provider does on its side arrives in an ordinary response, and the run's messages keep the history before it, which the model leaves out of later requests. Under [durable execution](../durable_execution/overview.md), it's left out of the model activity's or step's input too, so the recorded input doesn't keep growing with it. The history is kept in the input when the request reads it beyond the messages it sends: when it continues a stored response, conversation or message thread (`openai_previous_response_id`, `openai_conversation_id`, `openai_transport='websocket'`, `anthropic_previous_message_id`), when the earlier history holds anything but text, thinking, and function tool calls and results (such as files, native tool calls, tool search or a code execution container), or when a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] candidate from another provider could serve the request.
+
 ### Compacting on demand
 
 To compact at a moment you choose, add the [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] capability. When compaction is [requested](#requesting-compaction), it calls the [`compact_messages`][pydantic_ai.models.Model.compact_messages] API of the model that will serve the next request: OpenAI's `/responses/compact` endpoint for [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel.compact_messages], on OpenAI and Azure OpenAI, and Anthropic's [on-demand compaction](../models/anthropic.md#compacting-on-demand) for [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel.compact_messages]. For any other model it does nothing, so the next capability with a [`compact_history`](#the-compaction-hook) hook compacts instead:
@@ -56,7 +58,7 @@ To compact without either, call [`Model.compact_messages`][pydantic_ai.models.Mo
 
 To compact a conversation without continuing it, for example while the user is idle and the prompt cache is still warm, call [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history]. It takes the `focus` and `reason` of [`compact=`](#requesting-compaction), and returns a [`CompactionRunResult`][pydantic_ai.agent.CompactionRunResult], with no output:
 
-```python {title="compact_history.py" test="skip" gateway_toggle="skip"}
+```python {title="compact_history.py" test="skip - native compaction runs on the provider, which a mocked model cannot do" gateway_toggle="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeCompaction
 
@@ -93,7 +95,7 @@ A run compacts when something on it asks: the history is compacted before the ru
 
 Requests from any of these merge while one is pending, as described [below](#the-compaction-hook), so a `/compact` command's focus survives an automatic request a capability makes before the same model request, like [`CompactionThreshold`](#compacting-past-a-size-threshold)'s.
 
-```python {title="run_compact.py" test="skip" gateway_toggle="skip"}
+```python {title="run_compact.py" test="skip - native compaction runs on the provider, which a mocked model cannot do" gateway_toggle="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeCompaction
 
