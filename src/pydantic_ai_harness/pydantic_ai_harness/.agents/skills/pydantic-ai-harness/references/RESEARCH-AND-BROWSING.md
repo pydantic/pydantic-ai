@@ -63,7 +63,7 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), Researcher()])
 custom = Researcher(instructions='Answer in French.')
 ```
 
-`Researcher(*, instructions=None, sub_agents=None, store=None)`:
+`Researcher(*, instructions='', sub_agents=None, store=None)`:
 
 - `instructions`: appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`, as on `Coder`.
 - `sub_agents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own

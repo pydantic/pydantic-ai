@@ -67,6 +67,7 @@ class Researcher(CombinedCapability[AgentDepsT]):
                 raise TypeError('Pass `sub_agents` only: `subagents` is its deprecated name.')
             warn_argument_renamed('Researcher', 'subagents', 'sub_agents')
             sub_agents = subagents
+        # `None` is accepted only to warn; drop this branch and the prefix stripping below when the alias goes.
         if instructions is None:
             warnings.warn(
                 '`Researcher(instructions=None)` no longer drops `DEFAULT_RESEARCHER_INSTRUCTIONS`: the defaults are now '
