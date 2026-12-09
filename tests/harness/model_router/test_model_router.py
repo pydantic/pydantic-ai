@@ -8,7 +8,7 @@ import pytest
 from inline_snapshot import snapshot
 
 # `_display` is private: the banner test resets the once-per-process banner state, as core's banner tests do.
-from pydantic_ai import Agent, _display
+from pydantic_ai import Agent, RunContext, _display
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -98,6 +98,10 @@ def _configured(
         mode=mode,
         probability_threshold=probability_threshold,
     )
+
+
+def _instrumentation_from_a_function(ctx: RunContext[None]) -> Instrumentation:
+    return Instrumentation()
 
 
 class TestModelRouter:
@@ -532,7 +536,7 @@ class TestModelRouter:
     @pytest.mark.parametrize(
         'instrumentation',
         [
-            pytest.param(lambda ctx: Instrumentation(), id='capability-function'),
+            pytest.param(_instrumentation_from_a_function, id='capability-function'),
             pytest.param(WrapperCapability(Instrumentation()), id='wrapped'),
         ],
     )
