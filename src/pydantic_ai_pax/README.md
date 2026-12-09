@@ -94,7 +94,9 @@ uv tool install pydantic-ai-pax
 ```
 
 This gives you the `pax` command (and `pydantic-ai-pax`, which does the same).
-If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`), or run it as `pydantic-ai-pax`.
+If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`).
+On macOS, the system's `/bin/pax` archiver can come first on your `PATH`: run `pydantic-ai-pax` instead,
+or the full path to the installed binary (`uv tool dir --bin` prints its directory).
 That is a `uv tool install` of an application, not a library you add to a project. To try Pax
 without installing it, run `uvx pydantic-ai-pax`.
 
