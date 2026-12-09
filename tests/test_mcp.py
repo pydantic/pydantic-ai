@@ -2617,6 +2617,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_log_level_error_other_than_method_not_found_raises(
         self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
     ):
+        # Error injection: a server-side `logging/setLevel` handler is registered differently on each MCP SDK
+        # generation, so patching the client call is the one way to return a non-`-32601` error on both.
         async def reject(session: ClientSession, level: mcp_types.LoggingLevel) -> mcp_types.EmptyResult:
             raise make_mcp_error(mcp_types.INTERNAL_ERROR, 'boom')
 
