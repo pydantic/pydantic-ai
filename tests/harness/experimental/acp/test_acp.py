@@ -2613,6 +2613,9 @@ class TestPresenterArgValidation:
         ) == ToolCallPresentation(
             kind='read', title='Read a.py (from line 10)', locations=(schema.ToolCallLocation(path='a.py', line=10),)
         )
+        assert default_coding_presenter(_tool_call('read_file', {'path': 'a.py', 'limit': 20})) == ToolCallPresentation(
+            kind='read', title='Read a.py (1-20)', locations=(schema.ToolCallLocation(path='a.py'),)
+        )
         assert default_coding_presenter(
             _tool_call('read_file', {'path': 'a.py', 'offset': 1, 'limit': 20})
         ) == ToolCallPresentation(
