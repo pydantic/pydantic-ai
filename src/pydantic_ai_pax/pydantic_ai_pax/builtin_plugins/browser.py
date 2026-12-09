@@ -27,7 +27,7 @@ from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mo
 CAPABILITY_ID = 'playwright_browser'
 DESCRIPTION = (
     'High-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) '
-    'driving a managed headless Chromium for JS-heavy pages and multi-step flows.'
+    'driving a Playwright-managed Chromium for JS-heavy pages and multi-step flows.'
 )
 """The catalog line the model reads before it loads the tools."""
 

@@ -4323,7 +4323,7 @@ search, since Pax turns on no provider search. See
 [PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
 
 `/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
-`snapshot`, `click`, `type_text`, `screenshot`) driving a managed headless Chromium,
+`snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium,
 as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
 Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
 and Playwright's Chromium; enabling without the extra prints the install command, and a
