@@ -73,7 +73,7 @@ MANIFEST = 'clai2-bleeding.json'
 _COMMIT_ARCHIVE = re.compile(r'.*[/-]([0-9a-f]{40})\.tar\.gz')
 """A `main` sdist, or the commit archive earlier builds installed: the full commit ends the file name."""
 PYPI_URL = 'https://pypi.org/pypi/pydantic-ai-pax/json'
-"""Where `stable` looks when the version check is turned off, or its endpoint doesn't name a Pax release."""
+"""Where `stable` looks: every install, and the update status whenever the version check doesn't answer."""
 TIMEOUT = 10.0
 """Seconds a release lookup may take."""
 

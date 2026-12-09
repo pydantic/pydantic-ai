@@ -268,8 +268,6 @@ def test_latest_reads_pypi_and_the_bleeding_release(monkeypatch: pytest.MonkeyPa
 
     transport = httpx.MockTransport(respond)
     monkeypatch.delenv('CLAI_BLEEDING_URL', raising=False)
-    # With the version check turned off, `stable` asks PyPI and nothing else.
-    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
     assert latest('stable', transport=transport) == '0.53.0'
     assert latest('main', transport=transport) == NEWER
     monkeypatch.setenv('CLAI_BLEEDING_URL', 'http://localhost:8000/')
