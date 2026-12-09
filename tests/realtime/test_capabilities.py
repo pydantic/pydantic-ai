@@ -1045,6 +1045,23 @@ async def test_process_history_gets_its_previous_output() -> None:
     assert all(message is made for message, made in zip(session.all_messages(), outputs[1], strict=True))
 
 
+async def test_new_messages_follow_processors_that_trim_the_history() -> None:
+    """`new_messages()` start at the first message the session recorded, as a standard run's do.
+
+    So a processor that trims what came before them doesn't move the boundary into the session's own messages.
+    """
+    agent = Agent(capabilities=[ProcessHistory(lambda messages: messages[-2:])], deps_type=type(None))
+    conn = _Exchanges(_said('One.'))
+    async with agent.realtime(FakeRealtimeModel(conn), message_history=_SECRET_HISTORY).session() as session:
+        await _consume_until(aiter(session), _is_turn_complete)
+        await _until(lambda: _processed(session))
+        assert session.all_messages()[0] is _SECRET_HISTORY[1]
+        assert _replies(session.new_messages()) == ['One.']
+
+    assert session.result is not None
+    assert _replies(session.result.new_messages()) == ['One.']
+
+
 async def test_process_history_runs_as_the_session_closes() -> None:
     """What the session recorded after its last exchange is processed as it closes, before the run result is built.
 
@@ -1309,8 +1326,7 @@ async def test_sessions_without_history_processors_read_history_as_recorded() ->
         await _consume_until(aiter(session), _is_turn_complete)
         recorded = session._core.all_messages()  # pyright: ignore[reportPrivateUsage]
         assert all(message is kept for message, kept in zip(session.all_messages(), recorded, strict=True))
-
-    assert session._history_processing is None  # pyright: ignore[reportPrivateUsage]
+        assert session._history_processing is None  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_capability_native_tool_survives_native_tools_override() -> None:
