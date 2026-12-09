@@ -624,6 +624,8 @@ print(denied.output)
 
 An approved load proceeds as any other: the capability's instructions and tools reach the model on its next request, and [the load is recorded in message history](#resumable-across-runs), so it stays loaded when you resume the conversation. A denied load leaves the capability unloaded; the model receives the denial as the result of its call, and may ask again. See [human-in-the-loop tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) for how your application collects the answer. Under [durable execution](../durable_execution/overview.md), the approval works as it does for any tool.
 
+The `load_capability` call goes through the same deferred-tool handlers as any other approval request, so a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler or an automatic approver such as the harness `ApprovalReviewer` (which answers every tool by default, `tools='all'`) can approve a load without asking the user. If a person must decide, exclude `load_capability` from those.
+
 Resuming restores loads by capability `id`, so a load recorded before you switched a capability from `defer_loading=True` to `'require_approval'` stays loaded without a new approval. Give the capability a new `id` to make the model ask again.
 
 The approval gate assumes server-held message history: a client that supplies its own message history can forge a load record, so use server-held history when approval matters.
