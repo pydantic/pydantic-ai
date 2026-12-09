@@ -9,16 +9,26 @@ from pydantic import BaseModel
 
 from pydantic_ai import (
     Agent,
+    AgentStreamEvent,
     BinaryImage,
+    FinalResultEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     ModelRequest,
     ModelResponse,
     ModelSettingsDeltaPart,
+    OutputToolCallEvent,
+    OutputToolResultEvent,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     TextPart,
+    TextPartDelta,
     ThinkingPart,
+    ThinkingPartDelta,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.exceptions import ContentFilterError
@@ -771,12 +781,290 @@ async def test_zai_tool_stream_extra_body(
 
 
 @pytest.mark.parametrize(
-    'tools,output_type,prompt,tool_name',
+    'tools,output_type,prompt,expected_request_fields,expected_events',
     [
         pytest.param(
-            [weather], str, 'Use the weather tool to look up the weather in Paris.', 'weather', id='function-tool'
+            [weather],
+            str,
+            'Use the weather tool to look up the weather in Paris.',
+            snapshot(
+                [
+                    {'thinking': {'clear_thinking': False}, 'tool_stream': True},
+                    {'thinking': {'clear_thinking': False}, 'tool_stream': True},
+                ]
+            ),
+            snapshot(
+                [
+                    PartStartEvent(
+                        index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
+                    ),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' user wants')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' me')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to look')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' up the')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' weather in')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' Paris using')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' the weather')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' tool.')),
+                    PartEndEvent(
+                        index=0,
+                        part=ThinkingPart(
+                            content='The user wants me to look up the weather in Paris using the weather tool.',
+                            id='reasoning_content',
+                            provider_name='zai',
+                        ),
+                        next_part_kind='tool-call',
+                    ),
+                    PartStartEvent(
+                        index=1,
+                        part=ToolCallPart(tool_name='weather', args='{', tool_call_id='call_ba5762f87a9e4c01bea0e6e0'),
+                        previous_part_kind='thinking',
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"city": ', tool_call_id='call_ba5762f87a9e4c01bea0e6e0'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"Paris', tool_call_id='call_ba5762f87a9e4c01bea0e6e0'),
+                    ),
+                    PartDeltaEvent(
+                        index=1, delta=ToolCallPartDelta(args_delta='"}', tool_call_id='call_ba5762f87a9e4c01bea0e6e0')
+                    ),
+                    PartEndEvent(
+                        index=1,
+                        part=ToolCallPart(
+                            tool_name='weather',
+                            args='{"city": "Paris"}',
+                            tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
+                        ),
+                    ),
+                    FunctionToolCallEvent(
+                        part=ToolCallPart(
+                            tool_name='weather',
+                            args='{"city": "Paris"}',
+                            tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
+                        ),
+                        args_valid=True,
+                    ),
+                    FunctionToolResultEvent(
+                        part=ToolReturnPart(
+                            tool_name='weather',
+                            content='sunny',
+                            tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
+                            timestamp=IsDatetime(),
+                        )
+                    ),
+                    PartStartEvent(
+                        index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
+                    ),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' weather tool')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' returned "')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='sunny')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='" for')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' Paris')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='. Let')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' me relay')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' this information')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to the')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' user.')),
+                    PartEndEvent(
+                        index=0,
+                        part=ThinkingPart(
+                            content='The weather tool returned "sunny" for Paris. Let me relay this information to the user.',
+                            id='reasoning_content',
+                            provider_name='zai',
+                        ),
+                        next_part_kind='text',
+                    ),
+                    PartStartEvent(index=1, part=TextPart(content='The'), previous_part_kind='thinking'),
+                    FinalResultEvent(tool_name=None, tool_call_id=None),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' weather in')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' Paris is')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' currently **')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='sunny')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='**!')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' ☀')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='️ It')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' looks like')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' a great')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' day to')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' enjoy the')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' city.')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' Is')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' there anything')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' else you')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta="'d like")),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' to know')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='?')),
+                    PartEndEvent(
+                        index=1,
+                        part=TextPart(
+                            content="The weather in Paris is currently **sunny**! ☀️ It looks like a great day to enjoy the city. Is there anything else you'd like to know?"
+                        ),
+                    ),
+                    AgentRunResultEvent(
+                        result=AgentRunResult(
+                            output="The weather in Paris is currently **sunny**! ☀️ It looks like a great day to enjoy the city. Is there anything else you'd like to know?"
+                        )
+                    ),
+                ]
+            ),
+            id='function-tool',
         ),
-        pytest.param([], Forecast, 'Describe the weather in Paris in one sentence.', 'final_result', id='output-tool'),
+        pytest.param(
+            [],
+            Forecast,
+            'Describe the weather in Paris in one sentence.',
+            snapshot([{'thinking': {'clear_thinking': False}, 'tool_stream': True}]),
+            snapshot(
+                [
+                    PartStartEvent(
+                        index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
+                    ),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' user is')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' asking me')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to describe')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' the weather')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' in Paris')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' in one')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' sentence.')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' I have')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' a tool')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' called `')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='final_result')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='` that')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' takes a')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' "weather')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='" parameter')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='.')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' Let me')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' use it')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to provide')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' the response')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='.')),
+                    PartEndEvent(
+                        index=0,
+                        part=ThinkingPart(
+                            content='The user is asking me to describe the weather in Paris in one sentence. I have a tool called `final_result` that takes a "weather" parameter. Let me use it to provide the response.',
+                            id='reasoning_content',
+                            provider_name='zai',
+                        ),
+                        next_part_kind='tool-call',
+                    ),
+                    PartStartEvent(
+                        index=1,
+                        part=ToolCallPart(
+                            tool_name='final_result',
+                            args='{',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                        ),
+                        previous_part_kind='thinking',
+                    ),
+                    FinalResultEvent(tool_name='final_result', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"weather": ', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"Paris', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' typically', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(
+                            args_delta=' experiences a', tool_call_id='call_a18d05e208034712a1208b9f'
+                        ),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' temperate', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' climate', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' with mild', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' winters,', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(
+                            args_delta=' warm summers', tool_call_id='call_a18d05e208034712a1208b9f'
+                        ),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=', and', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' moderate', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(
+                            args_delta=' rainfall throughout', tool_call_id='call_a18d05e208034712a1208b9f'
+                        ),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' the year', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1, delta=ToolCallPartDelta(args_delta='."', tool_call_id='call_a18d05e208034712a1208b9f')
+                    ),
+                    PartDeltaEvent(
+                        index=1, delta=ToolCallPartDelta(args_delta='}', tool_call_id='call_a18d05e208034712a1208b9f')
+                    ),
+                    PartEndEvent(
+                        index=1,
+                        part=ToolCallPart(
+                            tool_name='final_result',
+                            args='{"weather": "Paris typically experiences a temperate climate with mild winters, warm summers, and moderate rainfall throughout the year."}',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                        ),
+                    ),
+                    OutputToolCallEvent(
+                        part=ToolCallPart(
+                            tool_name='final_result',
+                            args='{"weather": "Paris typically experiences a temperate climate with mild winters, warm summers, and moderate rainfall throughout the year."}',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                        ),
+                        args_valid=True,
+                    ),
+                    OutputToolResultEvent(
+                        part=ToolReturnPart(
+                            tool_name='final_result',
+                            content='Final result processed.',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                            timestamp=IsDatetime(),
+                        )
+                    ),
+                    AgentRunResultEvent(
+                        result=AgentRunResult(
+                            output=Forecast(
+                                weather='Paris typically experiences a temperate climate with mild winters, warm summers, and moderate rainfall throughout the year.'
+                            )
+                        )
+                    ),
+                ]
+            ),
+            id='output-tool',
+        ),
     ],
 )
 async def test_zai_tool_stream_streams_tool_call_arguments(
@@ -786,7 +1074,8 @@ async def test_zai_tool_stream_streams_tool_call_arguments(
     tools: list[Callable[[str], str]],
     output_type: type[str] | type[Forecast],
     prompt: str,
-    tool_name: str,
+    expected_request_fields: list[dict[str, object]],
+    expected_events: list[AgentStreamEvent | AgentRunResultEvent[str | Forecast]],
 ):
     """With `tool_stream`, GLM-5.2 streams a tool call's arguments as several deltas, for function and output tools."""
     provider = ZaiProvider(api_key=zai_api_key, http_client=request_capture.client)
@@ -794,18 +1083,5 @@ async def test_zai_tool_stream_streams_tool_call_arguments(
     async with agent.run_stream_events(prompt) as stream:
         events = [event async for event in stream]
 
-    tool_call_starts = [
-        event.part.tool_name
-        for event in events
-        if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
-    ]
-    args_deltas = [
-        event.delta.args_delta
-        for event in events
-        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ToolCallPartDelta)
-    ]
-    assert tool_call_starts == [tool_name]
-    assert len(args_deltas) > 1
-    assert {fields.get('tool_stream') for fields in zai_request_fields(request_capture)} == {True}
-    assert isinstance(events[-1], AgentRunResultEvent)
-    assert isinstance(events[-1].result.output, output_type)
+    assert zai_request_fields(request_capture) == expected_request_fields
+    assert events == expected_events
