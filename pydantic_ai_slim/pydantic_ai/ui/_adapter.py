@@ -29,6 +29,7 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
 from pydantic_ai._conversation_marks import mark_stored
+from pydantic_ai._deferred_capabilities import requires_load_approval
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -863,6 +864,30 @@ def warn_dropped_tool_results(dropped: int, *, stacklevel: int) -> None:
         UserWarning,
         stacklevel=stacklevel,
     )
+
+
+@dataclass
+class _RejectLoadApprovalsOnClientHeldHistory(AbstractCapability[AgentDepsT]):
+    """Refuses to start a run on client-held history when a capability's load needs the user's approval.
+
+    A client holding the history could send a `load_capability` exchange the server never ran, which loads the
+    capability without the approval. Checked once the run has resolved its capabilities, so a capability added
+    for the run, or nested in another, counts too.
+    """
+
+    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
+    _safe_at_runtime: ClassVar[bool] = True
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        if ids := sorted(
+            cap_id for cap_id, capability in ctx.capabilities.items() if requires_load_approval(capability)
+        ):
+            raise UserError(
+                f"`defer_loading='require_approval'` on {', '.join(map(repr, ids))} needs the conversation history "
+                'held on the server, but the client holds it here, so it could send a `load_capability` result that '
+                "loads the capability without the user's approval. "
+                "Use a `conversation_store` or `manage_message_history='server'`."
+            )
 
 
 @dataclass
@@ -1771,6 +1796,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             # client's.
             run_capabilities.append(_ServerSystemPromptReinjector(replace_existing=True, id=None))
         run_capabilities.extend(self._ui_visibility_capabilities())
+        run_capabilities.extend(self._load_approval_capabilities())
         if capabilities:
             run_capabilities.extend(capabilities)
 
@@ -1801,6 +1827,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     yield event
 
         return stream_events()
+
+    def _load_approval_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
+        """The run capability that refuses a capability whose load needs approval, when the client holds the history."""
+        return [_RejectLoadApprovalsOnClientHeldHistory()] if self._client_holds_history else []
 
     def _ui_visibility_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """The run capability that writes a non-public `default_ui_visibility` onto the tools without a setting.

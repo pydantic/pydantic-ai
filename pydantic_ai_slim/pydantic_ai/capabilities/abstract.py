@@ -414,6 +414,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     capability unloaded. The catalog line says so. A load from code, such as
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability], is the application's own
     decision and isn't gated.
+    It requires server-held message history: a client holding the history could forge the load's result, so a
+    UI adapter run on client-held history refuses to start with a `UserError`.
 
     Model settings and lifecycle hooks are registered during run setup, but only
     apply or fire once the capability is loaded.

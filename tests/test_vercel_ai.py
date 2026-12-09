@@ -15212,6 +15212,110 @@ async def test_server_message_history_drops_a_client_result_for_a_load_awaiting_
     assert conversation_view(persisted) == snapshot(['user-prompt: hi', 'call load-1'])
 
 
+def _refunds_needing_approval_agent(
+    tools_seen: list[list[str]],
+) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose model loads `refunds`, a capability whose load needs approval, then uses its tool."""
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        tools = [tool.name for tool in info.function_tools]
+        tools_seen.append(tools)
+        returned = {
+            part.tool_name for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+        }
+        if 'refund_status' not in tools:
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "refunds"}', tool_call_id='load-1')}
+        elif 'refund_status' not in returned:
+            yield {0: DeltaToolCall(name='refund_status', json_args='{}', tool_call_id='refund-1')}
+        else:
+            yield 'ok'
+
+    def refund_status() -> str:
+        return 'refunded'
+
+    refunds = Capability[None](
+        id='refunds', description='Refunds.', tools=[refund_status], defer_loading='require_approval'
+    )
+    return Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[refunds],
+    )
+
+
+async def test_client_held_history_refuses_a_capability_whose_load_needs_approval():
+    """A client holding the history could forge a `load_capability` result, so the run refuses to start."""
+    tools_seen: list[list[str]] = []
+    agent = _refunds_needing_approval_agent(tools_seen)
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[_HI]))
+
+    with pytest.raises(UserError) as exc_info:
+        async for _ in adapter.run_stream_native():
+            pass  # pragma: no cover
+
+    assert str(exc_info.value) == snapshot(
+        "`defer_loading='require_approval'` on 'refunds' needs the conversation history held on the server, but the "
+        'client holds it here, so it could send a `load_capability` result that loads the capability without the '
+        "user's approval. Use a `conversation_store` or `manage_message_history='server'`."
+    )
+    assert tools_seen == []
+
+
+async def test_server_held_history_loads_a_capability_after_approval():
+    """With the history on the server, the model's load waits on the approval, then the capability's tool is usable.
+
+    A restart from the history cut right after the approved load still has the capability loaded.
+    """
+    tools_seen: list[list[str]] = []
+    agent = _refunds_needing_approval_agent(tools_seen)
+
+    paused = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[_HI]), None, sdk_version=6)
+    assert conversation_view(paused) == snapshot(['user-prompt: hi', 'call load-1'])
+
+    approved = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolApprovalRespondedPart(
+                tool_name='load_capability',
+                tool_call_id='load-1',
+                input={'id': 'refunds'},
+                approval=ToolApprovalResponded(id='approval-load-1', approved=True),
+            )
+        ],
+    )
+    persisted = await _server_history_turn(
+        agent, SubmitMessage(id='chat', messages=[_HI, approved]), paused, sdk_version=6
+    )
+
+    assert parse_loaded_capabilities(persisted) == {'refunds'}
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: hi',
+            'call load-1',
+            "return load-1: {'message': \"Capability 'refunds' loaded. Its instructions, if any, follow.\"}",
+            'call refund-1',
+            'return refund-1: refunded',
+            'text: ok',
+        ]
+    )
+
+    # Cut right after the approved load, and restart from there with the history still on the server.
+    load_return = next(
+        index
+        for index, message in enumerate(persisted)
+        if isinstance(message, ModelRequest)
+        and any(isinstance(part, ToolReturnPart) and part.tool_call_id == 'load-1' for part in message.parts)
+    )
+    cut = persisted[: load_return + 1]
+    tools_seen.clear()
+    restarted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[_HI, _OK, _AND_NOW]), cut)
+
+    assert parse_loaded_capabilities(restarted) == {'refunds'}
+    assert 'refund_status' in tools_seen[0]
+
+
 # `useChat` makes up its own id for an assistant message when the server doesn't send one.
 _OK = UIMessage(id='client-made-up', role='assistant', parts=[TextUIPart(text='ok')])
 _AND_NOW = UIMessage(id='u2', role='user', parts=[TextUIPart(text='and now?')])
