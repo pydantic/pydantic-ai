@@ -1079,6 +1079,26 @@ async def test_process_history_runs_as_the_session_closes() -> None:
     assert 'secret' not in str(session.all_messages())
 
 
+async def test_history_processor_can_close_the_session() -> None:
+    """A processor that closes the session through `ctx.realtime_session` doesn't wait on the teardown waiting on it."""
+    closed: list[bool] = []
+
+    async def close_once(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        if not closed and (session := ctx.realtime_session) is not None:
+            closed.append(True)
+            await session.close()
+        return messages
+
+    conn = _Exchanges(_said('Hello.'))
+    agent = Agent(capabilities=[ProcessHistory(close_once)], deps_type=type(None))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            await _consume_until(aiter(session), _is_turn_complete)
+            await _until(lambda: session.closed)
+    assert closed == [True]
+    assert session.result is not None
+
+
 async def test_session_records_while_history_processors_run() -> None:
     """The session goes on recording while a processor awaits, and the processors run one at a time.
 

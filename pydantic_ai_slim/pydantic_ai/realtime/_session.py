@@ -1298,6 +1298,11 @@ class RealtimeSession:
             # for a teardown that is waiting for it, so there is nothing to wait for from this side.
             return
 
+        if self._history_processing is not None and asyncio.current_task() is self._history_processing:
+            # A history processor closing the session (through `ctx.realtime_session`): the teardown waits for the run
+            # it's in to finish, so the run can't wait for the teardown.
+            return
+
         # `asyncio.shield` lets a cancelled caller stop waiting while the teardown continues; the
         # shielded scope makes an outer *anyio* cancellation — level-triggered, re-raised at every
         # checkpoint — wait for the teardown instead of abandoning it (see `agent_docs/concurrency.md`).
