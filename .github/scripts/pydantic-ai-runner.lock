@@ -18,6 +18,7 @@ exclude-newer-span = "P7D"
 boxd = "2026-11-23T10:00:00Z"
 cassetter = false
 genai-prices = false
+google-genai = "2026-12-03T00:00:00Z"
 hatchet-sdk = "2026-12-02T00:00:00Z"
 k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 listentome = false
@@ -1301,8 +1302,8 @@ requires-dist = [
     { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
     { name = "fastmcp-tasks", marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
     { name = "genai-prices", specifier = ">=0.3.0" },
-    { name = "google-genai", marker = "extra == 'google'", specifier = ">=2.34.0,<3" },
-    { name = "google-genai", marker = "extra == 'google-realtime'", specifier = ">=2.34.0,<3" },
+    { name = "google-genai", marker = "extra == 'google'", specifier = ">=2.34.0,<4" },
+    { name = "google-genai", marker = "extra == 'google-realtime'", specifier = ">=2.34.0,<4" },
     { name = "griffelib", specifier = ">=2.0" },
     { name = "groq", marker = "extra == 'groq'", specifier = ">=0.25.0,<2" },
     { name = "hatchet-sdk", marker = "extra == 'hatchet'", specifier = ">=2.0.0,<3" },
