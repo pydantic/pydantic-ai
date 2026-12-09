@@ -2,6 +2,9 @@
 
 It must find what the scan finds, so the parity test compares it with a `SnapshotHistorySource`
 over an `InMemoryStepStore` seeded identically.
+
+Not VCR tests: the behavior is local SQLite index upkeep and excerpt rendering, with no model
+request for a cassette to cover.
 """
 
 from __future__ import annotations
@@ -494,6 +497,8 @@ class TestSqliteIndexedHistorySource:
 
         monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
         await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c1')
+        # Checked before the next search, whose refresh would replace any rows written here.
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
 
         rendered = await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c2')
         assert 'secret' not in rendered
