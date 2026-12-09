@@ -271,7 +271,7 @@ Specifically, only the `deps`, `run_id`, `conversation_id`, `metadata`, `retries
 Trying to access any other field — `model`, `prompt`, `messages`, `model_settings`, or `capabilities` — raises a `UserError` rather than returning that field's default value, so a field that didn't cross the boundary can't be mistaken for real run state. `validation_context` isn't serialized either, but it's rebuilt from the agent's `validation_context` setting the first time it's read inside an activity. A multi-modal `prompt` can carry large [`BinaryContent`][pydantic_ai.messages.BinaryContent], and carrying it would put that content in every activity payload, creating the same Temporal [payload size](#large-payloads) concern as `messages`.
 If you need one or more of these attributes to be available inside activities, you can create a [`TemporalRunContext`][pydantic_ai.durable_exec.temporal.TemporalRunContext] subclass with custom `serialize_run_context` and `deserialize_run_context` class methods and pass it as the `run_context_type` argument to [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. A subclass can opt in to carrying `prompt` if it knows its prompts are text-only.
 
-The activity's `RunContext` is rebuilt from the serialized payload, so its fields are copies: mutating them inside an activity does not affect the run. In particular, `usage` is a snapshot of the run's usage at the time the activity was scheduled. If a tool [delegates to another agent](../multi-agent-applications.md#agent-delegation) with `usage=ctx.usage`, the delegate's tokens and requests stay behind in the activity: they're missing from the parent run's [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] and are never charged against its [usage limits](../agent.md#usage-limits). To account for delegate usage, carry it yourself: return the delegate's [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] from the tool, or record it in an external store your `deps` can reach. Temporal loses these mutations unconditionally. [DBOS](dbos.md) and [Prefect](prefect.md) pass the live `RunContext` into their in-process durable units, so mutations do accrue while a step or task body actually runs — but they're lost there too whenever the body doesn't run because its recorded result is replayed (DBOS workflow recovery) or reused (a Prefect task cache hit), which makes the same code account differently from one run to the next. Don't rely on the in-process engines' behavior; a return channel that works for all three is under discussion in [pydantic-ai#6886](https://github.com/pydantic/pydantic-ai/issues/6886).
+The activity's `RunContext` is rebuilt from the serialized payload, so its fields are copies: mutating them inside an activity does not affect the run. In particular, `usage` is a snapshot of the run's usage at the time the activity was scheduled. If a tool [delegates to another agent](../multi-agent-applications.md#agent-delegation) with `usage=ctx.usage`, the delegate's tokens and requests stay behind in the activity: they're missing from the parent run's [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] and are never charged against its [usage limits](../agent.md#usage-limits). To account for delegate usage, carry it yourself: return the delegate's [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] from the tool, or record it in an external store your `deps` can reach. Temporal loses these mutations in an activity unconditionally; a tool that runs as a [child workflow](#usage-and-usage-limits) instead does return its usage to the parent run. [DBOS](dbos.md) and [Prefect](prefect.md) pass the live `RunContext` into their in-process durable units, so mutations do accrue while a step or task body actually runs — but they're lost there too whenever the body doesn't run because its recorded result is replayed (DBOS workflow recovery) or reused (a Prefect task cache hit), which makes the same code account differently from one run to the next. Don't rely on the in-process engines' behavior. Carrying usage back from these units on all three engines is tracked in [pydantic-ai#16262](https://github.com/pydantic/pydantic-ai/issues/16262).
 
 If you don't pass `run_id` or `conversation_id` to [`Agent.run()`][pydantic_ai.agent.Agent.run] in a workflow, the defaults are derived from the workflow run rather than generated at random, so they stay the same when Temporal replays the workflow on another worker, and every activity of the run sees the same IDs as the run's result. Workflows started before Pydantic AI derived these defaults for agents without a workspace keep random IDs, so that their histories replay unchanged.
 
@@ -499,7 +499,11 @@ As a last resort, if the bytes genuinely need to sit in the workflow history, ra
 
 [`Agent.run_stream()`][pydantic_ai.agent.Agent.run_stream], [`Agent.run_stream_events()`][pydantic_ai.agent.Agent.run_stream_events], and [`Agent.iter()`][pydantic_ai.agent.Agent.iter] work inside a Temporal workflow, but their events are buffered rather than delivered in real time. The model stream runs inside the durable activity, and once the activity completes the workflow replays its final response: each part arrives as one [`PartStartEvent`][pydantic_ai.messages.PartStartEvent] carrying its full content, rather than as the deltas the model streamed, so the deltas aren't recorded in the activity's result.
 
-For handlers with I/O side effects, pass `event_stream_handler=` to [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. Model events are delivered live inside each model-request activity, while each tool event is delivered in its own event-handler activity. As with any Temporal activity, a handler may run more than once if an activity retries, so keep its side effects idempotent. A [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] gets its own activity too, except in a history recorded by an earlier version, which didn't hand it to the handler and replays the same way: a `workflow.patched()` marker tells the two apart. A retried activity streams its response again under the same [`response_id`][pydantic_ai.messages.ModelResponseOrigin.response_id], and each model event's [`origin`](../agent.md#replaced-responses) records which execution of the activity streamed it, so a handler can tell the executions apart.
+For handlers with I/O side effects, pass `event_stream_handler=` to [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. Model events are delivered live inside each model-request activity. Tool call events that are ready together cross the durable boundary in one event-handler activity, and every other event, including each tool result, crosses in an activity of its own. The handler is still invoked once for each event, in order, and tools keep running while call events are being handled. A burst's activity gets the `start_to_close_timeout` and `schedule_to_close_timeout` of `event_stream_handler_activity_config` once per event it carries, and shares its retry policy: a retry handles every event of the burst again. Other durable execution engines deliver each tool event in its own durable unit. As with any Temporal activity, a handler may run more than once if an activity retries, so keep its side effects idempotent. A [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] gets its own activity too, except in a history recorded by an earlier version, which didn't hand it to the handler and replays the same way: a `workflow.patched()` marker tells the two apart. A retried activity streams its response again under the same [`response_id`][pydantic_ai.messages.ModelResponseOrigin.response_id], and each model event's [`origin`](../agent.md#replaced-responses) records which execution of the activity streamed it, so a handler can tell the executions apart.
+
+!!! warning "Compatibility impact: rolling upgrades with an event stream handler"
+
+    Batched event-handler activities are recorded with the `pydantic_ai:batched_event_dispatch` patch marker. An upgraded worker replaying a history from before the upgrade finds no marker and keeps the original per-event activity sequence, so in-flight workflows replay as before. A worker on an older version can't decode a batched event-handler activity or replay a history that carries the marker, so upgrade every worker before new workflows start.
 
 !!! warning "Compatibility impact: upgrading across v2.60.0 or v2.62.0 with an event stream handler"
 
@@ -1100,6 +1104,32 @@ Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but onl
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a workflow are held to the same rule, as they also arrive after the agent's activities were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's activity a tool call is dispatched to.
 
+### Limiting Tool Concurrency
+
+Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound the number of tool activities
+scheduled concurrently by each workflow:
+
+```python {title="temporal_tool_concurrency.py"}
+from pydantic_ai import Agent
+from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+agent = Agent(
+    'openai:gpt-5',
+    name='bounded_agent',
+    max_tool_concurrency=8,
+    capabilities=[TemporalDurability()],
+)
+```
+
+Use an integer or [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit], which creates a fresh limiter
+for every run and is safe for workflow replay. Do not pass a process-shared concurrency limiter
+unless its acquisition behavior is deterministic under Temporal workflow replay.
+
+Tool execution ordering remains controlled by
+[`Agent.parallel_tool_call_execution_mode()`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode].
+Temporal needs no durability-specific ordering setting: its default parallel completion order is
+recorded in workflow history and replays deterministically.
+
 ## Activity Configuration
 
 Temporal activity configuration, like timeouts and retry policies, can be customized by passing [`temporalio.workflow.ActivityConfig`](https://python.temporal.io/temporalio.workflow._activities.ActivityConfig.html) objects to the [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] constructor:
@@ -1250,17 +1280,30 @@ runs as deterministic workflow code, so it must delegate I/O to durable operatio
 agent's activities. Child workflows are not supported for sync, dynamic, or MCP tools.
 
 The child gets copies of what crosses into it, just like an activity: the tool arguments, `deps`, and
-the [run context](#agent-run-context-and-dependencies), including its `usage`. Only the tool's result
-comes back, so changes the child makes to `deps` or `ctx.usage` are lost, and a nested run given
-`usage=ctx.usage` adds its usage to the child's copy, not to the parent run's. A tool that runs in the
-workflow itself, with [`'temporal': False`](#per-tool-activity-config), shares the parent run's live
-`deps` and `RunContext` instead. So a per-run budget the tool keeps in `deps`, like a cap on how often
-it runs, stops working when the tool moves from the workflow into a child workflow. Enforce it from the
-parent: in a tool hook like `before_tool_execute`, which runs in the parent's workflow code with its
-live `deps`, or with [usage limits](../agent.md#usage-limits) on the nested run, as in the example below.
-Carrying usage back across durable boundaries is discussed in
-[pydantic-ai#6886](https://github.com/pydantic/pydantic-ai/issues/6886), and what nested runs inherit
-from their parent in [pydantic-ai#13135](https://github.com/pydantic/pydantic-ai/issues/13135).
+the [run context](#agent-run-context-and-dependencies), including its `usage`. The tool's result comes
+back, along with the usage the child added to `ctx.usage`, so changes the child makes to `deps` or other
+run context fields are lost. A tool that runs in the workflow itself, with
+[`'temporal': False`](#per-tool-activity-config), shares the parent run's live `deps` and `RunContext`
+instead. So a per-run budget the tool keeps in `deps`, like a cap on how often it runs, stops working
+when the tool moves from the workflow into a child workflow. Enforce it from the parent, in a tool hook
+like `before_tool_execute`, which runs in the parent's workflow code with its live `deps`, as in the
+example below. What nested runs inherit from their parent is discussed in
+[pydantic-ai#13135](https://github.com/pydantic/pydantic-ai/issues/13135).
+
+#### Usage and usage limits
+
+Usage the child adds to `ctx.usage`, for example through a nested run given `usage=ctx.usage`, is added
+to the parent run's usage when the child's result arrives, including a `ModelRetry` or another
+control-flow exception. The parent's [token and cost limits](../agent.md#usage-limits) are checked right
+then, its request limit before its next request, and its tool call limit before the next batch of tool
+calls the model requests.
+
+- Inside the child, usage starts from the parent's usage when the child started. Parallel children don't
+  see each other's usage, so together they can exceed a limit before the parent raises
+  [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded].
+- A child workflow that fails returns no usage, and neither does a failed attempt that Temporal retries.
+- A workflow history recorded by an earlier version replays without adding the usage: a
+  `workflow.patched()` marker tells the two apart.
 
 Control-flow exceptions the tool body raises, like [`ModelRetry`][pydantic_ai.exceptions.ModelRetry],
 [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred],

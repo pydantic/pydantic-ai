@@ -178,6 +178,7 @@ with try_import() as starlette_import_successful:
         SubmitMessage,
         TextUIPart,
         ToolApprovalRequested,
+        ToolApprovalRequestedPart,
         ToolApprovalResponded,
         ToolApprovalRespondedPart,
         ToolInputAvailablePart,
@@ -6383,6 +6384,64 @@ async def test_adapter_dump_messages():
     )
 
 
+async def test_adapter_dump_messages_when_a_response_reuses_a_tool_call_id():
+    """A `tool_call_id` is unique within a response, not within a conversation, so each call keeps its own result.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='first')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_0')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-ONE', tool_call_id='call_0')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 2}, tool_call_id='call_0')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-TWO', tool_call_id='call_0')]),
+    ]
+
+    outputs = [
+        part.output
+        for message in VercelAIAdapter.dump_messages(messages)
+        if message.role == 'assistant'
+        for part in message.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    ]
+
+    assert outputs == ['RESULT-ONE', 'RESULT-TWO']
+
+
+async def test_adapter_dump_messages_when_results_span_two_requests():
+    """One response's returns can ride in more than one consecutive request, so the dump keeps all of them.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='first')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_a'),
+                ToolCallPart(tool_name='lookup', args={'q': 2}, tool_call_id='call_b'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-A', tool_call_id='call_a')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-B', tool_call_id='call_b')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 3}, tool_call_id='call_a')]),
+    ]
+
+    # Reusing the first ID must leave the final call pending.
+    dumped = VercelAIAdapter.dump_messages(messages, sdk_version=5)
+    assert isinstance(dumped[-1].parts[-1], ToolInputAvailablePart)
+    assert isinstance(VercelAIAdapter.dump_messages(messages, sdk_version=6)[-1].parts[-1], ToolApprovalRequestedPart)
+
+    outputs = [
+        part.output
+        for message in dumped
+        if message.role == 'assistant'
+        for part in message.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    ]
+
+    assert outputs == ['RESULT-A', 'RESULT-B']
+
+
 async def test_adapter_dump_messages_omits_unset_optional_fields(tiny_image: BinaryImage):
     """The AI SDK's `validateUIMessages` rejects `null` for optional part fields, so unset ones are omitted."""
     messages: list[ModelMessage] = [
@@ -9305,6 +9364,53 @@ async def test_from_request_threads_allow_uploaded_files(allow_uploaded_files: b
             sanitized = adapter.sanitize_messages(adapter.messages)
         sanitized_part = message_part(sanitized, UserPromptPart)
         assert sanitized_part.content == snapshot(['Quote the document exactly.'])
+
+
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        'https://GENERATIVELANGUAGE.googleapis.com/v1/files/abc123',
+        'files/abc123',
+        'https://storage.googleapis.com/bucket/uploads/u1/report.pdf',
+    ],
+)
+@pytest.mark.parametrize('allow_uploaded_files', [False, True])
+def test_provider_file_url_parts_follow_allow_uploaded_files(url: str, allow_uploaded_files: bool):
+    """A file part naming a file the model provider resolves with the application's credentials is dropped unless
+    `allow_uploaded_files` is set; a public file URL next to it is kept either way."""
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[
+            UIMessage(
+                id='msg1',
+                role='user',
+                parts=[
+                    FileUIPart(media_type='application/pdf', url=url),
+                    FileUIPart(media_type='application/pdf', url='https://example.com/report.pdf'),
+                    TextUIPart(text='Quote the documents exactly.'),
+                ],
+            )
+        ],
+    )
+    adapter = VercelAIAdapter(
+        agent=Agent(model=TestModel()), run_input=run_input, allow_uploaded_files=allow_uploaded_files
+    )
+
+    if allow_uploaded_files:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    content = message_part(sanitized, UserPromptPart).content
+    assert isinstance(content, list)
+    urls = [item.url for item in content if isinstance(item, DocumentUrl)]
+    expected = [url, 'https://example.com/report.pdf'] if allow_uploaded_files else ['https://example.com/report.pdf']
+    assert urls == expected
 
 
 async def test_from_request_preserve_file_data_deprecated_alias():
