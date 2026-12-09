@@ -360,6 +360,8 @@ print(result.output)
 #> The capital of France is Paris.
 ```
 
+Stav reports what it billed for each request on the response's `usage`, as `cost` in the workspace's currency and `cost_currency`, for example `EUR` or `NOK`. Pydantic AI keeps both in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] for Chat Completions and Responses, streamed or not. They aren't converted into [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost], which is in US dollars.
+
 ## Together AI
 
 Go to [Together.ai](https://www.together.ai/) and create an API key in your account settings.

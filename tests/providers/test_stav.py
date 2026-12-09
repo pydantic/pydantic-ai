@@ -1,4 +1,6 @@
+import json
 import re
+from typing import Any, Literal
 
 import pytest
 
@@ -11,7 +13,9 @@ with try_import() as imports_successful:
     import openai
 
     from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.stav import StavProvider
 
 
@@ -160,3 +164,109 @@ def test_stav_openai_client_with_region() -> None:
     openai_client = openai.AsyncOpenAI(api_key='api-key', base_url='https://api.stav.ai/v1')
     with pytest.raises(UserError, match=re.escape('Cannot set `region` together with `openai_client`')):
         StavProvider(openai_client=openai_client, region='eu')  # pyright: ignore[reportCallIssue]
+
+
+_BILL = {'cost': 0.0084, 'cost_currency': 'EUR'}
+_USAGE = {'prompt_tokens': 12, 'completion_tokens': 3, 'total_tokens': 15, **_BILL}
+_RESPONSES_USAGE = {'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, **_BILL}
+
+
+def _sse(events: list[dict[str, Any]]) -> httpx2.Response:
+    body = ''.join(f'data: {json.dumps(event)}\n\n' for event in events) + 'data: [DONE]\n\n'
+    return httpx2.Response(200, content=body, headers={'content-type': 'text/event-stream'})
+
+
+def _billed_answer(api: Literal['chat', 'responses'], stream: bool) -> httpx2.Response:
+    """A Stav answer carrying its bill on `usage`, where Stav's docs say each API and mode reports it."""
+    model = 'mistral-ai/mistral-large-4'
+    if api == 'chat':
+        chunk = {'id': 'chatcmpl-1', 'object': 'chat.completion.chunk', 'created': 0, 'model': model}
+        if not stream:
+            message = {'index': 0, 'message': {'role': 'assistant', 'content': 'Paris'}, 'finish_reason': 'stop'}
+            return httpx2.Response(
+                200,
+                json={**chunk, 'object': 'chat.completion', 'choices': [message], 'usage': _USAGE},
+            )
+        # The bill arrives on the last chunk, which has no choices.
+        return _sse(
+            [
+                {**chunk, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Paris'}}]},
+                {**chunk, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+                {**chunk, 'choices': [], 'usage': _USAGE},
+            ]
+        )
+    message: dict[str, Any] = {
+        'id': 'msg-1',
+        'type': 'message',
+        'role': 'assistant',
+        'status': 'completed',
+        'content': [{'type': 'output_text', 'text': 'Paris', 'annotations': []}],
+    }
+    response: dict[str, Any] = {
+        'id': 'resp-1',
+        'object': 'response',
+        'created_at': 0,
+        'model': model,
+        'status': 'completed',
+        'output': [message],
+        'usage': _RESPONSES_USAGE,
+    }
+    if not stream:
+        return httpx2.Response(200, json=response)
+    # The bill arrives on `response.completed`, with the whole response.
+    return _sse(
+        [
+            {
+                'type': 'response.created',
+                'response': {**response, 'status': 'in_progress', 'output': [], 'usage': None},
+            },
+            {'type': 'response.output_item.added', 'output_index': 0, 'item': {**message, 'content': []}},
+            {
+                'type': 'response.output_text.delta',
+                'output_index': 0,
+                'content_index': 0,
+                'item_id': 'msg-1',
+                'delta': 'Paris',
+            },
+            {'type': 'response.completed', 'response': response},
+        ]
+    )
+
+
+@pytest.mark.parametrize('api', ['chat', 'responses'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('provider_name', 'expected'),
+    [('stav', _BILL), ('openai', {})],
+)
+async def test_stav_bill_in_provider_details(
+    allow_model_requests: None,
+    api: Literal['chat', 'responses'],
+    stream: bool,
+    provider_name: str,
+    expected: dict[str, Any],
+):
+    """Stav's billed `usage.cost` and `usage.cost_currency` reach `provider_details`, streamed or not.
+
+    The same answer from an OpenAI-compatible API whose profile doesn't name these fields keeps them out.
+
+    Not a VCR test: recording needs a Stav workspace, and the claim is about where fields of the response body
+    end up, which a mock transport serves as Stav's docs describe them.
+    """
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: _billed_answer(api, stream))) as client:
+        provider = (
+            StavProvider(api_key='api-key', http_client=client)
+            if provider_name == 'stav'
+            else OpenAIProvider(api_key='api-key', base_url='https://api.example.com/v1', http_client=client)
+        )
+        model_class = OpenAIChatModel if api == 'chat' else OpenAIResponsesModel
+        agent = Agent(model_class('mistral-ai/mistral-large-4', provider=provider))
+        if stream:
+            async with agent.run_stream('What is the capital of France?') as result:
+                await result.get_output()
+            response = result.all_messages()[-1]
+        else:
+            response = (await agent.run('What is the capital of France?')).response
+
+    assert isinstance(response, ModelResponse)
+    assert {key: value for key, value in (response.provider_details or {}).items() if key in _BILL} == expected
