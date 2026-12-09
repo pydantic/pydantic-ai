@@ -344,7 +344,9 @@ def test_coder_loads_from_agent_spec() -> None:
 def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() -> None:
     with pytest.warns(HarnessDeprecationWarning, match='workspace'):
         assert isinstance(Coder[None].from_spec('./project'), Coder)
-    assert isinstance(Coder[None].from_spec(task_control=TaskControl()), Coder)
+    control = TaskControl()
+    coder = Coder[None].from_spec(task_control=control)
+    assert next(c for c in coder.capabilities if isinstance(c, SubAgents)).task_control is control
 
 
 @pytest.mark.parametrize('flag', ['unrestricted_filesystem', 'caching', 'strict'])
