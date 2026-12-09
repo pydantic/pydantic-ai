@@ -4,10 +4,16 @@ description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy
 
 # Legacy CLI
 
-Pydantic AI's legacy command line interface is `clai` (pronounced "clay"). You can use it to chat with various LLMs and quickly get answers, right from the command line, or spin up a uvicorn server to chat with your Pydantic AI agents from your browser.
+`clai` (pronounced "clay") is Pydantic AI's legacy command line interface for chatting with LLMs from
+the terminal. This page is the reference: how to install and run it, every flag, choosing a model, loading MCP
+servers from a configuration file, running a custom agent, and reusing message history.
 
-!!! note "Start new terminal work in Pax"
-    [Pax](harness/pax.md) is a coding agent TUI that runs any Pydantic AI agent with `--agent`, and a headless mode, `pax -p "..."`, for one prompt and one answer. `clai` is still how you serve the [Web Chat UI](web.md) with `clai web` and what [`to_cli_sync()`](#custom-agents) opens from your own code. New work in the terminal belongs in Pax.
+!!! warning "`clai` is deprecated in favour of Pax"
+    `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md)
+    (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent or [agent spec](agent-spec.md) file with
+    `pax --agent module:agent` (`--web` for your browser), and one prompt with `pax -p "..."`.
+    [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not
+    deprecated.
 
 ## Installation
 
@@ -148,8 +154,12 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-Both run the same chat interface as `clai`, so an agent with tools shows each call as it runs and
-marks it done when the result arrives, exactly as described under [CLI Usage](#cli-usage).
+With [Pax](harness/pax.md) installed (`pydantic-ai-pax`), both open Pax's terminal on the agent with no Pax
+plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session follows Pax's own
+behaviour (workspace trust prompt, saved sessions, `!` shell lines). `prog_name`, `message_history`, `model`,
+`model_settings` and an active `agent.override()` have no Pax equivalent, so any of them, or not having Pax, runs the
+same chat interface as `clai`: an agent with tools shows each call as it runs and marks it done
+when the result arrives, exactly as described under [CLI Usage](#cli-usage).
 
 ### Message History
 
