@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import httpx2
 import pytest
@@ -21,9 +20,9 @@ def install_transport(
         requests.append(request)
         return handler(request)
 
-    def get(url: str, **kwargs: Any) -> httpx2.Response:
+    def get(url: str, *, headers: dict[str, str], timeout: httpx2.Timeout) -> httpx2.Response:
         with httpx2.Client(transport=httpx2.MockTransport(record)) as client:
-            return client.get(url, **kwargs)
+            return client.get(url, headers=headers, timeout=timeout)
 
     monkeypatch.setattr(_version_check.httpx2, 'get', get)
     return requests

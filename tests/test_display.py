@@ -432,6 +432,21 @@ def test_render_banner_announcing_the_version_check(render: Callable[..., str]):
 """)
 
 
+def test_render_banner_announces_the_check_under_the_hide_line(render: Callable[..., str]):
+    assert render(announce_version_check=True) == snapshot("""\
+                 HEADING
+
+      / \\        agent: support_agent • model: openai:gpt-5.6-sol • tools: 2 • capabilities: 0
+     /   \\
+   /___.___\\     observability: off — see every model and tool call live, with cost
+  /    |    \\      set it up free with Pydantic Logfire: uvx logfire-cli wizard --task pydantic-ai
+/      |      \\    or use any OpenTelemetry backend: https://pydantic.dev/docs/ai/logfire/#otel
+`---.._|_..---'
+                 goes away once observability is on — or PYDANTIC_AI_NO_BANNER=1
+                 checks for updates daily from the next run — or PYDANTIC_AI_NO_VERSION_CHECK=1\
+""")
+
+
 def test_render_banner_with_two_colored_updates(render: Callable[..., str]):
     banner = render(
         updates=[('pydantic-ai', '2.46.0'), ('pydantic-ai-harness', '0.8.0')],

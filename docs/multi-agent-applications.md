@@ -14,6 +14,26 @@ There are roughly five levels of complexity when building applications with Pyda
 
 Of course, you can combine multiple strategies in a single application.
 
+## Which one do you need? {#choosing}
+
+Each level adds more code to write and more moving parts to understand than the one above it. Start at the top and
+stop at the first row that fits.
+
+| Approach | Use it when | Do not use it when |
+|---|---|---|
+| **Single agent with tools** | One model decides which tools to call: one set of instructions, one output type, one model choosing between them. This covers most applications. | Separate steps need different instructions, different output types, or different models, and you are encoding that choice in one prompt. |
+| **[Agent delegation](#agent-delegation)** | A sub-task has its own instructions and output type, and the parent should keep control of the conversation. The parent's model decides when to call it. | You need to decide in code which agent runs next, or the parent should not be able to skip the step. |
+| **[Programmatic hand-off](#programmatic-agent-hand-off)** | Your code decides the order, so the choice is a branch in Python rather than a model decision, and each agent keeps its own message history. | The order is data-dependent enough that you want the transitions typed and diagrammed rather than spread through your code. |
+| **[Graph based control flow](graph.md)** | The flow has states and transitions you want to name, inspect, test and resume as a unit, and it is complex enough that reading the Python no longer tells you the shape. | A linear sequence of calls would do. A graph is more to write and more to read. |
+| **[Deep Agents](#deep-agents)** | The work is open-ended and long-running, with planning, file edits and sub-tasks the model schedules itself. | The task has a known shape. An autonomous planner is harder to predict and to cost than a loop you wrote. |
+
+**None of these is durable on its own.** A run in flight dies with the process at every level above. If starting a run
+over would repeat expensive work or re-fire side effects, you have two options, and neither is a sixth shape:
+[`StepPersistence`](harness/step-persistence.md) (Harness) continues from the last settled step in the same process or
+another one, and a [durable execution](durable_execution/overview.md) engine takes over the scheduling as well.
+Durability is a property you add to whichever shape you chose.
+[Going to Production](production.md#crash) covers what a crash costs and when that trade is worth it.
+
 ## Agent delegation
 
 "Agent delegation" refers to the scenario where an agent delegates work to another agent, then takes back control when the delegate agent (the agent called from within a tool) finishes.
@@ -31,7 +51,7 @@ You'll generally want to pass [`ctx.usage`][pydantic_ai.tools.RunContext.usage] 
 [Cancellation](agent.md#cancellation-and-sub-agents) is run-scoped: a delegate agent cancelling itself surfaces to the parent as a failed tool return rather than cancelling the parent, and a shared [`CancellationToken`][pydantic_ai.CancellationToken] cancels a whole tree of runs at once.
 
 !!! note "Multiple models"
-    Agent delegation doesn't need to use the same model for each agent. If you choose different models within a run, the final [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] still accumulates any per-response cost that could be calculated. However, monetary cost cannot be reconstructed from its aggregate token counts because models may have different pricing. You can use [`UsageLimits`][pydantic_ai.usage.UsageLimits] — including `cost_limit`, `request_limit`, `total_tokens_limit`, and `tool_calls_limit` — to avoid unexpected costs or runaway tool loops.
+    Agent delegation doesn't need to use the same model for each agent. If you choose different models within a run, the final [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] still accumulates any per-response cost that could be calculated. However, monetary cost cannot be reconstructed from its aggregate token counts because models may have different pricing; to see what each model cost, group the responses' own costs, as in [Cost per model](#cost-per-model). You can use [`UsageLimits`][pydantic_ai.usage.UsageLimits] — including `cost_limit`, `request_limit`, `total_tokens_limit`, and `tool_calls_limit` — to avoid unexpected costs or runaway tool loops.
 
 ```python {title="agent_delegation_simple.py"}
 from pydantic_ai import Agent, RunContext, UsageLimits
@@ -91,7 +111,7 @@ _(This example is complete, it can be run "as is")_
     The parent agent can still be started with `run_sync()`, as in the example above; only the delegating function has to be `async def`. If it also needs to do blocking work, keep it `async def` and push just that part into [`asyncio.to_thread()`][asyncio.to_thread].
 
 !!! note "Delegation inside a Temporal workflow"
-    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
+    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. A tool running as a [Temporal child workflow](durable_execution/temporal.md#usage-and-usage-limits) does carry it back. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
 
 The control flow for this example is pretty simple and can be summarised as follows:
 
@@ -210,6 +230,70 @@ graph TD
   joke_factory --> joke_selection_agent
   joke_selection_agent --> END
 ```
+
+### Cost per model
+
+[`result.usage`][pydantic_ai.agent.AgentRunResult.usage] adds up the cost of every model in the run, but doesn't break it down by model. Each [`ModelResponse`][pydantic_ai.messages.ModelResponse] carries the cost of its own request in [`usage.cost`][pydantic_ai.usage.RequestUsage.cost] and the model that answered in [`model_name`][pydantic_ai.messages.ModelResponse.model_name], so sum the costs by model name over the messages each run added: the parent's [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] and the delegate's. The delegate's messages aren't in the parent's history, so keep them from inside the tool:
+
+```python {title="agent_delegation_cost_per_model.py"}
+from collections import defaultdict
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext
+
+
+@dataclass
+class DelegateMessages:
+    messages: list[ModelMessage] = field(default_factory=list[ModelMessage])
+
+
+joke_selection_agent = Agent(
+    '{{ openai:medium }}',
+    name='joke_selection_agent',
+    deps_type=DelegateMessages,
+    instructions=(
+        'Use the `joke_factory` to generate some jokes, then choose the best. '
+        'You must return just a single joke.'
+    ),
+)
+joke_generation_agent = Agent(
+    '{{ google:medium }}', name='joke_generation_agent', output_type=list[str]
+)
+
+
+@joke_selection_agent.tool
+async def joke_factory(ctx: RunContext[DelegateMessages], count: int) -> list[str]:
+    r = await joke_generation_agent.run(
+        f'Please generate {count} jokes.', usage=ctx.usage
+    )
+    ctx.deps.messages.extend(r.new_messages())  # (1)!
+    return r.output
+
+
+delegate = DelegateMessages()
+result = joke_selection_agent.run_sync('Tell me a joke.', deps=delegate)
+
+cost_by_model: defaultdict[str, Decimal] = defaultdict(Decimal)
+for message in [*result.new_messages(), *delegate.messages]:  # (2)!
+    if (
+        isinstance(message, ModelResponse)
+        and message.model_name
+        and message.usage.cost is not None  # (3)!
+    ):
+        cost_by_model[message.model_name] += message.usage.cost
+print(dict(cost_by_model))
+#> {'{{ openai:medium.name }}': Decimal('0.00042'), '{{ google:medium.name }}': Decimal('0.0001125')}
+print(sum(cost_by_model.values()) == result.usage.cost)  # (4)!
+#> True
+```
+
+1. Keep the delegate's messages each time the tool runs. A tool the model calls more than once adds each run's messages.
+2. `new_messages()` leaves out a `message_history` passed to the run, whose responses earlier runs paid for. Use `all_messages()` to count the whole conversation instead; the sum then no longer equals `result.usage.cost`, which covers this run only.
+3. `cost` is `None` for a response whose model or provider [genai-prices](https://github.com/pydantic/genai-prices) can't price.
+4. With `usage=ctx.usage`, the run's total includes the delegate's requests, so here the costs by model add up to it. A response a capability rejected, like one a [`ModelFallback`](capabilities/model-fallback.md) response handler rejected, counts toward the total but isn't in the messages: the response that answered lists it in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts].
+
+Under [Temporal](durable_execution/temporal.md), the tool runs in an activity with a copy of `deps`, so the delegate's messages it keeps there don't reach the workflow, and the breakdown leaves out the delegate's responses. The delegate's usage is left out of `result.usage` the same way: see [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
 
 ## Programmatic agent hand-off
 

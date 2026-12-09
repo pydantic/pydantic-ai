@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
+from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
@@ -29,6 +30,7 @@ from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
 from coverage import Coverage
 from genai_prices.types import ModelInfo, ModelPrice, PriceContext
+from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
@@ -295,6 +297,24 @@ def google_user_agents(request: httpx2.Request) -> list[str]:
         )
         for value in request.headers.get_list('user-agent')
     ]
+
+
+def google_genai_merges_user_agent_spellings() -> bool:
+    """Whether google-genai folds a client's `User-Agent`, in any spelling, into its own lowercase `user-agent`.
+
+    From 3.4. Earlier releases keep the caller's spelling as a second key, so the request sends two user-agent lines.
+    """
+    return Version(version('google-genai')) >= Version('3.4.0')
+
+
+def caller_client_api_version() -> str:
+    """The Gemini API version requests reach through a client the caller built without setting one.
+
+    `v1beta`, google-genai 2's default, which Pydantic AI also sends per request from google-genai 3.7, the first
+    release that reports whether the caller set a version. 3.0 to 3.6 leave the client on their default, `v1`.
+    """
+    sdk_version = Version(version('google-genai'))
+    return 'v1' if Version('3') <= sdk_version < Version('3.7') else 'v1beta'
 
 
 SNAPSHOT_BYTES_COLLAPSE_THRESHOLD = 50
@@ -760,6 +780,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
     'tests/harness/daytona_sandbox/fake_daytona.py',
@@ -2192,6 +2213,16 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
             elif isinstance(part, (UserPromptPart, SystemPromptPart, TextPart)):  # pragma: no branch
                 view.append(f'{part.part_kind}: {part.content}')
     return view
+
+
+def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
 
 
 def server_history_agent(
