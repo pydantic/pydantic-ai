@@ -39,7 +39,7 @@ def windows_program(name: str, *, pathext: bool = False) -> str | None:
 
 
 def _program_files(name: str, *, pathext: bool) -> list[str]:
-    """The file names `windows_program` looks for in each directory, in order."""
+    """The file names to look for in one directory for the program `name`, in order."""
     if not pathext:
         return [name if ntpath.splitext(name)[1] else f'{name}.exe']
     # What `shutil.which` assumes when `PATHEXT` is unset.
