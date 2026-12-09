@@ -1660,6 +1660,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if previous_response_id or conversation_id
             else set[str]()
         )
+        # Results leading a trimmed conversation answer calls of the stored response before them, which
+        # `previous_response_id` names on the other chain.
+        anchor = (
+            messages[len(messages) - len(new_messages) - 1] if conversation_id and new_messages != messages else None
+        )
+        restore_response_id = previous_response_id or (
+            anchor.provider_response_id if isinstance(anchor, ModelResponse) else None
+        )
         messages = new_messages
         if not sends_effort_changes:
             messages = _without_model_settings_deltas(messages)
@@ -1669,6 +1677,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings,
             wire_request_parameters,
             previous_response_id=previous_response_id,
+            restore_response_id=restore_response_id,
             server_computer_calls=server_computer_calls,
             server_tool_search_call_ids=server_tool_search_call_ids,
         )
@@ -3002,6 +3011,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         *,
         standing_prompt_retained: bool = True,
         previous_response_id: str | None = None,
+        restore_response_id: str | None = None,
         server_computer_calls: dict[str, ToolCallPart] | None = None,
         server_tool_search_call_ids: Set[str] = frozenset(),
     ) -> tuple[str | Omit, list[responses.ResponseInputItemParam]]:
@@ -3020,7 +3030,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # duplicate the standing prompt. The re-compaction path passes `False`: retention decayed
         # across a second compaction in probing, so each freshly built window plants it explicitly.
         messages = self._trim_before_compaction(messages, standing_prompt_retained=standing_prompt_retained)
-        messages = self._restore_response_scoped_tool_call_ids(messages, previous_response_id=previous_response_id)
+        messages = self._restore_response_scoped_tool_call_ids(
+            messages, previous_response_id=restore_response_id or previous_response_id
+        )
         profile = self.profile
         context = _ResponsesMapMessagesContext(
             messages=messages,
