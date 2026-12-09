@@ -390,7 +390,7 @@ def _walk_binary_content(
 ) -> object:
     """Walk `value` replacing its media: with `media_part`'s message part, or, without one, `BinaryContent` redacted.
 
-    `redact` also drops the base64 data an MCP Apps record in a `ToolReturn`'s or tool return part's metadata keeps in
+    `redact` also drops the base64 data MCP records in a `ToolReturn`'s or tool return part's metadata keep in
     wire form.
     """
     try:
@@ -414,7 +414,7 @@ def _replace_binary_content(
         return _replace_in_container(value, active, media_part, redact)
 
     from pydantic_ai._deferred import DeferredToolRequests
-    from pydantic_ai._mcp_apps import redact_mcp_app_binary
+    from pydantic_ai._mcp_apps import redact_mcp_metadata_binary
     from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
 
     if media_part is not None and is_multi_modal_content(value):
@@ -447,7 +447,7 @@ def _replace_binary_content(
                 return {
                     'return_value': walk(value.return_value),
                     'content': walk(value.content),
-                    'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
+                    'metadata': walk(redact_mcp_metadata_binary(value.metadata) if redact else value.metadata),
                     # Tool names, so never binary.
                     'tools': value.tools,
                     'kind': value.kind,
@@ -462,7 +462,9 @@ def _replace_binary_content(
                     return part
                 redact_walk = partial(_replace_binary_content, active=active, media_part=None, redact=True)
                 return replace(
-                    part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
+                    part,
+                    content=redact_walk(part.content),
+                    metadata=redact_walk(redact_mcp_metadata_binary(part.metadata)),
                 )
             case _:
                 # Only `DeferredToolRequests` survives the guards above. It carries the metadata a deferring

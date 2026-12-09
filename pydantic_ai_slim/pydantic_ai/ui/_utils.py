@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any, Final, TypeVar, assert_never, overload
 
 from pydantic_ai import messages as _messages
-from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
+from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCP_RESULT_METADATA_KEY, MCPAppToolResult
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     BaseToolReturnPart,
@@ -175,8 +175,8 @@ def client_tool_return(part: _ReturnPartT, visibility: ToolUIVisibility) -> _Ret
     """`part` as a client is sent it under `visibility`: `None` when it is `'private'`.
 
     A `'redacted'` return's content becomes the placeholder, a retry loses the feedback it carries, a native return
-    loses the provider's details, and the MCP Apps record, which holds the full result, leaves the metadata. The rest
-    of the metadata stays: the events a tool puts there are the channel it chose for the client.
+    loses the provider's details, and the MCP Apps and MCP result records, which hold raw tool output, leave the
+    metadata. The rest of the metadata stays: the events a tool puts there are the channel it chose for the client.
     """
     match visibility:
         case 'public':
@@ -186,8 +186,12 @@ def client_tool_return(part: _ReturnPartT, visibility: ToolUIVisibility) -> _Ret
         case 'redacted':
             placeholder = '[REDACTED]'
             metadata = part.metadata
-            if is_str_dict(metadata) and MCP_APP_METADATA_KEY in metadata:
-                metadata = {key: value for key, value in metadata.items() if key != MCP_APP_METADATA_KEY} or None
+            if is_str_dict(metadata) and (MCP_APP_METADATA_KEY in metadata or MCP_RESULT_METADATA_KEY in metadata):
+                metadata = {
+                    key: value
+                    for key, value in metadata.items()
+                    if key not in (MCP_APP_METADATA_KEY, MCP_RESULT_METADATA_KEY)
+                } or None
             match part:
                 case ToolReturnPart():
                     return replace(part, content=placeholder, metadata=metadata, retry=None)

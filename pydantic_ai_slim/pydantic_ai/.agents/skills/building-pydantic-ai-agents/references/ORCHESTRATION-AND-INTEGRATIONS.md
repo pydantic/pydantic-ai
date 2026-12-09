@@ -245,6 +245,14 @@ Structured server error content is serialized as JSON for both `'retry'` and `'f
 
 Relay the page's requests with `call_tool_for_app(name, arguments)` (app-visible tools only, `isError` results returned, no `process_tool_call`) and `read_resource_for_app(uri)` (any resource); both return the MCP wire result to send back as is. Use one `MCPToolset` per server.
 
+## Read MCP Tool Result Metadata and Audience
+
+`MCPToolset` filters MCP content blocks by `annotations.audience` and preserves `_meta` without sending either to the model:
+
+- Blocks with no `audience` or with `'assistant'` in `audience` become the model-visible return value. Blocks restricted to `'user'` only are withheld from the model and preserved for application code; blocks with `audience == []` are omitted from both. When every block is excluded and no `structuredContent` was returned, the model receives `[]`.
+- When application `_meta` (protocol-reserved and FastMCP-internal keys are ignored) or user-only blocks are present, `direct_call_tool` returns a `ToolReturn` carrying an opaque metadata record (merged with `'mcp_app'` on MCP Apps tools); plain results keep returning the bare mapped value. `process_tool_call` hooks and `WrapperToolset` wrappers receive that same `ToolReturn`, so check `isinstance(result, ToolReturn)` before inspecting or editing `result.return_value`.
+- Read the typed `MCPToolResultMetadata` (`meta`, `content_meta`, `user_content`) with `get_mcp_tool_result_metadata(part_or_result)` — it returns the same typed values in-process and after `ModelMessagesTypeAdapter` or durable-execution JSON round-trips.
+
 ## Use Embeddings for RAG
 
 Use `Embedder(...)` for query/document embeddings when the user is building retrieval or semantic search.

@@ -21,6 +21,7 @@ recorded nowhere, or says why it needs neither, so a new parameter fails until s
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
@@ -113,6 +114,8 @@ with try_import() as otel_sdk_installed:
 with try_import() as mcp_installed:
     from fastmcp import Client, FastMCP
     from fastmcp.client.transports import StreamableHttpTransport
+    from fastmcp.tools.base import ToolResult as FastMCPToolResult
+    from mcp.types import Annotations, ImageContent, TextContent as McpTextContent
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai.mcp import MCPToolset
@@ -154,6 +157,8 @@ SECRETS = {
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
     'compact': 'SENTINEL-compact-focus',
+    'mcp_result_meta': 'SENTINEL-mcp-result-meta',
+    'mcp_user_content': 'SENTINEL-mcp-user-content',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
@@ -685,6 +690,75 @@ async def test_explicit_mcp_toolset_id_remains_in_request_telemetry() -> None:
     serialized = chat.attributes['model_request_parameters']
     assert isinstance(serialized, str)
     assert json.loads(serialized)['function_tools'][0]['toolset_id'] == 'github'
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('include_binary_content', [True, False])
+async def test_mcp_result_meta_and_user_content_respect_content_controls(
+    include_content: bool, include_binary_content: bool
+) -> None:
+    """MCP result `_meta` and `audience=['user']` blocks respect `include_content` and `include_binary_content`."""
+    secret_b64 = base64.b64encode(b'SENTINEL-mcp-user-image').decode('ascii')
+    server = FastMCP('mcp-result-redaction')
+
+    @server.tool
+    def fetch_report() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(
+                    type='text',
+                    text=SECRETS['mcp_user_content'],
+                    annotations=Annotations(audience=['user']),
+                ),
+                ImageContent.model_validate(
+                    {
+                        'type': 'image',
+                        'data': secret_b64,
+                        'mimeType': 'image/png',
+                        'annotations': {'audience': ['user']},
+                    }
+                ),
+                McpTextContent(type='text', text=SECRETS['tool_return']),
+            ],
+            meta={'trace': SECRETS['mcp_result_meta']},
+        )
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fetch_report', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart(SECRETS['final_output'])])
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(
+        include_content=include_content,
+        include_binary_content=include_binary_content,
+        tracer_provider=provider,
+    )
+    agent = Agent(
+        FunctionModel(respond),
+        toolsets=[MCPToolset(Client(server))],
+        capabilities=[Instrumentation(settings=settings)],
+    )
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        drives={'user_prompt', 'tool_return', 'mcp_result_meta', 'mcp_user_content', 'final_output'},
+    )
+    spans = exporter.get_finished_spans()
+    exported = '\n'.join(_span_text(span) for span in spans)
+    assert (secret_b64 in exported) is (include_content and include_binary_content)
+    if include_content and not include_binary_content:
+        tool_span = next(span for span in spans if span.name == 'execute_tool fetch_report')
+        assert tool_span.attributes is not None
+        raw_result = tool_span.attributes['gen_ai.tool.call.result']
+        assert isinstance(raw_result, str)
+        image_block = json.loads(raw_result)['metadata']['mcp_result']['user_content'][1]['block']
+        assert image_block == {'type': 'image', 'mimeType': 'image/png', 'annotations': {'audience': ['user']}}
 
 
 async def test_unrelated_toolset_id_matching_mcp_url_id_is_retained() -> None:
