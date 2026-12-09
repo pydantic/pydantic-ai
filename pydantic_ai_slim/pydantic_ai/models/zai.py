@@ -9,6 +9,7 @@ from typing import Any, Literal, cast, overload
 
 from typing_extensions import override
 
+from .._utils import is_str_dict
 from ..messages import FinishReason, ModelMessage, ModelResponse
 from ..profiles import ModelProfileSpec
 from ..profiles.zai import ZaiModelProfile
@@ -194,10 +195,9 @@ class ZaiModel(OpenAIChatModel):
             # Flagged GLM models stream tool call arguments, output tools' included, only when the request sets `tool_stream`.
             # A `tool_stream` the user passed via `extra_body` wins.
             configured = model_settings.get('extra_body')
-            extra_body: dict[str, object] = {} if configured is None else dict(cast(dict[str, object], configured))
-            if 'tool_stream' not in extra_body:
-                extra_body['tool_stream'] = True
-            model_settings = {**model_settings, 'extra_body': extra_body}
+            extra_body: object = {} if configured is None else configured
+            if is_str_dict(extra_body) and 'tool_stream' not in extra_body:
+                model_settings = {**model_settings, 'extra_body': {**extra_body, 'tool_stream': True}}
         return await super()._completions_create(messages, stream, model_settings, model_request_parameters)
 
     @override
