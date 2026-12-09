@@ -64,11 +64,6 @@ _NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
 _TEARDOWN_SECONDS = 5.0
 """How long a remote task's teardown may take to stop its worker and release its mailbox."""
 
-_TASK_INSTRUCTIONS = (
-    'You are working on a task another agent delegated to you. '
-    'That agent may send you further messages about it while you work.'
-)
-
 
 @dataclass(frozen=True, kw_only=True)
 class TaskTelemetry:

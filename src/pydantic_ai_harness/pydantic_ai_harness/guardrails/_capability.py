@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeAlias, assert_never, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
 
 import anyio
 
@@ -252,12 +252,12 @@ def _delegated_and_user_messages(messages: Sequence[ModelMessage]) -> list[_Prom
         ),
         None,
     )
-    return [
-        cast('_PromptPart', part)
-        for message in messages
-        for part in message.parts
-        if isinstance(part, delegated) or part is user
-    ]
+    held: list[_PromptPart] = []
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, delegated) or (isinstance(part, UserPromptPart) and part is user):
+                held.append(part)
+    return held
 
 
 def _delegated_in_latest_request(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
@@ -276,11 +276,12 @@ def _sent_copies(
     id, so its copies are found by `_request_copies`, as the prompt's are. A held part no request carries is still
     screened.
     """
+    delegated = _parent_message_type()
     sent: dict[str, list[_PromptPart]] = {}
     for request in messages:
         for part in request.parts:
-            if (record_id := getattr(part, 'record_id', None)) is not None:
-                sent.setdefault(record_id, []).append(cast('_PromptPart', part))
+            if isinstance(part, delegated):
+                sent.setdefault(part.record_id, []).append(part)
     return [(copy, part) for part in held for copy in _copies_of(part, messages, sent) or [part]]
 
 

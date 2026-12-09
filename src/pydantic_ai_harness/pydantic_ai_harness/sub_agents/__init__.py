@@ -53,7 +53,12 @@ from pydantic_ai_harness.sub_agents._events import (
     TaskSteeredEvent,
 )
 from pydantic_ai_harness.sub_agents._models import ModelOption
-from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, ParentMessagePart, TaskAuthority
+from pydantic_ai_harness.sub_agents._parent_message import (
+    DelegatedTask,
+    InstructionsAuthority,
+    ParentMessagePart,
+    TaskAuthority,
+)
 from pydantic_ai_harness.sub_agents._tasks import (
     DelegationReports,
     DelegationSnapshot,
@@ -104,6 +109,7 @@ __all__ = [
     'DynamicAgents',
     'InMemoryDeferredStateStore',
     'InMemoryTransport',
+    'InstructionsAuthority',
     'ModelOption',
     'ParentMessageEvent',
     'ParentMessagePart',
