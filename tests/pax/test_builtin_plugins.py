@@ -43,6 +43,7 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'label_cross_model_history',
     'refinement',
     'system_one',
     'detect_loops',

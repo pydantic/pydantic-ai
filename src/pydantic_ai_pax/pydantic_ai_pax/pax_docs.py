@@ -60,6 +60,7 @@ _HARNESS_DOCS = (
     'guardrails',
     'keenable',
     'kubernetes_sandbox',
+    'label_cross_model_history',
     'linear',
     'logfire_mcp',
     'modal_sandbox',
