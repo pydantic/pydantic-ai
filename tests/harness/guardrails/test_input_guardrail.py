@@ -783,7 +783,11 @@ class TestInputGuardrailRedaction:
             sent.append(str(messages))
             return ModelResponse(parts=[TextPart(content='ok')])
 
-        agent = Agent(FunctionModel(respond), capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)])
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)],
+        )
         source = ModelSource('agent that delegated your task to you')
         task = ParentMessagePart(content='the task', source=source)
         steering = ParentMessagePart(content='also the secret', source=source)
@@ -815,7 +819,11 @@ class TestInputGuardrailRedaction:
             sent.append(str(messages))
             return ModelResponse(parts=[TextPart(content='ok')])
 
-        agent = Agent(FunctionModel(respond), capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)])
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)],
+        )
         source = ModelSource('agent that delegated your task to you')
         prompt = UserPromptPart(content='the secret')
         history: list[ModelMessage] = [
@@ -843,7 +851,7 @@ class TestInputGuardrailRedaction:
                 GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
             )
         )
-        agent = Agent(FunctionModel(respond), capabilities=[_RoundTripHistory(), guard])
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[_RoundTripHistory(), guard])
         task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
 
         await agent.run(None, message_history=[ModelRequest(parts=[task])])
