@@ -90,7 +90,15 @@ from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
-from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
+from ..conftest import (
+    IsDatetime,
+    IsSameStr,
+    IsStr,
+    caller_client_api_version,
+    google_genai_merges_user_agent_spellings,
+    legacy_retry_prompt_part,
+    try_import,
+)
 from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
 
@@ -833,12 +841,14 @@ async def test_connect_serializes_shared_client_header_mutations(monkeypatch: py
 
 
 async def test_connect_sends_one_user_agent_for_a_user_built_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    # google-genai adds its own label under a lowercase `user-agent`, so a client the user builds with
+    # Before 3.4, google-genai adds its own label under a lowercase `user-agent`, so a client the user builds with
     # `User-Agent` holds both keys, and `websockets` rejects the pair at the Live handshake.
     client = Client(api_key='test-key', http_options=genai_types.HttpOptions(headers={'User-Agent': 'my-app'}))
     headers = client._api_client._http_options.headers  # pyright: ignore[reportPrivateUsage]
     assert headers is not None
-    assert [key for key in headers if key.lower() == 'user-agent'] == ['User-Agent', 'user-agent']
+    assert [key for key in headers if key.lower() == 'user-agent'] == (
+        ['user-agent'] if google_genai_merges_user_agent_spellings() else ['User-Agent', 'user-agent']
+    )
     original_headers = headers.copy()
     handshake_headers: list[dict[str, str]] = []
 
@@ -933,6 +943,28 @@ async def test_non_gateway_handshake_has_no_bearer_auth(monkeypatch: pytest.Monk
     assert 'Authorization' not in captured['headers']
 
 
+@pytest.mark.parametrize(('http_options_api_version', 'api_version'), [(None, None), ('v1alpha', 'v1alpha')])
+async def test_caller_built_client_live_api_version(
+    monkeypatch: pytest.MonkeyPatch, http_options_api_version: str | None, api_version: str | None
+) -> None:
+    # A client the caller built without a version dials Live on `v1beta`, as the provider's own does, and one
+    # with a version keeps it. See `caller_client_api_version`.
+    client = Client(api_key='k', http_options=genai_types.HttpOptions(api_version=http_options_api_version))
+    model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr('google.genai.live.ws_connect', _capture_ws_connect(captured))
+    with pytest.raises(_StopDial):
+        async with _connect(model, 'hi'):
+            pass  # pragma: no cover
+
+    version = api_version or caller_client_api_version()
+    assert captured['uri'] == (
+        f'wss://generativelanguage.googleapis.com//ws/google.ai.generativelanguage.{version}'
+        '.GenerativeService.BidiGenerateContent'
+    )
+
+
 # --- provider resolution & capabilities --------------------------------------
 
 
@@ -995,6 +1027,8 @@ def test_profile() -> None:
         ('gemini-3.1-flash-live-preview', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
         ('gemini-3.8-live', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
         ('models/gemini-3.8-live-extended-thinking', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
+        ('gemini-4-live', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
+        ('gemini-4-live-translate', ()),  # a separate product, not probed
         ('gemini-live-2.5-flash', ()),  # not probed
     ],
 )
@@ -1011,6 +1045,7 @@ def test_profile_supported_mime_types_in_tool_returns(model_name: str, mime_type
         ('gemini-3.1-flash-live-preview', False),  # loses them on a resumption re-dial
         ('gemini-3.8-live', True),
         ('models/gemini-3.8-live-extended-thinking', True),
+        ('gemini-4-live', True),
         ('gemini-live-2.5-flash', False),  # not probed
     ],
 )
@@ -1028,6 +1063,7 @@ def test_profile_supports_seeding_function_parts(model_name: str, seeds_function
         ('gemini-3.8-live', True),
         ('models/gemini-3.8-live', True),
         ('gemini-3.8-live-extended-thinking', False),  # accepts it, but recalled it 1 time in 4
+        ('gemini-4-live', False),  # accepts it, but never recalled it (0 in 3)
         ('gemini-live-2.5-flash', False),  # not probed
     ],
 )
@@ -1041,6 +1077,7 @@ def test_profile_supports_seeding_audio(model_name: str, seeds_audio: bool) -> N
     [
         ('gemini-2.5-flash-native-audio-latest', False, True),
         ('gemini-3.8-live', False, True),
+        ('gemini-4-live', False, True),
         ('gemini-live-2.5-flash', True, True),
         ('gemini-robotics-er-2-streaming-preview', True, False),
         ('models/gemini-robotics-er-2-streaming-preview', True, False),
@@ -1077,10 +1114,11 @@ def test_output_transcription_is_the_answer_in_a_text_session(text_output: bool)
         ('gemini-live-2.5-flash', False),
         ('gemini-live-2.5-flash-native-audio', False),
         ('gemini-robotics-er-2-streaming-preview', False),
+        ('gemini-4-live', False),  # sees a frame sent 1.5 seconds before, but not one sent right before
     ],
 )
 def test_profile_text_turns_see_video_frames(model_name: str, sees_video_frames: bool) -> None:
-    # Verified live: a typed question right after `send(image)` doesn't see the image on these models.
+    # Verified live: a typed question right after `send(image)` doesn't see the image on most models.
     assert GoogleRealtimeModel(model_name).profile.get('google_text_turns_see_video_frames') is sees_video_frames
 
 
@@ -1090,6 +1128,8 @@ def test_profile_text_turns_see_video_frames(model_name: str, sees_video_frames:
         ('gemini-2.5-flash-native-audio-preview-09-2025', False),
         ('gemini-3.1-flash-live-preview', True),
         ('gemini-3.8-live', True),
+        ('gemini-4-live', True),
+        ('gemini-4-live-translate', False),  # a separate product, not probed
         ('models/gemini-3.8-live-extended-thinking', False),  # not probed
         ('gemini-live-2.5-flash', False),  # cuts a reply off, but doesn't say when speech did
     ],
@@ -4037,6 +4077,13 @@ async def test_connect_reconnect_retries_a_redial_that_exceeds_handshake_timeout
         # A model that takes no thinking config at all gets none, whatever the session asked for.
         ('gemini-3.8-live', None, None),
         ('gemini-3.8-live', {'thinking': 'high'}, None),
+        # `gemini-4-live` takes a level but rejects every budget, so there's no "off": `thinking=False` is `MINIMAL`.
+        ('gemini-4-live', None, 'MINIMAL'),
+        ('gemini-4-live', {'thinking': False}, 'MINIMAL'),
+        # `LOW` and above need background reasoning, which its profile doesn't describe, so they snap to `MINIMAL`.
+        ('gemini-4-live', {'thinking': 'low'}, 'MINIMAL'),
+        ('gemini-4-live', {'thinking': 'high'}, 'MINIMAL'),
+        ('gemini-4-live-translate', None, None),
         # A model that requires one gets it even when the session said nothing, snapped to the cheapest
         # level it accepts — `MINIMAL` is rejected, so `LOW`.
         ('gemini-3.8-live-extended-thinking', None, 'LOW'),
@@ -4081,6 +4128,9 @@ def test_thinking_false_still_disables_where_it_can() -> None:
         ('gemini-3.8-live', 'optional'),
         # Verified live: a `BLOCKING` declaration closes the session.
         ('gemini-3.8-live-extended-thinking', 'always'),
+        # Verified live: at its default thinking level, which a session can't leave through `thinking`.
+        ('gemini-4-live', 'optional'),
+        ('gemini-4-live-translate', 'never'),
         # Verified live: these accept `NON_BLOCKING` and wait for the result anyway.
         ('gemini-3.1-flash-live-preview', 'never'),
         ('gemini-live-2.5-flash', 'never'),
@@ -4478,6 +4528,7 @@ async def test_proactive_audio_uses_a_caller_client_already_on_v1alpha(monkeypat
 
 async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """A client the caller built can't be rebuilt on `v1alpha`, so the session is refused before dialing."""
+    monkeypatch.delenv('GOOGLE_GENAI_API_VERSION', raising=False)
     client = Client(api_key='k')
     model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', provider=GoogleProvider(client=client))
     captured = _proactive_capture(monkeypatch)
@@ -4486,7 +4537,9 @@ async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch
             pass  # pragma: no cover
 
     message = str(exc_info.value)
-    assert 'needs a client on the `v1alpha` API version, but this one is on `v1beta`' in message
+    # The SDK's own default: `v1beta` on google-genai 2, `v1` on 3, which the provider leaves as the caller built it.
+    api_version = client._api_client._http_options.api_version  # pyright: ignore[reportPrivateUsage]
+    assert f'needs a client on the `v1alpha` API version, but this one is on `{api_version}`' in message
     assert "types.HttpOptions(api_version='v1alpha')" in message
     assert captured == {}
 
@@ -4668,6 +4721,41 @@ def test_profile_recognizes_snapshot_variants_of_3_8_live(model_name: str, is_ex
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'is_4_live'),
+    [
+        ('gemini-4-live', True),
+        ('models/gemini-4-live', True),
+        ('gemini-4-live-preview-12-2026', True),
+        ('gemini-4-live@20261202', True),
+        # Live Translate is a separate product, and keeps the fallback profile.
+        ('gemini-4-live-translate', False),
+        ('gemini-4-live-translate-preview', False),
+    ],
+)
+def test_profile_recognizes_snapshot_variants_of_4_live(model_name: str, is_4_live: bool) -> None:
+    """A dated or `-preview` snapshot of `gemini-4-live` gets its flags, but `gemini-4-live-translate` doesn't."""
+    profile = cast(
+        'GoogleRealtimeModelProfile',
+        GoogleRealtimeModel(model_name, provider=GoogleProvider(client=_fake_client(_RecordingSession()))).profile,
+    )
+    assert (
+        profile.get('google_thinking_always_enabled'),
+        profile.get('google_thinking_levels'),
+        profile.get('async_tool_call_mode'),
+        profile.get('google_async_tool_calls_by_default'),
+        profile.get('google_supports_async_tool_call_scheduling'),
+        profile.get('google_input_cuts_off_reply'),
+    ) == (
+        is_4_live,
+        frozenset({'MINIMAL'}) if is_4_live else None,
+        'optional' if is_4_live else 'never',
+        is_4_live,
+        is_4_live,
+        is_4_live,
+    )
+
+
+@pytest.mark.parametrize(
     ('model_name', 'supported'),
     [
         ('gemini-2.5-flash-native-audio-latest', True),
@@ -4676,6 +4764,10 @@ def test_profile_recognizes_snapshot_variants_of_3_8_live(model_name: str, is_ex
         ('gemini-3.8-live', False),
         ('gemini-3.8-live-extended-thinking', False),
         ('gemini-3.8-live-preview-09-2026', False),
+        ('gemini-4-live', False),
+        ('gemini-4-live-preview-12-2026', False),
+        # Live Translate is a separate product that keeps the fallback profile.
+        ('gemini-4-live-translate', True),
         ('gemini-3.1-flash-live-preview-09-2026', False),
         # A Gemini 3.x Live family nobody has checked isn't refused ahead of its profile being updated.
         ('gemini-3.9-flash-live-preview', True),

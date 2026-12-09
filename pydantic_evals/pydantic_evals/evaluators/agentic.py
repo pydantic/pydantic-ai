@@ -4,14 +4,16 @@ These evaluators compare the tool-call trajectory captured in OpenTelemetry
 spans against expectations. They are deterministic and require no LLM calls,
 so they are cheap to run and produce the same score for the same trace.
 
-All of the evaluators in this module ([`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
+The evaluators in this module ([`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
 [`TrajectoryMatch`][pydantic_evals.evaluators.TrajectoryMatch],
 [`ArgumentCorrectness`][pydantic_evals.evaluators.ArgumentCorrectness],
-[`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls], and
-[`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests]) read from
+[`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls]) read from
 `ctx.span_tree` and gracefully degrade to a failing
 [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] if spans were
 not captured (e.g. Logfire isn't configured).
+[`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests] is the exception: when the
+`requests` metric is available in `ctx.metrics`, it evaluates that metric alone
+and does not need the span tree.
 
 !!! note "Locally-executed tools only"
     These evaluators only see tools whose execution produces a local span
@@ -553,6 +555,10 @@ class MaxModelRequests(Evaluator[object, object, object]):
     Prefers the `requests` value from `ctx.metrics` when available, otherwise
     counts LLM request spans in the span tree directly (both use the same
     criteria, so the two sources agree whenever both are populated).
+    The metrics-first path also works when no span tree was captured, e.g. when
+    the task records requests with `increment_eval_metric('requests', ...)`
+    without instrumentation: the metric alone decides the verdict, so this
+    evaluator (unlike the others in this module) does not require the span tree.
 
     Args:
         max_requests: Maximum allowed model requests.
@@ -568,16 +574,15 @@ class MaxModelRequests(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
-
         metric = ctx.metrics.get('requests')
         if isinstance(metric, int | float):
             request_count = int(metric)
             source = "ctx.metrics['requests']"
         else:
+            try:
+                span_tree = ctx.span_tree
+            except SpanTreeRecordingError:
+                return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
             request_count = _count_model_requests(span_tree)
             source = 'span tree'
         return EvaluationReason(
