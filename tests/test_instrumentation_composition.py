@@ -334,6 +334,44 @@ async def test_a_bundle_is_recorded_once_with_its_members() -> None:
     )
 
 
+@dataclass
+class Rebinding(AbstractCapability[Any]):
+    """A capability whose `for_agent` returns a fresh copy, as a bundle's bound members can be."""
+
+    def for_agent(self, agent: Agent[Any, Any]) -> AbstractCapability[Any]:
+        return replace(self)
+
+
+async def test_an_overridden_bundle_is_recorded_with_its_rebound_members() -> None:
+    """`override(capabilities=...)` records what its binding replaced, so a rebound member stays in its bundle."""
+    capability, exporter = instrumentation()
+    agent = Agent(TestModel(), capabilities=[capability])
+
+    with agent.override(capabilities=[capability, SupportBundle([Rebinding(id='member')], id='support')]):
+        await agent.run('Hello')
+
+    assert run_span_composition(exporter)['capabilities']['pydantic_ai.capabilities.CombinedCapability'] == snapshot(
+        [
+            {
+                'id': 'support',
+                'user_class': 'tests.test_instrumentation_composition.SupportBundle',
+                'defer_loading': False,
+                'active': True,
+                'members': {
+                    'pydantic_ai.capabilities.AbstractCapability': [
+                        {
+                            'id': 'member',
+                            'user_class': 'tests.test_instrumentation_composition.Rebinding',
+                            'defer_loading': False,
+                            'active': True,
+                        }
+                    ]
+                },
+            }
+        ]
+    )
+
+
 async def test_a_deferred_bundle_is_recorded_with_its_own_id_and_state() -> None:
     """A deferred bundle registers itself, so its record uses its own id, `defer_loading` and `active`."""
     capability, exporter = instrumentation()

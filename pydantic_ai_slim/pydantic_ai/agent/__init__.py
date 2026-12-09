@@ -1292,6 +1292,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._override_root_capability: ContextVar[
             _utils.Option[tuple[CombinedCapability[AgentDepsT], frozenset[int]]]
         ] = ContextVar('_override_root_capability', default=None)
+        # What binding the override's root replaced each capability with, like `_capability_resolutions`.
+        self._override_capability_resolutions: ContextVar[
+            _utils.Option[dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]]
+        ] = ContextVar('_override_capability_resolutions', default=None)
         self._override_active: ContextVar[bool] = ContextVar('_override_active', default=False)
         self._entered_count = 0
         self._exit_stack = None
@@ -2176,7 +2180,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # bootstrap model selection and ID resolution. A capability function may only
         # contribute after a bootstrap model exists because its contract requires RunContext.
         # Binding and `for_run` replacements, so the agent run span can record the capabilities as configured.
-        capability_resolutions = dict(self._capability_resolutions)
+        capability_resolutions = self._run_capability_resolutions()
         with recording_resolutions(capability_resolutions):
             extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
         model_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
@@ -3038,13 +3042,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # precedence over spec values.
         override_capability: CombinedCapability[AgentDepsT] | None = None
         injected: frozenset[int] = frozenset()
-        if _utils.is_set(capabilities):
-            override_capability, injected = self._bind_override_capabilities(capabilities)
-        elif resolved is not None and resolved.capability is not None:
-            override_caps = list(resolved.capability.capabilities)
-            _inject_auto_capabilities(override_caps)
-            _reject_second_of_a_kind(override_caps)
-            override_capability = CombinedCapability(override_caps).for_agent(self)
+        # Recorded like the constructor's binding, so the agent run span places what `for_agent` replaced.
+        override_resolutions: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        with recording_resolutions(override_resolutions):
+            if _utils.is_set(capabilities):
+                override_capability, injected = self._bind_override_capabilities(capabilities)
+            elif resolved is not None and resolved.capability is not None:
+                override_caps = list(resolved.capability.capabilities)
+                _inject_auto_capabilities(override_caps)
+                _reject_second_of_a_kind(override_caps)
+                override_capability = CombinedCapability(override_caps).for_agent(self)
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
@@ -3072,6 +3079,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Auto-inject infrastructure capabilities since the override replaces
         # (not merges with) the agent's root capability.
         root_capability = (override_capability, injected) if override_capability is not None else _utils.UNSET
+        root_resolutions = override_resolutions if override_capability is not None else _utils.UNSET
 
         resets = (
             self._set_override(self._override_workspace, workspace),
@@ -3087,6 +3095,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._set_override(self._override_output_retries, override_output_retries),
             self._set_override(self._override_tool_retries, override_tool_retries),
             self._set_override(self._override_root_capability, root_capability),
+            self._set_override(self._override_capability_resolutions, root_resolutions),
         )
         active = self._override_active.set(True)
         try:
@@ -4066,6 +4075,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # asks for `position='innermost'` — see `on_event`'s docstring.
             base = CombinedCapability([base, self._event_hooks])
         return base, override_cap is not None
+
+    def _run_capability_resolutions(self) -> dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]:
+        """What binding replaced each capability with, the agent's and any active override's, to seed a run's record."""
+        override = self._override_capability_resolutions.get()
+        return {**self._capability_resolutions, **(override.value if override is not None else {})}
 
     def _bind_override_capabilities(
         self, capabilities: Sequence[AgentCapability[AgentDepsT]]
