@@ -509,7 +509,9 @@ async def test_single_system_message_host_gets_the_announcement_merged_with_the_
 
     The announcement and the instructions both lead the request, and
     `openai_chat_supports_multiple_system_messages=False` merges the leading system messages, so the request
-    carries a single `system` message ahead of the `<system>` turn.
+    carries a single `system` message ahead of the `<system>` turn. A mock transport stands in for a cassette
+    because no real host has this synthetic profile, and the claim is the merged leading system message the code
+    builds, not how a server answers.
     """
     bodies: list[dict[str, JsonValue]] = []
 
