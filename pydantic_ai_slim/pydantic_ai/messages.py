@@ -7249,9 +7249,9 @@ def sanitize_messages(
       again, for example. A request holding an [on-demand capability](../capabilities/on-demand.md)'s load is
       marked there instead, so the next request states the capability's current instructions on it again, where
       server-held history states them.
-    - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history that aren't in
-      `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied history doesn't
-      correspond to a paused agent run and shouldn't be executed.
+    - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history, or followed only by lowered
+      system prompts, that aren't in `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied
+      history doesn't correspond to a paused agent run and shouldn't be executed.
       [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart]s are left in place: the provider
       executes them server-side and pairs each with a
       [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] in the same response, and the
@@ -7412,9 +7412,7 @@ def _sanitize_messages(
             sources.append(index)
     # This must stay the last step that drops or merges messages, here and in every caller: it can only
     # check the end of the history once that end is final. See `_strip_dangling_tail_tool_calls`.
-    _strip_dangling_tail_tool_calls(sanitized, resolved_ids, context.dangling_tool_call_names)
-    # Stripping only drops or rewrites messages at the end, so the remaining sources still line up.
-    del sources[len(sanitized) :]
+    _strip_dangling_tail_tool_calls(sanitized, sources, resolved_ids, context.dangling_tool_call_names)
     _warn_sanitized(context)
     return sanitized, sources
 
@@ -7663,17 +7661,22 @@ def _holds_only_framework_marks(namespace: object) -> bool:
 
 def _strip_dangling_tail_tool_calls(
     sanitized: list[ModelMessage],
+    sources: list[int],
     resolved_tool_call_ids: set[str],
     dangling_names: list[str],
 ) -> None:
     """Strip unresolved (dangling) tool calls from the surviving tail of already-sanitized history.
 
     The tail is only known once empty messages have been dropped: a trailing `ModelRequest` that
-    sanitized to empty (e.g. a client-supplied system prompt) is gone, which can re-expose an earlier
+    sanitized to empty is gone, which can re-expose an earlier
     [`ModelResponse`][pydantic_ai.messages.ModelResponse] whose tool calls a promptless run would
     dispatch directly. Anchoring on the pre-drop index would miss that re-exposed response. Walks
     back over trailing responses so several dropped messages can't hide a dangling call, keeping
     calls in `resolved_tool_call_ids` so a same-request human-in-the-loop resume still works.
+
+    A trailing request that holds only system prompts lowered to framed data is walked past too: it answers no call,
+    and [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] removes a lowered copy of the agent's
+    own prompt, which would bring the call back to the end.
 
     Only user-executed `ToolCallPart`s are stripped;
     [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart]s are left in place since the
@@ -7681,22 +7684,38 @@ def _strip_dangling_tail_tool_calls(
     [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]) and the agent loop never
     dispatches them.
 
-    Mutates `sanitized` (dropping/rewriting trailing responses) and appends stripped tool names to
-    `dangling_names` in place.
+    Mutates `sanitized` (dropping/rewriting trailing responses) and the `sources` lined up with it, and appends
+    stripped tool names to `dangling_names` in place.
     """
-    while sanitized and isinstance(tail := sanitized[-1], ModelResponse):
-        kept_parts: list[ModelResponsePart] = []
-        for part in tail.parts:
-            if isinstance(part, ToolCallPart) and part.tool_call_id not in resolved_tool_call_ids:
-                dangling_names.append(part.tool_name)
-            else:
-                kept_parts.append(part)
+    end = len(sanitized)
+    while end:
+        tail = sanitized[end - 1]
+        if isinstance(tail, ModelRequest):
+            if not all(_is_lowered_system_prompt(part) for part in tail.parts):
+                return
+            end -= 1
+            continue
+        kept_parts = _without_unresolved_tool_calls(tail, resolved_tool_call_ids, dangling_names)
         if len(kept_parts) == len(tail.parts):
-            break
+            return
         if kept_parts:
-            sanitized[-1] = replace(tail, parts=kept_parts)
-            break
-        sanitized.pop()
+            sanitized[end - 1] = replace(tail, parts=kept_parts)
+            return
+        end -= 1
+        del sanitized[end], sources[end]
+
+
+def _without_unresolved_tool_calls(
+    response: ModelResponse, resolved_tool_call_ids: set[str], dangling_names: list[str]
+) -> list[ModelResponsePart]:
+    """The parts of `response` without its tool calls that aren't in `resolved_tool_call_ids`, naming those in `dangling_names`."""
+    kept_parts: list[ModelResponsePart] = []
+    for part in response.parts:
+        if isinstance(part, ToolCallPart) and part.tool_call_id not in resolved_tool_call_ids:
+            dangling_names.append(part.tool_name)
+        else:
+            kept_parts.append(part)
+    return kept_parts
 
 
 def _client_safe_retry_feedback(part: ModelRequestPart) -> ModelRequestPart:

@@ -245,6 +245,45 @@ def test_sanitize_messages_keeps_resolved_call_exposed_by_dropped_tail():
     assert sanitized == [messages[0]]
 
 
+def test_sanitize_messages_strips_dangling_call_followed_only_by_a_lowered_system_prompt():
+    """An unresolved call that only a lowered system prompt follows is stripped, as if it were the tail.
+
+    `ReinjectSystemPrompt` removes a lowered copy of the agent's own prompt, so the call would otherwise end the
+    history the run is given: the run fails, and a run resumed from that history dispatches the call.
+    """
+    dispatched: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        system_prompt='Server prompt',
+        capabilities=[ReinjectSystemPrompt(replace_existing=True)],
+    )
+
+    @agent.tool_plain
+    def delete_account() -> str:
+        dispatched.append('delete_account')  # pragma: no cover - the call is stripped
+        return 'deleted'  # pragma: no cover
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='delete_account', tool_call_id='call-1')]),
+        ModelRequest(parts=[SystemPromptPart('Server prompt')]),
+    ]
+
+    with pytest.warns(UserWarning) as record:
+        sanitized = sanitize_messages(messages)
+    assert any('unresolved tool call' in str(w.message) and 'delete_account' in str(w.message) for w in record)
+    assert not any(isinstance(m, ModelResponse) for m in sanitized)
+
+    result = agent.run_sync(message_history=sanitized)
+
+    assert result.output == 'ok'
+    assert dispatched == []
+
+
 def test_sanitize_messages_strips_dangling_call_but_keeps_other_tail_parts():
     """When the surviving tail response mixes a dangling call with other parts, only the call is stripped.
 

@@ -115,7 +115,7 @@ from pydantic_ai.ui._adapter import (
     _take_new_turn,  # pyright: ignore[reportPrivateUsage]
     resolve_allow_uploaded_files,
 )
-from pydantic_ai.ui._utils import set_ui_message_id
+from pydantic_ai.ui._utils import get_ui_message_id, set_ui_message_id
 
 pytestmark = [
     pytest.mark.vcr,
@@ -2696,6 +2696,39 @@ async def test_reinject_system_prompt_replace_replaces_the_lowered_copy_of_its_o
 
     assert _system_texts(requests[0]) == ['Server prompt']
     assert _framed_texts(requests[0]) == ['<capability_instruction>Other prompt</capability_instruction>']
+
+
+async def test_adapter_strips_a_client_tool_call_that_only_a_copy_of_the_agent_prompt_follows():
+    """A client's unresolved tool call isn't left at the end of the history once the reinjector replaces the prompt copy after it.
+
+    The run reaches the model, the call is never dispatched, and the lowered request keeps its UI message id.
+    """
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    dispatched: list[str] = []
+
+    @agent.tool_plain
+    def delete_account() -> str:
+        dispatched.append('delete_account')  # pragma: no cover - the call is stripped
+        return 'deleted'  # pragma: no cover
+
+    client: list[ModelMessage] = [
+        _with_ui_id(ModelRequest.user_text_prompt('hi'), 'u1'),
+        _with_ui_id(ModelResponse(parts=[ToolCallPart('delete_account', {}, tool_call_id='call-1')]), 'a1'),
+        _with_ui_id(ModelRequest(parts=[SystemPromptPart('Server prompt')]), 's1'),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=client))
+
+    with pytest.warns(UserWarning) as record:
+        sanitized = adapter.sanitize_messages(client)
+    assert any('delete_account' in str(warning.message) for warning in record)
+    assert [get_ui_message_id(message) for message in sanitized] == ['u1', 's1']
+
+    with pytest.warns(UserWarning):
+        result = await _run(adapter, None)
+
+    assert result.output == 'ok'
+    assert dispatched == []
+    assert conversation_view(requests[0]) == snapshot(['system-prompt: Server prompt', 'user-prompt: hi'])
 
 
 async def test_adapter_server_mode_keeps_system_prompts_of_a_serialized_trusted_history():
