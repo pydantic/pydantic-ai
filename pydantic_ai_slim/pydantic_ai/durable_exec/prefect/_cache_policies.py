@@ -277,7 +277,7 @@ def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
             for name, unset in (
                 ('unloaded', not obj.unloaded),
                 ('reloadable', obj.reloadable is None),
-                ('tool_defs', not obj.tool_defs),
+                ('prepared_tools', obj.prepared_tools is None),
             )
             if unset
         }

@@ -4997,7 +4997,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
-    "CapabilityLoadDeltaPart.reloadable": {
+    "CapabilityLoadDeltaPart.prepared_tools": {
       "engines": [
         "prefect"
       ],
@@ -5008,7 +5008,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_delta_fields"
       ]
     },
-    "CapabilityLoadDeltaPart.tool_defs": {
+    "CapabilityLoadDeltaPart.reloadable": {
       "engines": [
         "prefect"
       ],

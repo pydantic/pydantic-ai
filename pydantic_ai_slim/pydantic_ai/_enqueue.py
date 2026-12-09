@@ -434,6 +434,10 @@ class PendingMessageQueue(list[PendingMessage]):
         # but must never make the run continue, and code that checks whether messages are pending
         # (e.g. to decide whether the run will continue) must not see it.
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
+        # The tool definitions the model was last given for each queued unload's capability, as its `prepare_tools`
+        # left them, until the unload records what that hook changed in them. Not pickled: an unload without them
+        # resolves them again.
+        self._unload_tool_defs: list[tuple[CapabilityLoadDeltaPart, list[ToolDefinition]]] = []
         self._closed = False
         self._lock = threading.Lock()
         self._on_append: list[Callable[[], None]] = []
@@ -537,11 +541,13 @@ class PendingMessageQueue(list[PendingMessage]):
     ) -> bool:
         """Queue an unload of `capability_id`, delivered together with the next model request.
 
-        It's recorded as a `CapabilityLoadDeltaPart` with `reloadable` and the capability's `tool_defs` as the model was
-        last given them, followed by a `ToolAvailabilityDeltaPart` removing those tools, if it has any. `loaded` is whether history already loads it. A capability it doesn't load can only have a load queued, which
-        the unload cancels: the queued records are dropped, so the load never reaches history. Returns `False`,
-        queueing nothing, if there's nothing to unload: it isn't loaded and has no load queued, or its unload is
-        already queued.
+        It's recorded as a `CapabilityLoadDeltaPart` with `reloadable`, followed by a `ToolAvailabilityDeltaPart`
+        removing the capability's tools, if it has any. `tool_defs` are the definitions the model was last
+        given for those tools, from which the record's `prepared_tools` is made before it reaches history (see
+        `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
+        have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
+        history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
+        queued, or its unload is already queued.
         """
         with self._lock:
             if self._closed:
@@ -557,14 +563,29 @@ class PendingMessageQueue(list[PendingMessage]):
                 return True
             if not loaded:
                 return False
-            self._capability_loads.append(
-                CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable, tool_defs=list(tool_defs))
-            )
+            record = CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable)
+            self._capability_loads.append(record)
             if tool_defs:
+                self._unload_tool_defs.append((record, list(tool_defs)))
                 self._capability_loads.append(
                     ToolAvailabilityDeltaPart(tools_removed=sorted(tool_def.name for tool_def in tool_defs))
                 )
             return True
+
+    def take_unload_tool_defs(self, record: CapabilityLoadDeltaPart) -> list[ToolDefinition] | None:
+        """The tool definitions `append_capability_unload` was given for the unload `record`, once, if it was given any."""
+        with self._lock:
+            index = next((i for i, (queued, _) in enumerate(self._unload_tool_defs) if queued is record), None)
+            return None if index is None else self._unload_tool_defs.pop(index)[1]
+
+    def queued_capability_unloads(self) -> list[CapabilityLoadDeltaPart]:
+        """The unloads queued, without taking them off the queue."""
+        with self._lock:
+            return [
+                record
+                for record in self._capability_loads
+                if isinstance(record, CapabilityLoadDeltaPart) and record.unloaded
+            ]
 
     def cancel_capability_unload(self, capability_id: str) -> bool:
         """Drop the queued unload of `capability_id`, so a load of it that follows leaves it loaded, or return `False` if none is queued."""
@@ -572,6 +593,8 @@ class PendingMessageQueue(list[PendingMessage]):
             if (index := self._queued_record(capability_id, unload=True)) is None:
                 return False
             # The removal of its tools follows it, if it has one.
+            record = self._capability_loads[index]
+            self._unload_tool_defs = [entry for entry in self._unload_tool_defs if entry[0] is not record]
             following = self._capability_loads[index + 1 : index + 2]
             del self._capability_loads[
                 index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in following)

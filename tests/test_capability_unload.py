@@ -6,7 +6,9 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import pydantic_core
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import (
     Agent,
@@ -34,6 +36,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    PreparedToolsRecord,
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
@@ -66,9 +69,11 @@ _REFUND_STATUS = ToolDefinition(
     return_schema={'type': 'string'},
     capability_id='refunds',
 )
-"""The definition of `refund_status` the model is given, which an unload of `refunds` records."""
-_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, tool_defs=[_REFUND_STATUS])
-_REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, tool_defs=[_REFUND_STATUS])
+"""The definition of `refund_status` the model is given, which an unload of `refunds` records the hash of."""
+_UNCHANGED = PreparedToolsRecord(hash='18464b092cf8b1ae')
+"""What an unload of `refunds`, which has no `prepare_tools`, records of its tools: nothing changed, and their hash."""
+_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, prepared_tools=_UNCHANGED)
+_REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, prepared_tools=_UNCHANGED)
 _REMOVED = ToolAvailabilityDeltaPart(tools_removed=['refund_status'])
 _CATALOG_WITHDRAWN = InstructionDeltaPart(
     id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
@@ -1158,9 +1163,9 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
     reveals = [part for m in result.new_messages() for part in m.parts if isinstance(part, ToolAvailabilityDeltaPart)]
     assert reveals == [ToolAvailabilityDeltaPart(tools_removed=['public_tool'])]
     # Its tools are resolved again as if it were still loaded, so the tool its `prepare_tools` hid stays hidden.
-    assert [tool_def.name for record in _records(result.new_messages()) for tool_def in record.tool_defs] == [
-        'public_tool'
-    ]
+    [record] = _records(result.new_messages())
+    assert record.prepared_tools is not None
+    assert record.prepared_tools.hidden == ['hidden_tool']
     assert offered == [['load_capability', 'public_tool']]
 
 
@@ -1233,6 +1238,8 @@ class _Redacting(AbstractCapability[object]):
     """A deferred capability whose `prepare_tools` redacts one tool's description and hides the other tool."""
 
     redaction: str = 'Check a refund.'
+    drifted: bool = False
+    """Whether `refund_status` takes the extra parameter a later deploy added."""
     id: str | None = 'refunds'
     defer_loading: bool = True
     description: str | None = 'Refund tools.'
@@ -1240,10 +1247,19 @@ class _Redacting(AbstractCapability[object]):
     def get_toolset(self) -> FunctionToolset[object]:
         toolset = FunctionToolset[object]()
 
-        @toolset.tool_plain
-        def refund_status(order_id: str) -> str:  # pragma: no cover - only its definition matters
-            """INTERNAL: queries db prod-7 with admin creds."""
-            return f'{order_id}: refunded'
+        if self.drifted:
+
+            @toolset.tool_plain
+            def refund_status(order_id: str, region: str) -> str:  # pragma: no cover - only its definition matters
+                """INTERNAL: queries db prod-7 with admin creds."""
+                return f'{order_id}: refunded'
+
+        else:
+
+            @toolset.tool_plain
+            def refund_status(order_id: str) -> str:  # pragma: no cover - only its definition matters
+                """INTERNAL: queries db prod-7 with admin creds."""
+                return f'{order_id}: refunded'
 
         @toolset.tool_plain
         def refund_override(order_id: str) -> str:  # pragma: no cover - only its definition matters
@@ -1288,7 +1304,52 @@ async def test_an_unloaded_capabilitys_tools_keep_the_definitions_its_prepare_to
     assert _capability_definitions(script.definitions[2]) == [('refund_status', 'Check a refund.')]
     assert script.definitions[2] == script.definitions[1]
     [record] = [record for record in _records(messages) if record.unloaded]
-    assert _capability_definitions(record.tool_defs) == [('refund_status', 'Check a refund.')]
+    # Only what the hook changed is recorded, with a hash of what the model was given; no definitions.
+    assert record.prepared_tools == PreparedToolsRecord(
+        changed={'refund_status': {'description': 'Check a refund.'}},
+        hidden=['refund_override'],
+        hash=snapshot('e7a296f23f4c8944'),
+    )
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="the capability's `prepare_tools` first applies at its load, which changes its deferred tool's definition; "
+    'what the unload keeps stable is asserted directly'
+)
+async def test_an_unload_records_only_what_prepare_tools_changed() -> None:
+    """The serialized record stays small: no tool's definition is in it, only the redacted field, the hidden tool and a hash."""
+    _, messages = await _unloaded_after_redaction()
+    [record] = [record for record in _records(messages) if record.unloaded]
+
+    serialized = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[record])])
+    part = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[record])], mode='json')[0]['parts'][0]
+    assert part == snapshot(
+        {
+            'loaded': [],
+            'unloaded': ['refunds'],
+            'reloadable': True,
+            'prepared_tools': {
+                'changed': {'refund_status': {'description': 'Check a refund.'}},
+                'hidden': ['refund_override'],
+                'hash': 'e7a296f23f4c8944',
+            },
+            'tool_call_id': None,
+            'part_kind': 'capability-load-delta',
+        }
+    )
+    assert len(pydantic_core.to_json(part)) < 300
+    assert b'parameters_json_schema' not in serialized
+    assert b'INTERNAL' not in serialized
+
+
+def _cut_after_unload(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """The history up to the request that records the unload, round-tripped through JSON."""
+    unload_index = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for part in message.parts)
+    )
+    return ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages[: unload_index + 1]))
 
 
 @pytest.mark.moves_cache_prefix(
@@ -1298,27 +1359,49 @@ async def test_an_unloaded_capabilitys_tools_keep_the_definitions_its_prepare_to
 async def test_an_unloaded_capabilitys_frozen_definitions_survive_restarting_from_the_history_after_the_unload() -> (
     None
 ):
-    """The definitions are recorded with the unload, so a run restarted from history offers the same bytes.
+    """What the unload recorded rebuilds the same definitions from the toolset's, so a run restarted from history offers the same bytes.
 
     The restarted agent's `prepare_tools` would redact differently, but it isn't asked: the capability is unloaded.
     """
     script, messages = await _unloaded_after_redaction()
-    unload_index = next(
-        index
-        for index, message in enumerate(messages)
-        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for part in message.parts)
-    )
-    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages[: unload_index + 1]))
 
     restarted = Script([])
     agent = Agent(FunctionModel(restarted), capabilities=[_Redacting(redaction='Something else.')])
     _with_unloading_tool(agent)
-    await agent.run(message_history=history)
+    await agent.run(message_history=_cut_after_unload(messages))
 
     assert restarted.definitions == [script.definitions[2]]
 
 
-def test_an_unload_record_pickled_before_its_tool_defs_existed_unpickles_without_them() -> None:
+@pytest.mark.moves_cache_prefix(reason='a tool that changed since the unload is withdrawn from the request')
+async def test_an_unloaded_capabilitys_tools_are_withdrawn_if_they_changed_since_the_unload() -> None:
+    """If the toolset's definitions drifted, as after a deploy, the rebuilt ones don't match the hash, so the tools are left out.
+
+    The model is never sent definitions under the unload's record that it wasn't given; the removal the unload
+    recorded stands, and calls are still refused.
+    """
+    _, messages = await _unloaded_after_redaction()
+    history = _cut_after_unload(messages)
+    assert ToolAvailabilityDeltaPart(tools_removed=['refund_status']) in history[-1].parts
+
+    restarted = Script(['refund_status'], skip=sum(isinstance(message, ModelResponse) for message in history))
+    agent = Agent(FunctionModel(restarted), capabilities=[_Redacting(drifted=True)])
+    _with_unloading_tool(agent)
+    result = await agent.run(message_history=history)
+
+    assert [_capability_definitions(definitions) for definitions in restarted.definitions] == [[], []]
+    assert 'refund_status' not in restarted.tools[0]
+    returns = [
+        part.content
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'refund_status'
+    ]
+    assert returns == [_REFUSED]
+
+
+def test_an_unload_record_pickled_before_unloaded_existed_unpickles_without_it() -> None:
     """A durable engine's codec or a stored workflow input can hold a part pickled before the field was added."""
     part = CapabilityLoadDeltaPart.__new__(CapabilityLoadDeltaPart)
     part.__setstate__({'loaded': ['refunds'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'})
