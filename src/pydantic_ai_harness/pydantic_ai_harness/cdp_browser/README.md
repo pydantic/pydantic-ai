@@ -204,8 +204,9 @@ What the guard does not cover:
   the two lookups gets past the block.
 - Speculative connections: Chrome can open a TCP connection to a refused host before the request is refused,
   without sending it.
-- 103 Early Hints: a permitted server's `103 Early Hints` response makes Chrome send a preload request, or open a
-  connection, to a refused host. The guard does not see it. To block it, enforce egress at the network level.
+- 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
+  connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
+  level.
 - Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are

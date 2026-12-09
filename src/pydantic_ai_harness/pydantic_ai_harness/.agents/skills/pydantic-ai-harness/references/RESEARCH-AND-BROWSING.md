@@ -483,9 +483,10 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
-- The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
+- The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`
   interception, including navigations page scripts start. DNS rebinding on HTTP requests is not covered, and neither
-  are the preloads or connections that a permitted server's `103 Early Hints` response triggers.
+  are the preloads or connections that a permitted server's `103 Early Hints` response triggers. Traffic other than
+  HTTP requests and WebSockets is not covered: block it with an egress firewall.
 - Under any policy, pages lose FedCM, the Reporting API, Network Error Logging, Web Payments and network prediction
   (prefetch, prerender, preconnect), whose requests the guard does not see. `<link rel="prefetch">` still loads, under
   the egress policy. `chrome-headless-shell` keeps network prediction on, so set `chrome_path` only to Chrome or
