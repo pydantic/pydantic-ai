@@ -118,8 +118,11 @@ guard: stored service workers and their Background Fetch jobs, pending downloads
 learned preconnects, and device-bound session refreshes. A best-effort reset of the stores known to send requests, not a
 complete list."""
 
-PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
-"""One lock per kept profile, held while a run finds or launches its Chrome."""
+PROFILE_LOCKS: dict[Path, anyio.Condition] = {}
+"""One lock per kept profile, held while a run finds, launches or closes its Chrome."""
+
+PROFILE_PEERS: dict[Path, int] = {}
+"""How many runs are attached to each Chrome this process launched on a kept profile and has not closed."""
 
 CLOSED_ERRORS = (ConnectionError, ConnectionClosed)
 """What a command raises when the DevTools connection is gone."""
@@ -240,7 +243,8 @@ async def connect_or_launch_chrome(
     await anyio.to_thread.run_sync(make_private_dirs, profile)
     profile = Path(await anyio.Path(profile).resolve())
     stack = AsyncExitStack()
-    async with PROFILE_LOCKS.setdefault(profile, anyio.Lock()):
+    lock = PROFILE_LOCKS.setdefault(profile, anyio.Condition())
+    async with lock:
         try:
             client, attached = await _attach_or_launch(
                 stack,
@@ -259,8 +263,33 @@ async def connect_or_launch_chrome(
         except BaseException:
             await stack.aclose()
             raise
-    async with stack:
+        # A run attached to a Chrome this process launched is that launching run's peer.
+        peer = attached and profile in PROFILE_PEERS
+        if peer:
+            PROFILE_PEERS[profile] += 1
+        elif not attached:
+            PROFILE_PEERS[profile] = 0
+    try:
         yield client, attached
+    finally:
+        # Shielded, so a cancelled run still closes what it holds.
+        with anyio.CancelScope(shield=True):
+            await lock.acquire()
+        try:
+            if peer:
+                PROFILE_PEERS[profile] -= 1
+                lock.notify_all()
+            elif not attached:
+                # The launching run keeps Chrome, and the egress guard its caller holds, until its peers leave.
+                while PROFILE_PEERS[profile]:
+                    await lock.wait()
+        finally:
+            try:
+                if not attached:
+                    del PROFILE_PEERS[profile]
+                await stack.aclose()
+            finally:
+                lock.release()
 
 
 async def _attach_or_launch(
@@ -281,11 +310,11 @@ async def _attach_or_launch(
         else:
             stack.push_async_exit(attach)
             record = await _launch_record(profile, ws_url)
-            if record is not None and not _launcher_alive(record):
+            if record is not None and not _launcher_alive(record, profile):
                 pids = ', '.join(map(str, await browser_pids(client)))
                 raise RuntimeError(
-                    f'Chrome (PID {pids}) on {profile} was started by a CDPBrowser process that has ended (on Windows, '
-                    'by any other process), and is not used without the egress controls that process held: '
+                    f'Chrome (PID {pids}) on {profile} was started by a CDPBrowser run that has ended (on Windows, '
+                    'by any run in another process), and is not used without the egress controls that run held: '
                     'stop it, or use another user_data_dir.'
                 )
             if record is None or record.get('owner') != owner:
@@ -489,10 +518,12 @@ async def _launch_record(profile: Path, ws_url: str) -> dict[str, object] | None
     return record if is_str_keyed_dict(record) and record.get('devtools') == ws_url else None
 
 
-def _launcher_alive(record: Mapping[str, object]) -> bool:
-    """Whether a recorded Chrome's launcher still runs: its egress proxies and download denial live there."""
+def _launcher_alive(record: Mapping[str, object], profile: Path) -> bool:
+    """Whether a recorded Chrome's launching run still runs: its egress proxies and download denial live there."""
     launcher = record.get('launcher')
-    return isinstance(launcher, int) and (launcher == os.getpid() or process_alive(launcher))
+    if launcher == os.getpid():
+        return profile in PROFILE_PEERS
+    return isinstance(launcher, int) and process_alive(launcher)
 
 
 async def existing_devtools_url(profile: Path) -> str | None:
