@@ -1674,6 +1674,8 @@ class TestAnswerNotes:
                     'https://GenerativeLanguage.googleapis.com/v1beta/files/private-upload',
                     'https://storage.googleapis.com/private-bucket/note.txt',
                     'https://private-bucket.storage.googleapis.com/note.txt',
+                    'https://www.youtube.com/watch?v=private-video',
+                    'https://youtu.be/private-video',
                 )
             ],
         ],

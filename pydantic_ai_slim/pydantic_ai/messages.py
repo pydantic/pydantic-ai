@@ -7446,8 +7446,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_provider_file_urls:
         warnings.warn(
             f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
-            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
-            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f"resolves with the application's credentials, such as a Gemini Files API, Cloud Storage or YouTube URL, or "
+            f'a URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
             f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
             f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
             f'`Agent.run`.',
@@ -7740,7 +7740,7 @@ def _keeps_file_url(
 
     One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
     `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
-    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    credentials, such as a Gemini Files API URL, a bare `files/<id>` name or a YouTube video, is dropped like an
     [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
     that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
     """
@@ -7748,7 +7748,11 @@ def _keeps_file_url(
     if scheme and scheme not in allowed_file_url_schemes:
         disallowed_schemes.add(scheme)
         return False
-    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+    if (
+        not allow_uploaded_files
+        and scheme in ('', 'http', 'https')
+        and (_utils.is_provider_file_url(item.url) or _utils.is_youtube_url(item.url))
+    ):
         dropped_provider_file_urls.append(item)
         return False
     return True

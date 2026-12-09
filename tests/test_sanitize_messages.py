@@ -570,6 +570,11 @@ _PROVIDER_FILE_URLS = [
     pytest.param('https://Storage.GoogleAPIs.com/bucket/report.pdf', id='storage-mixed-case'),
     pytest.param('//storage.googleapis.com/bucket/report.pdf', id='schemeless-host'),
     pytest.param('bucket/report.pdf', id='schemeless-path'),
+    pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+    pytest.param('https://youtu.be/lCdaVNyHtjU', id='youtube-short'),
+    pytest.param('https://m.youtube.com/watch?v=lCdaVNyHtjU', id='youtube-mobile'),
+    pytest.param('https://WWW.YouTube.com/watch?v=lCdaVNyHtjU', id='youtube-mixed-case'),
+    pytest.param('https://www.\uff59outube.com/watch?v=lCdaVNyHtjU', id='youtube-full-width-letter'),
 ]
 """File URLs some model passes on for its provider to resolve with the application's credentials."""
 
@@ -673,7 +678,7 @@ def test_non_http_file_urls_follow_the_scheme_allowlist(url: str, position: str)
         pytest.param('http://example.com/report.pdf', id='public-http'),
         pytest.param('https://generativelanguage.googleapis.com.example.com/v1beta/files/abc123', id='lookalike-host'),
         pytest.param('https://notstorage.googleapis.com.example.com/bucket/report.pdf', id='lookalike-storage'),
-        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+        pytest.param('https://www.youtube.com.example.com/watch?v=lCdaVNyHtjU', id='lookalike-youtube'),
     ],
 )
 def test_public_file_urls_are_kept(url: str, position: str):
