@@ -208,7 +208,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
             warn_argument_renamed('FileSystem', 'protected_patterns', 'read_only_patterns', stacklevel=4)
             self.read_only_patterns, self.protected_patterns = self.protected_patterns, None
         root_spelling(None if self.root_dir is None else Path(self.root_dir))
-        self._workspace = working_dir_workspace('FileSystem', self.working_dir)
+        self._workspace, self.working_dir = working_dir_workspace('FileSystem', self.working_dir)
         # Runtime validation: dataclass field annotations are advisory, not enforced.
         # A config-driven caller could pass a string that would otherwise propagate.
         values: dict[str, object] = {

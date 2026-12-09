@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -144,6 +144,20 @@ class TestWorkingDir:
         result = await parent.run('go')
         assert 'in sub' in _tool_output(result.all_messages())
 
+    async def test_a_delegation_from_another_directory_fails(
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
+    ) -> None:
+        (tmp_path / 'a').mkdir()
+        (tmp_path / 'b').mkdir()
+        child = Agent(_calls(tool, args), name='worker', capabilities=[make(tmp_path / 'b')])
+        delegate = ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go'})
+        parent = Agent(
+            FunctionModel(lambda m, i: ModelResponse(parts=[delegate] if len(m) == 1 else [TextPart('done')])),
+            capabilities=[LocalWorkspace[object](tmp_path / 'a'), SubAgents[object](agents=[SubAgent(child)])],
+        )
+        with pytest.raises(UserError, match=r'cannot also use the workspace passed with `workspace=`'):
+            await parent.run('go')
+
     async def test_a_workspace_passed_to_the_run_fails_it(
         self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
     ) -> None:
@@ -160,3 +174,14 @@ class TestWorkingDir:
         )
         result = await Agent(_calls(tool, args), capabilities=[make(tmp_path), other]).run('go')
         assert 'shared' in _tool_output(result.all_messages())
+
+
+@pytest.mark.parametrize('make', [FileSystem[object], Shell[object]])
+def test_a_copy_keeps_the_pinned_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Callable[..., FileSystem[object] | Shell[object]]
+) -> None:
+    (tmp_path / 'a' / 'dir').mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / 'a')
+    capability = make(working_dir='dir')
+    monkeypatch.chdir(tmp_path)
+    assert replace(capability).working_dir == str(tmp_path / 'a' / 'dir')

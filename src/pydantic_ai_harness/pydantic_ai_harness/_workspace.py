@@ -187,6 +187,8 @@ def _host_workspace(working_dir: str | Path) -> LocalWorkspace[AgentDepsT]:
 class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
     """This machine's workspace at the `working_dir` given to `owner`, which fails a run that has another workspace.
 
+    A delegated run may also use a directory inside `working_dir`, as `SubAgents`' `working_directory` selects.
+
     Placed before `owner` in a combined capability, like `RequireWorkspace`. It has no `id`, so it neither replaces
     nor is replaced by another workspace capability, and capabilities given the same directory share it.
     """
@@ -225,17 +227,32 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
                 isinstance(leaf, WrapperCapability) and own is not None and backend.ref == own.ref
             ):
                 return f'`{type(leaf).__name__}`'
-        from pydantic_ai_harness.sub_agents._toolset import delegation_depth  # imports this module
-
-        # A delegation's `working_directory` reaches its child as `workspace=`, which the parent chose.
-        if delegation_depth() == 1 and (own is None or ctx.workspace.ref != own.ref):
+        if own is None or not self._takes(ctx.workspace.ref, own.ref):
             return f'the workspace passed with `workspace=` ({ctx.workspace.ref!r})'
         return None
 
+    @staticmethod
+    def _takes(ref: WorkspaceRef | None, own: WorkspaceRef | None) -> bool:
+        """Whether a run may use `ref`: its own workspace or, delegated, a directory inside it (`working_directory`)."""
+        from pydantic_ai_harness.sub_agents._toolset import delegation_depth  # imports this module
 
-def working_dir_workspace(owner: str, working_dir: str | Path | None) -> WorkingDirWorkspace[AgentDepsT] | None:
-    """The `WorkingDirWorkspace` for `owner`'s `working_dir`, or `None` without one."""
-    return None if working_dir is None else WorkingDirWorkspace[AgentDepsT](owner, working_dir)
+        return ref == own or (
+            delegation_depth() > 1
+            and ref is not None
+            and own is not None
+            and ref.provider == own.provider
+            and Path(ref.id).is_relative_to(own.id)
+        )
+
+
+def working_dir_workspace(
+    owner: str, working_dir: str | Path | None
+) -> tuple[WorkingDirWorkspace[AgentDepsT] | None, str | Path | None]:
+    """The `WorkingDirWorkspace` for `owner`'s `working_dir` (or `None`), and the directory it pins, for copies."""
+    if working_dir is None:
+        return None, None
+    workspace = WorkingDirWorkspace[AgentDepsT](owner, working_dir)
+    return workspace, workspace.working_dir
 
 
 def secondary_workspace(value: WorkspaceBackend | None, owner: str) -> Workspace | None:

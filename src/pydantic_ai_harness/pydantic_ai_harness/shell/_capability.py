@@ -186,7 +186,7 @@ class Shell(AbstractCapability[AgentDepsT]):
         """Resolve the built-in denylist according to the selected policy."""
         if self.cwd is not None:
             warn_argument_ignored('Shell', 'cwd', PASS_WORKING_DIR)
-        self._workspace = working_dir_workspace('Shell', self.working_dir)
+        self._workspace, self.working_dir = working_dir_workspace('Shell', self.working_dir)
         if self.denied_commands is _DEFAULT_DENIED_COMMANDS:
             self.denied_commands = [] if self.allowed_commands else list(_DEFAULT_DENIED_COMMANDS)
 
