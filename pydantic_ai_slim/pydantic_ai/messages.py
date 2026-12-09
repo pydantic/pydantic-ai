@@ -5821,7 +5821,7 @@ def _lowered_system_prompt(
     )
 
 
-def _is_lowered_system_prompt(part: ModelRequestPart) -> TypeGuard[_CapabilityInstructionPart]:  # pyright: ignore[reportUnusedFunction]
+def _is_lowered_system_prompt(part: ModelRequestPart) -> TypeGuard[_CapabilityInstructionPart]:
     """Whether `part` is a stored system prompt that `sanitize_messages` lowered, not one a capability enqueued."""
     return isinstance(part, _CapabilityInstructionPart) and (
         isinstance(part.source, UserSource)

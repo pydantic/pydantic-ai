@@ -54,6 +54,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     OperatorText,
     SpeechPart,
     TextContent,
@@ -482,7 +483,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     _parallel_verdict: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey], init=False, repr=False)
     _prompt_texts: set[tuple[datetime, str]] = field(default_factory=set[tuple[datetime, str]], init=False, repr=False)
-    _seen_history: dict[int, ModelRequestPart] | None = field(default=None, init=False, repr=False)
+    _seen_history: dict[int, ModelRequestPart | ModelResponsePart] | None = field(default=None, init=False, repr=False)
     _replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str], init=False, repr=False)
 
     @classmethod
