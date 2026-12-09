@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.workspaces import WorkspaceUnavailableError
+from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
 
 _ID = 'announce_working_directory'
 
@@ -32,7 +32,12 @@ async def loaded_working_directory(ctx: RunContext[AgentDepsT]) -> str | None:
         for capability_id, capability in ctx.capabilities.items()
     ):
         return None
-    return await _ask_working_directory(ctx)
+    try:
+        return await _ask_working_directory(ctx)
+    except WorkspaceError:
+        # A failed probe (a Docker command's output, say) is left out rather than raised from instructions, which
+        # stream to the client: the announcement is optional, and the first tool call reports what's wrong.
+        return None
 
 
 @dataclass(kw_only=True)

@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceError
 from pydantic_ai_harness import AnnounceWorkingDirectory, FileSystem, Shell
 
 
@@ -170,6 +170,22 @@ class TestAnnounceWorkingDirectory:
             capabilities=[Shell[None](id='shell', defer_loading=True)],
         )
         await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path / 'gone'))
+        assert stated == [[], []]
+
+    async def test_a_deferred_capability_whose_workspace_probe_fails_leaves_the_line_out(self, tmp_path: Path) -> None:
+        """A probe's failure, which may carry backend output, isn't raised from the loaded instructions."""
+
+        class Failing(LocalWorkspaceBackend):
+            async def working_dir(self) -> str:
+                raise WorkspaceError('docker exec failed: container secret-name: raw output')
+
+        stated: list[list[str]] = []
+        agent = Agent(
+            _load_then_finish(stated),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', defer_loading=True)],
+        )
+        await agent.run('go', workspace=Failing(tmp_path))
         assert stated == [[], []]
 
     async def test_the_workspace_is_asked_once_per_run(self, tmp_path: Path) -> None:
