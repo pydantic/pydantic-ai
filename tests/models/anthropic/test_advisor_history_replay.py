@@ -1,0 +1,183 @@
+"""Replaying a history in which the Anthropic advisor tool ran, on requests that don't include `AdvisorTool`.
+
+https://github.com/pydantic/pydantic-ai/issues/16368
+"""
+
+from __future__ import annotations as _annotations
+
+from typing import Any
+
+import pytest
+from inline_snapshot import snapshot
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelResponsePart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    TextPart,
+    ThinkingPart,
+)
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.native_tools import AbstractNativeTool, AdvisorTool
+from pydantic_ai.settings import ModelSettings
+
+from ...conftest import RequestCapture, try_import
+from ..conftest import AnthropicModelFactory, json_objects
+from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+
+with try_import() as imports_successful:
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
+
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+pytestmark = [
+    pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
+    pytest.mark.anyio,
+]
+
+
+def _thinking(content: str) -> ThinkingPart:
+    return ThinkingPart(content, signature=f'sig-{content}', provider_name='anthropic')
+
+
+def _redacted() -> ThinkingPart:
+    return ThinkingPart('', id='redacted_thinking', signature='data', provider_name='anthropic')
+
+
+def _call() -> NativeToolCallPart:
+    return NativeToolCallPart(tool_name=AdvisorTool.kind, tool_call_id='adv_1', provider_name='anthropic')
+
+
+def _return() -> NativeToolReturnPart:
+    return NativeToolReturnPart(
+        tool_name=AdvisorTool.kind,
+        content={'type': 'advisor_result', 'text': 'advice'},
+        tool_call_id='adv_1',
+        provider_name='anthropic',
+    )
+
+
+async def _sent_block_types(allow_advisor: bool, parts: list[ModelResponsePart]) -> list[Any]:
+    client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    )
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=client))
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('q'),
+        ModelResponse(parts=parts, provider_name='anthropic'),
+        ModelRequest.user_text_prompt('next'),
+    ]
+    native_tools: list[AbstractNativeTool] = [AdvisorTool(model='claude-opus-5-5')] if allow_advisor else []
+    await model.request(history, None, ModelRequestParameters(native_tools=native_tools))
+    (sent,) = get_mock_chat_completion_kwargs(client)
+    return [
+        block['type'] for message in sent['messages'] if message['role'] == 'assistant' for block in message['content']
+    ]
+
+
+@pytest.mark.parametrize(
+    'parts,expected',
+    [
+        pytest.param(
+            [_thinking('a'), _call(), _return(), _thinking('b'), TextPart('x')],
+            ['thinking', 'text'],
+            id='adjacent',
+        ),
+        pytest.param(
+            [_thinking('a'), _call(), _return(), _call(), _return(), _thinking('b'), _thinking('c'), TextPart('x')],
+            ['thinking', 'text'],
+            id='contiguous-run',
+        ),
+        pytest.param(
+            [_redacted(), _call(), _return(), _thinking('b'), TextPart('x')],
+            ['redacted_thinking', 'text'],
+            id='after-redacted',
+        ),
+        pytest.param(
+            [_thinking('a'), _call(), _return(), _redacted(), TextPart('x')],
+            ['thinking', 'text'],
+            id='redacted-after',
+        ),
+        pytest.param(
+            [_thinking('a'), TextPart('x'), _call(), _return(), _thinking('b'), TextPart('y')],
+            ['thinking', 'text', 'thinking', 'text'],
+            id='text-before-call',
+        ),
+        pytest.param(
+            [_thinking('a'), _call(), _return(), TextPart('x'), _thinking('b'), TextPart('y')],
+            ['thinking', 'text', 'thinking', 'text'],
+            id='text-after-result',
+        ),
+        pytest.param(
+            [_thinking('a'), _call(), _return(), TextPart('x')],
+            ['thinking', 'text'],
+            id='thinking-only-before-call',
+        ),
+        pytest.param(
+            [_return(), _thinking('b'), TextPart('x')],
+            ['thinking', 'text'],
+            id='result-of-earlier-call',
+        ),
+    ],
+)
+async def test_replay_without_advisor_tool(
+    allow_model_requests: None, parts: list[ModelResponsePart], expected: list[str]
+):
+    assert await _sent_block_types(False, parts) == expected
+
+
+async def test_replay_with_advisor_tool_keeps_all_blocks(allow_model_requests: None):
+    parts: list[ModelResponsePart] = [_thinking('a'), _call(), _return(), _thinking('b'), TextPart('x')]
+    assert await _sent_block_types(True, parts) == snapshot(
+        ['thinking', 'server_tool_use', 'advisor_tool_result', 'thinking', 'text']
+    )
+
+
+def _assistant_block_types(request_capture: RequestCapture) -> list[object]:
+    """The block types of each assistant turn in the last request sent."""
+    messages = request_capture.body(index=-1)['messages']
+    assert isinstance(messages, list)
+    return [
+        [block['type'] for block in json_objects(message['content'])]
+        for message in json_objects(messages)
+        if message['role'] == 'assistant'
+    ]
+
+
+@pytest.mark.vcr()
+@pytest.mark.moves_cache_prefix(reason='the follow-up runs leave out `AdvisorTool`, which is what is under test')
+async def test_advisor_history_reused_without_advisor_tool(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """The API accepts the history, both mid tool loop and after a finished run."""
+    model = anthropic_model('claude-haiku-5-5', capture=True)
+    settings = ModelSettings(thinking=True)
+
+    def get_exponent() -> int:
+        """Return the number of extra days."""
+        return 61
+
+    with_advisor = Agent(model, tools=[get_exponent], capabilities=[NativeTool(AdvisorTool(model='claude-opus-5-5'))])
+    first = await with_advisor.run(
+        'Work out which weekday it was 1000 days before a Friday. Consult your advisor once first, '
+        'check its advice carefully, then call get_exponent and add it to the day count.',
+        model_settings=settings,
+    )
+    history = first.all_messages()
+    assert [type(part).__name__ for part in history[1].parts] == snapshot(
+        ['ThinkingPart', 'NativeToolCallPart', 'NativeToolReturnPart', 'ThinkingPart', 'ToolCallPart']
+    )
+
+    without_advisor = Agent(model, tools=[get_exponent])
+    # Up to the tool result, so the advisor turn is the tail of a tool loop.
+    await without_advisor.run(message_history=history[:3], model_settings=settings)
+    assert _assistant_block_types(request_capture) == snapshot([['thinking', 'tool_use']])
+
+    await without_advisor.run('Now say it in five words.', message_history=history, model_settings=settings)
+    assert _assistant_block_types(request_capture) == snapshot([['thinking', 'tool_use'], ['thinking', 'text']])
