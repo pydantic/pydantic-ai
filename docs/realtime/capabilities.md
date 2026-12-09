@@ -208,7 +208,9 @@ What they return is the session's seed: what the provider is seeded with, the st
 [`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages], and what a
 [reconnect](lifecycle.md#reconnecting) replays without running them again. The instructions of the capabilities the
 seed [loaded](#deferred-capability-loading) are resolved from it. A session can't rewrite the provider's conversation
-before each response, so the messages it records after connecting aren't processed.
+before each response, so the messages it records after connecting aren't processed. That includes the
+[instruction changes](#instructions-that-change) it delivers after a response: a dynamic system prompt with `on_change='append'` that a
+processor changed in the seed is compared with what the processor left, so it's delivered again, as it resolves.
 
 [WebRTC signaling](deployment.md#browser-webrtc-server-sideband) resolves the same configuration a session connects
 with, so the processors also run, outside any run, when
