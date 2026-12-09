@@ -982,7 +982,7 @@ def test_a_data_kind_with_an_empty_note_is_rejected() -> None:
     with pytest.raises(UserError, match='must name its frame exactly once'):
 
         @dataclass(kw_only=True)
-        class EmptyNotePart(DataCapabilityPart, namespace='test_parts', tag='empty_note', note=''):  # pyright: ignore[reportUnusedClass]
+        class EmptyNotePart(DataCapabilityPart, namespace='test_parts', tag='empty_note', note=''):
             pass
 
 
