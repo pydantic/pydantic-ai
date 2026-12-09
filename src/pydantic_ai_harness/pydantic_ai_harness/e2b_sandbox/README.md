@@ -293,6 +293,8 @@ The preview is public. With `network_options={'allow_public_traffic': False}`, r
 
 `template`, `allow_internet_access` and `network_options` only shape a new sandbox. The other options also apply when you reattach, and `destroy` uses `client`.
 
+`network` is the deprecated name of `network_options` and still works, with a warning.
+
 ## Limits
 
 <span id="what-a-timeout-stops"></span>

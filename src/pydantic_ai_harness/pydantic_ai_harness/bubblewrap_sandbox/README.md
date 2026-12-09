@@ -101,6 +101,8 @@ Python's `multiprocessing` listens on a socket with its `forkserver` start metho
 
 `allow_internet_access=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
 
+`network` is the deprecated name of `allow_internet_access` and still works, with a warning.
+
 ### What it doesn't stop
 
 The wrapper keeps an agent from accidentally changing the host outside its working directory. It is not a boundary against an agent trying to harm the host user:

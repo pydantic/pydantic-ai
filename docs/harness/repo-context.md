@@ -307,7 +307,7 @@ RepoContext(
 
 ## Upgrading
 
-`RepoContext()` now also loads instruction files from the working directory up to the repository root, so a working directory below the root picks up its ancestors' `AGENTS.md`/`CLAUDE.md`. Pass `RepoContext(walk_up=None)` to scan only the working directory, as before.
+`RepoContext()` now also loads instruction files from the working directory up to the repository root, so a working directory below the root picks up its ancestors' `AGENTS.md`/`CLAUDE.md`. Pass `RepoContext(walk_up=None)` to scan only the working directory, as before. A bare `RepoContext()` now also checks each ancestor for the root markers and reads their instruction files, so a durable run started before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 `RepoContext()` now loads one instruction file per directory, `AGENTS.md` first and `CLAUDE.md` as the fallback, and surfaces nested instruction files by default, inlining up to 32,000 characters of their contents per conversation before surfacing the rest as pointers (`nested_max_chars=None` removes the cap). To get close to the old behavior, pass `RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False)`. It only approximates it: no setting loads both files from one directory any more, so a directory holding both loads only `CLAUDE.md`. Durable runs started before the upgrade record fewer workspace calls than a new run makes, so let them finish or version the deployment first.
 
