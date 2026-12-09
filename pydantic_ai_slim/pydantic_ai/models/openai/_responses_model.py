@@ -3961,7 +3961,7 @@ class _ResponsesMapMessagesContext:
     client_tool_search_active: bool
     client_replay_call_ids: set[str] = field(default_factory=set[str])
     held_tool_search_call_ids: Set[str] = frozenset()
-    """Client `tool_search_call` IDs the server holds from the previous response, which this request doesn't replay."""
+    """Client `tool_search_call` IDs the server holds from the responses this request continues, by `previous_response_id` or conversation, which it doesn't replay."""
     computer_calls_by_id: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     """The `computer_call`s stored by the server or sent in this request, by tool call ID."""
     sends_native_computer: bool = False
