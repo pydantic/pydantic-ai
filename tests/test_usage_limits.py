@@ -156,16 +156,19 @@ class SubmittedValue(BaseModel):
 class SubmitOutputIn(AbstractCapability[object]):
     def __init__(self, hook: str):
         self.hook = hook
+        self.submitted: list[str] = []
 
     async def before_run(self, ctx: RunContext[object]) -> None:
         if self.hook == 'before_run':
             await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
 
     async def before_node_run(
         self, ctx: RunContext[object], *, node: AgentNode[object, object]
     ) -> AgentNode[object, object]:
         if self.hook == 'before_node_run' and isinstance(node, UserPromptNode):
             await ctx.submit_output('final_result', {'value': 'submitted'})
+            self.submitted.append(self.hook)
         return node
 
 
@@ -190,10 +193,11 @@ async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, stre
         sent.append(1)  # pragma: no cover
         yield 'hi'  # pragma: no cover
 
+    submit_output = SubmitOutputIn(hook)
     agent = Agent(
         FunctionModel(respond, stream_function=stream),
         output_type=SubmittedValue,
-        capabilities=[SubmitOutputIn(hook)],
+        capabilities=[submit_output],
     )
     limits = UsageLimits(output_tokens_limit=5)
     match = re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)')
@@ -205,6 +209,7 @@ async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, stre
         else:
             await agent.run('go', usage=RunUsage(output_tokens=11), usage_limits=limits)
 
+    assert submit_output.submitted == [hook]
     assert sent == []
 
 
