@@ -48,6 +48,7 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     FunctionToolset,
     InstructionBaselinePart,
+    InstructionDeltaPart,
     InstructionId,
     InstructionPart,
     ModelMessage,
@@ -86,9 +87,11 @@ from pydantic_ai.capabilities import (
     ResolveModelId,
     SelectModel,
     Toolset,
+    WrapModelRequestHandler,
     WrapperCapability,
     durable_operation,
 )
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._base import (
     BaseDurabilityCapability,
@@ -111,12 +114,14 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRequestTimeout,
     ModelRetry,
     RunCancelled,
+    SkipModelRequest,
     SuspendedResponseExpired,
     ToolFailed,
     UnexpectedModelBehavior,
@@ -126,10 +131,12 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    Authority,
     CapabilitySource,
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
+    ModelRequestAttempt,
     OperatorSource,
     OperatorText,
     RunInstructionSource,
@@ -156,7 +163,7 @@ from pydantic_ai.realtime import (
     WebRTCSession,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets._instruction_collection import flatten_instruction_contributions, make_contribution
@@ -171,7 +178,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
@@ -244,6 +250,7 @@ from ..rejected_response_utils import (
 from ..workspace_fakes import ref_workspace
 from ..wrapped_retry_toolsets import failing_toolset
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .preamble_text import RunAndStreamResult, plain_run_and_stream, preamble_text_agents, run_and_stream
@@ -258,6 +265,15 @@ def test_durability_codecs() -> None:
     assert IDENTITY_CODEC.load(list[int], value) is value
     assert JSON_CODEC.dump(list[int], value) == value
     assert JSON_CODEC.load(list[int], value) == value
+
+
+def test_prefect_durability_engine_spec_declares_how_flow_code_runs() -> None:
+    """Flow code doesn't replay and runs on an ordinary loop.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = PrefectDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
 
 
 def test_durability_engine_spec_rejects_missing_lifecycle() -> None:
@@ -558,41 +574,30 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         await run_agent()
 
 
-async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
-    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+def test_prefect_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='prefect_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        PrefectAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(PrefectDurability.engine_spec, wrapper='PrefectAgent')
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_prefect_agent_refuses_a_durable_unsupported_run_capability_inside_a_flow(case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
 
     @flow
     async def run_agent() -> None:
-        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+        if case == 'override':
+            with simple_prefect_agent.override(
+                capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await simple_prefect_agent.run('Hello')
+        else:
+            await simple_prefect_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
 
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
-        ),
-    ):
+    with pytest.raises(UserError) as exc_info:
         await run_agent()
-
-
-async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
-    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
-
-    @flow
-    async def run_agent() -> None:
-        await simple_prefect_agent.run('Hello')
-
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        with simple_prefect_agent.override(
-            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
-        ):
-            await run_agent()
+    assert str(exc_info.value) == durable_unsupported_message(PrefectDurability.engine_spec)
 
 
 async def test_prefect_agent_rejects_cancellation_token() -> None:
@@ -1422,6 +1427,70 @@ async def test_prefect_flow_retry_after_the_rejection_dispatch_appears_replays_t
     assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == snapshot(
         ['function_tool_call', 'function_tool_result', 'model_response_rejected']
     )
+
+
+async def test_prefect_flow_retry_past_a_cut_short_stream_replays_the_rejection_handler(
+    allow_model_requests: None,
+) -> None:
+    """A flow retry past a stream `wrap_model_request` cut short replays the handler run for its rejection (#15349).
+
+    The model task streams to completion, so the cut happens while the flow replays the completed stream. The
+    rejection's attempt is timed by the model task, whose cached result the retry hands over, so the rejection's
+    handler task gets the same cache key.
+    """
+    # Per flow attempt: the first part was seen, and the stream was cut short.
+    attempts: list[tuple[asyncio.Event, asyncio.Event]] = []
+    handled: list[str] = []
+
+    class CutShort(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            first_part_seen, stream_cut = attempts[-1]
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_part_seen.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            stream_cut.set()
+            raise SkipModelRequest(ModelResponse(parts=[TextPart(content='Blocked.')]))
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            first_part_seen, stream_cut = attempts[-1]
+            async for event in stream:
+                yield event
+                if isinstance(event, PartStartEvent) and not first_part_seen.is_set():
+                    first_part_seen.set()
+                    # Before the next part, as the cut leaves it unsent.
+                    await stream_cut.wait()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        yield 'answer.'
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, ModelResponseRejectedEvent):
+                handled.append(repr(event.reason))
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        name='cut_short_retry_agent',
+        capabilities=[CutShort(), PrefectDurability[object](event_stream_handler=handler)],
+    )
+
+    @flow(retries=1, name='test_prefect_flow_retry_past_a_cut_short_stream')
+    async def retried_after_the_cut() -> str:
+        attempts.append((asyncio.Event(), asyncio.Event()))
+        result = await agent.run('When does the store open?')
+        if len(attempts) == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await retried_after_the_cut() == 'Blocked.'
+    assert len(attempts) == 2
+    assert len(handled) == 1
 
 
 async def test_event_stream_handler_property_outside_flow() -> None:
@@ -2769,6 +2838,30 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
     )
 
 
+def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
+    """An instruction change's default `authority` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest was computed before the field existed. A lowered authority changes how the block is rendered, so it
+    still forks the key. A unit test, since a recorded run can't show that a key matches one computed by an earlier
+    version.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(authority: Authority) -> str | None:
+        change = InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+        )
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
+        )
+
+    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
+    assert key_for('none') != key_for('operator')
+    assert key_for('user') not in {key_for('operator'), key_for('none')}
+
+
 def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     """An unset `ui_visibility` stays out of the key, so a flow retried across the upgrade that added it hits.
 
@@ -2790,6 +2883,13 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     assert key_for(ModelRequestParameters(function_tools=[tool_def])) == snapshot('feac05e3f14461938e4e34e24d9c1493')
     assert key_for(history) == snapshot('b738f0514ffcdc82afbe3d15062093a1')
     assert key_for(replace(tool_def, ui_visibility='private')) != key_for(tool_def)
+    # Left out of the key only while unset: a set annotation is keyed, so tools that differ only in it don't share a
+    # cached result.
+    annotated = replace(tool_def, annotations=ToolAnnotations(long_running=True))
+    assert key_for(annotated) != key_for(tool_def)
+    assert key_for(ModelRequestParameters(function_tools=[annotated])) != key_for(
+        ModelRequestParameters(function_tools=[tool_def])
+    )
     stamped_history: list[ModelMessage] = [
         ModelResponse(
             parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1', ui_visibility='private')]
@@ -2801,6 +2901,21 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
+    """An unset `pricing_provider` stays out of the key, as an unset `ui_visibility` does; a set one stays in.
+
+    The cached model response carries it, so a response priced as one provider must not be reused for another.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    response = ModelResponse(parts=[TextPart('Paris.')])
+    assert key_for(replace(response, pricing_provider='doubleword')) != key_for(response)
 
 
 def test_cache_policy_keys_leave_out_a_responses_request_timing():
@@ -2820,6 +2935,146 @@ def test_cache_policy_keys_leave_out_a_responses_request_timing():
     ]
     key = cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': history}, flow_parameters={})
     assert key == snapshot('b738f0514ffcdc82afbe3d15062093a1')
+
+
+def test_cache_policy_keys_leave_out_a_failed_attempts_duration():
+    """A failed attempt's `duration` is measured again when a retried flow repeats it, so it stays out of the key.
+
+    Otherwise every task after a fallback would run again on a retry. A unit test, since a recorded run can't show which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(attempt: ModelRequestAttempt) -> str | None:
+        response = ModelResponse(parts=[TextPart('Hello')], failed_attempts=[attempt])
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': [response]}, flow_parameters={})
+
+    attempt = ModelRequestAttempt(
+        model_name='primary',
+        outcome='error',
+        error='ModelHTTPError: 503',
+        timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+        duration=timedelta(seconds=1.5),
+    )
+    assert key_for(replace(attempt, duration=timedelta(seconds=2.5))) == key_for(attempt)
+    assert key_for(replace(attempt, model_name='secondary')) != key_for(attempt)
+
+
+@dataclass(repr=False)
+class _ExternalReturnPart(ToolReturnPart):
+    """A tool part subclassed outside `pydantic_ai`, like Harness's `ReadFileReturnPart`, with a field of its own."""
+
+    run_id: str = ''
+
+
+def test_cache_policy_keys_leave_out_framework_fields_on_an_external_subclass():
+    """A per-run field a `pydantic_ai` class introduces is left out on a subclass defined elsewhere too.
+
+    The subclass's own fields stay in the key, even one named like a per-run framework field. A unit test, since a recorded run can't show which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: _ExternalReturnPart) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'value': [ModelRequest(parts=[part])]}, flow_parameters={}
+        )
+
+    part = _ExternalReturnPart(
+        tool_name='read_file',
+        content='Hello',
+        tool_call_id='call_1',
+        timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+        run_id='a',
+    )
+    assert key_for(replace(part, timestamp=datetime(2032, 1, 3, tzinfo=UTC))) == key_for(part)
+    assert key_for(replace(part, run_id='b')) != key_for(part)
+
+
+@dataclass(repr=False)
+class _ExpiringReturnPart(ToolReturnPart):
+    """A tool part subclassed outside `pydantic_ai` that redeclares an inherited field with a meaning of its own."""
+
+    timestamp: datetime = field(default_factory=lambda: datetime(2032, 1, 1, tzinfo=UTC))
+
+
+def test_cache_policy_keys_keep_an_inherited_field_an_external_subclass_redeclares():
+    """A framework field a subclass defined elsewhere redeclares is its own field, so it stays in the key.
+
+    A unit test, since a recorded run can't show which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: _ExpiringReturnPart) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'value': [ModelRequest(parts=[part])]}, flow_parameters={}
+        )
+
+    part = _ExpiringReturnPart(tool_name='grant', content='ok', tool_call_id='call_1')
+    assert key_for(replace(part, timestamp=datetime(2032, 1, 3, tzinfo=UTC))) != key_for(part)
+
+
+@dataclass
+class _AppConversation(Conversation):
+    """An application's subclass of `Conversation`, passed as `deps`."""
+
+    tenant: str = ''
+
+
+def test_cache_policy_keys_keep_an_application_conversation_subclass_id():
+    """A `pydantic_ai` class that isn't a message keeps its inherited fields in the key on a subclass defined elsewhere.
+
+    A tool may load a conversation's data by its `conversation_id`, so two conversations must not share a key.
+    A unit test, since a recorded run can't show which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(conversation_id: str) -> str | None:
+        deps = _AppConversation(conversation_id=conversation_id, tenant='acme')
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'deps': deps}, flow_parameters={})
+
+    assert key_for('conv-a') != key_for('conv-b')
+
+
+def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
+    """The two rules that leave fields out of keys compose: neither shadows the other.
+
+    An operator instruction change keeps its pre-`authority` key, a failed attempt's `duration` stays out, and a field a
+    tool part subclassed outside `pydantic_ai` adds still forks the key, all in one history. A unit test, since a
+    recorded run can't show which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    attempt = ModelRequestAttempt(
+        model_name='primary',
+        outcome='error',
+        error='ModelHTTPError: 503',
+        timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+        duration=timedelta(seconds=1.5),
+    )
+
+    def key_for(*, authority: Authority, duration: timedelta, run_id: str) -> str | None:
+        change = InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+        )
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[change]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='read', args='{}', tool_call_id='call_1')],
+                failed_attempts=[replace(attempt, duration=duration)],
+            ),
+            ModelRequest(
+                parts=[_ExternalReturnPart(tool_name='read', content='ok', tool_call_id='call_1', run_id=run_id)]
+            ),
+        ]
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'messages': history}, flow_parameters={})
+
+    base = key_for(authority='operator', duration=timedelta(seconds=1.5), run_id='a')
+    assert key_for(authority='operator', duration=timedelta(seconds=9), run_id='a') == base
+    assert key_for(authority='none', duration=timedelta(seconds=1.5), run_id='a') != base
+    assert key_for(authority='operator', duration=timedelta(seconds=1.5), run_id='b') != base
 
 
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
@@ -3424,6 +3679,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live RealtimeSession, not hashable run state; sessions don't run inside Prefect tasks
         '_cancellation',  # runtime-only cancellation controller; carries no run inputs and must not fork the cache key
+        '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
@@ -5618,11 +5874,12 @@ async def test_prefect_durability_event_stream_handler() -> None:
 
 
 async def test_prefect_durability_event_stream_handler_rejects_enqueue() -> None:
-    """An `event_stream_handler` that enqueues inside a durable task raises, like a tool would.
+    """An `event_stream_handler` that enqueues inside a durable task raises, unlike a tool.
 
     The handler runs inside a durable task for both model events (the model-request task) and
     graph events (the `Handle Stream Event` task); either task's cached result is replayed without
-    re-running it, so an enqueue would be dropped. The handler catches the error on every event so
+    re-running it and, unlike a tool call task's, doesn't carry what the handler enqueued, so an
+    enqueue would be dropped. The handler catches the error on every event so
     the run still completes, exercising both delivery paths.
     """
     enqueue_errors: list[str] = []
@@ -5894,7 +6151,24 @@ async def test_prefect_dynamic_toolset_under_two_wrappers_replays_each_listing(w
     assert outputs == ["final tools=['b_fail']"] * 2
 
 
-async def test_prefect_task_wrapped_tool_rejects_enqueue() -> None:
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+
+
+async def test_prefect_task_wrapped_tool_enqueue_reaches_the_model() -> None:
+    """`ctx.enqueue()` inside a task-wrapped tool is carried in the task's recorded result.
+
+    The flow queues the message when the task returns. Delivery on a cache hit, which replays the
+    recorded result without re-running the tool, isn't pinned here; `test_prefect_task_wrapped_tool_emit_is_replayed`
+    pins it for an event. Outside a flow the tool runs inline and the message is queued directly.
+    """
+
     async def enqueue(ctx: RunContext[object]) -> str:
         ctx.enqueue('later')
         return 'done'
@@ -5903,14 +6177,50 @@ async def test_prefect_task_wrapped_tool_rejects_enqueue() -> None:
     agent = Agent(TestModel(), deps_type=object, name='prefect_enqueue', tools=[enqueue], capabilities=[durability])
 
     @flow
+    async def run_agent() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
+
+    assert await run_agent() == ['run', 'later']
+    assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
+
+
+async def test_prefect_allows_in_flight_in_flow_code_and_rejects_it_in_tasks() -> None:
+    """`ctx.in_flight` works in flow code, such as a capability hook, and raises in a task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    def record(ctx: RunContext[object]) -> None:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+
+    class InFlightInFlowCode(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    async def in_task(ctx: RunContext[object]) -> str:
+        record(ctx)
+        return 'checked'
+
+    agent = Agent(
+        TestModel(),
+        deps_type=object,
+        name='prefect_in_flight',
+        tools=[in_task],
+        capabilities=[InFlightInFlowCode(), PrefectDurability()],
+    )
+
+    @flow
     async def run_agent() -> None:
         await agent.run('run')
 
-    with pytest.raises(UserError, match='enqueued messages would be dropped'):
-        await run_agent()
-
-    # Outside a flow the tool runs inline and enqueueing keeps working.
-    await agent.run('run')
+    await run_agent()
+    assert live == [0]
+    assert errors == snapshot(
+        [
+            "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded result without re-running your code, so work it started or registered would be lost.",
+        ]
+    )
 
 
 @dataclass(kw_only=True)
@@ -5923,13 +6233,12 @@ class PrefectCheckpointEvent(CapabilityEvent, namespace='prefect_test', name='ch
     label: str
 
 
-async def test_prefect_task_wrapped_tool_emit_is_not_replayed() -> None:
-    """`ctx.emit()` inside a durable task is a side effect of running it, not part of its result.
+async def test_prefect_task_wrapped_tool_emit_is_replayed() -> None:
+    """`ctx.emit()` inside a durable tool task is carried in its recorded result, and emitted again on a cache hit.
 
-    Unlike `ctx.enqueue()`, which is rejected because dropping it would change what the model sees,
-    an emitted event only notifies observers, so it's allowed. This pins what that costs: on a flow
-    retry the tool's recorded result is replayed without re-running the body, so the flow-level
-    observer sees the tool's call and result events again but not the event the tool emitted.
+    On a flow retry the tool's recorded result is replayed without re-running the body, and the flow
+    emits the event it carries, so the flow-level observer sees it again, like the tool's call and
+    result events.
     """
     attempts = 0
     tool_bodies: list[str] = []
@@ -5966,10 +6275,10 @@ async def test_prefect_task_wrapped_tool_emit_is_not_replayed() -> None:
 
     await flaky()
     assert attempts == 2
-    # One of the two attempts ran the tool body; the other completed on its replayed result. The
-    # `emit` lives in that body, so the event reached the observer once, not once per attempt.
+    # One of the two attempts ran the tool body; the other completed on its replayed result, which
+    # carried the event the body emitted on the first attempt to the observer again.
     assert tool_bodies == ['emit_progress']
-    assert len(observed) == 1
+    assert observed == ['attempt 1', 'attempt 1']
 
 
 async def test_prefect_flow_level_emit_reaches_durable_handler() -> None:
@@ -6118,7 +6427,11 @@ async def test_prefect_task_wrapped_sub_agent_self_cancel_is_a_failed_tool_retur
 
 
 async def test_prefect_mcp_task_wrapped_call_rejects_enqueue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The MCP task path guards enqueue too: a `process_tool_call=` hook receives the run context."""
+    """The `PrefectAgent` wrapper's MCP task path guards enqueue: a `process_tool_call=` hook receives the run context.
+
+    Unlike the `PrefectDurability` capability's tasks, the wrapper's task result doesn't carry what the
+    call enqueues, so the message would be dropped on a cache hit.
+    """
     mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
 
     async def enqueue_call_tool(
@@ -6213,7 +6526,11 @@ async def test_prefect_durability_mcp_tool_metadata_false_is_rejected(
 ) -> None:
     """The capability path rejects disabling the durable unit for an MCP tool."""
     assert blockbuster_enabled is False
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='cap_opt_out_mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='cap_opt_out_mcp',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
 
     tool = ToolsetTool(
         toolset=mcp_toolset,
@@ -6433,6 +6750,12 @@ async def test_prefect_with_non_retryable_errors_condition() -> None:
     ):
         assert await condition(None, None, _State(error)) is False
     assert await condition(None, None, _State(RuntimeError('boom'))) is True
+    # A fallback chain is refused only when every model in it failed with an error a retry can't fix.
+    unfixable_chain = FallbackExceptionGroup('all models failed', [UserError('bad'), UsageLimitExceeded('over')])
+    assert await condition(None, None, _State(unfixable_chain)) is False
+    rate_limited = ModelHTTPError(429, 'model', 'rate limited')
+    fixable_chain = FallbackExceptionGroup('all models failed', [UserError('bad'), rate_limited])
+    assert await condition(None, None, _State(fixable_chain)) is True
 
     def deny(task: Any, task_run: Any, state: Any) -> bool:
         return False

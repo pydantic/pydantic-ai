@@ -215,7 +215,7 @@ def test_clai2_from_a_shell_cannot_widen_what_the_agent_may_do(
 ) -> None:
     """The agent can run `pax` from its shell, so a change that lets it do more needs a `/command` in a session."""
     store = SettingsStore(tmp_path / 'config.db')
-    store.set('run.permissions', 'auto')
+    store.set('run.permissions', 'read-only')
     store.save_plugin(PluginSettings(id='mine', factory='module:Factory', enabled=False))
     before = (store.overrides(), store.plugins())
     with pytest.raises(SystemExit) as error:
@@ -295,3 +295,50 @@ def test_pax_plugins_list_escapes_control_characters_from_project(tmp_path: Path
     assert not any(line.startswith('forged') for line in lines)
     assert r'bad\x1b]52;c;cHJvYmU=\x07\x0aforged: mod:Cls (enabled): pkg:One (project) (disabled)' in lines
     assert f'by_path: {tmp_path.resolve() / "plug"}\\x1b]52;c;cHJvYmU=\\x07\\x0aforged.py (disabled)' in lines
+
+
+async def test_command_subcommands_dispatch_completion_and_validation() -> None:
+    with pytest.raises(ValueError, match='at least one subcommand'):
+        Command.subcommands('empty', 'No subs', {})
+    with pytest.raises(ValueError, match="Unknown default subcommand 'missing'"):
+        Command.subcommands('bad', 'Bad default', {'status': lambda: 'ok'}, default='missing')
+
+    async def start() -> str:
+        return 'started'
+
+    required = Command.subcommands('svc', 'Manage service', {'start': start, 'stop': lambda: 'stopped'})
+    registry = Commands()
+    registry.register(required)
+    assert await registry.execute_async('/svc start') == 'started'
+    assert await registry.execute_async('/svc stop') == 'stopped'
+    assert await required.run(['start']) == 'started'
+    assert await required.run(['stop']) == 'stopped'
+    with pytest.raises(ValueError, match=r'Usage: /svc <start \| stop>'):
+        await registry.execute_async('/svc')
+    with pytest.raises(ValueError, match=r'Usage: /svc <start \| stop>'):
+        await registry.execute_async('/svc start extra')
+    assert list(required.complete([])) == ['start', 'stop']
+    assert list(required.complete([''])) == ['start', 'stop']
+    assert list(required.complete(['top'])) == ['start', 'stop']
+    assert list(required.complete(['start', ''])) == []
+
+    with_named_default = Command.subcommands(
+        'named', 'Named default', {'status': lambda: 'up', 'stop': lambda: 'down'}, default='status', during_turn=True
+    )
+    registry.register(with_named_default)
+    assert with_named_default.during_turn is True
+    assert await registry.execute_async('/named') == 'up'
+    with pytest.raises(ValueError, match=r'Usage: /named \[status \| stop\]'):
+        await registry.execute_async('/named bogus')
+
+    with_callable_default = Command.subcommands(
+        'toggle',
+        'Callable default',
+        {'on': lambda: 'on', 'off': lambda: 'off'},
+        default=lambda: 'toggled',
+        usage='Custom usage',
+    )
+    registry.register(with_callable_default)
+    assert await registry.execute_async('/toggle') == 'toggled'
+    with pytest.raises(ValueError, match='Custom usage'):
+        await registry.execute_async('/toggle nope')

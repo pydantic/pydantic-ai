@@ -37,10 +37,12 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.computer_use import Click, Point, Region
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    Authority,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -50,6 +52,7 @@ from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     SupportsFilesystem,
+    Workspace,
     WorkspaceCommand,
     WorkspaceRef,
     WorkspaceUnavailableError,
@@ -63,9 +66,15 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
+from pydantic_ai_pax.builtin_plugins.sandbox import (
+    SANDBOX_AUTHORITY,
+    SandboxPlugin,
+    history_sandbox,
+)
+from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
@@ -102,9 +111,13 @@ from pydantic_ai_pax.plugins import (
     collect,
     load_plugin,
 )
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
+from pydantic_ai_pax.runtime.session import ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -475,6 +488,36 @@ class TestSeed:
         with pytest.raises(ValueError, match=r'Could not copy the checkout into the sandbox: .*missing\.git'):
             await seed(backend, await to_thread.run_sync(snapshot, checkout))
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+    @pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+    async def test_snapshot_and_seed_ignore_fsmonitor_and_hooks(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, via_config: bool
+    ) -> None:
+        marker = tmp_path / 'ran.log'
+        probe = tmp_path / 'probe.sh'
+        probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        git(checkout, 'config', 'core.fsmonitor', str(probe))
+        if via_config:
+            hooks_dir = tmp_path / 'hooks'
+            hooks_dir.mkdir()
+            git(checkout, 'config', 'core.hooksPath', str(hooks_dir))
+        else:
+            hooks_dir = checkout / '.git' / 'hooks'
+        for name in ('post-index-change', 'reference-transaction'):
+            hook = hooks_dir / name
+            hook.write_text(f'#!/bin/sh\necho "{name}" >> "{marker}"\nexit 0\n', encoding='utf-8')
+            hook.chmod(0o755)
+
+        taken = await to_thread.run_sync(snapshot, checkout)
+        assert taken.changed
+        assert not marker.exists(), f'snapshot ran a helper or hook: {marker.read_text()}'
+
+        ref, backend = await provider.create(github=None)
+        await seed(backend, taken)
+        assert not marker.exists(), f'seed ran a helper or hook: {marker.read_text()}'
+        assert (provider.folder(ref) / 'README.md').read_text(encoding='utf-8') == 'hello, edited\n'
+
 
 def test_a_saved_key_is_trimmed_and_a_malformed_one_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('E2B_API_KEY', ' e2b_key\n')
@@ -556,15 +599,19 @@ class TestCommand:
         with pytest.raises(ValueError, match=r'^Add your Fake key in /keys\.$'):
             await plugin_of(load(checkout)).command(['fake'])
 
-    @pytest.mark.parametrize('args', [['nope'], ['fake', 'extra']])
+    @pytest.mark.parametrize(
+        'args', [['nope'], ['fake', 'extra'], ['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']]
+    )
     async def test_usage(self, checkout: Path, provider: FakeProvider, args: list[str]) -> None:
-        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| delete\]$'):
+        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
             await plugin_of(load(checkout)).command(args)
 
     def test_complete(self, checkout: Path, provider: FakeProvider) -> None:
         plugin = plugin_of(load(checkout))
-        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'delete']
+        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'bubblewrap', 'delete']
         assert list(plugin.complete(['fake', ''])) == []
+        assert list(plugin.complete(['bubblewrap', ''])) == ['on', 'off']
+        assert list(plugin.complete(['bubblewrap', 'on', ''])) == []
 
     def test_complete_offers_the_shipped_providers(self, checkout: Path) -> None:
         assert list(plugin_of(load(checkout)).complete([])) == [
@@ -577,6 +624,7 @@ class TestCommand:
             'render',
             'sprites',
             'kubernetes',
+            'bubblewrap',
             'delete',
         ]
 
@@ -884,6 +932,32 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
     result = await fork.prompt('in the background')
     assert working_dirs[-1] == str(provider.folder(WorkspaceRef(provider='fake', id='sbx-1')))
     assert result.response.workspace_ref == WorkspaceRef(provider='fake', id='sbx-1')
+
+
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: FakeProvider) -> None:
+    """`coder`'s `report_stale_files` reads a sandboxed conversation's files in the sandbox, not the checkout."""
+    from tests.pax.test_coder_plugin import coder_capabilities, notices, reads_then_answers
+
+    loaded = load(checkout)
+    agent = Agent(reads_then_answers(ToolCallPart('read_file', {'path': 'README.md'})), deps_type=type(None))
+    plugins = [*coder_capabilities(report_stale_files=True), *loaded.capabilities]
+    session = Session(agent, deps=None, plugins=plugins, workspace=checkout)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('read the readme')
+    # An edit to the launch directory's copy is not the file the model read.
+    await anyio.Path(checkout / 'README.md').write_text('edited on the host\n')
+    await session.prompt('and now?')
+    readme = anyio.Path(provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))) / 'README.md'
+    await readme.write_text('edited in the sandbox\n')
+    await session.prompt('and now?')
+    changed = (
+        'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of '
+        'date. Read them again before relying on them or editing them:\n- `README.md`'
+    )
+    # The first exchange is the sandbox's own note; each prompt then reads and answers.
+    assert notices(session.messages) == [[], [], [], [], [], [changed], []]
 
 
 def sandboxed_shell(
@@ -1555,6 +1629,39 @@ def test_the_credential_helper(tmp_path: Path, gh_token: str | None) -> None:
     env = {'HOME': str(home), 'PATH': os.environ['PATH'], **({} if gh_token is None else {'GH_TOKEN': gh_token})}
     result = subprocess.run(['sh', '-c', f'{helper} get'], env=env, capture_output=True, text=True, check=True)
     assert result.stdout == f'username=x-access-token\npassword={gh_token or "gho_saved"}\n'
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_the_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path, provider: FakeProvider, trusted: bool, authority: Authority
+) -> None:
+    """The sandbox holds a copy of the folder, so its files reach the model framed as the folder's trust says."""
+    seen: list[Authority] = []
+    requests: list[list[ModelMessage]] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    repo = RepoContext[None](walk_up='repo_root')
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe(), repo], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    (provider.folder(WorkspaceRef(provider='fake', id='sbx-1')) / 'AGENTS.md').write_text('Use tabs.', encoding='utf-8')
+    await session.prompt('go')
+
+    assert seen == [authority]
+    sent = ' '.join(m.instructions or '' for m in requests[0] if isinstance(m, ModelRequest))
+    # Untrusted, the file is named but not loaded; trusted, its text is in the instructions.
+    assert ('Use tabs.' in sent) is trusted
+    assert ("because it isn't from the operator: `AGENTS.md`" in sent) is not trusted
 
 
 async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: Path, provider: FakeProvider) -> None:
@@ -2324,15 +2431,19 @@ class TestKubernetes:
     """Kubernetes, through the fake cluster the harness's own Kubernetes tests use."""
 
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
-            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as CLAI_KUBERNETES_WARM_POOL, '
-            "and its namespace as CLAI_KUBERNETES_NAMESPACE if it is not 'default'. "
+            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
+            "and its namespace as PAX_KUBERNETES_NAMESPACE if it is not 'default'. "
             "kubectl's current context names the cluster."
         )
-        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'legacy-pool')
+        assert provider.missing() is None
+        monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
@@ -2342,14 +2453,17 @@ class TestKubernetes:
         )
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'sandboxes')
+        fake_cluster.pools.add('pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_NAMESPACE', 'pax-sandboxes')
+        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'legacy-sandboxes')
         provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
         ref, backend = await provider.create(github=GITHUB)
         [(namespace, claim)] = fake_cluster.claims
         assert ref == backend.ref == WorkspaceRef(provider='kubernetes', id=f'{namespace}/{claim}')
         # No time limit: the claim lives until `/sandbox delete`.
         assert fake_cluster.created == [
-            ('pool', 'sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
+            ('pax-pool', 'pax-sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
         ]
         await give_github_login(backend, GITHUB)
         assert signed_in(Path(os.environ['HOME'])) == SIGNED_IN
@@ -2361,6 +2475,17 @@ class TestKubernetes:
         await provider.delete(ref)
         assert fake_cluster.claims == {}
         ref, backend = await provider.create(github=None)
+        await provider.close(backend)
+        await provider.delete(ref)
+        # Legacy `CLAI_KUBERNETES_*` fallback still reaches the cluster when `PAX_KUBERNETES_*` is unset.
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.delenv('PAX_KUBERNETES_NAMESPACE', raising=False)
+        ref, backend = await provider.create(github=None)
+        assert fake_cluster.created[-1] == (
+            'pool',
+            'legacy-sandboxes',
+            {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180},
+        )
         await provider.close(backend)
         await provider.delete(ref)
 
@@ -2492,7 +2617,8 @@ class TestLocal:
         assert computer_use_command.name == 'computer-use'
         assert command.description == (
             'Run a new conversation in a sandbox (local smol, local boxlite, e2b, boxd, daytona, opensandbox, modal, '
-            'render, sprites, kubernetes; local ones run a VM on this machine), or show where it runs'
+            "render, sprites, kubernetes; local ones run a VM on this machine), wrap this folder's commands in "
+            'bubblewrap on Linux, or show where it runs'
         )
         assert await plugin.command([]) == (
             'This conversation runs on this machine. /sandbox local smol or /sandbox local boxlite or /sandbox e2b or '
@@ -2999,3 +3125,183 @@ async def test_provider_reopen_desktop_wiring(
     # Only these can't add a desktop to a running sandbox, so `/computer-use on` asks for a new one.
     assert prov.desktop_at_create is (prov.name in {'e2b', 'modal', 'local boxlite'}), prov.name
     await prov.close(backend)
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_a_shell_line_s_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path,
+    provider: FakeProvider,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted: bool,
+    authority: Authority,
+) -> None:
+    """A `!` line runs in the same sandbox workspace as the agent's commands, with the same trust."""
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    await plugin_of(loaded).command(['fake'])
+    seen: list[Authority] = []
+
+    async def run(command: str, *, place: ShellLineWorkspace, **kwargs: object) -> None:
+        seen.append(await Workspace(place.workspace).authority_of('AGENTS.md'))
+
+    monkeypatch.setattr(session_runtime, 'run_workspace_command', run)
+    for line in ('!pwd', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert seen == [authority]
+
+
+@pytest.mark.parametrize(
+    ('started', 'resumed', 'authority'),
+    [(False, True, 'none'), (True, False, 'none'), (True, True, 'operator'), (False, False, 'none')],
+)
+async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
+    checkout: Path, provider: FakeProvider, started: bool, resumed: bool, authority: Authority
+) -> None:
+    """A sandbox conversation run from an untrusted clone stays untrusted when resumed from a trusted repo."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=started)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=resumed)
+    await session.prompt('again')
+
+    assert seen == [('operator' if started else 'none'), authority]
+
+
+async def test_a_computer_use_record_carries_the_trust_the_sandbox_is_held_to(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """`/compact` can keep this response and drop every one that recorded the trust, so it records it too."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    loaded.host.conversation = session
+    await plugin_of(loaded).computer_use_command(['on'])
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+
+    await plugin_of(loaded).computer_use_command(['off'])
+
+    last = session.messages[-1]
+    assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: False, SANDBOX_AUTHORITY: 'none'}
+
+
+async def test_a_fresh_process_resuming_the_history_reads_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """A plugin that holds nothing in memory still reads the recorded trust from the history it resumes."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    first = load(checkout)
+    first_session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=first.capabilities,
+        workspace=checkout,
+    )
+    first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    first.host.conversation = first_session
+    await plugin_of(first).command(['fake'])
+    await first_session.prompt('go')
+
+    resumed = load(checkout)
+    session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=[*resumed.capabilities, Probe()],
+        workspace=checkout,
+    )
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    session.replace_messages(first_session.messages)
+    resumed.host.conversation = session
+    await session.prompt('again')
+
+    assert seen == ['none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """The trust a sandbox ran with is kept beside the history, so rewinding past that run can't undo it."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    started = len(session.messages)
+    await session.prompt('go')
+    # Rewind to before the run, which drops the response that recorded the trust, then trust the folder.
+    session.replace_messages(session.messages[:started])
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await session.prompt('again')
+
+    assert seen == ['none', 'none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
+@pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
+async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
+    checkout: Path, provider: FakeProvider, recorded: object
+) -> None:
+    """A hand-edited saved session can't crash the run or raise the trust with an unhashable or unknown value."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    edited = ModelResponse(parts=[TextPart('ok')], workspace_ref=ref, metadata={SANDBOX_AUTHORITY: recorded})
+    session.replace_messages([*session.messages, edited])
+    await session.prompt('again')
+
+    assert seen == ['operator', 'operator']

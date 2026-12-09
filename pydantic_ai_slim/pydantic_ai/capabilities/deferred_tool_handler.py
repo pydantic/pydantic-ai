@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, overload
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
+from pydantic_ai._deferred import wrap_plain_call_values
 from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.external_events import (
@@ -69,10 +70,11 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
       until code you write elsewhere resolves the token with the JSON form of `DeferredToolResults`.
       The wait is [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]:
       in a plain run it happens in this process, and in a durable run on an engine that supports it,
-      currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]
-      and AWS Lambda durable functions with Pydantic AI Harness's `AWSLambdaDurability`, the engine
-      records the handler's answer and suspends the run while it waits. Other durable engines refuse
-      the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
+      currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability],
+      DBOS with [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], and AWS Lambda durable
+      functions and Absurd with Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`, the
+      engine records the handler's answer and suspends the run while it waits. Other durable engines
+      refuse the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
 
     See [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md).
 
@@ -141,6 +143,7 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
     summarizes the timer that bounds the wait and, without an `id`, the local activity that calls the handler
     (`ask: {name}`). With an `id`, the handler runs as the capability's activity
     `agent__{agent}__capability__{id}__ask` on the worker's copy of the capability; keep the `id` stable too.
+    On DBOS, it names the step that draws the token and the step that calls the handler, as on AWS Lambda.
     """
 
     if TYPE_CHECKING:
@@ -277,4 +280,8 @@ async def _ask(
         results = await await_maybe(handler(ctx, requests, token))
     else:
         results = await await_maybe(await run_in_executor(handler, ctx, requests, token))
-    return None if results is None else _RESULTS_ADAPTER.dump_python(results, mode='json')
+    return (
+        None
+        if results is None
+        else _RESULTS_ADAPTER.dump_python(wrap_plain_call_values(results, by_alias=False), mode='json', by_alias=False)
+    )
