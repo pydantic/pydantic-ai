@@ -548,7 +548,6 @@ class DelegationTasks:
         self._queued_questions: dict[str, str] = {}
         self._woken = anyio.Event()
         self._stops: set[str] = set()
-        # Who cancelled each child with `cancel_task`: the run's own id is `None`.
         self._emitters: dict[tuple[str, str | None], list[Emitter]] = {}
         self._starting: dict[str, int] = {}
         self._live: dict[str, _LiveRun] = {}
@@ -1467,18 +1466,20 @@ class DelegationTasks:
         if question is not None and not question.answer.done():
             self._resolve(task_id, question, CANCELLED_ANSWER)
 
-    async def cancelling(self, task_id: str, *, by: str | None) -> None:
+    def cancelling(self, task_id: str, *, by: str | None) -> bool:
         """Note that `by` (a task's id, or `None` for the run) cancelled this child with `cancel_task`.
 
         When `by` is the child's parent, a `cancelled` outcome isn't reported back to it: it already knows, and
         a report queued as its run ends would turn its output into another turn. A report of any other outcome,
-        such as a child that finished before it stopped, is still delivered. Saved with the task, so an owner that
-        settles it after a process exit withholds the report too.
+        such as a child that finished before it stopped, is still delivered. Set in memory only, so it can't hold
+        up the stop: returns whether it changed, for the caller to save the task once the stop is sent, so an owner
+        that settles it after a process exit withholds the report too.
         """
         record = self.records[task_id]
-        if by == record.parent_id and not record.cancelled_by_parent:
-            record.cancelled_by_parent = True
-            await self.save(record)
+        if by != record.parent_id or record.cancelled_by_parent:
+            return False
+        record.cancelled_by_parent = True
+        return True
 
     def _withhold_cancelled_report(self, record: DelegationTask) -> None:
         if record.outcome == 'cancelled' and record.cancelled_by_parent:

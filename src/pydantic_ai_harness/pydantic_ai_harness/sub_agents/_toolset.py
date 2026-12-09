@@ -1449,7 +1449,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if event.vetoed:
             return _vetoed_reply('The cancellation was not sent', event)
         canceller = DelegationTasks.child_id()
-        await owner.cancelling(task_id, by=canceller)
+        save = owner.cancelling(task_id, by=canceller)
         if force:
             await owner.cancel(task_id, user=False)
         elif record.agent_name in self._remote:
@@ -1457,6 +1457,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             await self._transport.send(event)
         else:
             owner.request_stop(task_id)
+        if save and record.status == 'running':
+            # Saved once the stop is sent, so a slow or failing write can't delay it. A forced stop saved it settling.
+            await owner.save(record)
         report = (
             'You get its report only if it finishes before it stops.'
             if record.parent_id == canceller

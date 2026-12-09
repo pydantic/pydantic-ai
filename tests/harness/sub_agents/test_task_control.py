@@ -2925,7 +2925,8 @@ class TestTaskControlEdges:
                 await started.wait()
                 if cancelled_by_parent:
                     # The run that delegated it (`None`) cancels it; the process exits before it stops.
-                    await owner.cancelling(task_id, by=None)
+                    assert owner.cancelling(task_id, by=None)
+                    await owner.save(owner.records[task_id])
                 saved = tmp_path / f'{task_id}.json'
                 adapter = TypeAdapter(DelegationTask)
                 saved.write_bytes(
