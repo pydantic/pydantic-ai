@@ -54,7 +54,8 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
 ## Why Pax
 
 - **Your agent, in a coding terminal.** `pax --agent my_module:agent` runs an agent you wrote,
-  with Pax's sessions and models around it. When it behaves, deploy the same object.
+  with Pax's sessions and models around it; its file and shell tools use the workspace it brings.
+  When it behaves, deploy the same object.
 - **Everything is a plugin, the coding agent included.** Add tools, commands and menus without
   forking anything, or swap any piece out. Sandboxes and workspaces are plugins too.
 - **Any model, any account.** Switch models mid-conversation, sign in to several accounts, and

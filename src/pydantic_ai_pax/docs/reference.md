@@ -3843,7 +3843,7 @@ After checkout succeeds, Pax adds `/.worktrees/` to Git's local `info/exclude`
 file to keep generated checkouts out of `git status`, without changing your
 tracked `.gitignore`.
 Uncommitted changes, ignored files, and untracked files are not copied. Project settings, repository instructions, and coding
-tools use the new worktree root. Your user settings and plugins stay available;
+tools use the new worktree root, except an `--agent` agent's own workspace, which stays where you launched Pax. Your user settings and plugins stay available;
 a relative `--database` path still refers to the directory you launched from.
 
 Pax prints the path and branch below its logo; a headless `--prompt` run prints
@@ -4855,7 +4855,7 @@ project plugins, and `/plugins` reports that they are off. Nothing saved
 changes, so plain `pax` loads plugins as before. The agent keeps its own model
 unless `-m` or `PAX_MODEL` selects another, and code mode starts off, whatever
 is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, `--web`, and
-`--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
+`--worktree` still apply, though they don't move the agent's own workspace (see below); `config` and `plugins` subcommands reject `--agent`.
 With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha)
 runs the agent, including the ones the sidebar opens, and the model picker
 switches its model as `/model` does. The `web` plugin is the one plugin that
@@ -4870,7 +4870,9 @@ Pax gives your agent no workspace of its own: its file and shell tools use the w
 supplies, such as `capabilities=[LocalWorkspace('.')]` for the folder you start Pax in, and an agent
 without one runs with none. Earlier versions gave every agent the session's folder when it had no
 workspace; to keep that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
-spec's `capabilities`).
+spec's `capabilities`). `LocalWorkspace('.')` pins its root when Pax imports the agent, so `--worktree`
+and `--resume` move the session but not the agent's tools, which stay in the launch directory. To work in
+a worktree, start Pax inside it.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
