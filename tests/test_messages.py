@@ -1602,7 +1602,7 @@ def test_binary_content_from_path(tmp_path: Path):
 
     # test toml file
     test_toml_file = tmp_path / 'pyproject.toml'
-    test_toml_file.write_text('[project]\nname = "test"', encoding='utf-8')
+    test_toml_file.write_bytes(b'[project]\nname = "test"')
     binary_content = BinaryContent.from_path(test_toml_file)
     assert binary_content == snapshot(BinaryContent(data=b'[project]\nname = "test"', media_type='application/toml'))
 
