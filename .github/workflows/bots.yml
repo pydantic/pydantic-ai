@@ -410,7 +410,8 @@ jobs:
                    elif $attribution != "" then $marked | rtrimstr($attribution)
                    else $marked + "\nMissing engine attribution" end) as $verdict
                 | select($verdict | startswith("Review incomplete.") | not)
-                | select(.id as $id | any($commented[]; . == $id) or ($verdict != "No blocking findings." and $verdict != "Blocking findings are recorded inline."))
+                # Dismissing a review sets its body findings aside, as in `douwebot_approval`; inline findings still count.
+                | select(.id as $id | any($commented[]; . == $id) or (.state != "DISMISSED" and $verdict != "No blocking findings." and $verdict != "Blocking findings are recorded inline."))
                 | .html_url]
             | first // empty')
           echo "review_url=${REVIEW_URL}" >> "$GITHUB_OUTPUT"
