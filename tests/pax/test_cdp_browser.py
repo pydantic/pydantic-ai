@@ -619,7 +619,6 @@ async def _upload(
     [
         pytest.param('DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'}, id='file_input'),
         pytest.param('Input.dispatchDragEvent', {'type': 'drop', 'data': {'files': ['cover.png']}}, id='drop'),
-        pytest.param('Page.setInterceptFileChooserDialog', {'enabled': True}, id='file_chooser'),
     ],
 )
 async def test_uploads_from_the_workspace_go_through(
@@ -631,6 +630,16 @@ async def test_uploads_from_the_workspace_go_through(
     returned, _ = await _upload(fake_chrome, tmp_path, method, sent)
     assert returned.outcome == 'success'
     assert (PAGE_SESSION, method, sent) in fake_chrome.received
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_the_file_chooser_can_be_intercepted(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """It takes no paths: the files are then set with `DOM.setFileInputFiles`, which is checked.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    returned, asked = await _upload(fake_chrome, tmp_path, 'Page.setInterceptFileChooserDialog', {'enabled': True})
+    assert (returned.outcome, asked) == ('success', [])
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

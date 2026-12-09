@@ -7,6 +7,7 @@ import base64
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Self
 from urllib.parse import urlparse
 
@@ -69,10 +70,10 @@ FILE_UPLOAD_CDP_METHODS: tuple[str, ...] = (
     'Page.setInterceptFileChooserDialog',
     'Input.dispatchDragEvent',
 )
-"""The CDP commands that upload host files: setting a file input, answering the file chooser, dropping files.
+"""The CDP commands for file uploads: setting a file input, intercepting the chooser so one can be set, dropping files.
 
 Left out of `DEFAULT_ALLOWED_CDP_METHODS`, since a page can send an uploaded file to any host it may reach. Add them
-to `allowed_methods` to allow uploads, and check the paths `upload_paths` returns before the call, such as in a
+to `allowed_methods` to allow uploads, and check each call with `uploads_outside` before it runs, such as in a
 `before_tool_execute` hook.
 """
 
@@ -84,6 +85,34 @@ def upload_paths(method: str, params: object) -> list[str]:
     holder = params.get('data') if is_str_keyed_dict(params) and method == 'Input.dispatchDragEvent' else params
     files = holder.get('files') if is_str_keyed_dict(holder) else None
     return [str(file) for file in files] if is_object_list(files) else []
+
+
+async def uploads_outside(method: str, params: object, root: Path) -> list[str]:
+    """The files a `browser_cdp` call uploads from outside `root`, each naming the file Chrome would read.
+
+    Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
+    resolving it would contact its server.
+
+    Raises:
+        ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
+            which path resolution and Chrome read differently.
+    """
+    if not (files := upload_paths(method, params)):
+        return []
+    if any('\x00' in file for file in files):
+        raise ModelRetry('Upload paths must not contain NUL characters')
+    if relative := [file for file in files if not Path(file).is_absolute()]:
+        raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
+    workspace = await anyio.Path(root).resolve()
+    outside: list[str] = []
+    for file in files:
+        if file.startswith(('\\', '//')):
+            outside.append(file)
+            continue
+        resolved = await anyio.Path(file).resolve()
+        if not resolved.is_relative_to(workspace):
+            outside.append(file if str(resolved) == file else f'{file} -> {resolved}')
+    return outside
 
 
 DEFAULT_TIMEOUT_SECONDS = 30.0

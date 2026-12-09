@@ -29,7 +29,7 @@ from pydantic import JsonValue
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -51,6 +51,7 @@ from pydantic_ai_harness.cdp_browser import (
     _toolset as toolset_module,
     _websocket_proxy as proxy_module,
     upload_paths,
+    uploads_outside,
 )
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -1180,3 +1181,19 @@ class TestDeferredLoading:
 )
 def test_upload_paths(method: str, params: JsonValue, files: list[str]):
     assert upload_paths(method, params) == files
+
+
+async def test_uploads_outside(tmp_path: Path):
+    root, secret = tmp_path / 'root', tmp_path / 'secret'
+    root.mkdir()
+    secret.write_text('key')
+    (root / 'cover.png').write_text('png')
+    (root / 'link').symlink_to(secret)
+    files = [str(root / 'cover.png'), str(root / 'link'), str(secret), '//server/share/a']
+    outside = await uploads_outside('DOM.setFileInputFiles', {'files': files}, root)
+    assert outside == [f'{root / "link"} -> {secret.resolve()}', str(secret), '//server/share/a']
+    assert await uploads_outside('Runtime.evaluate', {'files': [str(secret)]}, root) == []
+    with pytest.raises(ModelRetry, match='by absolute path'):
+        await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root)
+    with pytest.raises(ModelRetry, match='NUL'):
+        await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root)

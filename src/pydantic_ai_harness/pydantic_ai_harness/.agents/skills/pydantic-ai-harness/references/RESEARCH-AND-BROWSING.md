@@ -479,9 +479,11 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
 - Uploads are off by default: `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`, `Page.setInterceptFileChooserDialog`,
-  `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods`
-  and check the host paths `upload_paths(method, params)` returns before each call (e.g. in `before_tool_execute`),
-  since a page can send an uploaded file anywhere it may reach.
+  `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods` and
+  check each call with `await uploads_outside(method, params, root)` (e.g. in `before_tool_execute`), since a page can
+  send an uploaded file anywhere it may reach. Don't check the raw `upload_paths` yourself: it misses symlinks out of
+  `root`, relative paths (Chrome resolves them against its own directory), NULs on Windows, and network paths (resolving
+  one contacts its server).
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.

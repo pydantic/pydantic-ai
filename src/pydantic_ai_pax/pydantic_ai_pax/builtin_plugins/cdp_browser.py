@@ -14,12 +14,11 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai_harness.cdp_browser import (
     DEFAULT_ALLOWED_CDP_METHODS,
     FILE_UPLOAD_CDP_METHODS,
     CDPBrowser,
-    upload_paths,
+    uploads_outside,
 )
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
@@ -127,25 +126,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         return None
 
     async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
-        if not (files := upload_paths(str(args.get('method')), args.get('params'))):
-            return []
-        # Path resolution and Chrome would read a path with a NUL in it differently.
-        if any('\x00' in file for file in files):
-            raise ModelRetry('Upload paths must not contain NUL characters')
-        if relative := [file for file in files if not Path(file).is_absolute()]:
-            raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
-        workspace = await anyio.Path(self.host.workspace).resolve()
-        outside: list[str] = []
-        for file in files:
-            if file.startswith(('\\', '//')):
-                # A network path: resolving it would contact the server before anyone approved.
-                outside.append(file)
-                continue
-            resolved = await anyio.Path(file).resolve()
-            if not resolved.is_relative_to(workspace):
-                # Name the file Chrome will read, which a symlink can hide.
-                outside.append(file if str(resolved) == file else f'{file} -> {resolved}')
-        return outside
+        return await uploads_outside(str(args.get('method')), args.get('params'), Path(self.host.workspace))
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

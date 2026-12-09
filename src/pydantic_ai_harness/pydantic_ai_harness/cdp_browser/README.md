@@ -78,10 +78,15 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Only the commands in `allowed_methods` can be sent; anything else is a retry naming the allowed ones. The
   defaults, `DEFAULT_ALLOWED_CDP_METHODS`, read and interact with the page through `Page`, `Runtime`, `DOM` and
   `Input` commands. They leave out `Browser.*` and `Target.*`, which reach beyond the tab, `Fetch.*` and
-  `Network.*`, which could lift the egress guard, and `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`,
-  `Page.setInterceptFileChooserDialog`, `Input.dispatchDragEvent`), which upload host files a page can then send
-  anywhere it may reach. Add those to `allowed_methods` to allow uploads, and check the paths each call passes, which
-  `upload_paths(method, params)` returns.
+  `Network.*`, which could lift the egress guard, and `FILE_UPLOAD_CDP_METHODS`, the commands for file uploads
+  (`DOM.setFileInputFiles` sets a file input, `Page.setInterceptFileChooserDialog` intercepts the file chooser so one
+  can be set, `Input.dispatchDragEvent` drops files): a page can send an uploaded file anywhere it may reach. Add those
+  to `allowed_methods` to allow uploads, and check each call before it runs with `await uploads_outside(method, params,
+  root)`, which lists the files it uploads from outside `root`. Checking the raw paths (`upload_paths(method, params)`)
+  yourself misses that a symlink inside `root` can point outside it, that Chrome resolves a relative path against its
+  host process's directory, that on Windows a NUL makes path resolution and Chrome read a path differently, and that
+  resolving a network path contacts its server: `uploads_outside` follows symlinks, retries relative and NUL paths, and
+  counts a network path as outside unresolved.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
