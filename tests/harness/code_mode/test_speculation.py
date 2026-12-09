@@ -17,11 +17,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
@@ -54,6 +56,7 @@ from pydantic_ai_harness.code_mode import (
     SpeculativeCallSettledEvent,
     SpeculativeCodeUpdateEvent,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
 
@@ -373,19 +376,26 @@ async def prepared_toolset(
     capability events outside a real run; the tool manager is what routes the stream hook to
     the toolset.
     """
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=[])
+    buffer: list[AgentStreamEvent] = []
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=buffer)
+    # The run owns the registry and closes it as it ends, which is what cancels unclaimed launches.
+    registry = InFlightRegistry(buffer)
+    ctx._in_flight = registry  # pyright: ignore[reportPrivateUsage]
     run_capability = await capability.for_run(ctx)
     ctx.capabilities = {'code_mode': run_capability}
     root = run_capability.get_wrapper_toolset(FunctionToolset[None](tools=tools))
     assert isinstance(root, CodeModeToolset)
-    async with root:
-        manager = await ToolManager(toolset=root).for_run_step(ctx)
-        ctx.tool_manager = manager
-        assert manager.tools is not None
-        run_code = manager.tools['run_code']
-        active = run_code.toolset
-        assert isinstance(active, CodeModeToolset)
-        yield run_capability, active, ctx, run_code
+    try:
+        async with root:
+            manager = await ToolManager(toolset=root).for_run_step(ctx)
+            ctx.tool_manager = manager
+            assert manager.tools is not None
+            run_code = manager.tools['run_code']
+            active = run_code.toolset
+            assert isinstance(active, CodeModeToolset)
+            yield run_capability, active, ctx, run_code
+    finally:
+        await registry._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:
@@ -1231,6 +1241,100 @@ class TestSpeculationEdgeCases:
 
         assert isinstance(result, ToolReturn)
         assert run_capability.speculation_stats.evicted == 1
+
+
+class TestSpeculationInFlight:
+    """Speculative launches are work the run owns, tracked on `ctx.in_flight`."""
+
+    async def test_launch_is_tracked_and_cancelled_when_the_run_ends(self) -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def search(query: str) -> str:
+            """Hang until cancelled."""
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+
+        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+            run_capability,
+            toolset,
+            ctx,
+            _run_code,
+        ):
+            part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
+            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            (work,) = ctx.in_flight.live(kind='speculative_tool_call')
+            assert (work.id, work.name, work.on_end) == ('c1__spec_1', 'search', 'cancel')
+
+            # The coordinator no longer cancels at run end: the registry does.
+            assert toolset.speculation is not None
+            await toolset.speculation.aclose()
+            assert not cancelled.is_set()
+            assert work.state == 'running'
+
+        # Leaving the fixture closed the registry, as the end of a run does.
+        assert cancelled.is_set()
+        assert work.state == 'cancelled'
+
+    async def test_launch_stops_when_the_run_is_cancelled_through_an_anyio_scope(self) -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def search(query: str) -> str:
+            """Hang until cancelled."""
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+
+        works: list[Any] = []
+        with anyio.CancelScope() as scope:
+            async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+                run_capability,
+                _toolset,
+                ctx,
+                _run_code,
+            ):
+                part = ToolCallPart(
+                    tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1'
+                )
+                await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
+                await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                works.extend(ctx.in_flight.live())
+                scope.cancel()
+                await anyio.sleep(0)  # pragma: no cover - cancelled at this checkpoint
+
+        assert scope.cancelled_caught
+        assert cancelled.is_set()
+        assert [work.state for work in works] == ['cancelled']
+
+    async def test_launch_is_skipped_when_the_run_cannot_track_work(self) -> None:
+        async def search(query: str) -> str:
+            """Return a canned result."""
+            return f'result:{query}'  # pragma: no cover - never launched
+
+        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+            run_capability,
+            toolset,
+            ctx,
+            _run_code,
+        ):
+            ctx.__dict__.pop('_in_flight')  # a context without a registry, as in an unsupported durable engine
+            part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
+            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
+            assert run_capability.speculation_stats.launched == 0
+            assert toolset.speculation is not None
+            assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallLaunchedEvent)]
 
 
 def event_collector(events: list[CapabilityEvent]):
