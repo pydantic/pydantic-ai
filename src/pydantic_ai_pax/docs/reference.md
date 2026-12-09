@@ -491,8 +491,8 @@ PAX_BLEEDING_URL=http://localhost:8000 pax
 When a newer build exists, the status row shows `update <version or commit>: /update`.
 Pax checks once at startup and again when you change the channel, and only for
 `uv tool` installs. Offline, it shows nothing. With `PYDANTIC_AI_NO_VERSION_CHECK`
-or `DO_NOT_TRACK` set, it never checks on its own; `/update` and `pax update` still
-look when you run them, asking PyPI directly instead of Pydantic AI's endpoint.
+or `DO_NOT_TRACK` set, it never checks on its own; `/update`, `pax update` and **About Pax** still
+look when you use them, asking PyPI directly instead of Pydantic AI's endpoint.
 
 Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
 environment still installed as `pydantic-clai2`, the status row shows
