@@ -80,6 +80,7 @@ class Recorded(AbstractCapability[None]):
     def __init__(self, load: str | None = None) -> None:
         self.load = load
         self.authorities: dict[str, Authority] = {}
+        self.history: list[dict[str, Authority]] = []
         self.tools: list[str] = []
         self.instructions: list[str] = []
         self.messages: list[list[ModelMessage]] = []
@@ -92,6 +93,7 @@ class Recorded(AbstractCapability[None]):
             for capability_id, capability in ctx.capabilities.items()
             if capability_id.startswith('mcp_')
         }
+        self.history.append(self.authorities)
         return request_context
 
     async def model(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -375,8 +377,9 @@ async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_no
             yield item
 
     recorded.model = move_then_model
-    await run_session(folder, recorded, trusted=None, decided={tmp_path: False}, prompts=2)
-    assert recorded.authorities == {'mcp_repo': 'none'}
+    await run_session(folder, recorded, trusted=True, decided={tmp_path: True}, prompts=2)
+    assert recorded.history[0] == {'mcp_repo': 'operator'}
+    assert recorded.history[-1] == {'mcp_repo': 'none'}
 
 
 async def test_a_project_file_outside_the_session_folder_and_its_parents_gives_its_servers_nothing(

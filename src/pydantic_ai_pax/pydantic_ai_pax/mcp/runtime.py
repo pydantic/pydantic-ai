@@ -91,11 +91,6 @@ class _Connection:
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
 
 
-def _lower(a: Authority, b: Authority) -> Authority:
-    """The lower of two authorities: a setting lowers a server's authority, and never raises it past its ceiling."""
-    return a if _RANK[a] <= _RANK[b] else b
-
-
 def _shape(server: Server) -> Server:
     """The configuration a connection depends on; `enabled`, `defer_loading`, `description` and `authority` keep it."""
     return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None, 'authority': None})
@@ -280,7 +275,7 @@ class MCPServers:
         owner = project_root(entry.path)
         if owner != workspace and owner not in workspace.parents:
             return 'none'
-        return _lower(await workspace_authority(workspace), await scope_authority(owner))
+        return min(await workspace_authority(workspace), await scope_authority(owner), key=_RANK.__getitem__)
 
     async def authority(self, entry: ServerEntry) -> Authority:
         """The server's authority: its `authority` setting, else `'operator'`, never above its `ceiling`.
@@ -288,7 +283,7 @@ class MCPServers:
         A setting that asks for more than the ceiling allows is capped, and `notify` says so once per server.
         """
         requested = entry.server.authority
-        effective = _lower(requested or 'operator', await self.ceiling(entry))
+        effective = min(requested or 'operator', await self.ceiling(entry), key=_RANK.__getitem__)
         notice = (entry.origin, requested, effective)
         if requested is not None and effective != requested and notice not in self._capped:
             self._capped.add(notice)
