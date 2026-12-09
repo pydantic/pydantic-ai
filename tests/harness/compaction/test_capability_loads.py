@@ -242,38 +242,38 @@ SHAPES = snapshot(
     {
         'summarizing': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline, instructions capability:weather',
+            'request: get_forecast return, baseline',
             "response: text 'Sunny in Oslo'",
         ],
         'sliding': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "request: user 'Weather in Athens?', baseline",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, instructions capability:weather',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
         'relevance-dropping': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "request: user 'Weather in Athens?', baseline",
             "response: text 'Sunny in Athens.'",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, instructions capability:weather',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
         'relevance-summarizing': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "response: text 'Sunny in Athens.'",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline, instructions capability:weather',
+            'request: get_forecast return, baseline',
             "response: text 'Sunny in Oslo'",
         ],
     }
@@ -282,38 +282,38 @@ CODE_LOAD_SHAPES = snapshot(
     {
         'summarizing': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline, instructions capability:weather',
+            'request: get_forecast return, baseline',
             "response: text 'Sunny in Oslo'",
         ],
         'sliding': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "request: user 'Weather in Athens?', baseline",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, instructions capability:weather',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
         'relevance-dropping': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "request: user 'Weather in Athens?', baseline",
             "response: text 'Sunny in Athens.'",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, instructions capability:weather',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
         'relevance-summarizing': [
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "response: text 'Sunny in Athens.'",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline, instructions capability:weather',
+            'request: get_forecast return, baseline',
             "response: text 'Sunny in Oslo'",
         ],
     }
@@ -408,7 +408,8 @@ class TestCapabilityLoadsAcrossCompaction:
                 if any(isinstance(part, CompactionPart) for part in message.parts)
             )
             assert _shape(history[summary_at + 1 : summary_at + 2]) == [
-                "request: load ['weather'], reveal ['get_forecast'], load ['style']"
+                "request: load ['weather'], reveal ['get_forecast'], load ['style'], "
+                'instructions capability:weather, instructions capability:style'
             ]
 
         # Load state is never summarized, the model's own loads included: the records carry it.
