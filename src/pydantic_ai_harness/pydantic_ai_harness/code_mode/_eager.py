@@ -6,7 +6,7 @@ import asyncio
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Generic
+from typing import Any, Generic, NoReturn
 
 import anyio
 
@@ -312,17 +312,26 @@ class EagerCoordinator(Generic[AgentDepsT]):
             # Not `await pump`: that would forward our cancellation and then wait for it without a deadline.
             await asyncio.wait({pump})
         except asyncio.CancelledError:
+            # Anything holding the run's registry can cancel the pump, not just `discard`. The statement it was
+            # running and those queued behind it are lost, so no later pump may continue past them: `drain`
+            # reports the cancelled pump and dispatch restarts the session.
+            call.halted = True
             pump.cancel()
             stopped, _ = await asyncio.wait({pump}, timeout=CANCEL_TIMEOUT_SECONDS)
             if not stopped:
                 self.abandoned.add(pump)
                 pump.add_done_callback(self.abandoned.discard)
             raise
+        # Re-raise what the pump ended with, so the work settles as failed rather than succeeded.
+        pump.result()
 
     @staticmethod
-    async def drain(call: StreamedCodeCall) -> None:
-        if call.pump is not None:
-            await call.pump.wait()
+    async def drain(call: StreamedCodeCall) -> bool:
+        """Wait for the call's pump to settle; report whether it ran every statement it was handed."""
+        if call.pump is None:
+            return True
+        await call.pump.wait()
+        return call.pump.state == 'succeeded'
 
     async def discard(self, call: StreamedCodeCall) -> None:
         call.queue.clear()
@@ -394,18 +403,12 @@ class EagerCodeModeToolset(CodeModeToolset[AgentDepsT]):
 
         lines = code.split('\n')
         if '\n'.join(lines[: call.fed_line_count]) != call.fed_prefix:
-            await self.execution.discard(call)
-            run_state = self._run_state
-            assert run_state is not None, '`CodeModeToolset` must be entered before calling `run_code`'
-            await run_state.reset()
-            if call.execution.run_ending_error is not None:
-                raise call.execution.run_ending_error
-            raise ModelRetry(
-                'The submitted code no longer matches the prefix eager execution already ran, '
-                'so the session was restarted. Send the snippet again.'
+            await self._restart_session(
+                call, 'The submitted code no longer matches the prefix eager execution already ran'
             )
 
-        await self.execution.drain(call)
+        if not await self.execution.drain(call):
+            await self._restart_session(call, 'Eager execution of the submitted code was cancelled before it finished')
         if call.error is not None:
             raise call.error
 
@@ -413,6 +416,16 @@ class EagerCodeModeToolset(CodeModeToolset[AgentDepsT]):
         async with self.execution.feed_lock:
             result = await self._execute_code(tail, ctx, run_code_tool, call.execution)
         return await self._complete(ctx, call.execution, result)
+
+    async def _restart_session(self, call: StreamedCodeCall, reason: str) -> NoReturn:
+        """Throw away a partially run program's session and ask the model to send it again."""
+        await self.execution.discard(call)
+        run_state = self._run_state
+        assert run_state is not None, '`CodeModeToolset` must be entered before calling `run_code`'
+        await run_state.reset()
+        if call.execution.run_ending_error is not None:
+            raise call.execution.run_ending_error
+        raise ModelRetry(f'{reason}, so the session was restarted. Send the snippet again.')
 
     async def feed_fragment(
         self,

@@ -38,6 +38,7 @@ from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
+from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
@@ -1002,6 +1003,88 @@ class TestEagerCodeMode:
         assert cancelled.is_set()
         [pump] = pumps
         assert (pump.name, pump.on_end, pump.state) == ('Code Mode eager execution', 'cancel', 'cancelled')
+
+    async def test_a_pump_cancelled_through_the_registry_restarts_the_session(self):
+        """Cancelling a pump through its registry handle doesn't let dispatch skip the statements it never ran."""
+        started = asyncio.Event()
+        calls: list[str] = []
+        pumps: list[InFlightWork[object]] = []
+
+        async def slow(ctx: RunContext[None]) -> None:
+            calls.append('slow')
+            pumps.extend(ctx.in_flight.live())
+            started.set()
+            await asyncio.Event().wait()
+
+        def after() -> None:
+            calls.append('after')  # pragma: no cover - reaching this line fails the assertion below
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if prior_run_code_calls(messages):
+                yield 'done'
+                return
+            code = 'saved = 7\nawait slow()\nawait after()\nsaved'
+            yield {0: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code})[:-1])}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = pumps
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield {0: DeltaToolCall(json_args='}')}
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code), deps_type=type(None), capabilities=[CodeMode(eager=True)]
+        )
+        agent.tool(slow)
+        agent.tool_plain(after)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert calls == ['slow']
+        [pump] = pumps
+        assert pump.state == 'cancelled'
+        returns = [
+            (part.outcome, part.content)
+            for message in result.all_messages()
+            for part in getattr(message, 'parts', [])
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns == [
+            (
+                'retried',
+                'Eager execution of the submitted code was cancelled before it finished, '
+                'so the session was restarted. Send the snippet again.',
+            )
+        ]
+
+    async def test_a_pump_ending_with_a_base_exception_settles_as_failed(self, monkeypatch: pytest.MonkeyPatch):
+        class PumpCrash(BaseException):
+            pass
+
+        async def crash(*args: object) -> None:
+            raise PumpCrash
+
+        monkeypatch.setattr(EagerCodeModeToolset, 'feed_fragment', crash)
+
+        async with prepared_eager_toolset([]) as (capability, toolset, ctx, _):
+            assert isinstance(toolset, EagerCodeModeToolset)
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0,
+                        part=ToolCallPart(tool_name='run_code', args={'code': 'x = 1\ny = 2\ny'}, tool_call_id='c1'),
+                    )
+                ],
+            )
+            pump = toolset.execution.calls['c1'].pump
+            assert pump is not None
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert pump.state == 'failed'
+        with pytest.raises(PumpCrash):
+            await pump.result()
 
     async def test_a_later_pump_of_the_same_call_gets_its_own_id(self):
         """A pump started after an earlier one of the same call settled has a suffixed ID, so it can't collide."""
