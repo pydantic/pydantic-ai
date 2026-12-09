@@ -68,6 +68,8 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 
+from .._recording_durability import RecordingDurability
+
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     """A model that makes `calls` one per step, then answers with the last tool result it got."""
@@ -85,11 +87,11 @@ def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-class _DBOSDurability(AbstractCapability[None]):
-    in_durable_context = True
+class _DBOSDurability(RecordingDurability):
+    """A durability capability whose durable container is always executing, as inside a DBOS workflow."""
 
-
-_DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+    def __init__(self) -> None:
+        super().__init__(name='durable')
 
 
 def _return_metadata(messages: list[ModelMessage]) -> list[object]:
@@ -1395,12 +1397,14 @@ async def _held(
         deps_type=type(None),
         tools=[_SHELL_TOOL, _WRITE_TOOL],
         capabilities=[
-            *([_DBOSDurability()] if durable else []),
             Permissions('auto', protected_paths=paths, protected_commands=commands),
             HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
         ],
     )
-    await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
+    with pytest.MonkeyPatch.context() as patch:
+        # As inside a durable workflow, without an engine, which would refuse a workspace attached for the run.
+        patch.setattr('pydantic_ai_harness.permissions._capability.in_durable_context', lambda ctx: durable)
+        await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]
 

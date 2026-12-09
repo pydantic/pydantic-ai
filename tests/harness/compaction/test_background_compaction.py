@@ -31,6 +31,7 @@ from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._fallback_compaction import MAX_BACKGROUND_COMPACTIONS
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._recording_durability import RecordingDurability
 
 TRIGGER = 2_000
 """`max_tokens` of every chain here; `background_start=0.5` starts the summary above 1,000."""
@@ -485,13 +486,9 @@ async def test_focus_copy_holds_nothing() -> None:
 
 
 async def test_rejected_inside_a_durable_workflow() -> None:
-    class DBOSDurability(AbstractCapability[None]):
-        in_durable_context = True
-
-    DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
     compaction = chain(Summarizer())
     with pytest.raises(UserError, match='durable workflow or flow'):
-        await agent(Main([]), compaction, before=(DBOSDurability(),)).run('hi')
+        await agent(Main([]), compaction, before=(RecordingDurability(name='durable'),)).run('hi')
 
 
 @pytest.mark.parametrize('start', [0.0, 1.0])
