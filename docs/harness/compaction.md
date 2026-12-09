@@ -342,7 +342,7 @@ The tool compacts nothing itself: it acknowledges the request, and the tool call
 The tool return tells the model when a request is refused:
 
 - the history is below `min_tokens`, estimated the way the context estimate is;
-- `max_per_run` of its requests already compacted the history in the run, counting one still waiting for the next model request. A request that compacted nothing, because a `CompactionStartEvent` listener cancelled it, nothing could compact or the strategy declined, doesn't count, and calls merged into one compaction count once.
+- `max_per_run` of its requests already compacted the history in the run, counting one still waiting for the next model request, and one whose compaction made model requests and was then discarded, like a summary that wasn't smaller. A request that compacted nothing without a model request, because a `CompactionStartEvent` listener cancelled it, nothing could compact or the strategy declined, doesn't count, and calls merged into one compaction count once.
 
 Otherwise it says compaction is scheduled, even when nothing on the agent can compact. With no capability that has a `compact_history` hook, or only one that isn't loaded yet, Pydantic AI drops the request with a `UserWarning`, once per run, and the history is left as it was, so register a strategy next to `CompactOnRequest`. A strategy that declines, or whose summary fails, also leaves the history as it was.
 

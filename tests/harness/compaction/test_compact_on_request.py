@@ -201,6 +201,36 @@ class TestCompactOnRequest:
         assert result.compactions == []
         assert _returns(result.all_messages()) == [SCHEDULED, SCHEDULED]
 
+    async def test_a_request_whose_summary_was_paid_for_and_discarded_counts_against_max_per_run(self) -> None:
+        """A summary that isn't smaller is discarded, but the summary request was billed, so the request counts."""
+        summaries: list[list[ModelMessage]] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            summaries.append(messages)
+            return ModelResponse(parts=[TextPart('an oversized summary ' * 2_000)])
+
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = _agent(
+            script,
+            SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1),
+            CompactOnRequest(max_per_run=1),
+        )
+
+        result = await agent.run('continue', message_history=_history())
+
+        assert result.compactions == []
+        assert len(summaries) == 1
+        assert _returns(result.all_messages()) == [
+            SCHEDULED,
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.',
+        ]
+
     async def test_a_second_call_while_one_is_pending_counts_against_max_per_run(self) -> None:
         """A request waiting for the next model request counts, so a second call in its response is refused."""
         handler = Tail()
