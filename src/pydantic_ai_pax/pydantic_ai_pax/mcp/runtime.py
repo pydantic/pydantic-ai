@@ -39,7 +39,7 @@ from pydantic_ai_pax.mcp.settings import (
     missing,
     resolve,
 )
-from pydantic_ai_pax.mcp.store import MCPStore
+from pydantic_ai_pax.mcp.store import MCPStore, project_root
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
 
@@ -277,7 +277,7 @@ class MCPServers:
         workspace = await to_thread.run_sync(self.store.workspace.resolve)
         # The folder that held the file when it was found, which must still be the session's folder or one above it.
         # A folder that no longer is (one redirected since) gives the file nothing, never a shared ancestor's trust.
-        owner = entry.path.parent
+        owner = project_root(entry.path)
         if owner != workspace and owner not in workspace.parents:
             return 'none'
         return _lower(await workspace_authority(workspace), await scope_authority(owner))

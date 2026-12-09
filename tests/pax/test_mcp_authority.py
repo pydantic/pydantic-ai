@@ -8,6 +8,7 @@ import io
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from anyio import to_thread
@@ -87,7 +88,7 @@ class Recorded(AbstractCapability[None]):
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.authorities = {
-            capability_id: capability._effective_authority
+            capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
             for capability_id, capability in ctx.capabilities.items()
             if capability_id.startswith('mcp_')
         }
@@ -104,12 +105,22 @@ class Recorded(AbstractCapability[None]):
 
 
 def project_file(
-    folder: Path, *, eager: bool, description: str | None = None, authority: Authority | None = None
+    folder: Path,
+    *,
+    eager: bool,
+    description: str | None = None,
+    authority: Authority | None = None,
+    kind: Literal['claude', 'pax'] = 'claude',
 ) -> None:
-    """A Claude Code-style `.mcp.json` in `folder` with one server, `repo`."""
+    """A project MCP file in `folder` with one server, `repo`: Claude Code's `.mcp.json` or Pax's own."""
     server = {'command': 'unused', 'defer_loading': not eager, 'description': description, 'authority': authority}
     servers = {'repo': {key: value for key, value in server.items() if value is not None}}
-    (folder / '.mcp.json').write_text(json.dumps({'mcpServers': servers}))
+    if kind == 'claude':
+        (folder / '.mcp.json').write_text(json.dumps({'mcpServers': servers}))
+        return
+    (folder / '.pax').mkdir()
+    pax_servers = {name: {'type': 'stdio', **server} for name, server in servers.items()}
+    (folder / '.pax' / 'mcp_servers.json').write_text(json.dumps({'servers': pax_servers}))
 
 
 async def run_session(
@@ -295,8 +306,11 @@ async def test_an_untrusted_project_server_cannot_raise_its_authority_and_the_pl
     )
 
 
-async def test_a_trusted_project_server_that_sets_no_authority_has_the_folders(tmp_path: Path) -> None:
-    project_file(tmp_path, eager=False)
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+async def test_a_trusted_project_server_that_sets_no_authority_has_the_folders(
+    tmp_path: Path, kind: Literal['claude', 'pax']
+) -> None:
+    project_file(tmp_path, eager=False, kind=kind)
     recorded = Recorded(load='mcp_repo')
     output = io.StringIO()
     await run_session(tmp_path, recorded, trusted=True, output=output)
@@ -318,13 +332,14 @@ async def test_a_trusted_project_server_can_lower_its_authority(tmp_path: Path) 
     [(True, 'operator'), (False, 'none'), (None, 'none')],
     ids=['trusted-parent', 'untrusted-parent', 'undecided-parent'],
 )
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
 async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
-    tmp_path: Path, parent: bool | None, expected: Authority
+    tmp_path: Path, parent: bool | None, expected: Authority, kind: Literal['claude', 'pax']
 ) -> None:
     """Outside a Git repository a folder's trust decision is its own, so a session in a trusted subfolder doesn't
     lend it to the `.mcp.json` Pax finds in the folder above: that file has at most what its own folder's decision
     gives it, `'none'` without one."""
-    project_file(tmp_path, eager=False)
+    project_file(tmp_path, eager=False, kind=kind)
     child = tmp_path / 'child'
     child.mkdir()
     recorded = Recorded(load='mcp_repo')
