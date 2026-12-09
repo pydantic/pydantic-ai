@@ -71,6 +71,7 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
                 description='List or cancel scheduled wake-up timers (/timers [cancel <id|all>])',
                 handler=self._timers_command,
                 during_turn=True,
+                args_during_turn=True,
             ),
         )
 

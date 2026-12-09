@@ -1143,6 +1143,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
     user content and to those nested in tool return parts.
 
+    The same goes for a `FileUrl` that names a file some model passes on for its provider to resolve
+    with the application's credentials rather than fetching publicly: Gemini Files API URLs in any
+    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, and
+    any URL without a scheme. Ordinary public `http(s)` URLs are kept.
+
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
     arbitrary file references can read anything that identity can reach. Uploaded files should

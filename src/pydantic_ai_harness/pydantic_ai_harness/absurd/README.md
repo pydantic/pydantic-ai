@@ -164,6 +164,12 @@ with extra steps; let it finish on the previous version before upgrading. Withou
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
+
 ## Constraints
 
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or
@@ -190,6 +196,10 @@ before.
   the run and Absurd's own retry applies.
   The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
   that handles every exception has to re-raise it.
+- A model request that streams again after Absurd retries the task, or after a `retry_after` wait,
+  reports a higher [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier
+  run's events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 
