@@ -4536,7 +4536,10 @@ Use `/plugins disable terminal_status` to turn them off. See
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
 pane. It reports Pax's state, session reference, model/token metadata, and
 conversation title under the agent name `pax` (`clai2` before this release),
-and lets herdr reopen the conversation after a herdr restart. Show the
+and lets herdr reopen the conversation after a herdr restart. It renames only
+unnamed single-pane tabs (where the tab label still matches its tab number) and
+restores the original label while it owns the tab; custom-named tabs keep their
+label while pane metadata still updates. Show the
 `$model`, `$tokens`, and `$context` metadata through your herdr sidebar's
 `[ui.sidebar.agents] rows`, not `rows_by_agent`, which herdr rejects for agents
 it does not detect itself.
