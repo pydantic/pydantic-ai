@@ -4996,7 +4996,9 @@ async def test_openai_execution_client_chained_round_trip(
     assert 'get_exchange_rate' in called_tools
     second_request = request_capture.body('/responses', 1)
     assert second_request.get('previous_response_id')
-    assert [item['type'] for item in cast(list[dict[str, str]], second_request['input'])] == ['tool_search_output']
+    sent_items = second_request['input']
+    assert isinstance(sent_items, list)
+    assert [item.get('type') for item in sent_items if isinstance(item, dict)] == ['tool_search_output']
 
 
 @pytest.mark.vcr
