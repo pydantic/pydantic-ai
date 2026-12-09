@@ -26,6 +26,7 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 A kept profile (`user_data_dir`) relies on more, checked on Chrome for Testing 159:
 
 - On Linux and macOS, a running Chrome keeps `SingletonLock` in its profile directory, a link to `<hostname>-<pid>`.
+- On Windows, a running Chrome holds `lockfile` in its profile directory open without delete sharing.
 - `SystemInfo.getProcessInfo` lists one `type: 'browser'` entry, whose `id` is the browser process's PID.
 - A sub-profile's `Preferences`, and on macOS and Windows its `Secure Preferences`, hold the `SITE_STATE` keys:
   site permissions in `profile.content_settings.exceptions`, their defaults in
@@ -382,7 +383,14 @@ def check_unlocked(profile: Path) -> None:
     """Refuse a profile a running Chrome holds, whose files a launch would otherwise reset under it.
 
     Chrome's `SingletonLock` links to `<hostname>-<pid>`; one left by a Chrome that crashed is ignored, as Chrome does.
+    On Windows, a `lockfile` that can't be removed is held by a running Chrome.
     """
+    if sys.platform == 'win32':
+        try:
+            (profile / 'lockfile').unlink(missing_ok=True)
+        except PermissionError:
+            raise RuntimeError(f'A Chrome is running on {profile}: close it, or use another `user_data_dir`.') from None
+        return
     try:
         host, _, pid = os.readlink(profile / 'SingletonLock').rpartition('-')
     except OSError:

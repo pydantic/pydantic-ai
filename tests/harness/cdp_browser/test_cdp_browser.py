@@ -1466,6 +1466,19 @@ class TestCDPBrowserProfile:
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert len(chrome.launches) == 1
 
+    def test_a_windows_profile_lock_refuses_only_while_held(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(sys, 'platform', 'win32')
+        (tmp_path / 'lockfile').touch()
+        client_module.check_unlocked(tmp_path)
+        assert not (tmp_path / 'lockfile').exists()
+
+        def held(self: Path, missing_ok: bool = False) -> None:
+            raise PermissionError(self)
+
+        monkeypatch.setattr(Path, 'unlink', held)
+        with pytest.raises(RuntimeError, match='A Chrome is running on'):
+            client_module.check_unlocked(tmp_path)
+
     async def test_a_launch_resets_the_site_state_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
         profile = claimed_profile(tmp_path / 'profile')
         kept = {'browser': {'theme': 'dark'}}
