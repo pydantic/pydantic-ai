@@ -176,17 +176,8 @@ def _dump(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[ToolCallPart('dump', {})])
 
 
-async def _stream_dump(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-    for part in _dump(messages, info).parts:
-        if isinstance(part, TextPart):
-            yield part.content
-        else:
-            assert isinstance(part, ToolCallPart)
-            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-
-
 spilling_agent = Agent(
-    FunctionModel(_dump, stream_function=_stream_dump),
+    FunctionModel(_dump),
     name='spilling_coder_agent',
     deps_type=type(None),
     tools=[dump],
