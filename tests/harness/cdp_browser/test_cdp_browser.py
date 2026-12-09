@@ -16,6 +16,7 @@ import shutil
 import socket
 import sys
 from collections.abc import AsyncIterator, Callable
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -25,7 +26,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -519,6 +520,106 @@ class TestCDPBrowser:
             assert commands(chrome, None).count('Browser.close') == 0
         assert len(chrome.launches) == 1 and commands(chrome, None).count('Browser.close') == 1
 
+    async def test_agent_scope_shares_one_browser_across_runs(self, chrome: FakeChrome):
+        browser = CDPBrowser(session_scope='agent')
+        agent = Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser])
+        async with browser:
+            await agent.run('go')
+            await agent.run('again')
+            assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
+        assert commands(chrome, None).count('Browser.close') == 1 and not profile_of(chrome).exists()
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('after closing')
+        assert len(chrome.launches) == 1
+
+    async def test_agent_scope_starts_one_browser_for_concurrent_runs(self, chrome: FakeChrome):
+        async with CDPBrowser(session_scope='agent') as browser:
+            agent = Agent(TestModel(call_tools=[]), capabilities=[browser])
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(agent.run, 'one')
+                tg.start_soon(agent.run, 'two')
+            assert len(chrome.launches) == 1
+        assert chrome.process.returncode is not None
+
+    async def test_aclose_during_a_run_closes_chrome_when_it_ends(self, chrome: FakeChrome):
+        toolset = CDPBrowserToolset[None](session_scope='agent')
+        async with toolset:
+            await toolset.aclose()
+            await toolset.aclose()
+            assert 'Browser.close' not in commands(chrome, None)
+            assert await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'}) == {
+                'result': {'type': 'string', 'value': 'Example Domain'}
+            }
+        assert commands(chrome, None).count('Browser.close') == 1
+        with pytest.raises(RuntimeError, match='is closed'):
+            async with toolset:
+                pass  # pragma: no cover
+        assert len(chrome.launches) == 1
+
+    async def test_a_closed_run_scoped_toolset_starts_no_chrome(self, chrome: FakeChrome):
+        toolset = CDPBrowserToolset[None]()
+        await toolset.aclose()
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), deps_type=type(None), toolsets=[toolset]).run(
+                'after closing'
+            )
+        assert chrome.launches == []
+
+    async def test_aclose_before_a_browser_starts_still_closes(self, chrome: FakeChrome):
+        async with CDPBrowser[None]():
+            pass
+        async with CDPBrowser(session_scope='agent') as browser:
+            pass
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('after closing')
+        assert chrome.launches == []
+
+    async def test_agent_scope_runs_commands_one_at_a_time(self, chrome: FakeChrome):
+        async with CDPBrowserToolset[None](session_scope='agent') as toolset, anyio.create_task_group() as tg:
+
+            async def hung_call() -> None:
+                with pytest.raises(ModelRetry):
+                    await toolset.browser_cdp('Runtime.evaluate', {'expression': 'hang'}, timeout=0.05)
+
+            tg.start_soon(hung_call)
+            await chrome.hanging.wait()
+            tg.start_soon(partial(toolset.browser_cdp, 'Runtime.evaluate', {'expression': 'document.title'}))
+        sent = commands(chrome, PAGE_SESSION)
+        assert sent.index('Runtime.terminateExecution') < len(sent) - 1 - sent[::-1].index('Runtime.evaluate')
+
+    async def test_agent_scope_replaces_a_browser_that_exited(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A lost connection kills Chrome at once, and the next call launches another instead of failing every call."""
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
+        async with CDPBrowser(session_scope='agent') as browser:
+            with pytest.raises(ConnectionError):
+                await Agent(calls_then_reply(evaluate('disconnect')), capabilities=[browser]).run('go')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await chrome.processes[0].wait()
+            assert chrome.killed_groups == [chrome.processes[0].pid]
+            title = evaluate('document.title')
+            result = await Agent(calls_then_reply(title, title), capabilities=[browser]).run('again')
+            assert tool_returns(result.all_messages()) == [
+                'Chrome exited and was relaunched: the previous page, history and sign-ins are gone, so navigate again',
+                {'result': {'type': 'string', 'value': 'Example Domain'}},
+            ]
+            assert len(chrome.launches) == 2
+        # The reaped first Chrome's PID is never signalled again: another process may hold it by then.
+        assert chrome.signalled_groups == [chrome.processes[0].pid, chrome.processes[1].pid]
+
+    async def test_run_scope_does_not_replace_a_browser_that_exited(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Within one run, a Chrome that exited keeps failing rather than coming back blank."""
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
+        async with CDPBrowserToolset[None]() as toolset:
+            with pytest.raises(ConnectionError):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': 'disconnect'})
+            with pytest.raises(ConnectionError, match='Chrome DevTools connection closed'):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': 'document.title'})
+        assert len(chrome.launches) == 1
+
     @pytest.mark.parametrize(
         ('allowed_domains', 'block_private_addresses'),
         [
@@ -551,13 +652,17 @@ class TestCDPBrowser:
 
     def test_from_spec(self):
         capability = CDPBrowser[None].from_spec(
-            chrome_sandbox=False, allowed_methods=['Runtime.evaluate'], allowed_domains=['example.com']
+            chrome_sandbox=False,
+            allowed_methods=['Runtime.evaluate'],
+            allowed_domains=['example.com'],
+            session_scope='agent',
         )
-        assert (capability.chrome_sandbox, capability.allowed_methods, capability.allowed_domains) == (
-            False,
-            ('Runtime.evaluate',),
-            ['example.com'],
-        )
+        assert (
+            capability.chrome_sandbox,
+            capability.allowed_methods,
+            capability.allowed_domains,
+            capability.session_scope,
+        ) == (False, ('Runtime.evaluate',), ['example.com'], 'agent')
         assert CDPBrowser[None].from_spec().allowed_methods == DEFAULT_ALLOWED_CDP_METHODS
 
     def test_methods_given_as_a_list_compare_equal(self):
