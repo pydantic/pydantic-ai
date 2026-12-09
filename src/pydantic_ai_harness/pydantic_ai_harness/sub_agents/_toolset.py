@@ -294,7 +294,7 @@ class SubAgent(Generic[AgentDepsT]):
     is cancelled and the parent gets a soft steering message instead of hanging
     on the child."""
 
-    timeout_seconds: float | None = None
+    timeout_seconds: float | None = dataclass_field(default=None, repr=False)
     """Deprecated: renamed to `timeout`."""
 
     max_calls: int | None = None
