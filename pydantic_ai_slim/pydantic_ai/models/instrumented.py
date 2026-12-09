@@ -173,6 +173,7 @@ class InstrumentationSettings:
                 dictionary metadata are read, and keys the run's metadata doesn't have are left out. Strings,
                 numbers and booleans are recorded as-is, other values as JSON. Defaults to no keys. You choose
                 which keys are safe to record on every span: they are recorded regardless of `include_content`.
+                A single string raises a `TypeError`, as it would otherwise be read as one key per character.
                 Only spans of an agent run have run metadata, so this has no effect on an
                 `InstrumentedModel` used outside one.
         """
@@ -199,7 +200,11 @@ class InstrumentationSettings:
             )
         self.version = version
         self.use_aggregated_usage_attribute_names = use_aggregated_usage_attribute_names
-        self.span_metadata_keys = span_metadata_keys
+        if isinstance(span_metadata_keys, str):
+            raise TypeError(
+                f'`span_metadata_keys` must be a sequence of keys, not a single string: use `({span_metadata_keys!r},)`.'
+            )
+        self.span_metadata_keys = tuple(span_metadata_keys)
 
         # As specified in the OpenTelemetry GenAI metrics spec:
         # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage
