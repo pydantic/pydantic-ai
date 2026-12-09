@@ -1186,7 +1186,7 @@ _NOT_RECEIVED = object()
 class _Added:
     """Whether a message or part is one a hook added: a new one equal to none it received, or one it changed.
 
-    A new request always counts, as what it can add itself is `instructions`, which `_check_added_message` checks
+    A new request always counts, as what it can add itself is `instructions`, which `hold_added_messages` checks
     against those received; its parts are checked one by one.
     """
 
