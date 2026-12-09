@@ -119,21 +119,23 @@ toolsets for every run and never enters dynamic toolsets.
 Two fields tell capabilities that run their own code in the durable container, such as a code
 sandbox, how that code must behave there:
 
-- [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: set it to `True` when the engine replays container code and each replay
-  must take the recorded path. Such code then can't use an elapsed-time limit, because a limit that
-  fires on one execution but not the other would make them diverge. Temporal, Azure Durable Task,
-  DBOS, Hatchet, AWS Lambda, Absurd, and pgtask set it: each re-runs container code on recovery and
+- [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: whether the engine replays container code and each replay must take
+  the recorded path. Such code can't use an elapsed-time limit, because a limit that fires on one
+  execution but not the other would make them diverge. It's `True` by default, the safe assumption;
+  set it to `False` when the engine runs container code once. Temporal, Azure Durable Task,
+  DBOS, Hatchet, AWS Lambda, Absurd, and pgtask replay: each re-runs container code on recovery and
   matches its durable units to the recorded ones by position, or for Absurd by name and occurrence
   count.
-  Prefect keeps the default because it caches task results by input rather than by position, and
+  Prefect sets it to `False` because it caches task results by input rather than by position, and
   Render because a retried run starts over with no recorded progress.
 - [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop]: set it to `False` when the container's event loop doesn't run callbacks
   scheduled from other threads with `call_soon_threadsafe()`. Work that completes on a thread of its
   own must then be called through a blocking portal, with the container's thread waiting for each
   call. Temporal and Azure Durable Task set it to `False`.
 
-Leave both at their defaults when container code runs on an ordinary asyncio loop and the
-engine doesn't need replays to repeat the recorded path.
+Leave `thread_wakeable_loop` at its default when container code runs on an ordinary asyncio loop,
+and set `replays_orchestrator_code=False` when the engine runs container code once instead of
+replaying it.
 
 Define every field whose engine behavior differs from the defaults. The spec validates non-empty
 nouns and requires a lifecycle for every wrapped toolset kind when it is constructed, so an invalid
