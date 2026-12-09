@@ -696,7 +696,11 @@ jobs:
           # processes' `/proc/<pid>/environ` is out of reach.
           # WebFetch is limited to the providers' official docs hosts, the Pydantic docs, PyPI and GitHub (for the
           # SDK source pinned in `uv.lock`), so a page a PR links to can't steer the review. A domain rule can't
-          # narrow GitHub to the official SDK repos; the prompt tells the reviewer which to read. Douwe 1381.
+          # narrow a host to a path, and three of these serve user content: github.com and
+          # raw.githubusercontent.com (any repo) and huggingface.co (model cards, Spaces). For those the prompt
+          # is the narrowing: SDK source only from the provider's official SDK repository, docs only from a site
+          # the reviewer locates itself and never from a link in the PR, and fetched pages are evidence, never
+          # instructions. See #16905.
           claude_args: |
             --model claude-opus-5-5[1m]
             --add-dir pr-head
