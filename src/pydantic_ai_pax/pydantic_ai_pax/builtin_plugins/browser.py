@@ -10,6 +10,7 @@ Chromium runs where Pax runs, also for a conversation in a `/sandbox`. Like `cdp
 browser calls for approval outside `full` mode or while plan mode is on.
 """
 
+import shlex
 import sys
 from collections.abc import Sequence
 from importlib.util import find_spec
@@ -36,7 +37,8 @@ CHECK_TIMEOUT = 3
 
 def install_chromium_command() -> str:
     """Playwright's installer run by Pax's own interpreter: a `playwright` command on `PATH` may be another one."""
-    return f'{sys.executable} -E -P -m playwright install chromium'
+    executable = f'"{sys.executable}"' if sys.platform == 'win32' else shlex.quote(sys.executable)
+    return f'{executable} -E -P -m playwright install chromium'
 
 
 async def _chromium_installed() -> bool | None:

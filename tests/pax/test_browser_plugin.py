@@ -6,6 +6,7 @@ Tests that need the `playwright` extra skip without it, so the one about a Pax w
 """
 
 import io
+import shlex
 import sys
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -172,7 +173,13 @@ async def test_without_the_extra_enabling_names_the_install_command_and_the_laun
 
     monkeypatch.setattr(browser_module, 'find_spec', not_installed)
     # Pax's own interpreter, which has the Playwright whose Chromium build the browser uses.
-    assert install_chromium_command() == f'{sys.executable} -E -P -m playwright install chromium'
+    command = install_chromium_command()
+    assert sys.executable in command and command.endswith(' -E -P -m playwright install chromium')
+    # Quoted, so an interpreter under a path with a space still runs.
+    monkeypatch.setattr(sys, 'executable', '/opt/my py/python')
+    assert shlex.split(install_chromium_command())[0] == '/opt/my py/python'
+    monkeypatch.undo()
+    monkeypatch.setattr(browser_module, 'find_spec', not_installed)
     install = (
         f"Install Pax with it: uv tool install 'pydantic-ai-pax[playwright]', then run {install_chromium_command()}."
     )
