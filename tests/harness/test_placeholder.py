@@ -12,7 +12,16 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import LLM_API_KEY_ENV_PATTERNS, Coder, FileSystem, Researcher, Shell
+from pydantic_ai_harness import (
+    LLM_API_KEY_ENV_PATTERNS,
+    Coder,
+    FileSystem,
+    Researcher,
+    Shell,
+    file_system,
+    guardrails,
+    shell,
+)
 
 from ..capability_cases import caused_by_missing_dependency
 
@@ -103,8 +112,6 @@ def test_lazy_import_llm_api_key_env_patterns():
 
 
 def test_root_exports_guardrail_types_and_tool_name_constants():
-    from pydantic_ai_harness import file_system, guardrails, shell
-
     for name, module in [
         ('FILE_SYSTEM_TOOL_NAMES', file_system),
         ('SHELL_TOOL_NAMES', shell),
