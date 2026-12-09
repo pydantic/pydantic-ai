@@ -754,7 +754,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     `sanitize_messages` strips from a client's history. A legacy load result's `instructions` is tool data a client
     can forge, so a load it alone states is left to the next request, which resolves the capability's instructions.
     A load whose instructions an instruction change in `compacted` states, a withdrawal included, is left as the
-    compaction left it.
+    compaction left it. Only those decide it: a legacy load result's `instructions` in `compacted` is ignored here.
     """
     before = LoadedInstructionValues.of(original)
     trusted = set(before.stated_in_history)
@@ -767,10 +767,9 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
             holders.update(dict.fromkeys(after.observe(part), index))
     stated = set(after.stated_in_history)
     statements: dict[int, list[InstructionDeltaPart]] = {}
-    for capability_id, value in after.values.items():
+    for capability_id in after.values:
         if (
-            value is None
-            and capability_id not in stated
+            capability_id not in stated
             and capability_id in trusted
             and (text := before.values[capability_id]) is not None
         ):
