@@ -6,7 +6,7 @@ import inspect
 import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from types import FunctionType
+from types import FunctionType, MethodType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
 from urllib.parse import quote
 
@@ -261,17 +261,18 @@ def pytest_pycollect_makeitem(
         _DIRECT_TASKS.add(obj)
         # pytest requests a fixture for each parameter of a test function, but a direct task's one parameter is
         # each case's inputs, which `pytest_pyfunc_call` passes in. An empty signature stops pytest requesting it.
-        obj.__signature__ = inspect.Signature()  # pyright: ignore[reportFunctionMemberAccess]
+        obj.__signature__ = inspect.Signature()
     return None
 
 
 def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
-    eval_mark = _get_eval_mark(pyfuncitem.function)
+    function = _test_function(pyfuncitem)
+    eval_mark = _get_eval_mark(function)
     if eval_mark is None:
         return None
 
     config = _parse_eval_mark(eval_mark)
-    if pyfuncitem.function in _DIRECT_TASKS:
+    if function in _DIRECT_TASKS:
         task = pyfuncitem.obj
     else:
         task = _call_task_factory(pyfuncitem)
@@ -280,6 +281,12 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
     _add_report(pyfuncitem, config.dataset.name, report, config.test_config)
     _assert_report_passes(report, config.test_config)
     return True
+
+
+def _test_function(pyfuncitem: pytest.Function) -> object:
+    """The function `pyfuncitem` runs: a test method's function, rather than the method bound to its instance."""
+    obj: object = pyfuncitem.obj
+    return obj.__func__ if isinstance(obj, MethodType) else obj
 
 
 def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int, config: pytest.Config) -> None:

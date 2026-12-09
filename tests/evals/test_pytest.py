@@ -436,7 +436,11 @@ def test_eval_report_failures_mode_shows_failing_reports(pytester: pytest.Pytest
 
 def _patch_logfire_url(monkeypatch: pytest.MonkeyPatch, url: str | None) -> None:
     logfire = pytest.importorskip('logfire')
-    monkeypatch.setattr(logfire, 'url_from_eval', lambda report: url, raising=False)
+
+    def url_from_eval(report: object) -> str | None:
+        return url
+
+    monkeypatch.setattr(logfire, 'url_from_eval', url_from_eval, raising=False)
 
 
 def test_terminal_summary_prints_logfire_eval_links(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
