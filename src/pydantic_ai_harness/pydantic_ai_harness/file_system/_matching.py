@@ -10,7 +10,7 @@ from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai_harness.file_system._changes import split_lines
-from pydantic_ai_harness.file_system._long_lines import cut_match_line, match_start
+from pydantic_ai_harness.file_system._long_lines import cut_around_search
 
 
 def matching_lines(
@@ -30,7 +30,7 @@ def matching_lines(
             if len(matches) >= limit:
                 return matches, True
             if max_line_chars is not None and len(line) > max_line_chars:
-                line = cut_match_line(line, line_num, max_line_chars, match_start(line, search))
+                line = cut_around_search(line, line_num, max_line_chars, search)
             matches.append(f'{rel_str}:{line_num}:{line}')
     return matches, False
 

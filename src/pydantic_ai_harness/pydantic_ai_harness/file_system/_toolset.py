@@ -68,7 +68,7 @@ from pydantic_ai_harness.file_system._events import (
     FileWrittenEvent,
     SearchKind,
 )
-from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS, cut_match_line, match_start
+from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS, cut_around_search, cut_match_line
 from pydantic_ai_harness.file_system._matching import glob_match, glob_parts, linear_time_search, matching_lines
 from pydantic_ai_harness.file_system._ripgrep import Record, RipgrepNotFoundError, Unreadable, run_ripgrep
 from pydantic_ai_harness.file_system._tool_kinds import FILE_SYSTEM_TOOL_KINDS
@@ -120,8 +120,12 @@ _MAX_MATCH_COLUMNS = 128 << 10
 `MAX_OUTPUT_BYTES` a search brings back, at the cost of not showing a match past it.
 """
 
-_PREVIEW_SUFFIX = re.compile(r' \[\.\.\. \d+ more match(?:es)?\]\Z')
-"""What `rg --max-columns-preview` appends to a line longer than `_MAX_MATCH_COLUMNS` bytes."""
+_PREVIEW_SUFFIX = re.compile(r' \[\.\.\. (?:\d+ more match(?:es)?|omitted end of long line)\]\Z')
+"""What `rg --max-columns-preview` appends to a line longer than `_MAX_MATCH_COLUMNS` bytes.
+
+With `--column`, a match line ends in ` [... N more matches]` (or `match`); a context line ends in
+` [... omitted end of long line]`.
+"""
 
 _RG_ONLY_GLOB = re.compile(r'\*\*|[{}\\]|\[\^|^[!/]')
 """Glob syntax `rg --glob` gives a meaning `fnmatch` lacks: `**`, `{a,b}`, escapes, `[^...]`, and a leading `!` or `/`."""
@@ -245,23 +249,27 @@ def _split_number(text: str) -> tuple[str, str, str]:
 
 
 def _cut_search_line(
-    text: str, number: int, max_chars: int, *, match: bool, column: int | None, regex: str | None
+    text: str, number: int, max_chars: int, *, match: bool, ripgrep: bool, column: int | None, regex: str | None
 ) -> str:
     """A search line longer than `max_chars`, cut around its first match, or from its start for context.
 
-    `column` is the byte column `rg` reports for the match; a POSIX search reports none, so the match is
+    `column` is the byte column `rg` reports for a match; a POSIX search reports none, so the match is
     found again with `regex`. A line `rg` itself cut keeps its start, without the preview suffix `rg` adds.
     """
-    if not match:
-        return cut_match_line(text, number, max_chars, None)
-    if column is None:
-        search = None if regex is None else _focus_search(regex)
-        return cut_match_line(text, number, max_chars, None if search is None else match_start(text, search))
     longer = False
-    if len(text.encode('utf-8', 'surrogatepass')) > _MAX_MATCH_COLUMNS and (suffix := _PREVIEW_SUFFIX.search(text)):
+    if (
+        ripgrep
+        and len(text.encode('utf-8', 'surrogatepass')) > _MAX_MATCH_COLUMNS
+        and (suffix := _PREVIEW_SUFFIX.search(text))
+    ):
         text = text[: suffix.start()]
         longer = len(text) >= _MAX_MATCH_COLUMNS
-    return cut_match_line(text, number, max_chars, _char_offset(text, column - 1), longer=longer)
+    if column is not None:
+        return cut_match_line(text, number, max_chars, _char_offset(text, column - 1), longer=longer)
+    search = _focus_search(regex) if match and regex is not None else None
+    if search is None:
+        return cut_match_line(text, number, max_chars, None, longer=longer)
+    return cut_around_search(text, number, max_chars, search)
 
 
 @functools.lru_cache(maxsize=32)
@@ -2355,7 +2363,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             column = int(column_text)
         max_chars = self._max_line_chars
         if max_chars is not None and len(text) > max_chars:
-            text = _cut_search_line(text, int(number), max_chars, match=match, column=column, regex=regex)
+            text = _cut_search_line(
+                text, int(number), max_chars, match=match, ripgrep=columns, column=column, regex=regex
+            )
         return _Hit(f'{entry}{separator}{number}{separator}{text}', entry, match)
 
     async def create_directory(self, path: str, *, workspace: WorkspaceBackend) -> str:

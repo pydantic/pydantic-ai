@@ -125,6 +125,38 @@ class TestSearch:
             f'early.txt:1:needle{"x" * 14}… [line 1 is over 131,072 chars; 20 shown around the match]',
             f'late.txt:1:…{"x" * 20} [line 1 is over 131,072 chars; last 20 shown; the match is past char 131,072]',
         ]
+        # A context line ends in `rg`'s other preview suffix, ` [... omitted end of long line]`.
+        (tmp_path / 'context.txt').write_text('c' * 200_000 + '\nneedle\n')
+        context = await toolset(max_line_chars=20).grep(
+            'needle', path='context.txt', context=1, workspace=LocalWorkspaceBackend(tmp_path)
+        )
+        assert context == (
+            f'{ONE}context.txt-1-{"c" * 20}… [line 1 is over 131,072 chars; first 20 shown]\ncontext.txt:2:needle'
+        )
+
+    async def test_a_match_far_into_a_huge_line_keeps_the_line_start(self, tmp_path: Path) -> None:
+        """Only the start of a line is searched for the match, so a multi-MiB line costs a bounded amount of work."""
+        (tmp_path / 'far.txt').write_text('x' * (4 << 20) + 'needle\n')
+        (tmp_path / 'near.txt').write_text('x' * 10_000 + 'needle' + 'x' * (4 << 20) + '\n')
+        walk = ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        result = await toolset(max_line_chars=20).search_files('needle', workspace=walk)
+        assert result.splitlines() == [
+            '[2 matching lines in 2 files]',
+            f'far.txt:1:{"x" * 20}… [line 1 is 4,194,310 chars; first 20 shown]',
+            f'near.txt:1:…{"x" * 10}needlexxxx… [line 1 is 4,204,310 chars; 20 shown around the match]',
+        ]
+
+    @pytest.mark.parametrize('search', ['posix', 'walk'])
+    async def test_a_window_without_the_match_keeps_the_line_start(
+        self, tmp_path: Path, no_rg_path: str, search: str
+    ) -> None:
+        """An end anchor matches any prefix that ends in its text, so the first such prefix need not be the match."""
+        # The search over prefixes lands on `needle` at the start, where only a prefix ends in it.
+        (tmp_path / 'a.txt').write_text('needleneedle\n')
+        workspace = workspace_for(search, tmp_path, no_rg_path)
+        assert await toolset(max_line_chars=10).search_files('needle$', workspace=workspace) == (
+            f'{ONE}a.txt:1:needleneed… [line 1 is 12 chars; first 10 shown]'
+        )
 
 
 class TestCountHeader:
