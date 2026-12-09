@@ -112,6 +112,7 @@ class _Chat:
         )
         self.agent = Agent(
             FunctionModel(self._reply),
+            deps_type=type(None),
             system_prompt=options.get('system_prompt', ()),
             capabilities=[_Redact(), compaction] if redact else [compaction],
         )
