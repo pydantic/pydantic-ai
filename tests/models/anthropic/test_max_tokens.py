@@ -279,3 +279,17 @@ async def test_thinking_budget_is_sent_as_is_when_not_fitted(
         'budget_tokens': 16384,
         'display': 'summarized',
     }
+
+
+async def test_adaptive_thinking_has_no_budget_to_fit(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+) -> None:
+    """Adaptive thinking has no `budget_tokens`, so an explicit `max_tokens` changes nothing about it."""
+    agent = Agent(anthropic_model('claude-sonnet-5-5', capture=True))
+    result = await agent.run(
+        'What is 17 * 23? Answer with just the number.', model_settings={'thinking': 'high', 'max_tokens': 16000}
+    )
+
+    assert '391' in result.output
+    body = request_capture.body('/v1/messages')
+    assert (body['thinking'], body['max_tokens']) == ({'type': 'adaptive', 'display': 'summarized'}, 16000)
