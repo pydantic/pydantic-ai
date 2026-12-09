@@ -1125,7 +1125,7 @@ finally:
 
 The price list updates immediately and then hourly in a background thread. Failed downloads leave the most recent prices in use.
 
-For a custom URL or update interval, use [`genai_prices.UpdatePrices`](https://github.com/pydantic/genai-prices/blob/main/packages/python/README.md#updateprices), which shares the same background task.
+The download goes to `genai-prices.pydantic.dev` and sends the `genai-prices` version as its `User-Agent`; Pydantic logs the client name and version to count downloads. To use another source, such as GitHub or your own mirror, pass a URL to [`genai_prices.UpdatePrices`](https://github.com/pydantic/genai-prices/blob/main/packages/python/README.md#updateprices). `UpdatePrices` also takes a custom update interval, and shares the same background task.
 
 #### Usage Limits
 
@@ -1575,6 +1575,24 @@ a [`ConcurrencyLimitExceeded`][pydantic_ai.exceptions.ConcurrencyLimitExceeded] 
 
 When instrumentation is enabled, waiting operations appear as "waiting for concurrency" spans
 with attributes showing queue depth and limits.
+
+Use `max_tool_concurrency` to limit how many tool calls can execute at once within each agent run:
+
+```python {title="agent_tool_concurrency.py"}
+from pydantic_ai import Agent
+
+agent = Agent('openai:gpt-5', max_tool_concurrency=8)
+```
+
+This accepts the same values as `max_concurrency`. An integer or
+[`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit] creates an independent limiter for each run, so
+concurrent runs do not contend with one another. Passing an
+[`AbstractConcurrencyLimiter`][pydantic_ai.AbstractConcurrencyLimiter] shares that limiter across
+runs or agents instead.
+
+When using [durable execution](durable_execution/overview.md), prefer an integer or
+`ConcurrencyLimit`. A shared custom limiter runs in workflow code and must itself satisfy the
+durable runtime's determinism requirements.
 
 ### Model specific settings
 

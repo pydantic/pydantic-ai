@@ -149,18 +149,6 @@ class DurabilityEngineSpec:
     field existed keeps its default of `True`.
     """
 
-    bounds_blocking_orchestrator_code: bool = False
-    """Whether the engine stops durable-container code that blocks without yielding to its event loop.
-
-    Set this when the engine fails a durable container whose code holds the worker thread for too
-    long, so a runaway synchronous computation can't hold the worker forever. Temporal sets it: its
-    deadlock detector fails the workflow task when workflow code doesn't yield for 2 seconds. This
-    tells a capability that runs code in the durable container whether it can rely on the engine to
-    bound that code. It matters only where
-    [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]
-    is `True`, since only there must that code run without a wall-clock limit of its own.
-    """
-
     _steps_identified_by_start_order: bool = False
     """Private: whether the engine identifies each recorded unit by the order units start in, and a replay returns
     recorded units without reproducing when they completed.

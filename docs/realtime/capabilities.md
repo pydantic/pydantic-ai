@@ -80,6 +80,10 @@ a realtime model. Pass [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeMo
     `before_run` and instruction functions. Use tool hooks or `on_event` when a capability needs the
     live session.
 
+A capability shared with standard runs that must skip token-based work (such as compaction) in a
+session can check `isinstance(ctx.model, RealtimeModel)`, using
+[`RealtimeModel`][pydantic_ai.realtime.RealtimeModel].
+
 ## Instructions that change
 
 As a standard run resolves the agent's [instructions](../agent.md#instructions) before each request, a session
