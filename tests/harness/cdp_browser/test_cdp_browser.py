@@ -1466,18 +1466,34 @@ class TestCDPBrowserProfile:
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert len(chrome.launches) == 1
 
-    def test_a_windows_profile_lock_refuses_only_while_held(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    async def test_a_windows_profile_lock_no_chrome_holds_is_removed(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         monkeypatch.setattr(sys, 'platform', 'win32')
-        (tmp_path / 'lockfile').touch()
-        client_module.check_unlocked(tmp_path)
-        assert not (tmp_path / 'lockfile').exists()
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'lockfile').touch()
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1 and not (profile / 'lockfile').exists()
+
+    async def test_a_windows_profile_a_running_chrome_holds_is_left_unchanged(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Chrome holds `lockfile` open without delete sharing, so removing it fails while Chrome runs."""
+        unlink = Path.unlink
 
         def held(self: Path, missing_ok: bool = False) -> None:
-            raise PermissionError(self)
+            if self.name == 'lockfile':
+                raise PermissionError(self)
+            unlink(self, missing_ok=missing_ok)
 
+        monkeypatch.setattr(sys, 'platform', 'win32')
         monkeypatch.setattr(Path, 'unlink', held)
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default' / 'Service Worker').mkdir(parents=True)
+        (profile / 'lockfile').touch()
         with pytest.raises(RuntimeError, match='A Chrome is running on'):
-            client_module.check_unlocked(tmp_path)
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert (profile / 'Default' / 'Service Worker').is_dir() and chrome.launches == []
 
     async def test_a_launch_resets_the_site_state_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
         profile = claimed_profile(tmp_path / 'profile')
