@@ -21,7 +21,12 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     chain_presenters,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._server import create_acp_router, run_acp_stdio, run_acp_stdio_sync
+from pydantic_ai_harness.experimental.acp._server import (
+    ACPRouter,
+    create_acp_router,
+    run_acp_stdio,
+    run_acp_stdio_sync,
+)
 from pydantic_ai_harness.experimental.acp._session import ACPSession, ACPSessionConfig, McpServer
 from pydantic_ai_harness.experimental.acp._store import InMemorySessionStore, SessionStore, StoredSession
 from pydantic_ai_harness.experimental.acp._v2_adapter import PydanticAIACPv2Agent
@@ -31,6 +36,7 @@ warn_experimental('acp')
 
 __all__ = [
     'ACPFileSystemToolset',
+    'ACPRouter',
     'ACPSession',
     'ACPSessionConfig',
     'ACPTerminalToolset',

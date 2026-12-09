@@ -17,7 +17,7 @@ import re
 from collections.abc import AsyncIterable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from inspect import isawaitable
-from typing import Generic, Literal, cast
+from typing import Generic, Literal
 from uuid import uuid4
 
 import acp
@@ -49,22 +49,26 @@ from pydantic_ai.models import KnownModelName, Model, known_model_names
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.experimental.acp._adapter import (
+from pydantic_ai_harness.experimental.acp._common import (
     DEFAULT_VERSION,
-    _add_interrupted_pass_usage,  # pyright: ignore[reportPrivateUsage]
-    _committable_history,  # pyright: ignore[reportPrivateUsage]
-    _finish_reason_to_stop_reason,  # pyright: ignore[reportPrivateUsage]
-    _session_not_found,  # pyright: ignore[reportPrivateUsage]
-    _TurnCancelled,  # pyright: ignore[reportPrivateUsage]
-    _usage_limit_stop_reason,  # pyright: ignore[reportPrivateUsage]
+    MODEL_CONFIG_ID,
+    TurnCancelled,
+    apply_permission_option,
+    apply_usage_limit,
+    approval_scope,
+    cached_approval_decision,
+    finish_reason_to_stop_reason,
+    load_stored_session,
+    needs_pending_downgrade,
+    persist_stored_session,
+    reject_unconfigured_mcp_servers,
+    resolve_run_model,
+    scan_approval_names,
+    session_not_found,
+    validate_external_tool_calls,
 )
-from pydantic_ai_harness.experimental.acp._permission import (
-    PermissionPolicy,
-    ToolCallPermission,
-    default_permission_scope,
-)
+from pydantic_ai_harness.experimental.acp._permission import PermissionPolicy, default_permission_scope
 from pydantic_ai_harness.experimental.acp._presentation import (
     ToolCallPresentation,
     ToolCallPresenter,
@@ -100,7 +104,6 @@ from pydantic_ai_harness.experimental.acp._v2_session import (
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 
 _logger = logging.getLogger(__name__)
-_MODEL_CONFIG_ID = 'model'
 _EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]$', re.MULTILINE)
 _TIMED_OUT_RE = re.compile(r'^\[[Cc]ommand timed out after [^\]\n]+\]$', re.MULTILINE)
 
@@ -408,9 +411,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         | None = None,
         **kwargs: object,
     ) -> v2_schema.ResumeSessionResponse:
-        """Reopen a stored session, optionally replaying its v2 transcript from the start."""
-        if self._session_store is None:
-            raise acp.RequestError.method_not_found('session/resume')
+        """Reopen a stored or resident session, optionally replaying its stored v2 transcript from the start."""
         # `on_connect` always runs before `resume_session` on a connected router.
         if self._conn is None:  # pragma: no cover
             raise RuntimeError('resume_session called before on_connect()')
@@ -418,35 +419,54 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             raise acp.RequestError.invalid_params(
                 {'replay_from': replay_from.type, 'reason': 'unsupported replay cursor'}
             )
-        try:
-            stored = await self._session_store.load(session_id)
-        except Exception as exc:
-            raise acp.RequestError.internal_error(
-                {'session_id': session_id, 'reason': 'stored session could not be read'}
-            ) from exc
-        if stored is None:
-            raise _session_not_found(session_id)
-        prior = self._sessions.pop(session_id, None)
-        if prior is not None:
-            await self._cancel_all_turns(prior)
-        config = await self._build_config(session_id, cwd, mcp_servers)
-        state = V2SessionState(
-            session_id=session_id,
-            config=config,
-            cwd=cwd,
-            history=list(stored.messages),
-            transcript=list(stored.v2_updates),
-            model=stored.model,
-        )
+        state, replay_updates = await self._load_resumed_state(session_id, cwd, mcp_servers)
         self._sessions[session_id] = state
         if isinstance(replay_from, v2_schema.ReplayFromStartVariant):
-            for update in stored.v2_updates:
+            for update in replay_updates:
                 await self._conn.session_update(session_id=session_id, update=_sanitize_replay_update(update))
             await self._conn.session_update(session_id=session_id, update=v2_schema.SessionReplayComplete())
         options = self._model_config_options(state.model)
         if options is not None:
             return v2_schema.ResumeSessionResponse(config_options=options)
         return v2_schema.ResumeSessionResponse()
+
+    async def _load_resumed_state(
+        self, session_id: str, cwd: str, mcp_servers: V2McpServers
+    ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
+        if self._session_store is not None:
+            stored = await load_stored_session(self._session_store, session_id)
+            if stored is None:
+                raise session_not_found(session_id)
+            prior = self._sessions.pop(session_id, None)
+            if prior is not None:
+                await self._cancel_all_turns(prior)
+            config = await self._build_config(session_id, cwd, mcp_servers)
+            state = V2SessionState(
+                session_id=session_id,
+                config=config,
+                cwd=cwd,
+                history=list(stored.messages),
+                transcript=list(stored.v2_updates),
+                v1_transcript=list(stored.updates),
+                model=stored.model,
+            )
+            return state, list(stored.v2_updates)
+
+        resident = self._sessions.pop(session_id, None)
+        if resident is None:
+            raise session_not_found(session_id)
+        await self._cancel_all_turns(resident)
+        config = await self._build_config(session_id, cwd, mcp_servers)
+        state = V2SessionState(
+            session_id=session_id,
+            config=config,
+            cwd=cwd,
+            history=list(resident.history),
+            model=resident.model,
+            always_allow=set(resident.always_allow),
+            always_reject=set(resident.always_reject),
+        )
+        return state, []
 
     async def prompt(
         self,
@@ -461,7 +481,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             raise RuntimeError('prompt() called before on_connect()')
         state = self._sessions.get(session_id)
         if state is None:
-            raise _session_not_found(session_id)
+            raise session_not_found(session_id)
         if idempotency_key is not None and (existing_id := state.idempotency_keys.get(idempotency_key)) is not None:
             return v2_schema.PromptResponse(message_id=existing_id)
 
@@ -483,7 +503,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         state = self._sessions.get(session_id)
         if state is None:
             return
-        state.cancel_requested = True
         for task in list(state.queued_turns):
             task.cancel()
 
@@ -513,8 +532,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         """Switch the session's model through ACP v2's session config option surface."""
         state = self._sessions.get(session_id)
         if state is None:
-            raise _session_not_found(session_id)
-        if config_id != _MODEL_CONFIG_ID:
+            raise session_not_found(session_id)
+        if config_id != MODEL_CONFIG_ID:
             raise acp.RequestError.invalid_params({'config_id': config_id, 'reason': 'unknown config option'})
         if type is not None and type != 'id':
             raise acp.RequestError.invalid_params({'type': type, 'reason': 'expected id value for model option'})
@@ -545,7 +564,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         tasks = [task for task in list(state.queued_turns) if not task.done()]
         if not tasks:
             return
-        state.cancel_requested = True
         for task in tasks:
             task.cancel()
         with anyio.CancelScope(shield=True):
@@ -567,13 +585,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 # Defensive guard if `close_session`/`aclose` popped `state` while this task was waking from `state.lock`.
                 if self._sessions.get(state.session_id) is not state:  # pragma: no cover
                     return
-                state.cancel_requested = False
-                state.active_turn = asyncio.current_task()
-                try:
-                    await self._run_turn(state, message_id, prompt, user_content)
-                finally:
-                    state.active_turn = None
-                    state.cancel_requested = False
+                await self._run_turn(state, message_id, prompt, user_content)
         except asyncio.CancelledError:
             return
 
@@ -593,7 +605,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         deferred_results: DeferredToolResults | None = None
         run_input: list[UserContent] | None = user_content
         output_type = [self._agent.output_type, DeferredToolRequests]
-        approval_names, known_non_approval_names = self._scan_approval_names(config)
+        approval_names, known_non_approval_names = scan_approval_names(self._agent, config)
         turn = _V2TurnState(
             conn=conn,
             session_id=state.session_id,
@@ -619,7 +631,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                         capabilities=config.capabilities,
                         toolsets=config.toolsets,
                         workspace=config.workspace,
-                        model=self._resolve_run_model(state.model),
+                        model=resolve_run_model(state.model, self._model_resolver),
                         usage_limits=self._usage_limits,
                     ) as stream:
                         result = await self._forward_events(turn, stream)
@@ -630,13 +642,13 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 output = result.output
                 if not isinstance(output, DeferredToolRequests):
                     await self._emit_structured_output(turn, output)
-                    stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
+                    stop_reason = finish_reason_to_stop_reason(result.response.finish_reason)
                     break
                 if not output.approvals and not output.calls:  # pragma: no cover
                     break
                 deferred_results = await self._resolve_approvals(turn, state, output)
                 run_input = None
-        except (asyncio.CancelledError, _TurnCancelled):
+        except (asyncio.CancelledError, TurnCancelled):
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, cancelled=True)
                 with contextlib.suppress(Exception):
@@ -648,11 +660,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         except UsageLimitExceeded as exc:
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, record=True)
-            # `capture_run_messages()` records the prompt before any request or tool limit can fire.
-            if captured:  # pragma: no branch
-                _add_interrupted_pass_usage(usage, captured, history)
-                history = _committable_history(captured, turn.started)
-            stop_reason = _usage_limit_stop_reason(exc)
+            history, stop_reason = apply_usage_limit(exc, usage, captured, history, turn.started)
         except Exception as exc:
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn)
@@ -908,11 +916,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     async def _resolve_approvals(
         self, turn: _V2TurnState, state: V2SessionState[AgentDepsT], requests: DeferredToolRequests
     ) -> DeferredToolResults:
-        if requests.calls:
-            names = sorted({call.tool_name for call in requests.calls})
-            raise acp.RequestError.internal_error(
-                {'reason': 'external tool execution is not supported by the ACP adapter', 'tools': names}
-            )
+        validate_external_tool_calls(requests)
 
         results = DeferredToolResults()
         asked_client = False
@@ -930,26 +934,17 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         call: ToolCallPart,
         asked_client: bool,
     ) -> tuple[bool | ToolDenied, bool]:
-        if (
-            turn.announced_status.get(call.tool_call_id) == 'in_progress'
-            and call.tool_name not in turn.known_non_approval_names
-        ):
+        if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
             await self._update_status(turn, call.tool_call_id, 'pending')
-        scope = self._permission_policy(
-            ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
-        )
-        if scope in state.always_allow:
-            await self._promote_approved_call(turn, call.tool_call_id)
-            return True, asked_client
-        if scope in state.always_reject:
-            turn.denied.add(call.tool_call_id)
-            return ToolDenied('Rejected by the client.'), asked_client
-        if not asked_client:
-            asked_client = True
-            await turn.conn.session_update(
-                session_id=turn.session_id, update=v2_schema.RequiresActionSessionStateUpdate()
-            )
-        decision = await self._request_permission(turn, state, call, scope)
+        scope = approval_scope(self._permission_policy, call)
+        decision = cached_approval_decision(scope, always_allow=state.always_allow, always_reject=state.always_reject)
+        if decision is None:
+            if not asked_client:
+                asked_client = True
+                await turn.conn.session_update(
+                    session_id=turn.session_id, update=v2_schema.RequiresActionSessionStateUpdate()
+                )
+            decision = await self._request_permission(turn, state, call, scope)
         if isinstance(decision, ToolDenied):
             turn.denied.add(call.tool_call_id)
         else:
@@ -999,27 +994,16 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
         outcome = response.outcome
         if isinstance(outcome, v2_schema.CancelledPermissionOutcome):
-            raise _TurnCancelled
+            raise TurnCancelled
         if not isinstance(outcome, v2_schema.SelectedPermissionOutcomeVariant):
             return ToolDenied('Rejected by the client.')
-        if outcome.option_id == 'allow_always':
-            state.always_allow.add(scope)
-        elif outcome.option_id == 'reject_always':
-            state.always_reject.add(scope)
-        if outcome.option_id in ('allow_once', 'allow_always'):
-            return True
-        return ToolDenied('Rejected by the client.')
+        return apply_permission_option(
+            outcome.option_id, scope, always_allow=state.always_allow, always_reject=state.always_reject
+        )
 
     async def _build_config(self, session_id: str, cwd: str, mcp_servers: V2McpServers) -> ACPSessionConfig[AgentDepsT]:
         if self._session_config is None:
-            if mcp_servers:
-                raise acp.RequestError.invalid_params(
-                    {
-                        'reason': 'this agent does not connect MCP servers; provide a session_config '
-                        'that turns mcp_servers into toolsets to use them',
-                        'mcp_server_count': len(mcp_servers),
-                    }
-                )
+            reject_unconfigured_mcp_servers(mcp_servers)
             return ACPSessionConfig(deps=self._deps)
         # `on_connect` always runs before session setup on a connected router.
         if self._conn is None:  # pragma: no cover
@@ -1035,25 +1019,23 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         return await result if isawaitable(result) else result
 
     async def _persist(self, state: V2SessionState[AgentDepsT]) -> None:
-        if self._session_store is None:
-            return
-        try:
-            await self._session_store.save(
-                state.session_id,
-                StoredSession(
-                    messages=list(state.history),
-                    v2_updates=list(state.transcript),
-                    model=state.model,
-                ),
-            )
-        except Exception:
-            _logger.exception('failed to persist ACP v2 session %s; durable state is now behind', state.session_id)
+        await persist_stored_session(
+            self._session_store,
+            state.session_id,
+            StoredSession(
+                messages=list(state.history),
+                updates=list(state.v1_transcript),
+                v2_updates=list(state.transcript),
+                model=state.model,
+            ),
+            label='ACP v2 session',
+        )
 
     def _model_option(self, current_model_id: str | None) -> v2_schema.SelectSessionConfigOption | None:
         if current_model_id is None or not self._models:
             return None
         return v2_schema.SelectSessionConfigOption(
-            config_id=_MODEL_CONFIG_ID,
+            config_id=MODEL_CONFIG_ID,
             name='Model',
             category='model',
             current_value=current_model_id,
@@ -1072,28 +1054,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     ):
         option = self._model_option(current_model_id)
         return None if option is None else [option]
-
-    def _static_toolsets(self, config: ACPSessionConfig[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
-        toolsets: list[AbstractToolset[AgentDepsT]] = [*self._agent.toolsets, *(config.toolsets or [])]
-        for capability in config.capabilities or ():
-            contributed: AgentToolset[AgentDepsT] | None = capability.get_toolset()
-            if isinstance(contributed, AbstractToolset):
-                toolsets.append(cast(AbstractToolset[AgentDepsT], contributed))
-        return toolsets
-
-    def _scan_approval_names(self, config: ACPSessionConfig[AgentDepsT]) -> tuple[frozenset[str], frozenset[str]]:
-        approval: set[str] = set()
-        non_approval: set[str] = set()
-        for toolset in self._static_toolsets(config):
-            if isinstance(toolset, FunctionToolset):
-                for name, tool in toolset.tools.items():
-                    (approval if tool.requires_approval else non_approval).add(name)
-        return frozenset(approval), frozenset(non_approval)
-
-    def _resolve_run_model(self, model_id: str | None) -> Model | str | None:
-        if model_id is None or self._model_resolver is None:
-            return model_id
-        return self._model_resolver(model_id)
 
 
 def _discard_task(tasks: list[asyncio.Task[None]], done: asyncio.Task[None]) -> None:

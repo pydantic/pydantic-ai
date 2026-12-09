@@ -730,15 +730,16 @@ if __name__ == '__main__':
 `workspace` default to `None`, so an agent without file or shell tools needs no workspace.
 
 Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Pass
-`v2_session_config` when you want the native `ACPv2Session` directly on ACP v2 connections (or build
-`PydanticAIACPv2Agent` / `create_acp_router` directly); otherwise `session_config` is bridged across
-both v1 and v2. Tools marked `requires_approval=True` become client approval prompts.
+`v2_session_config` alongside `session_config` when you want the native `ACPv2Session` on ACP v2
+connections (or build `PydanticAIACPv2Agent` directly for a v2-only server); otherwise `session_config`
+is bridged across both v1 and v2. Tools marked `requires_approval=True` become client approval prompts.
 `acp_filesystem(session)` and `acp_terminal(session)` return editor-backed tools on ACP v1, or `None`
 when unsupported (including on ACP v2, which removed client-side `fs/*` and `terminal/*` RPCs), so
 use `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
 `session_config` to connect them, the session is rejected. Prompt content is text-only unless you pass
 `prompt_capabilities`. `models=[...]` exposes a model picker. `session_store` enables `session/load`
-on v1 and `session/resume` (with `replay_from`) on v2. Use async `run_acp_stdio` inside a running
+on v1 and durable `session/resume` replay on v2 (without a store, v2 `session/resume` still reattaches
+resident sessions without replay). Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 

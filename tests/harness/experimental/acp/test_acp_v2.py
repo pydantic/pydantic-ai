@@ -1147,12 +1147,41 @@ class TestV2ModelsAndPersistence:
         assert 'title' not in tool_updates[-1].model_fields_set
 
     async def test_resume_session_error_cases_and_save_failures(self, caplog: pytest.LogCaptureFixture) -> None:
-        no_store = PydanticAIACPv2Agent(Agent(TestModel()))
-        no_store.on_connect(V2WireClient())
+        # Without a session_store, unknown session ids fail with -32002 while resident sessions still resume.
+        no_store_cwds: list[str] = []
+        no_store = PydanticAIACPv2Agent(
+            Agent(TestModel(custom_output_text='ok')),
+            models=['test'],
+            session_config=lambda s: no_store_cwds.append(s.cwd) or ACPSessionConfig(deps=None),
+        )
+        no_store_client = V2WireClient()
+        no_store.on_connect(no_store_client)
         await no_store.initialize(protocol_version=2, info=_CLIENT_INFO)
         with pytest.raises(RequestError) as e_nostore:
-            await no_store.resume_session(session_id='s', cwd='/ws')
-        assert e_nostore.value.code == -32601
+            await no_store.resume_session(session_id='missing', cwd='/ws')
+        assert e_nostore.value.code == -32002
+
+        created = await no_store.new_session(cwd='/ws1')
+        await no_store.prompt(session_id=created.session_id, prompt=[_v2_text('first')])
+        await no_store_client.wait_for_idle()
+        history_before = no_store.session_history(created.session_id)
+        assert history_before is not None and len(history_before) > 0
+        no_store_client.updates.clear()
+
+        resumed_no_replay = await no_store.resume_session(session_id=created.session_id, cwd='/ws2')
+        assert _select_option(resumed_no_replay).current_value == 'test'
+        assert no_store_client.updates == []
+        assert no_store.session_history(created.session_id) == history_before
+        assert no_store_cwds == ['/ws1', '/ws2']
+
+        # With replay_from=start on a resident session without a store, send replay_complete with no replay chunks.
+        await no_store.resume_session(
+            session_id=created.session_id,
+            cwd='/ws3',
+            replay_from=v2_schema.ReplayFromStartVariant(),
+        )
+        assert len(no_store_client.updates) == 1
+        assert isinstance(no_store_client.updates[0], v2_schema.SessionReplayComplete)
 
         store = InMemorySessionStore()
         adapter = PydanticAIACPv2Agent(Agent(TestModel()), session_store=store)
@@ -1187,6 +1216,77 @@ class TestV2ModelsAndPersistence:
         with pytest.raises(RequestError) as e_load:
             await failing.resume_session(session_id=s.session_id, cwd='/ws')
         assert e_load.value.code == -32603
+
+    async def test_cross_protocol_persistence_preserves_both_transcripts(self) -> None:
+        store = InMemorySessionStore()
+        router = create_acp_router(Agent(TestModel(custom_output_text='reply')), session_store=store)
+
+        # Direction 1: created on v2 -> loaded and continued on v1 -> resumed with replay on v2.
+        async with wire_router_v2(router) as (conn2, client2):
+            await conn2.initialize(protocol_version=2, info=_CLIENT_INFO)
+            v2_session = await conn2.new_session(cwd='/ws')
+            await conn2.prompt(session_id=v2_session.session_id, prompt=[_v2_text('from v2')])
+            await client2.wait_for_idle()
+
+        stored_after_v2 = await store.load(v2_session.session_id)
+        assert stored_after_v2 is not None
+        assert len(stored_after_v2.v2_updates) > 0
+        assert stored_after_v2.updates == []
+
+        async with wire_router_v1(router) as (conn1, client1):
+            await conn1.initialize(protocol_version=1)
+            await conn1.load_session(cwd='/ws', session_id=v2_session.session_id)
+            assert client1.updates == []
+            res1 = await conn1.prompt(
+                session_id=v2_session.session_id,
+                prompt=[v1_schema.TextContentBlock(type='text', text='from v1')],
+            )
+            assert res1.stop_reason == 'end_turn'
+
+        stored_after_v1 = await store.load(v2_session.session_id)
+        assert stored_after_v1 is not None
+        assert stored_after_v1.v2_updates == stored_after_v2.v2_updates
+        assert len(stored_after_v1.updates) > 0
+        assert len(stored_after_v1.messages) > len(stored_after_v2.messages)
+
+        reopened_v2 = V2WireClient()
+        async with wire_router_v2(router, reopened_v2) as (conn2_again, _c2):
+            await conn2_again.initialize(protocol_version=2, info=_CLIENT_INFO)
+            await conn2_again.resume_session(
+                session_id=v2_session.session_id,
+                cwd='/ws',
+                replay_from=v2_schema.ReplayFromStartVariant(),
+            )
+        assert reopened_v2.texts() == 'reply'
+        assert isinstance(reopened_v2.updates[-1], v2_schema.SessionReplayComplete)
+
+        # Direction 2: created on v1 -> resumed and continued on v2 -> loaded with replay on v1.
+        async with wire_router_v1(router) as (conn1_new, _c1):
+            await conn1_new.initialize(protocol_version=1)
+            v1_session = await conn1_new.new_session(cwd='/ws')
+            await conn1_new.prompt(
+                session_id=v1_session.session_id,
+                prompt=[v1_schema.TextContentBlock(type='text', text='v1 turn 1')],
+            )
+
+        stored_v1_first = await store.load(v1_session.session_id)
+        assert stored_v1_first is not None and len(stored_v1_first.updates) > 0
+
+        async with wire_router_v2(router) as (conn2_mid, client2_mid):
+            await conn2_mid.initialize(protocol_version=2, info=_CLIENT_INFO)
+            await conn2_mid.resume_session(session_id=v1_session.session_id, cwd='/ws')
+            await conn2_mid.prompt(session_id=v1_session.session_id, prompt=[_v2_text('v2 turn 2')])
+            await client2_mid.wait_for_idle()
+
+        stored_after_v2_mid = await store.load(v1_session.session_id)
+        assert stored_after_v2_mid is not None
+        assert stored_after_v2_mid.updates == stored_v1_first.updates
+        assert len(stored_after_v2_mid.v2_updates) > 0
+
+        async with wire_router_v1(router) as (conn1_again, client1_again):
+            await conn1_again.initialize(protocol_version=1)
+            await conn1_again.load_session(cwd='/ws', session_id=v1_session.session_id)
+        assert client1_again.texts() == 'reply'
 
     async def test_cancel_during_post_commit_save_reports_cancelled_and_keeps_history(self) -> None:
         saving = asyncio.Event()
@@ -1296,11 +1396,19 @@ class TestDualStackRouterAndClientToolsetFallback:
         with pytest.raises(RuntimeError, match='ACP v1 client methods are unavailable'):
             await captured[0].client.read_text_file(session_id='s', path='/ws/a.py')
 
-        # Native v2_session_config receives ACPv2Session directly, and works alongside mcp_capabilities even
-        # when a v1 client connects to the same router without a v1 session_config.
+        # Passing v2_session_config without session_config raises ValueError so v1 clients aren't silently unconfigured.
+        with pytest.raises(ValueError, match='v2_session_config overrides session_config'):
+            create_acp_router(
+                Agent(TestModel(custom_output_text='ok')),
+                v2_session_config=lambda _s: ACPSessionConfig(deps=None),
+            )
+
+        # Native v2_session_config alongside session_config overrides v2 sessions with ACPv2Session while keeping v1 configured.
+        seen_v1: list[ACPSession] = []
         seen_v2: list[ACPv2Session] = []
         router2 = create_acp_router(
             Agent(TestModel(custom_output_text='ok')),
+            session_config=lambda s: seen_v1.append(s) or ACPSessionConfig(deps=None),
             v2_session_config=lambda s: seen_v2.append(s) or ACPSessionConfig(deps=None),
             mcp_capabilities=v1_schema.McpCapabilities(http=True),
         )
@@ -1315,6 +1423,8 @@ class TestDualStackRouterAndClientToolsetFallback:
         async with wire_router_v1(router2) as (conn1, _client1):
             init1 = await conn1.initialize(protocol_version=1)
             assert init1.protocol_version == 1
+            await conn1.new_session(cwd='/v1')
+        assert len(seen_v1) == 1 and seen_v1[0].cwd == '/v1'
 
     async def test_run_acp_stdio_closes_created_v2_adapters_on_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         closed = False

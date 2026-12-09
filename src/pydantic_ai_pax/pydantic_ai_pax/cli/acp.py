@@ -8,12 +8,8 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import anyio
 from acp import schema
-from acp.agent.connection import AgentSideConnection as V1AgentSideConnection
-from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
-from acp.experimental.v2.agent import AgentSideConnection as V2AgentSideConnection
 from anyio import to_thread
 from pydantic import JsonValue
 
@@ -22,11 +18,13 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Dynami
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import (
+    ACPRouter,
     ACPSession,
     ACPSessionConfig,
     ACPv2Session,
     PydanticAIACPAgent,
     PydanticAIACPv2Agent,
+    create_acp_router,
 )
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.cli.install import agent_name, command_name
@@ -244,51 +242,31 @@ async def open_acp_agent(
 @asynccontextmanager
 async def open_acp_router(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
-) -> AsyncGenerator[AgentProtocolRouter]:
+) -> AsyncGenerator[ACPRouter]:
     """Dual-stack ACP v1/v2 router over the stock agent, open until the context exits."""
-    v2_adapters: list[PaxACPv2Agent] = []
     async with _open_acp_stock_context(workspace=workspace, model=model, store=store) as (
         agent,
         models,
         global_file_paths,
     ):
-        agent_id = agent_name()
-        agent_version = installed().version
-
-        def build_v1(_conn: V1AgentSideConnection) -> PaxACPAgent:
-            return PaxACPAgent(
-                agent,
-                name=agent_id,
-                version=agent_version,
-                session_config=lambda session: _session_config(
-                    session, store=store, global_file_paths=global_file_paths
-                ),
-                prompt_capabilities=_PROMPT_CAPABILITIES,
-                models=models,
-                usage_limits=usage_limits,
-            )
-
-        def build_v2(_conn: V2AgentSideConnection) -> PaxACPv2Agent:
-            adapter = PaxACPv2Agent(
-                agent,
-                name=agent_id,
-                version=agent_version,
-                session_config=lambda session: _session_config(
-                    session, store=store, global_file_paths=global_file_paths
-                ),
-                prompt_capabilities=_PROMPT_CAPABILITIES,
-                models=models,
-                usage_limits=usage_limits,
-            )
-            v2_adapters.append(adapter)
-            return adapter
-
+        router = create_acp_router(
+            agent,
+            name=agent_name(),
+            version=installed().version,
+            session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            v2_session_config=lambda session: _session_config(
+                session, store=store, global_file_paths=global_file_paths
+            ),
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=models,
+            usage_limits=usage_limits,
+            v1_agent_cls=PaxACPAgent,
+            v2_agent_cls=PaxACPv2Agent,
+        )
         try:
-            yield AgentProtocolRouter(v1=build_v1, v2=build_v2)
+            yield router
         finally:
-            with anyio.CancelScope(shield=True):
-                for adapter in v2_adapters:
-                    await adapter.aclose()
+            await router.aclose()
 
 
 async def serve_acp(

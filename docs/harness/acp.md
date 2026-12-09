@@ -203,7 +203,7 @@ run_acp_stdio_sync(agent, prompt_capabilities=schema.PromptCapabilities(image=Tr
 
 ## Session persistence
 
-Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (v1 `updates` and v2 `v2_updates`). Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, `session/load` and `session/resume` are rejected as unsupported.
+Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (v1 `updates` and v2 `v2_updates`), preserving the other protocol's transcript across cross-protocol reopens. Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, v1 `session/load` is rejected as unsupported, while v2 `session/resume` can still reattach resident sessions on the same connection (without transcript replay) and rejects unknown session ids as not found.
 
 ```python
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore
@@ -247,12 +247,12 @@ run_acp_stdio(            # async; serve dual-stack v1/v2 until the client disco
     name=None,            # advertised name; defaults to the agent's name
     version='0.1.0',
     session_config=None,  # per-session deps/capabilities/toolsets/workspace (shared across v1 and v2)
-    v2_session_config=None, # optional native ACPv2Session factory for v2 connections
+    v2_session_config=None, # optional native ACPv2Session override for v2 connections (requires session_config)
     permission_policy=None,   # scope of remembered "always" approval decisions
     prompt_capabilities=None, # defaults to text-only
     mcp_capabilities=None,    # MCP transports to advertise; needs a session_config to connect them
     tool_presenter=None,      # defaults to the FileSystem/Shell presenter
-    session_store=None,       # enables session/load (v1) and session/resume (v2)
+    session_store=None,       # enables session/load (v1) and durable session/resume replay (v2)
     models=None,              # models offered as the `model` config option ('all' for every `KnownModelName`)
     model_resolver=None,      # maps an advertised model id to the Model used for the run
     usage_limits=None,        # no request limit by default; pass UsageLimits(...) to set ceilings
@@ -260,12 +260,14 @@ run_acp_stdio(            # async; serve dual-stack v1/v2 until the client disco
 
 run_acp_stdio_sync(...)   # synchronous wrapper, same arguments
 
-create_acp_router(agent, *, ...)     # dual-stack v1/v2 AgentProtocolRouter
+create_acp_router(        # dual-stack v1/v2 ACPRouter (also accepts v1_agent_cls / v2_agent_cls)
+    agent, *, ..., v1_agent_cls=None, v2_agent_cls=None
+)
 PydanticAIACPAgent(agent, *, ...)    # ACP v1 agent object, to embed in a custom server
 PydanticAIACPv2Agent(agent, *, ...)  # ACP v2 agent object, to embed in a custom server
 ```
 
-The module also exports the session types (`ACPSession`, `ACPSessionConfig`, `ACPv2Client`, `ACPv2Session`, `McpServer`, `V2McpServer`), the store types (`SessionStore`, `StoredSession`, `InMemorySessionStore`), the client toolsets (`ACPFileSystemToolset`, `ACPTerminalToolset`, `acp_filesystem`, `acp_terminal`), the permission types (`ToolCallPermission`, `default_permission_scope`), and the presentation helpers (`ToolCallPresentation`, `chain_presenters`, `default_coding_presenter`).
+The module also exports `ACPRouter`, the session types (`ACPSession`, `ACPSessionConfig`, `ACPv2Client`, `ACPv2Session`, `McpServer`, `V2McpServer`), the store types (`SessionStore`, `StoredSession`, `InMemorySessionStore`), the client toolsets (`ACPFileSystemToolset`, `ACPTerminalToolset`, `acp_filesystem`, `acp_terminal`), the permission types (`ToolCallPermission`, `default_permission_scope`), and the presentation helpers (`ToolCallPresentation`, `chain_presenters`, `default_coding_presenter`).
 
 Source: [`pydantic_ai_harness/experimental/acp/`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/).
 

@@ -12,7 +12,7 @@ from acp.experimental.v2 import schema as v2_schema
 
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
+from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig, SessionUpdate
 
 # A single MCP server configuration in any of the transports ACP v2 carries.
 V2McpServer: TypeAlias = (
@@ -85,11 +85,11 @@ class V2SessionState(Generic[AgentDepsT]):
     cwd: str
     history: list[ModelMessage] = field(default_factory=list[ModelMessage])
     transcript: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
+    # V1 transcript preserved across cross-protocol resume/save so v2 turns never wipe v1 replay history.
+    v1_transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
     model: str | None = None
     lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
-    active_turn: asyncio.Task[None] | None = None
     queued_turns: list[asyncio.Task[None]] = field(default_factory=list[asyncio.Task[None]])
-    cancel_requested: bool = False
     idempotency_keys: dict[str, str] = field(default_factory=dict[str, str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])

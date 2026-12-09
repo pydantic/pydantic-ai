@@ -72,10 +72,12 @@ from pydantic_ai_harness.experimental.acp import (
     run_acp_stdio_sync,
 )
 from pydantic_ai_harness.experimental.acp._adapter import (
-    _USAGE_LIMIT_STOP_REASONS,  # pyright: ignore[reportPrivateUsage]
-    _finish_reason_to_stop_reason,  # pyright: ignore[reportPrivateUsage]
     _TurnState,  # pyright: ignore[reportPrivateUsage]
-    _usage_limit_stop_reason,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai_harness.experimental.acp._common import (
+    USAGE_LIMIT_STOP_REASONS as _USAGE_LIMIT_STOP_REASONS,
+    finish_reason_to_stop_reason as _finish_reason_to_stop_reason,
+    usage_limit_stop_reason as _usage_limit_stop_reason,
 )
 from pydantic_ai_harness.experimental.acp._content import PromptContentBlock
 from pydantic_ai_harness.experimental.acp._presentation import (

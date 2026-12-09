@@ -17,7 +17,8 @@ from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp._adapter import DEFAULT_VERSION, PydanticAIACPAgent
+from pydantic_ai_harness.experimental.acp._adapter import PydanticAIACPAgent
+from pydantic_ai_harness.experimental.acp._common import DEFAULT_VERSION
 from pydantic_ai_harness.experimental.acp._permission import PermissionPolicy
 from pydantic_ai_harness.experimental.acp._presentation import ToolCallPresenter
 from pydantic_ai_harness.experimental.acp._session import ACPSession, ACPSessionConfig, SessionConfigFunc
@@ -146,8 +147,13 @@ def _bridge_v1_session_config(
     return bridged
 
 
-class _ManagedACPRouter(AgentProtocolRouter):
-    """`AgentProtocolRouter` that tracks and closes created v2 adapters when `run()` exits or `aclose()` is called."""
+class ACPRouter(AgentProtocolRouter):
+    """Dual-stack ACP v1/v2 `AgentProtocolRouter` that tracks and closes created v2 adapters.
+
+    Calling `await router.run()` automatically calls `await router.aclose()` on exit. Embedders
+    that wire connections manually instead of calling `run()` should call `await router.aclose()`
+    during shutdown to cancel and await any remaining v2 background turns.
+    """
 
     def __init__(
         self,
@@ -201,27 +207,44 @@ def create_acp_router(
     models: Sequence[KnownModelName | str] | Literal['all'] | None = None,
     model_resolver: Callable[[str], Model | str] | None = None,
     usage_limits: UsageLimits | None = None,
-) -> AgentProtocolRouter:
-    """Build a dual-stack ACP v1/v2 `AgentProtocolRouter` for `agent`.
+    v1_agent_cls: type[PydanticAIACPAgent[AgentDepsT, OutputDataT]] | None = None,
+    v2_agent_cls: type[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]] | None = None,
+) -> ACPRouter:
+    """Build a dual-stack ACP v1/v2 [`ACPRouter`][pydantic_ai_harness.experimental.acp.ACPRouter] for `agent`.
 
     Negotiates ACP v2 when the client requests `protocolVersion >= 2`, and falls back to ACP v1
-    for `protocolVersion == 1`. Passing `session_config` works for both protocols (v2 sessions
-    bridge `cwd`, `session_id`, and MCP servers into `ACPSession` with `client_capabilities=None`);
-    pass `v2_session_config` to receive the native `ACPv2Session` directly on v2 connections.
-    Calling `await router.run()` automatically tears down created v2 background turn tasks on exit.
+    for `protocolVersion == 1`. Passing `session_config` configures both protocols (v2 sessions
+    bridge `cwd`, `session_id`, and MCP servers into `ACPSession` with `client_capabilities=None`).
+    Pass `v2_session_config` alongside `session_config` to override v2 sessions with the native
+    `ACPv2Session`; passing `v2_session_config` without `session_config` raises `ValueError` so
+    v1 clients are never left silently unconfigured (use `PydanticAIACPv2Agent` directly for a
+    v2-only server).
+
+    Pass `v1_agent_cls` / `v2_agent_cls` to instantiate `PydanticAIACPAgent` / `PydanticAIACPv2Agent`
+    subclasses (for example, to customize `initialize` auth methods) while keeping shared router
+    teardown. Calling `await router.run()` automatically tears down created v2 background turn
+    tasks on exit.
     """
+    if v2_session_config is not None and session_config is None:
+        raise ValueError(
+            'v2_session_config overrides session_config for v2 connections and requires session_config '
+            'so v1 clients are also configured (use PydanticAIACPv2Agent directly for a v2-only server)'
+        )
+    if mcp_capabilities is not None and session_config is None:
+        raise ValueError('mcp_capabilities requires a session_config that connects the MCP servers')
+
     resolved_v2_config = (
         v2_session_config
         if v2_session_config is not None
         else (_bridge_v1_session_config(session_config) if session_config is not None else None)
     )
-    if mcp_capabilities is not None and session_config is None and v2_session_config is None:
-        raise ValueError('mcp_capabilities requires a session_config that connects the MCP servers')
+    resolved_v1_cls = v1_agent_cls if v1_agent_cls is not None else PydanticAIACPAgent[AgentDepsT, OutputDataT]
+    resolved_v2_cls = v2_agent_cls if v2_agent_cls is not None else PydanticAIACPv2Agent[AgentDepsT, OutputDataT]
 
     v2_adapters: list[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]] = []
 
     def build_v1(_conn: V1AgentSideConnection) -> PydanticAIACPAgent[AgentDepsT, OutputDataT]:
-        return PydanticAIACPAgent(
+        return resolved_v1_cls(
             agent,
             deps=deps,
             name=name,
@@ -229,7 +252,7 @@ def create_acp_router(
             session_config=session_config,
             permission_policy=permission_policy,
             prompt_capabilities=prompt_capabilities,
-            mcp_capabilities=mcp_capabilities if session_config is not None else None,
+            mcp_capabilities=mcp_capabilities,
             tool_presenter=tool_presenter,
             session_store=session_store,
             models=models,
@@ -238,7 +261,7 @@ def create_acp_router(
         )
 
     def build_v2(_conn: V2AgentSideConnection) -> PydanticAIACPv2Agent[AgentDepsT, OutputDataT]:
-        adapter = PydanticAIACPv2Agent(
+        adapter = resolved_v2_cls(
             agent,
             deps=deps,
             name=name,
@@ -256,7 +279,7 @@ def create_acp_router(
         v2_adapters.append(adapter)
         return adapter
 
-    return _ManagedACPRouter(v1=build_v1, v2=build_v2, v2_adapters=v2_adapters)
+    return ACPRouter(v1=build_v1, v2=build_v2, v2_adapters=v2_adapters)
 
 
 async def run_acp_stdio(
@@ -280,7 +303,10 @@ async def run_acp_stdio(
 
     This is the entry point an ACP client (such as Zed or a terminal UI) launches as a subprocess.
     It blocks for the lifetime of the connection and negotiates ACP v2 for v2 clients or ACP v1 for
-    v1 clients via `AgentProtocolRouter`. Arguments are forwarded to
+    v1 clients via [`create_acp_router`][pydantic_ai_harness.experimental.acp.create_acp_router].
+    `session_config` applies to both protocols; pass `v2_session_config` alongside `session_config`
+    to override v2 connections with a native `ACPv2Session` factory (passing `v2_session_config`
+    without `session_config` raises `ValueError`). Arguments are forwarded to
     [`PydanticAIACPAgent`][pydantic_ai_harness.experimental.acp.PydanticAIACPAgent] and
     [`PydanticAIACPv2Agent`][pydantic_ai_harness.experimental.acp.PydanticAIACPv2Agent].
     """
