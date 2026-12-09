@@ -815,6 +815,7 @@ class Workspace(WorkspaceBackend):
         or not the filesystem folds case: on one that doesn't, `destination` is another file and is replaced.
         """
         paths = self.paths
+        # Refuse a symlink at `destination` through a wrapper before anything changes; the result is not needed here.
         await self._replaces_symlink(destination)
         temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
         data = await self.read_bytes(source)

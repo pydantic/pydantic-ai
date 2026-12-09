@@ -240,7 +240,8 @@ class SupportsMove(Protocol):
     """Optional native move, for [`Workspace.move`][pydantic_ai.workspaces.Workspace.move].
 
     Without it, `Workspace.move` copies with the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy],
-    or else through the file methods, and then removes the source, which is not atomic. Implement it when the provider's file API can rename, and make it atomic where the environment allows.
+    or else through the file methods, and then removes the source, which is not atomic. Implement it when the
+    provider's file API can rename, and make it atomic where the environment allows.
     """
 
     async def move(self, src: str, dst: str) -> None:
