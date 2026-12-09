@@ -36,7 +36,7 @@ For systems already running Pydantic AI in production, with their code or case s
 
 ## What it looks like deployed {#architecture}
 
-The questions above each have an answer. This is where those answers sit once the system is running, and **who operates each piece**, which is the part a reader otherwise has to assemble from a dozen pages.
+Where each piece of a production deployment runs, and **who operates it**:
 
 **There is no single shape**, so this is not a list of blessed topologies. Runs begin in the ways described at the top of this page, and the pieces below combine differently for an agent inside a web request, a worker pulling a queue, an internal agent service that your other services call, or an agent with a sandboxed computer of its own. What holds across all of them is the boundaries: which process the agent loop runs in, which state is yours to keep, and which services you depend on.
 
@@ -52,7 +52,7 @@ flowchart TB
     end
     subgraph infra["Your infrastructure"]
         db[("your database:<br/>each run's Conversation")]:::external
-        engine["durable engine:<br/>Temporal, DBOS, Prefect, ..."]:::external
+        engine["the durable engine's server or journal:<br/>a Temporal or Restate server, or<br/>the Postgres or SQLite that DBOS writes to"]:::external
     end
     subgraph theirs["Outside your process"]
         prov(["model provider,<br/>or the Gateway"]):::external
@@ -71,7 +71,7 @@ flowchart TB
     classDef external stroke:#0E9C86,stroke-width:2px
 ```
 
-Read the boundary, not the box count. Everything in the first group is your own Python process, so it scales and fails the way that process does. Everything in the second is state you keep. In the third, **a model provider is not optional**: what you choose is which one and how you reach it, directly, through the [Gateway](gateway.md), or by [hosting a model yourself](models/ollama.md), which moves it into your own infrastructure. Tracing and a sandbox are genuinely optional, and each has a way to run without it.
+Everything in the first group is your own Python process, so it scales and fails the way that process does. Everything in the second is state you keep. In the third, **a model provider is not optional**: what you choose is which one and how you reach it, directly, through the [Gateway](gateway.md), or by [hosting a model yourself](models/ollama.md), which moves it into your own infrastructure. Tracing and a sandbox are genuinely optional, and each has a way to run without it.
 
 | Piece | Where it runs | Who operates it | Answered in |
 |---|---|---|---|
@@ -80,7 +80,7 @@ Read the boundary, not the box count. Everything in the first group is your own 
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
-| Surviving a crash mid-run | Nothing, a snapshot, or an engine you operate | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine; a durable engine is **yours** to run or buy | [when the process crashes](#crash) |
+| Surviving a crash mid-run | Nothing, a snapshot, or your process plus the engine's journal | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process: DBOS, Absurd and pgtask need only Postgres or SQLite, while a Temporal or Restate server is **yours** to run or to buy as that engine's own cloud | [when the process crashes](#crash) |
 | Cost and loop bounds | Your process | `UsageLimits` is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
 | Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
