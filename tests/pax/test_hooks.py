@@ -6,7 +6,9 @@ import json
 import os
 import signal
 import sys
+from functools import partial
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -17,6 +19,7 @@ from opentelemetry.trace import StatusCode
 from pydantic import JsonValue
 from rich.console import Console
 
+import pydantic_ai_pax.builtin_plugins.hooks as hooks_module
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -36,6 +39,8 @@ from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_s
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.processes import program_executable
+from tests.pax.planted_programs import plant_programs
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the hook commands here are POSIX shell commands')
 
@@ -239,6 +244,35 @@ async def test_a_command_that_cannot_start_is_reported(tmp_path: Path) -> None:
     written: list[str] = []
     await note_agent(plugin, written).run('write')
     assert written == ['a'] and 'after_tool hook failed: ./missing-hook: ' in output.getvalue()
+
+
+@pytest.mark.parametrize('program', ['tool', 'tool.exe'])
+async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
+) -> None:
+    """Windows starts a bare program name from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: the lookup runs as on Windows, and the spawn records the program it is handed instead of
+    starting a process.
+    """
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    handed: list[str] = []
+
+    async def spawn(executable: str, *args: str, **kwargs: object) -> NoReturn:
+        handed.append(executable)
+        raise OSError('the test starts no process')
+
+    loaded = hooks_plugin(workspace, {}, io.StringIO()).plugin
+    assert isinstance(loaded, HooksPlugin)
+    monkeypatch.setattr(hooks_module, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    for command in ([program], [str(workspace / 'tool.exe')]):
+        await loaded.run('turn_end', HookCommand(command=command), {})
+    assert handed == [str(trusted.resolve() / 'tool.exe'), str(workspace / 'tool.exe')], 'a path runs as written'
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    done = await loaded.run('turn_end', HookCommand(command=[program]), {})
+    assert done.outcome == 'failed' and 'was not found in an absolute PATH directory' in done.stderr
+    assert len(handed) == 2, 'a program missing from PATH is never taken from the working directory'
 
 
 @pytest.mark.parametrize(('event', 'outcome'), [('before_tool', 'blocked'), ('after_tool', 'failed')])

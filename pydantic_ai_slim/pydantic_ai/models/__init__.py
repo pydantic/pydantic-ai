@@ -1703,6 +1703,21 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return None
         return model.accepts_stateless_artifacts
 
+    def _restate_instructions_after_compaction(
+        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> list[ModelMessage]:
+        """`messages` with the request's instructions sent again after the latest compaction item this model sends."""
+        instruction_parts = model_request_parameters.instruction_parts if model_request_parameters else None
+        instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
+        if instructions is None or not self._honors_compaction_boundaries:
+            return messages
+        return _insert_instruction_restatement(
+            messages,
+            instructions,
+            self.accepts_stateless_artifacts,
+            requires_encrypted_content=self.compaction_requires_encrypted_content,
+        )
+
     def _trim_before_compaction(
         self,
         messages: list[ModelMessage],
@@ -2269,6 +2284,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         mid-conversation effort change and the profile sets `supports_mid_conversation_effort`; everywhere else it
         drops them, so the current effort goes out as the request-level setting.
 
+        After the latest compaction item this model sends, restates the request's current instructions as a
+        `SystemPromptPart` in the request that follows it: after that request's own content, and before its first
+        `InstructionDeltaPart`.
+
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
@@ -2328,6 +2347,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
+        messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
             # `_wrap_non_leading_system_prompts` below `<system>`-wraps the update. Projection must run
@@ -5161,6 +5181,64 @@ def _is_plain_request_part(part: ModelRequestPart) -> bool:
 
 def _is_plain_response_part(part: ModelResponsePart) -> bool:
     return isinstance(part, TextPart | ThinkingPart) or type(part) is ToolCallPart
+
+
+def _insert_instruction_restatement(
+    messages: list[ModelMessage],
+    instructions: str,
+    accepts: _StatelessArtifactPredicate,
+    *,
+    requires_encrypted_content: bool,
+) -> list[ModelMessage]:
+    """Send the current instructions again at the end of the request after the latest provider compaction.
+
+    A provider's compaction item carries the instructions in force when it was made, at the authority the
+    provider gives it, after the instruction prefix. An instruction changed since then (the prefix is sent fresh
+    on every request) lost to the stale one in the item, on both OpenAI and Anthropic. Restating the current
+    instructions after the item makes them the latest the model reads. It follows the request's own content, so an
+    adapter never hoists it as the standing prompt, and precedes the request's instruction changes, which are newer
+    than the prefix it restates. It's the same text on every request after that compaction, so the prompt cache
+    keeps it: its tokens are paid once per compaction.
+    """
+    compaction_index = _latest_sent_compaction_index(
+        messages, accepts, requires_encrypted_content=requires_encrypted_content
+    )
+    if compaction_index is None:
+        return messages
+    found = next(
+        ((index, m) for index, m in enumerate(messages) if index > compaction_index and isinstance(m, ModelRequest)),
+        None,
+    )
+    if found is None:
+        return messages
+    request_index, request = found
+    restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
+    at = next(
+        (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
+        len(request.parts),
+    )
+    return [
+        *messages[:request_index],
+        replace(request, parts=[*request.parts[:at], restatement, *request.parts[at:]]),
+        *messages[request_index + 1 :],
+    ]
+
+
+def _latest_sent_compaction_index(
+    messages: list[ModelMessage], accepts: _StatelessArtifactPredicate, *, requires_encrypted_content: bool
+) -> int | None:
+    """The index of the latest response holding a compaction part this model sends, or `None`."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, ModelResponse) and any(
+            isinstance(part, CompactionPart)
+            and _compaction_part_is_wire_boundary(
+                message, part, accepts, requires_encrypted_content=requires_encrypted_content
+            )
+            for part in message.parts
+        ):
+            return index
+    return None
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:
