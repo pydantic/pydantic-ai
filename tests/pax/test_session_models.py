@@ -153,6 +153,18 @@ async def test_a_retired_model_failing_to_close_fails_neither_the_turn_nor_the_o
     await session.close_models()
 
 
+async def test_plugin_models_are_built_each_turn_and_closed_after_it() -> None:
+    """A plugin's provider may read a rotated token, so its model is built per turn, as it was before caching."""
+    build = _Builder()
+    session = _session(build)
+    session.models_per_run = lambda name: name == 'a:x'
+    await session.prompt('hello')
+    await session.prompt('hello')
+    assert build.entries == [0, 1]
+    await session.close_models()
+    assert build.entries == [0, 0]
+
+
 async def test_plugins_settings_keys_and_environment_rebuild_the_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -180,6 +192,11 @@ async def test_plugins_settings_keys_and_environment_rebuild_the_model(
 
     # A plugin reload replacing a provider, and `/set` changing a setting.
     resolver.plugins = lambda: {'a': ModelProvider(prefix='a', resolve=build)}
+    assert (resolver.from_plugin('a@work:x'), resolver.from_plugin('b:x'), resolver.from_plugin('x')) == (
+        True,
+        False,
+        False,
+    )
     await session.prompt('hello')
     resolver.settings = lambda: Settings(model='a:x')
     await session.prompt('hello')

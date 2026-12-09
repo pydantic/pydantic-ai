@@ -826,6 +826,8 @@ class Session(Generic[DepsT, OutputT]):
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
         self.models_revision: Callable[[], Awaitable[object]] = _no_revision
         """Changes when `resolve_model` may build a name differently, as after `/model settings` or `/keys`."""
+        self.models_per_run: Callable[[str], bool] = lambda name: False
+        """Whether `resolve_model` builds a name afresh for each turn, as a plugin's provider may read a new token."""
         self._resolved: dict[str, Model] = {}
         """The models `resolve_model` built, by name, entered on `_models_stack` and reused by each turn."""
         self._models_key: tuple[object, ...] = ()
@@ -1370,7 +1372,8 @@ class Session(Generic[DepsT, OutputT]):
         """What `resolve_model_name` makes of `model_id`, built once and kept open while it would build the same.
 
         A change to the model, `resolve_model` or `models_revision` retires the models built before it, which
-        the next prompt closes once no delegated task is running, else `close_models` does.
+        the next prompt closes once no delegated task is running, else `close_models` does. The next prompt
+        also retires a model `models_per_run` names, so a plugin's provider builds it again.
         """
         async with self._models_lock:
             await self._retire_stale_models()
@@ -1390,9 +1393,11 @@ class Session(Generic[DepsT, OutputT]):
         self._models_stack, self._resolved = AsyncExitStack(), {}
 
     async def _refresh_models(self) -> None:
-        """Retire stale models, closing the retired ones once no delegated task can still run on them."""
+        """Retire stale models and those built per run, closing the retired ones once no delegated task can still run on them."""
         async with self._models_lock:
             await self._retire_stale_models()
+            if any(self.models_per_run(name) for name in self._resolved):
+                self._retire_models()
         # `delegations` is the process-wide owner: any session's running task keeps these open, as a task
         # started before a `/new` or `/resume` belongs to another conversation yet may run on them.
         if self.delegations is None or not any(r.status == 'running' for r in self.delegations.records.values()):

@@ -79,7 +79,7 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
 
 
 def expires_at(name: str) -> float | None:
-    """When the saved login `name`'s account uses expires, if it has one with a lifetime."""
+    """When the saved Copilot login for `name`'s account expires; `None` without a saved login or a lifetime."""
     connection = _connection(parse_model(name).account)
     return None if connection is None else _deadline(connection)
 

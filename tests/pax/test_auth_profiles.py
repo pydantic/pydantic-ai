@@ -297,7 +297,10 @@ def test_copilot_profiles_use_their_own_login() -> None:
 async def test_an_expiring_copilot_login_changes_the_revision_once_expired(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A cached Copilot model is retired at its token's deadline, so the next turn says to sign in again."""
+    """A cached Copilot model is retired at its token's deadline, so the next turn says to sign in again.
+
+    Not a VCR test: the deadline and the revision are local state, and the expired login fails before any request.
+    """
     connection = github_copilot.Connection(
         credentials=GitHubCopilotCredentials(access_token='t', token_type='bearer', scope='', expires_in=60),
         issued_at=time.time(),

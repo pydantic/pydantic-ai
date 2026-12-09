@@ -374,6 +374,7 @@ def create_shell(
     session.resolve_model = models.resolve
     session.expand_model = models.expand
     session.models_revision = models.revision
+    session.models_per_run = models.from_plugin
     session.saved_context_window = partial(saved_context_window, store)
     if session.model is None and agent.model is None:
         console.print('Add a model with /model add.', style=theme.color(theme.INFO))
@@ -1275,6 +1276,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.models_revision = self.session.models_revision
+        child.models_per_run = self.session.models_per_run
         child.saved_context_window = self.session.saved_context_window
         child.model_settings = self.context.live_model_overrides(child.model or _model_label(self.agent))
         child.model_defaults = self.context.model_defaults(child.model or _model_label(self.agent))

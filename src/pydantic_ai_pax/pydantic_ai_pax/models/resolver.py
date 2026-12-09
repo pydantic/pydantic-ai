@@ -87,6 +87,11 @@ class ModelResolver:
             self._auth = CodexAuth(self.console, providers=self.codex_providers)
         return self._auth
 
+    def from_plugin(self, name: str) -> bool:
+        """Whether a plugin's `ModelProvider` builds `name`, which it may do differently each run."""
+        prefix, separator, _ = name.partition(':')
+        return bool(separator) and prefix.partition('@')[0] in self.plugins()
+
     async def revision(self) -> object:
         """Changes when a name may build differently: plugin providers, settings or saved credentials changed."""
         expired = tuple(name for name, deadline in self._expiries.items() if time.time() >= deadline)

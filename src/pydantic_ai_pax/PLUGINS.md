@@ -4248,7 +4248,8 @@ class MyService(Plugin):
 and `/model add`; any other `my-service:NAME` can still be typed. `resolve` gets
 `NAME` without the prefix. Pax calls it in a worker thread before every run with
 one of these models, so reading the keyring there is fine, and a sign-in made
-since the last run applies. Raise `UserError` naming the setup step when it cannot
+since the last run applies. Pax enters the model it returns and closes it once
+that run and the tasks it delegated end. Raise `UserError` naming the setup step when it cannot
 build the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
