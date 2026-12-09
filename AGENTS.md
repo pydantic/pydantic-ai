@@ -31,7 +31,7 @@ Considering that the user's input does not necessarily match what the wider user
 
 - relevant GitHub issues and PRs, especially if cross-linked from the main issue/PR
 - LLM provider API docs and SDK type definitions
-- other LLM/agent libraries' solutions to similar problems
+- other LLM/agent libraries' solutions to similar problems, including Claude Code's
 - Pydantic AI documentation on related features and established API patterns
     - In particular, the docs on [agents](docs/agent.md), [dependency injection](docs/dependencies.md), [tools](docs/tools.md), [output](docs/output.md), and [message history](docs/message-history.md) are going to be relevant to many tasks.
 
