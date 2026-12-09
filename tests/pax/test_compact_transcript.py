@@ -1300,6 +1300,7 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     block = surf_evict.markdown(render=_echo, width=80)
     block.extend('ok\n')
     block.invalidate()
+    assert block.rows(width=70) == ('ok',)
     assert block.chars == 3
 
 
