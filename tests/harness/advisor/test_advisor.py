@@ -904,6 +904,7 @@ class TestAdvisor:
         ],
     )
     def test_caching_takes_a_cache_setting(self, caching: CacheSetting | None, ttl: str | bool | None) -> None:
+        """Not a VCR test: constructor normalization sends no model request."""
         assert Advisor[None]('test', caching=caching).caching == ttl
         assert Advisor[None].from_spec('test', caching=caching).caching == ttl
 
@@ -917,10 +918,12 @@ class TestAdvisor:
         ],
     )
     def test_caching_rejects_what_it_cannot_honor(self, caching: object, match: str) -> None:
+        """Not a VCR test: constructor validation sends no model request."""
         with pytest.raises(UserError, match=match):
             Advisor[None]('test', caching=caching)  # pyright: ignore[reportArgumentType]
 
     def test_caching_false_survives_a_merge(self) -> None:
+        """Not a VCR test: `combine` sends no model request."""
         merged = Advisor[None].combine([Advisor[None]('test', caching='1h'), Advisor[None]('test', caching=False)])
         assert isinstance(merged, Advisor) and merged.caching is False
 
