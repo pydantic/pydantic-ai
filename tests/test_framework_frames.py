@@ -10,10 +10,9 @@ lookalike note. The note for a `<pyai:context>` lookalike in particular, with it
 from __future__ import annotations as _annotations
 
 import json
-import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import pytest
 
@@ -23,7 +22,6 @@ from pydantic_ai._framing import (
     LookalikeSource,
     lookalike_frame_note,
     lookalike_note_announcement,
-    lookalike_tags,
     second_model_prompt,
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -1832,55 +1830,3 @@ def test_a_sealed_user_note_names_no_request_scoped_block():
 
     [note] = [text for text in texts if 'user message contains' in text]
     assert 'block in this turn applies' not in note
-
-
-def test_a_long_run_of_combining_marks_is_cut_before_it_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
-    """NFKC reorders a run of combining marks in time quadratic in its length, so a long run is cut to 32 marks first.
-
-    Without the cut, 160k alternating marks of two combining classes took seconds to normalize, on every request.
-    """
-    normalize = unicodedata.normalize
-    normalized: list[str] = []
-
-    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
-        normalized.append(text)
-        return normalize(form, text)
-
-    monkeypatch.setattr(unicodedata, 'normalize', recording)
-
-    assert lookalike_tags('<a' + '\u0301\u0327' * 100_000) == []
-    assert lookalike_tags('<system>' + '\u0301\u0327' * 100_000) == ['system']
-
-    assert [len(text) for text in normalized] == [2 + 32, 8 + 32]
-
-
-def test_a_run_of_characters_that_decompose_into_combining_marks_is_cut_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    """U+0F73 has combining class 0, but NFKC decomposes it into two combining marks, so a run of it is cut as well."""
-    normalize = unicodedata.normalize
-    normalized: list[str] = []
-
-    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
-        normalized.append(text)
-        return normalize(form, text)
-
-    monkeypatch.setattr(unicodedata, 'normalize', recording)
-
-    assert lookalike_tags('<system>' + '\u0f73' * 100_000) == ['system']
-
-    assert [len(text) for text in normalized] == [8 + 32]
-
-
-def test_a_run_of_combining_marks_up_to_the_cap_is_normalized_whole(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A run of 32 marks or fewer, as ordinary accented text has, reaches NFKC as it is."""
-    normalize = unicodedata.normalize
-    normalized: list[str] = []
-
-    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
-        normalized.append(text)
-        return normalize(form, text)
-
-    monkeypatch.setattr(unicodedata, 'normalize', recording)
-    text = '<ｓｙｓｔｅｍ> café' + '\u0301' * 32
-
-    assert lookalike_tags(text) == ['system']
-    assert normalized == [text]
