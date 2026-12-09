@@ -2226,3 +2226,36 @@ def test_a_handed_over_agents_system_prompt_is_removed_unless_forwarded(forward:
         if isinstance(part, SystemPromptPart) and 'triage' in part.content
     ]
     assert foreign == []
+
+
+@pytest.mark.parametrize('forward', [False, True])
+def test_a_prompt_an_earlier_handoff_forwarded_is_removed_unless_forwarded_again(forward: bool):
+    """A prompt one agent forwarded, lowered, is still another agent's: the next agent forwards it only if it opts in."""
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    billing = Agent(
+        FunctionModel(respond),
+        system_prompt='You are the billing agent.',
+        capabilities=[ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=True)],
+    )
+    refunds = Agent(
+        FunctionModel(respond),
+        system_prompt='You are the refunds agent.',
+        capabilities=[ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=forward)],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[SystemPromptPart('You are the triage agent. Internal: escalate VIPs.'), UserPromptPart('hi')]
+        ),
+        ModelResponse(parts=[TextPart('Handing you to billing.')]),
+    ]
+    handed_over = billing.run_sync('What do I owe?', message_history=history).all_messages()
+    assert 'escalate VIPs' in str(sent[0])
+
+    refunds.run_sync('Refund me.', message_history=handed_over)
+
+    assert ('escalate VIPs' in str(sent[1])) is forward

@@ -84,7 +84,8 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     """With `replace_existing=True`, whether the history's system prompts that aren't the agent's own are kept,
     lowered to the user's authority as framed data, rather than removed. They're another agent's or another
     application's instructions, so they're removed by default; forward them only when this agent's model should read
-    them, and its provider may receive them.
+    them, and its provider may receive them. A prompt an earlier `ReinjectSystemPrompt` forwarded is removed by default
+    too, though it is already lowered.
 
     A forwarded prompt is lowered in what the model is sent, not in the run's record of the history it was given:
     the run's `conversation`, which a [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] saves,
@@ -202,7 +203,8 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
                 return request_context
             replaced = [*replaceable, *self._repeating_parts(sys_parts, persistent_messages)]
             if not self.forward_foreign_prompts:
-                replaced.extend(self._foreign_parts)
+                # A prompt an earlier handoff forwarded is another agent's too, lowered or not.
+                replaced.extend([*self._foreign_parts, *(part for part in self._lowered_parts if part.forwarded)])
             replaced_index = _PartIndex(replaced)
             foreign = [part for part in self._foreign_parts if part not in replaced_index]
             self._head = sys_parts
@@ -361,7 +363,7 @@ def _lowered(messages: Sequence[ModelMessage], parts: Sequence[SystemPromptPart]
             message = replace(
                 message,
                 parts=[
-                    _lowered_system_prompt(part, 'user', f'reinject:{message_index}:{part_index}')
+                    _lowered_system_prompt(part, 'user', f'reinject:{message_index}:{part_index}', forwarded=True)
                     if isinstance(part, SystemPromptPart) and part in index
                     else part
                     for part_index, part in enumerate(message.parts)

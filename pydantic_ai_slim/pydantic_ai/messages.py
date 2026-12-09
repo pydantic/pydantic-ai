@@ -5780,6 +5780,15 @@ class _CapabilityInstructionPart(InstructionCapabilityPart, namespace='pydantic_
     dynamic system prompt that history carried back, and replace it rather than keep it as data.
     """
 
+    forwarded: Annotated[bool, pydantic.Field(exclude_if=lambda forwarded: not forwarded)] = False
+    """Whether this is the system prompt of an agent that handed the conversation over, which
+    [`ReinjectSystemPrompt(forward_foreign_prompts=True)`][pydantic_ai.capabilities.ReinjectSystemPrompt.forward_foreign_prompts]
+    forwarded, rather than a client's that `sanitize_messages` lowered.
+
+    A later `ReinjectSystemPrompt` that doesn't forward foreign prompts removes it, as it removes the system prompt it
+    was lowered from. Left out of the serialized form when `False`.
+    """
+
 
 @dataclass(repr=False, kw_only=True)
 class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic_ai', name='capability_instructions'):
@@ -5796,7 +5805,7 @@ _STORED_CONVERSATION: Final = 'stored conversation'
 
 
 def _lowered_system_prompt(
-    part: SystemPromptPart, max_authority: Authority, position: str
+    part: SystemPromptPart, max_authority: Authority, position: str, *, forwarded: bool = False
 ) -> _CapabilityInstructionPart:
     """`part`, a stored system prompt, as framed data at `max_authority`, which is below `'operator'`.
 
@@ -5805,6 +5814,7 @@ def _lowered_system_prompt(
     `position` says where `part` came from, such as `'sanitize:3:0'`: the message and part index in the history, or the
     kind of caller. What it keeps of `part` is only what the model sees (its text and `scope`) and its `dynamic_ref`; its
     `context_id`, which would let it replace the application's own context, and its `metadata` don't survive.
+    `forwarded` marks another agent's prompt that a handoff forwarded (see `_CapabilityInstructionPart.forwarded`).
     """
     assert max_authority != 'operator'
     source: CapabilityPartSource = UserSource() if max_authority == 'user' else ModelSource(_STORED_CONVERSATION)
@@ -5818,6 +5828,7 @@ def _lowered_system_prompt(
         dynamic_ref=part.dynamic_ref,
         timestamp=part.timestamp,
         record_id=f'{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}',
+        forwarded=forwarded,
     )
 
 
