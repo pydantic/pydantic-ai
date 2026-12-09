@@ -772,12 +772,15 @@ class Greeter""",
     )
     script, _, loader = await converse(tmp_path, source=source, unload_before_greet=True)
     assert returns(script.requests[3]) == ['greet is no longer available: its plugin was unloaded.']
-    assert steps == snapshot(['run 3', 'step 3'])
+    assert steps == snapshot(['run 2', 'step 3'])
     await loader.close('exit')
 
 
 async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> None:
-    """Unit test: another plugin's load or unload keeps the per-run state of a toolset already served."""
+    """Unit test: each served toolset is entered once and exited once, even when another one's exit raises.
+
+    No request sequence reaches a teardown that raises, so this drives `_Served` directly rather than through VCR.
+    """
     events: list[str] = []
 
     @dataclass
@@ -790,19 +793,61 @@ async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> 
 
         async def __aexit__(self, *args: Any) -> bool | None:
             events.append(f'exit {self.name}')
-            return await super().__aexit__(*args)
+            await super().__aexit__(*args)
+            if self.name == 'c':
+                raise RuntimeError('c failed to stop')
+            return None
 
-    a, b = Counted(name='a'), Counted(name='b')
+    a, b, c = Counted(name='a'), Counted(name='b'), Counted(name='c')
     serving: list[AbstractToolset[None]] = [a]
     served = _Served[None](lambda: serving)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    await served.enter(a, ctx)
     await served.for_run_step(ctx)
-    serving.append(b)
+    serving += [b, c]
+    await served.enter(b, ctx)
+    await served.enter(c, ctx)
     await served.for_run_step(ctx)
     serving.remove(a)
     await served.for_run_step(ctx)
-    await served.__aexit__(None, None, None)
-    assert events == snapshot(['run a', 'run b', 'exit a', 'exit b'])
+    with pytest.raises(RuntimeError, match='c failed to stop'):
+        await served.__aexit__(None, None, None)
+    assert events == snapshot(['run a', 'run b', 'run c', 'exit a', 'exit c', 'exit b'])
+
+
+@pytest.mark.moves_cache_prefix(reason='a plugin whose tools failed to start mid-run binds them from the next prompt')
+async def test_a_toolset_that_fails_to_start_is_reported_to_the_model(tmp_path: Path) -> None:
+    source = GREETER.replace(
+        'class Greeter',
+        """from pydantic_ai.toolsets import FunctionToolset
+
+
+class Broken(FunctionToolset):
+    failed = False
+
+    async def __aenter__(self):
+        # Only the first start fails, so the next prompt binds it.
+        if not Broken.failed:
+            Broken.failed = True
+            raise OSError('no such command: greetd')
+        return await super().__aenter__()
+
+
+class Greeter""",
+    ).replace(
+        "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
+        'Capability(toolsets=[Broken([greet])])',
+    )
+    script, _, loader = await converse(tmp_path, source=source)
+    assert returns(script.requests[2]) == snapshot(
+        [
+            """\
+Loaded greeter, but its tools failed to start: no such command: greetd
+Fix the file and call load_plugin again.\
+"""
+        ]
+    )
+    await loader.close('exit')
 
 
 async def test_a_linked_file_is_not_loaded(tmp_path: Path) -> None:

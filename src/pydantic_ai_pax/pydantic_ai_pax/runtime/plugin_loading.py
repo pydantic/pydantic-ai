@@ -17,6 +17,7 @@ call is held for approval (`require_tool_approval`), ahead of any `Permissions` 
 """
 
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -44,7 +45,7 @@ LOAD_TOOL = 'load_plugin'
 
 @dataclass
 class _Served(AbstractToolset[DepsT]):
-    """A run's served toolsets: each prepared and entered when it's first served, and exited once withdrawn."""
+    """A run's served toolsets: each prepared and entered as its plugin loads, and exited once withdrawn."""
 
     serving: Callable[[], list[AbstractToolset[DepsT]]]
     # Each served toolset, the instance entered for it, and the one prepared for this step.
@@ -61,27 +62,22 @@ class _Served(AbstractToolset[DepsT]):
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
         return self
 
+    async def enter(self, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT]) -> None:
+        entered = await toolset.for_run(ctx)
+        await entered.__aenter__()
+        self._active.append((toolset, entered, entered))
+
     async def for_run_step(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
         serving = self.serving()
-        active: list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]] = []
-        for kept in self._active:
-            if any(kept[0] is toolset for toolset in serving):
-                active.append(kept)
-            else:
-                await kept[1].__aexit__(None, None, None)
-        self._active = active
-        for toolset in serving:
-            if not any(toolset is kept[0] for kept in active):
-                entered = await toolset.for_run(ctx)
-                await entered.__aenter__()
-                active.append((toolset, entered, entered))
-        self._active = [(toolset, entered, await step.for_run_step(ctx)) for toolset, entered, step in active]
+        withdrawn = [kept for kept in self._active if not any(kept[0] is toolset for toolset in serving)]
+        self._active = [kept for kept in self._active if kept not in withdrawn]
+        await _exit_all(withdrawn)
+        self._active = [(toolset, entered, await step.for_run_step(ctx)) for toolset, entered, step in self._active]
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
         active, self._active = self._active, []
-        for _, entered, _ in reversed(active):
-            await entered.__aexit__(None, None, None)
+        await _exit_all(active)
         return None
 
     def _combined(self) -> CombinedToolset[DepsT]:
@@ -246,6 +242,12 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         )
         if not toolsets:
             return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
+        try:
+            await self._served_for(run).enter(loaded[name][1], ctx)
+        except Exception as exc:  # noqa: BLE001 -- a plugin's toolset can raise anything as it starts.
+            # Not served: the run goes on, and the model can fix the file.
+            del loaded[name]
+            return f'Loaded {name}, but its tools failed to start: {exc}\nFix the file and call {LOAD_TOOL} again.'
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
     async def _found(self, name: str) -> str | Path:
@@ -297,13 +299,23 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
         run = ctx.run_id or ''
-        if run not in self._loaded_in_run:
-            return None
+        return self._served.get(run)
+
+    def _served_for(self, run: str) -> _Served[DepsT]:
         # One per run, so the factory result stays the same and each served toolset is prepared only once.
         return self._served.setdefault(run, _Served[DepsT](partial(self._serving, run)))
 
     def _serving(self, run: str) -> list[AbstractToolset[DepsT]]:
         return [tools for _, tools in self._loaded_in_run.get(run, {}).values() if tools.loaded()]
+
+
+async def _exit_all(
+    active: list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]],
+) -> None:
+    """Exit each entered toolset, latest first, even if an earlier exit raises."""
+    async with AsyncExitStack() as stack:
+        for _, entered, _ in active:
+            stack.push_async_exit(entered)
 
 
 def _full_access(ctx: RunContext[DepsT]) -> bool:
