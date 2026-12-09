@@ -1,5 +1,5 @@
 ---
-description: "Generate and edit images from Python with the Pydantic AI ImageGenerator API, using GPT Image, Gemini and Grok Imagine models from OpenAI, Google and xAI."
+description: 'Generate and edit images from Python with the Pydantic AI ImageGenerator API, using OpenAI, Google, xAI and Cloudflare Workers AI.'
 ---
 
 # Image Generation
@@ -95,7 +95,8 @@ xAI that is exactly the name of the provider you selected; Google additionally a
 its pre-v2 names, and reads off the client's transport rather than the provider name which file store it resolves — the
 Gemini Files API on the Gemini Developer API, Cloud Storage (`gs://`) on Vertex AI — as covered under
 [Google image generation](models/google.md#image-generation). OpenAI's image-edit endpoint requires file
-content, so use `BinaryImage` or `ImageUrl` with OpenAI. Image URLs downloaded by Pydantic AI are limited to 50 MiB.
+content, so use `BinaryImage` or `ImageUrl` with OpenAI. Image URLs downloaded by Pydantic AI are limited to 50 MiB
+each and 500 MiB in total per `generate` call.
 
 Editing applies to the whole image: masked editing, where a mask restricts the edit to a region, is not supported.
 Of the providers below only OpenAI exposes that primitive, so there is nothing portable to map it onto yet.
@@ -114,6 +115,14 @@ reports OpenAI's image endpoints as unsupported, and it has no xAI upstream. The
 image-only output, matching the `ImageGenerator` result contract and avoiding unused text output.
 
 ## Providers
+
+### Cloudflare Workers AI
+
+[`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel]
+uses Cloudflare's native image endpoints with the `cloudflare:` prefix. FLUX.2 accepts reference
+images through multipart requests; other native image models use JSON for text-to-image generation.
+See [Cloudflare image generation](models/cloudflare.md#image-generation) for account setup,
+supported controls and reference-image limits. This adapter requires no optional provider SDK.
 
 A `'provider:model-name'` string configures the provider from its usual environment variables.
 
@@ -263,6 +272,10 @@ Use one of these settings to control output geometry:
 `google_image_config.aspect_ratio`, `google_image_config.image_size`, `xai_aspect_ratio`, and `xai_resolution` — remain
 prefixed because the providers use different concepts and value ranges. An explicit provider-specific geometry setting
 takes precedence over the value a portable setting maps to, and warns only when the two disagree.
+`google_image_config.image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on a model known not to
+serve that size.
+
+The Cloudflare image models add `cloudflare_steps`, `cloudflare_seed`, `cloudflare_guidance`, and `cloudflare_negative_prompt`; see [Cloudflare](models/cloudflare.md#image-generation).
 
 Gemini takes the aspect ratio as a native request field, so the ratio you ask for is sent as-is and Gemini decides
 whether it can honor it; a rejection arrives as a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError]. OpenAI and
@@ -296,30 +309,35 @@ ratio and answers for itself. Every Grok Imagine dash is the transport rather th
 `ImageAspectRatio` enum `xai-sdk` generates has no member for `1:4`, `1:8`, `4:1`, `4:5`, `5:4`, `8:1` or `21:9`, so
 the request cannot carry them.
 
-| Ratio | GPT Image 1.x | GPT Image 2 and 2.6 | Gemini 2.5 Flash | Gemini 3 Pro | Gemini 3.1 Flash / Flash Lite | Grok Imagine |
-| --- | --- | --- | --- | --- | --- | --- |
-| `1:1` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` |
-| `1:2` | — | `704×1408` | — | — | — | `704×1408` |
-| `1:4` | — | — | — | — | `512×2064` | — |
-| `1:8` | — | — | — | — | `352×2928` | — |
-| `2:1` | — | `1408×704` | — | — | — | `1408×704` |
-| `2:3` | `1024×1536` | `832×1248` | `832×1248` | `848×1264` | `848×1264` | `832×1248` |
-| `3:2` | `1536×1024` | `1248×832` | `1248×832` | `1264×848` | `1264×848` | `1248×832` |
-| `3:4` | — | `864×1152` | `864×1184` | `896×1200` | `896×1200` | `864×1152` |
-| `4:1` | — | — | — | — | `2064×512` | — |
-| `4:3` | — | `1152×864` | `1184×864` | `1200×896` | `1200×896` | `1152×864` |
-| `4:5` | — | `896×1120` | `896×1152` | `928×1152` | `928×1152` | — |
-| `5:4` | — | `1120×896` | `1152×896` | `1152×928` | `1152×928` | — |
-| `8:1` | — | — | — | — | `2928×352` | — |
-| `9:16` | — | `720×1280` | `768×1344` | `768×1376` | `768×1376` | `720×1280` |
-| `9:19.5` | — | `672×1456` | — | — | — | `576×1248` |
-| `9:20` | — | `720×1600` | — | — | — | `576×1280` |
-| `16:9` | — | `1280×720` | `1344×768` | `1376×768` | `1376×768` | `1280×720` |
-| `19.5:9` | — | `1456×672` | — | — | — | `1248×576` |
-| `20:9` | — | `1600×720` | — | — | — | `1280×576` |
-| `21:9` | — | `1568×672` | `1536×672` | `1584×672` | `1584×672` | — |
+| Ratio | GPT Image 1.x | GPT Image 2, 2.5 and 2.6 | Gemini 2.5 Flash | Gemini 3 Pro | Gemini 3.1 Flash / Flash Lite, Nano Banana 2.1 | Nano Banana 3 | Grok Imagine |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `1:1` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` |
+| `1:2` | — | `704×1408` | — | — | — | — | `704×1408` |
+| `1:4` | — | — | — | — | `512×2064` | `512×2048` | — |
+| `1:8` | — | — | — | — | `352×2928` | `352×2816` | — |
+| `2:1` | — | `1408×704` | — | — | — | — | `1408×704` |
+| `2:3` | `1024×1536` | `832×1248` | `832×1248` | `848×1264` | `848×1264` | `832×1248` | `832×1248` |
+| `3:2` | `1536×1024` | `1248×832` | `1248×832` | `1264×848` | `1264×848` | `1248×832` | `1248×832` |
+| `3:4` | — | `864×1152` | `864×1184` | `896×1200` | `896×1200` | `864×1152` | `864×1152` |
+| `4:1` | — | — | — | — | `2064×512` | `2048×512` | — |
+| `4:3` | — | `1152×864` | `1184×864` | `1200×896` | `1200×896` | `1152×864` | `1152×864` |
+| `4:5` | — | `896×1120` | `896×1152` | `928×1152` | `928×1152` | `895×1120` | — |
+| `5:4` | — | `1120×896` | `1152×896` | `1152×928` | `1152×928` | `1120×895` | — |
+| `8:1` | — | — | — | — | `2928×352` | `2816×352` | — |
+| `9:16` | — | `720×1280` | `768×1344` | `768×1376` | `768×1376` | `756×1344` | `720×1280` |
+| `9:19.5` | — | `672×1456` | — | — | — | — | `576×1248` |
+| `9:20` | — | `720×1600` | — | — | — | — | `576×1280` |
+| `16:9` | — | `1280×720` | `1344×768` | `1376×768` | `1376×768` | `1344×756` | `1280×720` |
+| `19.5:9` | — | `1456×672` | — | — | — | — | `1248×576` |
+| `20:9` | — | `1600×720` | — | — | — | — | `1280×576` |
+| `21:9` | — | `1568×672` | `1536×672` | `1584×672` | `1584×672` | `1493×640` | — |
 
 ### Supported Exact `dimensions`
+
+Cloudflare forwards exact dimensions as width/height for the provider to validate. FLUX.1 Schnell
+has no size control and rejects geometry settings. Cloudflare maps `aspect_ratio` to integral
+dimensions preserving the ratio with the longest edge at most 1024 pixels; its model-specific
+limits can reject a resulting shape. See [Cloudflare](models/cloudflare.md#image-generation).
 
 `dimensions` also accepts non-canonical geometries when the selected model documents or has been verified to produce
 them exactly:
@@ -327,12 +345,14 @@ them exactly:
 | Model family | Exact dimensions accepted |
 | --- | --- |
 | GPT Image 1.x (`gpt-image-1`, `gpt-image-1-mini`, `gpt-image-1.5`) | `1024×1024`, `1024×1536`, or `1536×1024`. |
-| GPT Image 2 and 2.6 (`gpt-image-2`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`) | Any positive dimensions where both sides are multiples of 16, the longest edge is at most 3840, the aspect ratio does not exceed 3:1, and the total area is between 655,360 and 8,294,400 pixels. |
+| GPT Image 2, 2.5 and 2.6 (`gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`) | Any positive dimensions where both sides are multiples of 16, the longest edge is at most 3840, the aspect ratio does not exceed 3:1, and the total area is between 655,360 and 8,294,400 pixels. |
 | Any other OpenAI model except DALL·E | Any positive dimensions, forwarded as `size` for OpenAI to accept or reject. |
 | Gemini 2.5 Flash Image | The ten dimensions shown in its canonical column above. This model has no separate resolution tier. |
 | Gemini 3.1 Flash Lite Image | The fourteen `1K` dimensions shown in its column above. This model serves no other tier. |
 | Gemini 3 Pro Image | The ten `1K` dimensions shown above, plus `2K` and `4K` variants obtained by multiplying both sides by 2 or 4. |
 | Gemini 3.1 Flash Image | The ten standard `1K` dimensions shown above, their `2K` and `4K` variants obtained by multiplying both sides by 2 or 4, and their `512` variants obtained by halving both sides — plus the five rows in the table below, whose tiers do not scale uniformly. |
+| Nano Banana 2.1 (`gemini-nano-banana-2.1`) | The fourteen `1K` dimensions of the Gemini 3.1 Flash column above, plus their `2K` and `4K` shapes: the standard ratios multiplied by 2 or 4, and the rows in the Gemini 3.1 table below. It serves no `512` tier. |
+| Nano Banana 3 (`gemini-nano-banana-3`) | The `1K`, `2K`, `4K` and `8K` dimensions in the Nano Banana 3 table below. |
 | Grok Imagine (`grok-imagine-image` and `grok-imagine-image-quality`, and the dated, `-latest` and `-pro` names that resolve to them) | The verified `1k` and `2k` dimensions in the table below. |
 
 These Gemini 3.1 rows were verified against the live API, which returns shapes different from Google's published table
@@ -345,6 +365,25 @@ for the four extended ratios. Flash Lite serves only their `1K` column:
 | `4:1` | `1024×256` | `2064×512` | `4128×1024` | `8256×2048` |
 | `8:1` | `1456×176` | `2928×352` | `5856×704` | `11712×1408` |
 | `21:9` | `784×336` | `1584×672` | `3168×1344` | `6336×2688` |
+
+Nano Banana 3 returns its own shapes, which do not scale uniformly between tiers:
+
+| Ratio | `1K` | `2K` | `4K` | `8K` |
+| --- | --- | --- | --- | --- |
+| `1:1` | `1024×1024` | `2048×2048` | `4096×4096` | `8192×8192` |
+| `2:3` | `832×1248` | `1664×2496` | `3328×4992` | `6656×9984` |
+| `3:2` | `1248×832` | `2496×1664` | `4992×3328` | `9984×6656` |
+| `3:4` | `864×1152` | `1752×2336` | `3504×4672` | `7008×9344` |
+| `4:3` | `1152×864` | `2336×1752` | `4672×3504` | `9344×7008` |
+| `4:5` | `895×1120` | `1817×2272` | `3634×4544` | `7268×9088` |
+| `5:4` | `1120×895` | `2272×1817` | `4544×3634` | `9088×7268` |
+| `9:16` | `756×1344` | `1530×2720` | `3060×5440` | `6120×10880` |
+| `16:9` | `1344×756` | `2720×1530` | `5440×3060` | `10880×6120` |
+| `21:9` | `1493×640` | `3061×1312` | `6122×2624` | `12244×5248` |
+| `1:4` | `512×2048` | `1024×4096` | `2048×8192` | `4096×16384` |
+| `4:1` | `2048×512` | `4096×1024` | `8192×2048` | `16384×4096` |
+| `1:8` | `352×2816` | `704×5632` | `1408×11264` | `2816×22528` |
+| `8:1` | `2816×352` | `5632×704` | `11264×1408` | `22528×2816` |
 
 xAI documents the ratios and resolution tiers but not their complete exact pixel mapping. These dimensions were verified
 against `grok-imagine-image`, `grok-imagine-image-quality` and the dated, `-latest`

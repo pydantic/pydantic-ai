@@ -4,10 +4,11 @@ import inspect
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, TypeAlias, TypeVar, cast
 from uuid import uuid4
 
+import anyio
 from opentelemetry.trace import get_current_span
 
 from pydantic_ai import _utils
@@ -15,6 +16,7 @@ from pydantic_ai import _utils
 from .._instrumentation import record_exception
 from ..exceptions import RunCancelled
 from ..messages import (
+    _OUTPUT_TOOL_PART_KIND,  # pyright: ignore[reportPrivateUsage]
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
     CapabilityEvent,
@@ -28,6 +30,7 @@ from ..messages import (
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelResponseRejectedEvent,
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -57,11 +60,20 @@ from ..messages import (
     ToolCallPartDelta,
     ToolResultEvent,
     ToolReturnPart,
+    ToolUIVisibility,
     UnknownCustomEvent,
 )
 from ..output import OutputDataT
 from ..run import AgentRunResult, AgentRunResultEvent
 from ..tools import AgentDepsT
+from ._utils import (
+    TOOL_INTERRUPTED_BY_ERROR,
+    client_response_part,
+    client_tool_return,
+    return_ui_visibility,
+    ui_visibility_of,
+    warn_client_held_history_with_hidden_tools,
+)
 
 if TYPE_CHECKING:
     from starlette.responses import StreamingResponse
@@ -104,15 +116,20 @@ OnCancelFunc: TypeAlias = _CallbackFunc[RunCancelled, EventT]
 
 async def dispatch_callback(
     callback: _CallbackFunc[_CallbackArgT, EventT], arg: _CallbackArgT
-) -> AsyncIterator[EventT]:
-    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces."""
+) -> AsyncGenerator[EventT, None]:
+    """Call an `on_complete` or `on_cancel` callback, in whichever form it takes, and yield the events it produces.
+
+    The async iterator the callback returns is closed here, so a consumer that closes this generator finalizes the
+    callback's own generator too, rather than leaving it to the event loop's async generator finalizer.
+    """
+    events: AsyncIterator[EventT]
     if inspect.isasyncgenfunction(callback):
         # Fast path for the common `async def ... yield` form.
-        async for event in callback(arg):
-            yield event
+        events = callback(arg)
     elif _utils.is_async_callable(callback):
         # `async def ... return None`, or a callable object with a coroutine `__call__`.
         await callback(arg)
+        return
     else:
         # A plain callable can still return an async iterator or awaitable that neither
         # `isasyncgenfunction` nor `is_async_callable` detects (a `def` that returns an async
@@ -120,11 +137,19 @@ async def dispatch_callback(
         # off-thread in case it's blocking-sync, then honour whatever it returned so those
         # `Callable[..., AsyncIterator]` / `Callable[..., Awaitable]` forms aren't silently dropped.
         result = await _utils.run_in_executor(callback, arg)
-        if isinstance(result, AsyncIterator):
-            async for event in result:
-                yield event
-        elif inspect.isawaitable(result):
-            await result
+        if not isinstance(result, AsyncIterator):
+            if inspect.isawaitable(result):
+                await result
+            return
+        events = result
+    try:
+        async for event in events:
+            yield event
+    finally:
+        # Shielded: a cancelled `anyio` scope is level-triggered, so it would cut the callback's cleanup at its first
+        # checkpoint when the stream is closed inside one.
+        with anyio.CancelScope(shield=True):
+            await _utils.aclose_if_supported(events)
 
 
 @dataclass
@@ -150,6 +175,31 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     message_id: str = field(default_factory=lambda: str(uuid4()))
     """The message ID to use for the next event."""
 
+    default_ui_visibility: ToolUIVisibility = field(default='public', kw_only=True)
+    """What the client is sent for a tool call or return with no `ui_visibility` stamp: see [Tool visibility](../../ui/overview.md#tool-visibility).
+
+    Only unstamped parts take it. A [`UIAdapter`][pydantic_ai.ui.UIAdapter] run sets it to the adapter's
+    [`default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility], which it also writes onto the tools
+    without a setting, and stamps external and output tools `'public'`. A stream used on its own, with no adapter,
+    stamps nothing, so a non-public default here applies to external (frontend) and output tools too: under `'private'`,
+    an output tool's call isn't sent, and a frontend tool's call is sent only once the run defers it.
+    """
+
+    _call_ui_visibilities: dict[str, ToolUIVisibility] = field(default_factory=dict[str, ToolUIVisibility], init=False)
+    """What the client is sent for each tool call seen so far, by `tool_call_id`, for a return without a stamp of its own."""
+    _hidden_part_indices: set[int] = field(default_factory=set[int], init=False)
+    """Indices of the streamed parts of the current response the client is sent nothing for."""
+    _hidden_calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart], init=False)
+    """`'private'` tool calls the client was sent nothing for, by `tool_call_id`, in case one defers."""
+    _warns_on_hidden_tools: bool = field(default=False, init=False)
+    """Whether to warn the first time a non-public tool part is hidden or redacted; set by an adapter run with client-held history."""
+
+    _closeout_hid_tools: bool = field(default=False, init=False)
+    """Whether the error path's closeout hid or redacted a tool result, so the warning goes out after the error."""
+
+    _on_cancel_failed: bool = field(default=False, init=False)
+    """Whether the `on_cancel` callback raised, so `on_error` is closing a cancelled run rather than a failed one."""
+
     _turn: Literal['request', 'response'] | None = None
 
     _result: AgentRunResult[OutputDataT] | None = None
@@ -164,12 +214,15 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     part is open at a time — a part's end is emitted before the next part's start begins — so a single
     slot covers text, thinking, function/output tool-call, and native tool-call parts alike.
 
-    The error path closes it — emitting its `*-end` event via `handle_part_end` — before `on_error`,
-    mirroring how `_pending_tool_calls` closes dangling dispatched tool calls. Otherwise a client that
-    aborts at the error chunk (like the AI SDK) leaves the part stuck in a streaming state.
+    When the native stream leaves it open, `_end_open_part` closes it, emitting its `*-end` event via
+    `handle_part_end`, so the client never sees the part stuck in a streaming state:
+    - on error, before `on_error`, mirroring how `_pending_tool_calls` closes dangling dispatched tool
+      calls, as a client that aborts at the error chunk (like the AI SDK) otherwise keeps it streaming;
+    - on a republished `PartStartEvent` (e.g. from a retried durable activity) that arrives before the
+      open part's end, before the new part's start is emitted.
     """
     _open_part_index: int = 0
-    """The index of the part tracked by `_open_part`, used to reconstruct its `PartEndEvent` on error."""
+    """The index of the part tracked by `_open_part`, used to reconstruct its synthetic `PartEndEvent`."""
     _open_part_deltas: list[TextPartDelta | ThinkingPartDelta | ToolCallPartDelta] = field(
         default_factory=list[TextPartDelta | ThinkingPartDelta | ToolCallPartDelta]
     )
@@ -283,13 +336,14 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         async for e in self.before_stream():
             yield e
 
-        # Each generator this method forwards from is closed with `aclosing`, so a consumer that abandons the
-        # stream unwinds them here, before the source stream is closed, rather than leaving them to the event
-        # loop's async generator finalizer.
+        # Each generator this method forwards from is closed here, so a consumer that abandons the stream unwinds
+        # them before the source stream is closed, rather than leaving them to the event loop's async generator
+        # finalizer. `events` is closed in `finally`, outside the `except`: an error an `on_complete` generator's
+        # cleanup raises when the consumer closes the stream can't be sent to the consumer, so it propagates.
+        events = self._transform_events(stream, on_complete)
         try:
-            async with aclosing(self._transform_events(stream, on_complete)) as events:
-                async for e in events:
-                    yield e
+            async for e in events:
+                yield e
         except Exception as exc:  # `exc` to avoid shadowing by `async for e in` below
             # Classify on the exception itself, not `from_cancellation()`: external cancellation is a
             # `CancelledError` (a `BaseException`) that never reaches this `except Exception` block, so
@@ -304,8 +358,11 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             async with aclosing(self._closing_events(exc, cancelled, on_cancel)) as closing_events:
                 async for e in closing_events:
                     yield e
+            if self._closeout_hid_tools:
+                # Warned only now, so a warning raised as an error can't take the place of the run's own error.
+                self._warn_once_on_hidden_tools()
         finally:
-            await _utils.aclose_if_supported(stream)
+            await _utils.aclose_all((events, stream))
 
         async for e in self._turn_to(None):
             yield e
@@ -331,8 +388,21 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             if isinstance(event, PartDeltaEvent) and not delta_recorded:
                 self._record_part_delta(event)
 
-            if isinstance(event, PartStartEvent):
+            async with aclosing(self._after_handle_event(event)) as after_events:
+                async for e in after_events:
+                    yield e
+
+    async def _after_handle_event(self, event: NativeEvent) -> AsyncGenerator[EventT, None]:
+        """Fire the turn hooks `event` implies, and record what the error path needs, after `handle_event` saw it."""
+        match event:
+            case ModelResponseRejectedEvent():
+                # The response that takes the rejected one's place starts a turn of its own.
+                async for e in self._turn_to(None):
+                    yield e
+            case PartStartEvent():
                 self._record_part_start(event)
+            case _:
+                pass
 
     async def _before_handle_event(
         self, event: NativeEvent, on_complete: OnCompleteFunc[EventT] | None
@@ -340,6 +410,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """Fire the turn hooks `event` implies, and record what the error path needs, before `handle_event` sees it."""
         match event:
             case PartStartEvent():
+                # A republished start (e.g. a retried durable activity) can arrive while the previous part is still open.
+                async for e in self._end_open_part():
+                    yield e
                 async for e in self._turn_to('response'):
                     yield e
                 self._record_canonical_system(event)
@@ -360,19 +433,25 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 async for e in self._turn_to(None):
                     yield e
 
-                if on_complete is not None:
-                    async for e in self._dispatch_on_complete(on_complete, result):
+                async with aclosing(self._dispatch_on_complete(on_complete, result)) as complete_events:
+                    async for e in complete_events:
                         yield e
             case FinalResultEvent():
                 self._final_result_event = event
             case ToolResultEvent():
                 tool_call_id = event.part.tool_call_id
                 self._pending_tool_calls.pop(tool_call_id, None)
+            case ModelResponseRejectedEvent():
+                async for e in self._end_rejected_response():
+                    yield e
             case _:
                 pass
 
     def _record_tool_call(self, event: ToolCallEvent) -> None:
         tool_call_id = event.part.tool_call_id
+        if ui_visibility_of(event.part, call_visibility=None, default=self.default_ui_visibility) == 'private':
+            # The client was sent nothing for the call, so the error path has nothing to close.
+            return
         kind: Literal['function', 'output'] = 'output' if isinstance(event, OutputToolCallEvent) else 'function'
         self._pending_tool_calls[tool_call_id] = _PendingToolCall(kind, event.part.tool_name)
         if kind == 'output':
@@ -383,10 +462,23 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     def _record_part_start(self, event: PartStartEvent) -> None:
         # Mark the part open only after its start event has been emitted, so a start hook that
         # raises mid-emit doesn't leave the error path closing a part the client never saw.
-        if isinstance(event.part, TextPart | ThinkingPart | ToolCallPart | NativeToolCallPart):
+        if (
+            isinstance(event.part, (TextPart, ThinkingPart, ToolCallPart, NativeToolCallPart))
+            and event.index not in self._hidden_part_indices
+        ):
             self._open_part = event.part
             self._open_part_index = event.index
             self._open_part_deltas.clear()
+
+    async def _end_open_part(self) -> AsyncGenerator[EventT, None]:
+        """End the message part tracked as open, if any, with a synthetic `PartEndEvent`.
+
+        Used when the native stream left the part open: the stream errored mid-part, or a part's
+        start was republished (e.g. by a retried durable activity) before the open part's end.
+        """
+        if (end := self._pop_open_part_end()) is not None:
+            async for e in self.handle_part_end(end):
+                yield e
 
     async def _close_interrupted(self, *, cancelled: bool) -> AsyncGenerator[EventT, None]:
         """Close the open part and the pending tool calls that the stream's error interrupted."""
@@ -394,12 +486,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         # error chunk (like the AI SDK) doesn't leave it stuck in a streaming state. This comes
         # first: it's a response-side event, whereas the tool-call cleanup below turns to the
         # request side, and everything after the error chunk is dropped.
-        if (part := self._open_part) is not None:
-            part = self._apply_open_part_deltas(part)
-            self._open_part = None
-            self._open_part_deltas.clear()
-            async for e in self.handle_part_end(PartEndEvent(index=self._open_part_index, part=part)):
-                yield e
+        async for e in self._end_open_part():
+            yield e
 
         # Close any pending tool calls before emitting the error,
         # so the UI doesn't show them as still running.
@@ -411,7 +499,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             and (tool_name := self._final_result_event.tool_name)
         ):
             self._final_result_event = None
-            self._pending_tool_calls[tool_call_id] = _PendingToolCall('output', tool_name)
+            # A call the client was sent nothing for has nothing to close.
+            if self._call_ui_visibilities.get(tool_call_id, self.default_ui_visibility) != 'private':
+                self._pending_tool_calls[tool_call_id] = _PendingToolCall('output', tool_name)
 
         # Pending tool calls
         for tool_call_id, (kind, tool_name) in self._pending_tool_calls.items():
@@ -424,7 +514,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     def _apply_open_part_deltas(
         self, part: TextPart | ThinkingPart | ToolCallPart | NativeToolCallPart
     ) -> TextPart | ThinkingPart | ToolCallPart | NativeToolCallPart:
-        """`part` brought up to date with the recorded deltas, for the synthetic end event the error path emits."""
+        """`part` brought up to date with the recorded deltas, for the synthetic end event `_pop_open_part_end` builds."""
         for delta in self._open_part_deltas:
             # Synthetic cleanup must not replace the original stream error.
             try:
@@ -441,7 +531,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 pass
         return part
 
-    def _interrupted_tool_result(
+    async def _interrupted_tool_result(
         self, tool_call_id: str, kind: Literal['function', 'output'], tool_name: str, *, cancelled: bool
     ) -> AsyncIterator[EventT]:
         """Handle the synthetic result that closes a pending tool call the stream's error interrupted."""
@@ -451,41 +541,102 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         error_part = ToolReturnPart(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else 'Tool execution was interrupted by an error.',
+            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else TOOL_INTERRUPTED_BY_ERROR,
+            tool_kind=_OUTPUT_TOOL_PART_KIND if kind == 'output' else None,
             outcome='interrupted' if cancelled else 'failed',
         )
-        if kind == 'output':
-            return self.handle_output_tool_result(OutputToolResultEvent(error_part))
-        return self.handle_function_tool_result(FunctionToolResultEvent(error_part))
+        client_part = client_tool_return(
+            error_part, return_ui_visibility(error_part, self._call_ui_visibilities, self.default_ui_visibility)
+        )
+        if client_part is None:
+            # Only calls the client was sent are pending, but a `'private'` call that reuses a pending call's
+            # `tool_call_id` takes over that id's visibility, so its closing result is hidden too.
+            return
+        if client_part is not error_part:
+            self._closeout_hid_tools = True
+        handler = (
+            self.handle_output_tool_result(OutputToolResultEvent(client_part))
+            if kind == 'output'
+            else self.handle_function_tool_result(FunctionToolResultEvent(client_part))
+        )
+        async for e in handler:
+            yield e
 
     async def _closing_events(
         self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[EventT] | None
     ) -> AsyncGenerator[EventT, None]:
-        """The events that end a stream `exc` interrupted: `on_error`'s, or for a cancellation, `on_cancel`'s then `on_cancelled`'s."""
+        """The events that end a stream `exc` interrupted: `on_error`'s, or for a cancellation, `on_cancel`'s then `on_cancelled`'s.
+
+        An exception `on_cancel` raises goes to `on_error` in place of `on_cancelled`, as one `on_complete` raises does.
+        """
         if cancelled is None:
-            async for e in self.on_error(exc):
+            closing = self.on_error(exc)
+        else:
+            self._cancelled = cancelled
+            callback_error: Exception | None = None
+            if on_cancel is not None:
+                cancel_events = dispatch_callback(on_cancel, cancelled)
+                try:
+                    async for e in cancel_events:
+                        yield e
+                except Exception as error:
+                    self._record_callback_error(error)
+                    self._on_cancel_failed = True
+                    callback_error = error
+                finally:
+                    # Closed outside the `except`: an error its cleanup raises when the consumer closes the stream
+                    # can't be sent to the consumer as `on_error`'s events, so it propagates from `aclose()`.
+                    await cancel_events.aclose()
+            closing = self.on_cancelled(cancelled) if callback_error is None else self.on_error(callback_error)
+        # `on_error` and `on_cancelled` are typed as async iterators, so `aclosing` can't take them, but an override's
+        # generator still has to be closed here when the consumer closes the stream, not by the event loop's finalizer.
+        try:
+            async for e in closing:
                 yield e
-            return
-        self._cancelled = cancelled
-        if on_cancel is not None:
-            async for e in dispatch_callback(on_cancel, cancelled):
-                yield e
-        async for e in self.on_cancelled(cancelled):
-            yield e
+        finally:
+            await _utils.aclose_if_supported(closing)
 
     async def _dispatch_on_complete(
-        self, on_complete: OnCompleteFunc[EventT], result: AgentRunResult[Any]
-    ) -> AsyncIterator[EventT]:
+        self, on_complete: OnCompleteFunc[EventT] | None, result: AgentRunResult[Any]
+    ) -> AsyncGenerator[EventT, None]:
+        if on_complete is None:
+            return
         try:
-            async for event in dispatch_callback(on_complete, result):
-                yield event
+            async with aclosing(dispatch_callback(on_complete, result)) as events:
+                async for event in events:
+                    yield event
         except Exception as complete_error:
-            # The agent run's span has already ended, so record the failure on the span that's current now (the HTTP
-            # request's on an instrumented server), as `on_error` only tells the client. The stream doesn't know the
-            # run's `include_content` setting, and the message can quote the run's output, so only the exception's
-            # type is recorded.
-            record_exception(get_current_span(), complete_error, include_content=False, escaped=False)
+            self._record_callback_error(complete_error)
             raise
+
+    @staticmethod
+    def _record_callback_error(error: Exception) -> None:
+        """Record an exception `on_complete` or `on_cancel` raised on the span that's current now, as its type only.
+
+        The agent run's span has already ended, so that's the HTTP request's span on an instrumented server; `on_error`
+        only tells the client. The stream doesn't know the run's `include_content` setting, and the message can quote
+        the run's output or messages, so only the exception's type is recorded.
+        """
+        record_exception(get_current_span(), error, include_content=False, escaped=False)
+
+    async def _end_rejected_response(self) -> AsyncIterator[EventT]:
+        """End the part a rejected response left open, as one cut short mid-part does, and forget its final result.
+
+        The end goes through `handle_event`, as the ends the model streams do, so what a protocol adds to those applies.
+        """
+        if (end := self._pop_open_part_end()) is not None:
+            async for e in self.handle_event(end):
+                yield e
+        self._final_result_event = None
+
+    def _pop_open_part_end(self) -> PartEndEvent | None:
+        """The end of the part the stream left open, if any, with the deltas it received so far; it's no longer open."""
+        if (part := self._open_part) is None:
+            return None
+        part = self._apply_open_part_deltas(part)
+        self._open_part = None
+        self._open_part_deltas.clear()
+        return PartEndEvent(index=self._open_part_index, part=part)
 
     async def _turn_to(self, to_turn: Literal['request', 'response'] | None) -> AsyncIterator[EventT]:
         """Fire hooks when turning from request to response or vice versa."""
@@ -527,17 +678,90 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         - [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] -> `handle_output_tool_result`
         - [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] -> `handle_deferred_tool_requests`
         - [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] -> `handle_deferred_tool_results`
+        - [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] -> `handle_model_response_rejected`
         - [`CustomEvent`][pydantic_ai.messages.CustomEvent] -> `handle_custom_event`
         - [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] -> `handle_capability_event`
         - [`AgentRunResultEvent`][pydantic_ai.run.AgentRunResultEvent] -> `handle_run_result`
 
+        Tool calls and returns reach those methods as the client is to be sent them, by their `ui_visibility`
+        stamp: nothing for a `'private'` tool, and a placeholder instead of a `'redacted'` tool's result. A result
+        event's `content`, from [`ToolReturn.content`][pydantic_ai.messages.ToolReturn], is user-channel content
+        that `ui_visibility` doesn't cover, so a result event that is sent carries it as the tool sent it; a
+        `'private'` tool's result event isn't sent at all. The built-in adapters never send a result event's
+        `content`. See [Tool visibility](../../ui/overview.md#tool-visibility).
+
         Subclasses are encouraged to override the individual `handle_*` methods rather than this one.
         If you need specific behavior for all events, make sure you call the super method.
         """
-        if (handler := self._dispatch_event(event)) is None:
+        if isinstance(event, DeferredToolRequestsEvent):
+            async for e in self._show_deferred_hidden_calls(event):
+                yield e
+        client_event = self._client_event(event)
+        if client_event is not event:
+            # The event changed, so a non-public tool part was hidden or redacted.
+            self._warn_once_on_hidden_tools()
+        if client_event is None:
+            return
+        if (handler := self._dispatch_event(client_event)) is None:
             return
         async for e in handler:
             yield e
+
+    def _warn_once_on_hidden_tools(self) -> None:
+        """Warn, the first time the stream hides or redacts a tool part, that the client holds the history."""
+        if self._warns_on_hidden_tools:
+            self._warns_on_hidden_tools = False
+            warn_client_held_history_with_hidden_tools(stacklevel=3)
+
+    def _client_event(self, event: NativeEvent) -> NativeEvent | None:
+        """`event` as the client is to be sent it, by the `ui_visibility` of the tool part it carries; `None` for nothing."""
+        match event:
+            case PartStartEvent():
+                return self._client_part_start(event)
+            case PartDeltaEvent() | PartEndEvent():
+                return None if event.index in self._hidden_part_indices else event
+            case FunctionToolCallEvent() | OutputToolCallEvent():
+                if client_response_part(event.part, self._call_ui_visibilities, self.default_ui_visibility) is None:
+                    self._hidden_calls[event.part.tool_call_id] = event.part
+                    return None
+                return event
+            case FunctionToolResultEvent() | OutputToolResultEvent():
+                part = client_tool_return(
+                    event.part, return_ui_visibility(event.part, self._call_ui_visibilities, self.default_ui_visibility)
+                )
+                if part is None:
+                    return None
+                return event if part is event.part else replace(event, part=part)
+            case _:
+                return event
+
+    def _client_part_start(self, event: PartStartEvent) -> PartStartEvent | None:
+        """A `PartStartEvent` as the client is to be sent it, recording whether the part's later events are hidden."""
+        shown = client_response_part(event.part, self._call_ui_visibilities, self.default_ui_visibility)
+        if shown is None:
+            self._hidden_part_indices.add(event.index)
+            return None
+        self._hidden_part_indices.discard(event.index)
+        return event if shown is event.part else replace(event, part=shown)
+
+    async def _show_deferred_hidden_calls(self, event: DeferredToolRequestsEvent) -> AsyncIterator[EventT]:
+        """Send the client the `'private'` calls that deferred, which the agent run now stamps `'redacted'`.
+
+        The client was sent nothing for them while they streamed, but now it has to see the calls it is asked to
+        approve or answer.
+        """
+        for call in [*event.requests.calls, *event.requests.approvals]:
+            if self._hidden_calls.pop(call.tool_call_id, None) is None:
+                continue
+            self._call_ui_visibilities[call.tool_call_id] = 'redacted'
+            # Now that the client was sent the call, the error path has to close it.
+            self._pending_tool_calls[call.tool_call_id] = _PendingToolCall('function', call.tool_name)
+            async for e in self.handle_part_start(PartStartEvent(index=0, part=call)):
+                yield e
+            async for e in self.handle_part_end(PartEndEvent(index=0, part=call)):
+                yield e
+            async for e in self.handle_function_tool_call(FunctionToolCallEvent(call, args_valid=True)):
+                yield e
 
     def _dispatch_event(self, event: NativeEvent) -> AsyncIterator[EventT] | None:  # noqa: C901
         """Call the `handle_*` method for `event`, or return `None` when `handle_event` forwards nothing for it."""
@@ -570,6 +794,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 return self.handle_deferred_tool_requests(event)
             case DeferredToolResultsEvent():
                 return self.handle_deferred_tool_results(event)
+            case ModelResponseRejectedEvent():
+                return self.handle_model_response_rejected(event)
             case CustomEvent():
                 # Checked here rather than in each protocol's handler so that `ui=False` holds for
                 # third-party adapters too, and so an adapter overriding `handle_custom_event` can't
@@ -1059,6 +1285,19 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             event: The deferred tool results event.
         """
         return
+        yield  # Make this an async generator
+
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[EventT]:
+        """Handle a `ModelResponseRejectedEvent`, sent when a streamed response was rejected and another takes its place.
+
+        It comes after the rejected response's events, while that response's turn is still open; the turn ends
+        right after, so the next response starts one of its own. By default no protocol events are emitted.
+        Override this to tell the frontend the output it just showed isn't the answer.
+
+        Args:
+            event: The model response rejected event.
+        """
+        return  # pragma: no cover
         yield  # Make this an async generator
 
     async def handle_run_result(self, event: AgentRunResultEvent) -> AsyncIterator[EventT]:

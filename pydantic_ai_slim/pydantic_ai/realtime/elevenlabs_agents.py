@@ -909,23 +909,43 @@ def _convert_parameters(schema: dict[str, Any], *, path: str, root: bool, proble
     return result
 
 
+_ELEVENLABS_TOOL_SETTINGS = (
+    'response_timeout_secs',
+    'disable_interruptions',
+    'pre_tool_speech',
+    'tool_call_sound',
+    'tool_call_sound_behavior',
+    'execution_mode',
+    'tool_error_handling_mode',
+    'assignments',
+    'dynamic_variables',
+)
+"""The client-tool settings made on the ElevenLabs side, which a `ToolDefinition` has no counterpart for.
+
+An update replaces the whole tool config, resetting each one it leaves out to its default (verified live), so
+`_tool_config` carries them over from the tool being updated.
+"""
+
+
 def _tool_config(tool: ToolDefinition, remote: _AgentToolConfig | None = None) -> dict[str, Any]:
     """Render a [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] as an ElevenLabs client-tool config.
 
-    An update replaces the whole config, which resets a timeout raised on the ElevenLabs side to the default
-    (verified live), so the `remote` tool being updated keeps its own.
+    The `remote` tool being updated keeps its own ElevenLabs-side settings (`_ELEVENLABS_TOOL_SETTINGS`), such as
+    a raised timeout or its pre-tool speech, which the update would otherwise reset to their defaults.
     """
     config: dict[str, Any] = {
         'type': 'client',
         'name': tool.name,
         'description': tool.description or '',
         # Pydantic AI's session always settles a call and sends its result back, so every synced tool
-        # expects a response; the server's default `response_timeout_secs` (20s) is left in place.
+        # expects a response. A created tool gets the server's default `response_timeout_secs` (20s); an updated one
+        # keeps its own, with its other ElevenLabs-side settings (see below).
         'expects_response': True,
         'parameters': _elevenlabs_parameters(tool.name, _prepared_parameters(tool.parameters_json_schema)),
     }
-    if remote is not None and remote.response_timeout_secs is not None:
-        config['response_timeout_secs'] = remote.response_timeout_secs
+    if remote is not None:
+        remote_config = remote.model_dump(exclude_none=True)
+        config.update((key, remote_config[key]) for key in _ELEVENLABS_TOOL_SETTINGS if key in remote_config)
     return config
 
 
@@ -1094,7 +1114,7 @@ async def _expect_handshake(ws: ClientConnection, *, timeout: float) -> _Convers
     deadline = time.monotonic() + timeout
     while True:
         try:
-            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.0, deadline - time.monotonic()))
+            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.0, deadline - time.monotonic()))  # noqa: TID251  (not converted to anyio yet)
         except TimeoutError:
             raise _HandshakeError("timed out waiting for a 'conversation_initiation_metadata' event") from None
         if not isinstance(raw, str):
@@ -1478,6 +1498,17 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         return restricted
 
     # --- Configuration assembly -------------------------------------------------------------------
+
+    def _recorded_model_settings(self, model_settings: RealtimeModelSettings) -> RealtimeModelSettings:
+        """The settings that instrumentation records, without the custom-LLM request body or the `secret__` dynamic variables."""
+        recorded = ElevenLabsAgentsRealtimeModelSettings(**model_settings)
+        recorded.pop('elevenlabs_agents_custom_llm_extra_body', None)
+        if dynamic_variables := recorded.get('elevenlabs_agents_dynamic_variables'):
+            if kept := {name: value for name, value in dynamic_variables.items() if not name.startswith('secret__')}:
+                recorded['elevenlabs_agents_dynamic_variables'] = kept
+            else:
+                del recorded['elevenlabs_agents_dynamic_variables']
+        return recorded
 
     def _check_settings(self, settings: ElevenLabsAgentsRealtimeModelSettings) -> None:
         """Reject shared settings whose intent the agent WebSocket cannot honor."""
@@ -1983,18 +2014,22 @@ class ElevenLabsAgentsRealtimeConnection(RealtimeConnection):
             if read is not None:
                 await _utils.cancel_and_drain(read)
 
+    @staticmethod
+    def _parse_error(error: ValueError) -> RealtimeSessionErrorEvent:
+        """The recoverable error a malformed frame makes: the session stays usable, as on the OpenAI provider.
+
+        `ValueError` covers bad JSON, pydantic validation of a known frame's payload, and a bad base64 audio payload.
+        """
+        return RealtimeSessionErrorEvent(message=f'Failed to parse {_PROVIDER_LABEL} event: {error}', recoverable=True)
+
     async def _read_frame(self, raw: str | bytes) -> RealtimeFrame | None:
         """The frame one received message makes, or `None` when it makes none."""
         if not isinstance(raw, str):
             return None
         try:
-            # `ValueError` covers bad JSON, pydantic validation of a known frame's payload, and
-            # a bad base64 audio payload: a malformed frame shouldn't tear down the session
-            # (mirroring the OpenAI provider), so it surfaces as a recoverable error instead.
             events = await self._map_event(_loads_obj(raw))
         except ValueError as e:
-            error = RealtimeSessionErrorEvent(message=f'Failed to parse {_PROVIDER_LABEL} event: {e}', recoverable=True)
-            return self._lifecycle.frame_for([error])
+            return self._lifecycle.frame_for([self._parse_error(e)])
         return self._frame(events) if events or self._cuts else None
 
     def _frame(self, events: list[RealtimeCodecEvent]) -> RealtimeFrame:
@@ -2092,7 +2127,14 @@ class ElevenLabsAgentsRealtimeConnection(RealtimeConnection):
         ended = self._end_calls() if self._calls_open and event_type != 'client_tool_call' else []
         if self._tail is not None and event_type in _TAIL_ENDING_FRAMES:
             ended += self._end_tail()
-        return [*ended, *await self._map_frame(event_type, data)]
+        try:
+            return [*ended, *await self._map_frame(event_type, data)]
+        except ValueError as e:
+            if not ended:
+                raise
+            # What a frame ends follows from its type alone, so a malformed one still ends it: the response is over
+            # by the time its payload fails, and the lifecycle must hear so.
+            return [*ended, self._parse_error(e)]
 
     def _end_calls(self) -> list[RealtimeCodecEvent]:
         """End the response whose tool calls are all in: the agent goes on once their results are."""
@@ -2190,8 +2232,8 @@ class ElevenLabsAgentsRealtimeConnection(RealtimeConnection):
         return self._map_turn_event(event_type, data)
 
     def _map_audio(self, data: dict[str, Any]) -> list[RealtimeCodecEvent]:
-        # Parse (and decode) before marking the response open, so a malformed frame that is
-        # reported as a recoverable error leaves the turn state untouched.
+        # Parse (and decode) before marking the response open, so a malformed payload, reported as a recoverable
+        # error, changes no turn state. (What the frame's type ends still ends: see `_map_event`.)
         payload = _AudioEvent.model_validate(data).audio_event
         # `validate=True` so corrupted base64 raises (a `ValueError` the receive loop reports as
         # a recoverable error) instead of silently decoding to garbage or empty bytes.

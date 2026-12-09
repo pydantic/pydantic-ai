@@ -12,14 +12,14 @@ capabilities written or selected by application code, see
 ```mermaid
 flowchart TB
     accTitle: Capability Creation: the agent writes capabilities for its next run
-    accDescr: In this run, the model calls author_capability(name, code) on CapabilityCreation(directory=...) and gets a result. The capability writes, imports and checks the capability's .py file in the directory and writes manifest.json. Your loop calls creation.store.load_active() and passes the active capabilities as capabilities= to the next agent.run, where their tools, hooks and instructions are live.
+    accDescr: In this run, the model calls author_capability(name, code) on CapabilityCreation(directory=...) and gets a result. The capability writes, imports and checks the capability's .py file in the directory and writes manifest.json. Your loop calls creation.load_active(workspace) and passes the active capabilities as capabilities= to the next agent.run, where their tools, hooks and instructions are live.
     subgraph thisrun["This run"]
         model(["model"])
         creation["CapabilityCreation(directory=...)<br/>author_capability(name, code)"]:::capability
     end
     files["&lt;directory&gt;/&lt;name&gt;.py<br/>manifest.json"]
     subgraph nextrun["Your loop, then the next run"]
-        load["creation.store.load_active()"]
+        load["creation.load_active(workspace)"]
         run["next agent.run<br/>its tools, hooks and<br/>instructions are live"]
     end
     model <-->|"tool call, result"| creation
@@ -32,8 +32,8 @@ flowchart TB
 ## The problem
 
 A coding agent often discovers, mid-task, that it wants a behavior its host does not
-yet have: a guardrail, an extra instruction, a tool, a request hook. The capability
-surface to express that already exists -- but only a developer can write a capability
+yet have: a guardrail, an extra instruction, a tool, a request hook. A capability can
+already express each of these, but normally only a developer can write a capability
 class, wire it into the agent, and restart. Without runtime capability creation, the
 agent cannot author that extension during a run and make it available to the next run.
 
@@ -41,19 +41,19 @@ agent cannot author that extension during a run and make it available to the nex
 
 `CapabilityCreation` exposes three tools:
 
-- `author_capability(name, code)` -- write `code` to `<directory>/<name>.py`, import it,
+- `author_capability(name, code)`: write `code` to `<directory>/<name>.py`, import it,
   and validate it. Validation requires exactly one
   `pydantic_ai.capabilities.AbstractCapability` subclass that constructs with no
   arguments. It calls the static getters (`get_instructions`, `get_toolset`,
   `get_native_tools`, `get_model_settings`, `get_serialization_name`) and checks that the
-  agent can use what they return. The async lifecycle hooks are not run -- they need a
-  live `RunContext`.
-- `list_authored_capabilities()` -- list authored capabilities with status and any
+  agent can use what they return. The async lifecycle hooks are not run, because they
+  need a live `RunContext`.
+- `list_authored_capabilities()`: list authored capabilities with status and any
   validation error.
-- `disable_authored_capability(name)` -- mark a capability disabled, so `load_active()`
+- `disable_authored_capability(name)`: mark a capability disabled, so `load_active()`
   skips it.
 
-A "hook" is not a standalone object in pydantic-ai -- it is a method on a capability. So
+A "hook" is not a standalone object in Pydantic AI; it is a method on a capability. So
 authoring a hook means authoring a capability that overrides one lifecycle method.
 
 ```python
@@ -87,31 +87,34 @@ exist once the next run's toolset and capability chain are assembled.
 The successful `author_capability` result tells the model the capability does not take effect
 in the current run. Writing and validating a capability does not schedule or inject it automatically.
 
-Pass `creation.store.load_active()` as `capabilities=` on each run; an authored capability is then
+Pass `await creation.load_active(workspace)` as `capabilities=` on each run; an authored capability is then
 active from the next run, without a process restart:
 
 ```python
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import CapabilityCreation
 
+workspace = LocalWorkspaceBackend('.')
 creation = CapabilityCreation(directory=Path('.authored'))
-agent = Agent('anthropic:claude-sonnet-5', capabilities=[LocalWorkspace('.'), creation])
+agent = Agent('anthropic:claude-sonnet-5', capabilities=[creation])
 
 history = None
 done = False
 next_prompt = 'Start the task.'
 while not done:
-    extra = creation.store.load_active()
-    result = await agent.run(next_prompt, message_history=history, capabilities=extra)
+    extra = await creation.load_active(workspace)
+    result = await agent.run(next_prompt, message_history=history, capabilities=extra, workspace=workspace)
     history = result.all_messages()
     # ... decide `next_prompt` and `done` from `result` ...
 ```
 
-`store.load_active()` re-imports every active authored capability and runs the same checks
-as `author_capability` before returning it. An entry that fails (corrupt source,
+`load_active()` refuses a `workspace` that a run would refuse (see [Trust boundary](#trust-boundary))
+before it runs any authored code. It then calls `load_active()` on `creation.store`, which
+re-imports every active authored capability and runs the same checks as `author_capability`
+before returning it. An entry that fails (corrupt source,
 construction error, a getter with a wrong return type) is skipped rather than raised, and
 its error is recorded in the manifest, so one bad capability does not block the others.
 Each version of a capability that `load_active()` loads stays imported for the life of the
@@ -119,10 +122,10 @@ process, so an instance from an earlier run keeps working after the model re-aut
 
 Because the capabilities also persist to disk (`<directory>/<name>.py` plus a
 `manifest.json` index), a fresh process picks them up by constructing a new
-`CapabilityCreation` over the same `directory` and calling `store.load_active()`.
+`CapabilityCreation` over the same `directory` and calling `load_active()`.
 
 `manifest.json` records each capability's name, module file, class name, status, and last
-validation error -- the surface a UI can read to show what the agent has authored. The
+validation error, so a UI can read it to show what the agent has authored. The
 manifest is written atomically. A manifest that cannot be read (malformed JSON, or a field
 value this version does not accept) is read as empty, and `author_capability` and
 `disable_authored_capability` raise `UserError` instead of replacing it, so its entries are
@@ -169,8 +172,8 @@ model that it changes nothing.
 
 `directory` must hold only code the operator wrote or this capability authored, not a cloned
 repository or a user's upload. A run therefore also refuses to start unless
-[`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace/) gives `directory`
-`'operator'` authority:
+[`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority)
+gives `directory` `'operator'` authority:
 
 - A workspace with `authority='user'` or `authority='none'` is refused, unless `path_authority`
   gives `directory` `'operator'`.
@@ -182,10 +185,35 @@ repository or a user's upload. A run therefore also refuses to start unless
 With `defer_loading=True`, a run starts before the capability loads, so these checks, and the
 writable `LocalWorkspace` one above, refuse each authoring tool call instead, failing the run.
 
-These checks can't cover a `store.load_active()` you call before the
-run, as in the example above: that call has no workspace to ask, and runs the code it finds. It also
-only looks at who controls the directory, not what the model has read: to keep text in a lower
-workspace from steering what gets authored, require approval as shown below.
+`creation.load_active(workspace)` makes the same checks against `workspace` before it loads
+anything. It checks only the workspace it is given, so pass the one the run uses: configure
+the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability,
+and pass the same object to both. For a `directory` outside the working directory, name it in
+an `AuthorityWorkspace`, whose `path_authority` refuses `~` paths:
+
+```python
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai_harness import CapabilityCreation
+
+workspace = AuthorityWorkspace(
+    Workspace(LocalWorkspaceBackend('./project')),
+    authority='operator',
+    path_authority={'/var/lib/my-app/authored': 'operator'},
+)
+creation = CapabilityCreation(directory=Path('/var/lib/my-app/authored'))
+agent = Agent('anthropic:claude-sonnet-5', capabilities=[creation])
+
+extra = await creation.load_active(workspace)
+result = await agent.run('Continue the task.', capabilities=extra, workspace=workspace)
+```
+
+`creation.store.load_active()` has no workspace to ask, so it runs the code it finds: call it
+only on a directory you would run yourself. The checks also only look at who controls the
+directory, not what the model has read: to keep text in a lower workspace from steering what
+gets authored, require approval as shown below.
 
 Authoring executes arbitrary Python in-process at import, construction, and run time. That
 is the same trust boundary an agent that already runs shell commands and edits files
@@ -193,17 +221,16 @@ operates under. Do not point it at a directory whose
 contents you would not run yourself, and treat authored capabilities as code the agent is
 executing on your host.
 
-Authored code first runs when the model calls `author_capability`, not on the next run:
-validation executes the module body, the constructor, and the static getters in the current
+Authored code first runs when the model calls `author_capability`, not on the next run.
+Validation executes the module body, the constructor, and the static getters in the current
 run, with the agent process's environment and permissions, even when validation then
-rejects the code. If that code blocks, cancelling the run stops waiting for it, but its
-worker thread runs until the code returns and then finishes the write, so code that passes
-validation is still saved and loaded by the next `load_active()`; disable it if you did not
-want it. Other authoring, listing, and disabling calls are not held up by it.
-`store.load_active()` runs authored code in its calling thread, so an authored module that
-blocks also blocks that call. Loads of the same source from different threads run one at a
-time, so it also holds up every other load of that source, such as a `load_active()` call
-in another thread.
+rejects the code.
+
+If authored code blocks, cancelling the run or a `creation.load_active()` call stops waiting
+for it, but the code keeps running until it returns. A blocked `author_capability` call then
+finishes its write, so code that passes validation is still loaded by the next
+`load_active()`; disable it if you did not want it. `store.load_active()` runs authored code
+in the calling thread, so a module that blocks also blocks that call.
 
 To have a person approve authored code before any of it runs, require approval for
 `author_capability` with a

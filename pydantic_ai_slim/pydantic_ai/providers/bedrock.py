@@ -6,11 +6,14 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import CodeExecutionTool
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import AnthropicModelProfile, anthropic_model_profile
 from pydantic_ai.profiles.cohere import cohere_model_profile
@@ -18,6 +21,7 @@ from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.google import google_model_profile
 from pydantic_ai.profiles.grok import grok_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
+from pydantic_ai.profiles.minimax import minimax_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
 from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import (
@@ -195,6 +199,13 @@ class _BedrockGlm53JsonSchemaTransformer(_BedrockJsonSchemaTransformerWithoutCon
         super().__init__(schema, strict=strict, prefer_inlined_defs=True)
 
 
+class _BedrockMiniMaxJsonSchemaTransformer(BedrockJsonSchemaTransformer):
+    # MiniMax stringifies nested tool arguments whose schema is a `$ref` into `$defs`, so its schemas are inlined,
+    # as `minimax_model_profile` does. See https://github.com/pydantic/pydantic-ai/issues/12077.
+    def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
+        super().__init__(schema, strict=strict, prefer_inlined_defs=True)
+
+
 class BedrockModelProfile(ModelProfile, total=False):
     """Profile for models used with BedrockModel.
 
@@ -218,8 +229,8 @@ class BedrockModelProfile(ModelProfile, total=False):
 
     pydantic-ai merges consecutive user turns into one Bedrock message, which can place a `toolResult`
     alongside a following turn's text/attachment. Some models reject that: Anthropic rejects documents
-    and video next to a `toolResult`, while Llama and Mistral reject *any* content sharing the turn (the
-    `toolResult` must be alone). When a merge would co-locate a `toolResult` with a kind not listed here,
+    and video next to a `toolResult`, while Llama and Mistral's Pixtral Large reject *any* content sharing the turn
+    (the `toolResult` must be alone). When a merge would co-locate a `toolResult` with a kind not listed here,
     the adapter splits the turns and separates them with a synthetic assistant message (Bedrock re-merges
     consecutive same-role turns, so a bare split doesn't suffice). See https://github.com/pydantic/pydantic-ai/issues/6081.
 
@@ -229,12 +240,12 @@ class BedrockModelProfile(ModelProfile, total=False):
     """Whether this model accepts a conversation that starts with an assistant message.
 
     Bedrock's Converse API requires that a conversation start with a user message for most model
-    families (Amazon Nova, Meta Llama, Mistral, Cohere, AI21, Writer, ...), which reject a leading
-    assistant turn with `"A conversation must start with a user message..."`. Anthropic and Qwen
-    models accept a leading assistant turn, so for them we don't need to synthesize a placeholder
-    user message when `message_history` starts with a `ModelResponse`.
+    families (Amazon Nova, Meta Llama, Mistral's Pixtral Large, Cohere, AI21, Writer, ...), which reject a
+    leading assistant turn with `"A conversation must start with a user message..."`. Anthropic, Qwen, Mistral
+    Large 3 and Ministral 3 models accept a leading assistant turn, so for them we don't need to synthesize a
+    placeholder user message when `message_history` starts with a `ModelResponse`.
 
-    Verified against Bedrock `us-east-1` on 2026-07-03.
+    Verified against Bedrock `us-east-1` on 2026-07-03 (Mistral Large 3 and Ministral 3 on 2026-11-26).
 
     Default: `False` (strict — synthesize a leading user message when history starts with an
     assistant turn).
@@ -362,6 +373,13 @@ class BedrockModelProfile(ModelProfile, total=False):
     When set, `BedrockConverseModel` drops these settings with a warning instead of sending them.
     """
 
+    bedrock_supports_stop_sequences: bool
+    """Whether Converse accepts `stopSequences` for this model. Default: `True`.
+
+    When `False`, `BedrockConverseModel` drops `stop_sequences` with an `UnsupportedSettingWarning` instead of sending
+    it, as Converse rejects it with a 400.
+    """
+
     bedrock_supported_on_converse: bool
     """Whether this model is served by the Bedrock Converse API. Default: `True`.
 
@@ -423,6 +441,10 @@ def bedrock_anthropic_model_profile(model_name: str) -> ModelProfile | None:
 def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
+    if model_name == 'ergo-1.0':
+        # Ergo accepts numeric and array bounds in native output schemas on Converse.
+        return merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+
     if 'nova' in model_name:
         # Bedrock-specific overrides apply on top of the upstream Amazon profile.
         # Nova is intentionally left at the default `bedrock_supported_media_kinds_in_tool_returns`
@@ -454,7 +476,17 @@ def bedrock_deepseek_model_profile(model_name: str) -> ModelProfile | None:
         return merge_profile(profile, BedrockModelProfile(bedrock_send_back_thinking_parts=True))
     if model_name == 'v3.2':
         # Bedrock's id doesn't match the native DeepSeek names, and V3.2 only reasons with `reasoning_effort='high'`.
-        return merge_profile(profile, BedrockModelProfile(supports_thinking=True, bedrock_thinking_variant='deepseek'))
+        # It also sends an object argument whose schema is a `$ref` as a JSON string, which fails validation, so tool
+        # schemas go inline (https://github.com/pydantic/pydantic-ai/issues/12273).
+        return merge_profile(
+            profile,
+            BedrockModelProfile(
+                supports_thinking=True,
+                bedrock_thinking_variant='deepseek',
+                bedrock_supports_stop_sequences=False,
+                json_schema_transformer=InlineDefsJsonSchemaTransformer,
+            ),
+        )
     return profile  # pragma: no cover
 
 
@@ -481,16 +513,24 @@ def bedrock_mistral_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Mistral model used via Bedrock."""
     models_that_support_structured_output = ('magistral-small', 'ministral-3', 'mistral-large-3', 'voxtral')
     supports_structured_output = model_name.startswith(models_that_support_structured_output)
+    models_that_reject_stop_sequences = ('devstral', 'magistral', 'ministral-3', 'mistral-large-3', 'voxtral')
+    # Mistral Large 3 and Ministral 3 accept a leading assistant turn, and text or an image in the same user message
+    # as a `toolResult`; Pixtral Large rejects both. Verified live against `mistral.mistral-large-3-675b-instruct` and
+    # `mistral.ministral-3-{3b,8b,14b}-instruct` in Bedrock `us-east-1` on 2026-11-26. Other members keep the strict
+    # defaults until they're verified.
+    is_mistral_3 = model_name.startswith(('mistral-large-3', 'ministral-3'))
     return merge_profile(
         _strip_builtin_tools(mistral_model_profile(model_name)),
         BedrockModelProfile(
             bedrock_tool_result_format='json',
+            bedrock_supports_stop_sequences=not model_name.startswith(models_that_reject_stop_sequences),
             json_schema_transformer=BedrockJsonSchemaTransformer,
             supports_json_schema_output=supports_structured_output,
             bedrock_supports_strict_tool_definition=supports_structured_output,
-            # Mistral on Bedrock requires a `toolResult` to be alone in its user message; it rejects
-            # any co-located text or attachment block. See https://github.com/pydantic/pydantic-ai/issues/6081.
-            bedrock_tool_result_colocatable_content=frozenset(),
+            # Other Mistral models on Bedrock (e.g. Pixtral Large) require a `toolResult` to be alone in its user
+            # message and reject any co-located text or attachment block. See https://github.com/pydantic/pydantic-ai/issues/6081.
+            bedrock_tool_result_colocatable_content=frozenset({'text', 'image'}) if is_mistral_3 else frozenset(),
+            bedrock_supports_leading_assistant_message=is_mistral_3,
             # Mistral (pixtral) on Bedrock accepts documents inside a `toolResult`'s content but rejects
             # images there — even though it accepts images in a plain user message — and has no video
             # support. Verified live against `us.mistral.pixtral-large-2502-v1:0`. Applies family-wide, but
@@ -514,6 +554,7 @@ def bedrock_qwen_model_profile(model_name: str) -> ModelProfile | None:
         BedrockModelProfile(
             bedrock_supports_leading_assistant_message=True,
             bedrock_thinking_variant='qwen',
+            bedrock_supports_stop_sequences=False,
             supports_thinking=supports_reasoning,
             json_schema_transformer=(
                 _BedrockJsonSchemaTransformerWithoutContains
@@ -550,6 +591,7 @@ def bedrock_google_model_profile(model_name: str) -> ModelProfile | None:
             supports_json_object_output=False,
             # Bedrock Converse API doesn't support tool return schemas natively
             supports_tool_return_schema=False,
+            bedrock_supports_stop_sequences=False,
         ),
     )
 
@@ -564,6 +606,7 @@ def bedrock_zai_model_profile(model_name: str) -> ModelProfile | None:
         _strip_builtin_tools(zai_model_profile(model_name)),
         BedrockModelProfile(
             bedrock_supports_tool_choice=True,
+            bedrock_supports_stop_sequences=False,
             bedrock_supports_leading_assistant_message=True,
             json_schema_transformer=(
                 _BedrockGlm53JsonSchemaTransformer if is_glm_5_3 else _BedrockJsonSchemaTransformerWithoutContains
@@ -584,6 +627,7 @@ def bedrock_moonshotai_model_profile(model_name: str) -> ModelProfile | None:
         _strip_builtin_tools(moonshotai_model_profile(model_name)),
         BedrockModelProfile(
             bedrock_supports_tool_choice=True,
+            bedrock_supports_stop_sequences=False,
             bedrock_supports_leading_assistant_message=True,
             json_schema_transformer=BedrockJsonSchemaTransformer,
             supports_json_schema_output=True,
@@ -613,6 +657,7 @@ def bedrock_xai_model_profile(model_name: str) -> ModelProfile | None:
             bedrock_supports_tool_choice=True,
             bedrock_thinking_variant='xai',
             bedrock_disallows_sampling_settings=True,
+            bedrock_supports_stop_sequences=False,
             supports_thinking=True,
             thinking_always_enabled=True,
             supports_json_schema_output=False,
@@ -621,9 +666,9 @@ def bedrock_xai_model_profile(model_name: str) -> ModelProfile | None:
     )
 
 
-# MiniMax, NVIDIA, and Writer don't have non-Bedrock provider modules in `pydantic_ai/profiles/`, so
-# these profile fns build a `BedrockModelProfile` from scratch instead of composing with an upstream
-# profile. OpenAI is handled separately because Converse support differs between its model families.
+# NVIDIA and Writer don't have non-Bedrock provider modules in `pydantic_ai/profiles/`, so these profile
+# fns build a `BedrockModelProfile` from scratch instead of composing with an upstream profile. OpenAI is
+# handled separately because Converse support differs between its model families.
 
 
 def bedrock_writer_model_profile(model_name: str) -> ModelProfile | None:
@@ -637,6 +682,7 @@ def bedrock_writer_model_profile(model_name: str) -> ModelProfile | None:
         bedrock_tool_result_colocatable_content=frozenset(),
         # Writer Palmyra also rejects the `status` field on a `toolResult` block, unlike every other family.
         bedrock_supports_tool_result_status=False,
+        bedrock_supports_stop_sequences=not model_name.startswith('palmyra-vision'),
     )
 
 
@@ -644,11 +690,18 @@ def bedrock_minimax_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a MiniMax model used via Bedrock."""
     models_that_support_structured_output = ('minimax-m2',)
     supports_structured_output = model_name.startswith(models_that_support_structured_output)
-    return BedrockModelProfile(
-        supported_native_tools=frozenset(),
-        json_schema_transformer=BedrockJsonSchemaTransformer,
-        supports_json_schema_output=supports_structured_output,
-        bedrock_supports_strict_tool_definition=supports_structured_output,
+    family_profile = minimax_model_profile(model_name)
+    return merge_profile(
+        family_profile,
+        BedrockModelProfile(
+            supported_native_tools=frozenset(),
+            bedrock_supports_stop_sequences=False,
+            json_schema_transformer=(
+                _BedrockMiniMaxJsonSchemaTransformer if family_profile is not None else BedrockJsonSchemaTransformer
+            ),
+            supports_json_schema_output=supports_structured_output,
+            bedrock_supports_strict_tool_definition=supports_structured_output,
+        ),
     )
 
 
@@ -658,6 +711,7 @@ def bedrock_nvidia_model_profile(model_name: str) -> ModelProfile | None:
     supports_structured_output = model_name.startswith(models_that_support_structured_output)
     return BedrockModelProfile(
         supported_native_tools=frozenset(),
+        bedrock_supports_stop_sequences=False,
         json_schema_transformer=BedrockJsonSchemaTransformer,
         supports_json_schema_output=supports_structured_output,
         bedrock_supports_strict_tool_definition=supports_structured_output,
@@ -674,6 +728,8 @@ _BEDROCK_OPENAI_30_MINUTE_CACHE_MODELS = frozenset(
         'gpt-6-astra',
         'gpt-6.1-sol',
         'gpt-6.1-terra',
+        'gpt-6.2-sol',
+        'gpt-6.2-astra',
     }
 )
 
@@ -685,6 +741,8 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html
     if model_name in {
@@ -696,21 +754,34 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         'gpt-6-astra',
         'gpt-6.1-sol',
         'gpt-6.1-terra',
+        'gpt-6.2-sol',
+        'gpt-6.2-astra',
     }:
         # Converse rejects `temperature`, `top_p` and `top_k` for these. Reasoning effort takes the Responses API
         # shape, `{'reasoning': {'effort': ...}}`: Converse rejects the flat `reasoning_effort` that gpt-oss takes as an
-        # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra and GPT-6.1
-        # Sol reject `effort='none'` here too, verified with live requests).
-        return BedrockModelProfile(
+        # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra, GPT-6.1 Sol
+        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests). Converse has no
+        # mid-conversation system role, so the `<system>` blocks follow the OpenAI profile too: sealed on GPT-6.1 Sol.
+        openai_profile = openai_model_profile(model_name)
+        profile = BedrockModelProfile(
+            # All ten accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra (at low and high
+            # reasoning effort) and GPT-6 Luna (at low effort) answer wrong more often, and GPT-5.6 Luna take extra
+            # requests to finish runs with both function tools and an output tool, so those three don't force tool
+            # use. See https://github.com/pydantic/pydantic-ai/issues/15360.
+            bedrock_supports_tool_choice=model_name not in {'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'},
             bedrock_disallows_sampling_settings=True,
+            bedrock_supports_stop_sequences=False,
             bedrock_thinking_variant='openai_responses',
             supports_thinking=True,
-            thinking_always_enabled=openai_model_profile(model_name).get('thinking_always_enabled', False),
+            thinking_always_enabled=openai_profile.get('thinking_always_enabled', False),
             # Their model cards say Converse rejects `document` blocks and an `image` inside a `toolResult` for these,
             # so a tool's image goes in the following user content and a tool's document becomes a note.
             bedrock_supported_media_kinds_in_tool_returns=frozenset(),
             supports_document_input=False,
         )
+        if openai_profile.get('needs_sealed_system_blocks', False):
+            profile['needs_sealed_system_blocks'] = True
+        return profile
     # Keep other proprietary GPT models gated until their Converse support is confirmed.
     if not model_name.startswith('gpt-oss'):
         return BedrockModelProfile(bedrock_supported_on_converse=False)
@@ -719,6 +790,7 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         # gpt-oss doesn't see a tool schema's `$defs`, as on every other host (see `openai_model_profile`).
         json_schema_transformer=_GptOssInlineDefsJsonSchemaTransformer,
         bedrock_thinking_variant='openai',
+        bedrock_supports_stop_sequences=False,
         supports_thinking=True,
         thinking_always_enabled=True,
         # The family's default, which this profile doesn't otherwise build on: Converse has no mid-conversation
@@ -782,11 +854,13 @@ class BedrockProvider(Provider[BaseClient]):
             'deepseek': lambda model_name: _strip_builtin_tools(bedrock_deepseek_model_profile(model_name)),
             'openai': lambda model_name: merge_profile(
                 bedrock_openai_model_profile(model_name),
-                # Bedrock documents a 30-minute minimum TTL for these: GPT-6.1 Terra's is stated on its model card,
-                # which the prompt-caching page defers to for TTL, and the others' in the page's table. Other OpenAI
-                # models get automatic caching with no documented retention.
+                # Bedrock documents a 30-minute minimum TTL for these: GPT-6.1 Terra's, GPT-6.2 Sol's and GPT-6.2
+                # Astra's are stated on their model cards, which the prompt-caching page defers to for TTL, and the
+                # others' in the page's table. Other OpenAI models get automatic caching with no documented retention.
                 # https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
                 # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html
+                # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html
+                # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html
                 ModelProfile(default_cache_retention=timedelta(minutes=30))
                 if model_name in _BEDROCK_OPENAI_30_MINUTE_CACHE_MODELS
                 else None,
@@ -829,7 +903,7 @@ class BedrockProvider(Provider[BaseClient]):
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str | SecretStr,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
@@ -842,8 +916,8 @@ class BedrockProvider(Provider[BaseClient]):
         self,
         *,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
@@ -856,12 +930,12 @@ class BedrockProvider(Provider[BaseClient]):
         *,
         bedrock_client: BaseClient | None = None,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         aws_read_timeout: float | None = None,
         aws_connect_timeout: float | None = None,
     ) -> None:
@@ -879,6 +953,9 @@ class BedrockProvider(Provider[BaseClient]):
             aws_read_timeout: The read timeout for Bedrock client.
             aws_connect_timeout: The connect timeout for Bedrock client.
         """
+        aws_secret_access_key = secret_value(aws_secret_access_key)
+        aws_session_token = secret_value(aws_session_token)
+        api_key = secret_value(api_key)
         if bedrock_client is not None:
             self._client = bedrock_client
         else:

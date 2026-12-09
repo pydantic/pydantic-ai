@@ -33,6 +33,7 @@ from pydantic_ai_harness.shell import (
     Shell,
 )
 from pydantic_ai_harness.shell._jobs import Job
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, call_tools
 
@@ -132,6 +133,20 @@ class SlowReads(LocalWorkspaceBackend):
     ) -> CommandResult:
         self.calls.append('run')
         return await super().run(command, shell=shell, env=env, timeout=timeout)
+
+
+class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
+    """Answers each file read (a job's status) only once no job directory is left in `working_dir`."""
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.jobs = working_dir / '.pydantic-ai-harness' / 'shell'
+
+    async def read_bytes(self, path: str) -> bytes:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while await run_sync(lambda: any(self.jobs.iterdir())):
+                await anyio.sleep(0.01)  # pragma: lax no cover
+        return await super().read_bytes(path)
 
 
 class TestToolSelection:
@@ -257,6 +272,40 @@ class TestShellTool:
         recorder = Recorder()
         await shell(tmp_path, {'command': "printf '\\342\\202'"}, capabilities=[recorder])
         assert recorder.output == '\ufffd'
+
+    async def test_events_mask_secret_env_even_across_chunks(self, tmp_path: Path) -> None:
+        """The live output events mask `secret_env` as the result does, a secret split between two reads included."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The secret starts 6 bytes before the end of the first 4096-byte read.
+        command = 'printf "%4090s%s\\n" "" "$TMP_TOKEN"; printf "%s" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 4090 + '[REDACTED:TMP_TOKEN]\n[REDACTED:TMP_TOKEN]'
+
+    async def test_events_mask_overlapping_secrets_across_chunks(self, tmp_path: Path) -> None:
+        """A complete secret at the end of a read does not let out the start of an overlapping one still arriving."""
+        recorder = Recorder()
+        # The first read ends in `abcd`: `A` is complete, `B` is not.
+        command = 'printf "%4092s%s" "" "abcdef"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'A': 'abc', 'B': 'cdef'})
+        assert recorder.output == ' ' * 4092 + '[REDACTED:A]'
+
+    async def test_events_flush_held_text_at_command_end(self, tmp_path: Path) -> None:
+        """Text held back as a possible secret start is emitted once the command has exited and its log is read."""
+        recorder = Recorder()
+        command = 'printf "x %s sk-l" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': 'sk-live-0123'})
+        assert recorder.output == 'x [REDACTED:TMP_TOKEN] sk-l'
+
+    async def test_events_drop_held_text_when_the_log_is_not_fully_read(self, tmp_path: Path) -> None:
+        """When the event budget ends inside a secret, its start is dropped from the events, not emitted."""
+        secret = 'sk-live-0123456789abcdef'
+        recorder = Recorder()
+        # The 16,000-byte event budget ends one byte before the end of the secret.
+        command = 'printf "%15977s%s" "" "$TMP_TOKEN"'
+        await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
+        assert recorder.output == ' ' * 15977
+        assert recorder.finished.truncated
 
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
@@ -413,10 +462,19 @@ class TestShellTool:
     async def test_job_files_removed_while_waiting(self, tmp_path: Path) -> None:
         # The model's command can delete the job directory; the call still returns its handles.
         recorder = Recorder()
-        output = await shell(
-            tmp_path,
-            {'command': 'rm -rf .pydantic-ai-harness/shell/*; sleep 0.3', 'timeout': 0.5},
-            capabilities=[recorder],
+        # The command removes the job directory once the launcher and the log watcher have written their last files
+        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. The call's
+        # status reads wait until it's gone, so its wait never ends first.
+        command = (
+            'for job in .pydantic-ai-harness/shell/*; do'
+            ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
+            ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
+        )
+        output = await call_tool(
+            [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+            'shell',
+            {'command': command, 'timeout': 0.5},
+            workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
         assert output.endswith('status.json')

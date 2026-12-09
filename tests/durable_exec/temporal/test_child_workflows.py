@@ -4,14 +4,32 @@ import asyncio
 import re
 from collections.abc import Callable
 from datetime import timedelta
+from decimal import Decimal
 from typing import Protocol
 
 import anyio
 import pytest
 
-from pydantic_ai import Agent, DeferredToolRequests, FunctionToolset
+from pydantic_ai import (
+    Agent,
+    DeferredToolRequests,
+    FunctionToolset,
+    ToolCallPart,
+    ToolDefinition,
+    ToolReturnPart,
+)
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
-from pydantic_ai.exceptions import CallDeferred, ContentFilterError, ModelRetry, UserError
+from pydantic_ai.exceptions import (
+    CallDeferred,
+    ContentFilterError,
+    FallbackExceptionGroup,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    ToolFailed,
+    UserError,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
@@ -23,7 +41,12 @@ try:
     from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
-    from temporalio.exceptions import ApplicationError, CancelledError as TemporalCancelledError, TerminatedError
+    from temporalio.exceptions import (
+        ApplicationError,
+        CancelledError as TemporalCancelledError,
+        ChildWorkflowError,
+        TerminatedError,
+    )
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.workflow import (
         ChildWorkflowCancellationType,
@@ -35,11 +58,16 @@ try:
     from pydantic_ai.durable_exec.temporal._durability import worker_registrations
     from pydantic_ai.durable_exec.temporal._operation_backend import registered_child_workflow_names
 
-    from ._shared import TASK_QUEUE, _workflow_failure_cause  # pyright: ignore[reportPrivateUsage]
+    from ..child_usage_scenarios import PARALLEL_OUTCOME, ROLL_UP_CASES, run_lead, usage_agents
+    from ._shared import (
+        TASK_QUEUE,
+        _workflow_failure_cause,  # pyright: ignore[reportPrivateUsage]
+        scheduled_activity_types,
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
-pytestmark = [pytest.mark.xdist_group(name='temporal-durability')]
+pytestmark = [pytest.mark.xdist_group(name='temporal-child-workflows')]
 
 CHILD_WORKFLOW_TYPE = 'agent__child_workflow_agent__toolset__child_workflow_tools__call_tool__child_workflow'
 
@@ -170,8 +198,10 @@ async def test_child_workflow_metadata_added_after_worker_configured(client: Cli
     assert cause.message == snapshot(
         "Toolset 'late_child_tools' has a tool configured to run as a Temporal child workflow, but its child "
         'workflow was not registered with the worker, because no tool in the toolset had `child_workflow` metadata '
-        'when the worker was configured. Set the metadata on the tool, or with a `SetToolMetadata` capability, '
-        'before creating the worker, and register the worker through `PydanticAIPlugin` or `AgentPlugin`.'
+        'when the worker was configured, or because the worker was configured with '
+        '`AgentPlugin(agent, register_workflows=False)`. Set the metadata on the tool, or with a `SetToolMetadata` '
+        'capability, before creating the worker, and register the worker that runs this workflow through '
+        '`PydanticAIPlugin` or `AgentPlugin` without `register_workflows=False`.'
     )
 
 
@@ -250,6 +280,66 @@ async def test_child_workflow_tool_exception_fails_the_child(client: Client) -> 
 
     cause = _workflow_failure_cause(exc_info.value)
     assert (cause.type, cause.message) == ('ValueError', 'Something broke in the child.')
+
+
+recovered_failure_toolset = FunctionToolset[None](id='recovered_failure_child_tools')
+
+
+@recovered_failure_toolset.tool_plain(metadata={'temporal': {'child_workflow': _CHILD_WORKFLOW}})
+async def recovered_failure_child_tool() -> str:
+    raise ValueError('Something broke in the child.')
+
+
+child_failure_hooks = Hooks[None]()
+
+
+@child_failure_hooks.on.tool_execute_error
+async def child_failure_as_tool_result(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs, error: Exception
+) -> str:
+    assert isinstance(error, ChildWorkflowError)
+    cause = error.cause
+    assert isinstance(cause, ApplicationError)
+    raise ToolFailed(f'{cause.type}: {cause.message}')
+
+
+recovered_failure_agent = Agent(
+    TestModel(call_tools='all'),
+    name='recovered_failure_child_workflow_agent',
+    deps_type=type(None),
+    toolsets=[recovered_failure_toolset],
+    capabilities=[child_failure_hooks, TemporalDurability()],
+)
+
+
+@workflow.defn
+class RecoveredChildFailureWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        result = await recovered_failure_agent.run('call the tool')
+        return [
+            f'{part.outcome}: {part.content}'
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+
+
+async def test_child_workflow_failure_reaches_parent_hook_as_child_workflow_error(client: Client) -> None:
+    """The parent's tool call raises `ChildWorkflowError`, which an `on_tool_execute_error` hook can turn into a result."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RecoveredChildFailureWorkflow],
+        plugins=[AgentPlugin(recovered_failure_agent)],
+    ):
+        tool_returns = await client.execute_workflow(
+            RecoveredChildFailureWorkflow.run,
+            id='test_child_workflow_failure_reaches_parent_hook_as_child_workflow_error',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert tool_returns == ['failed: ValueError: Something broke in the child.']
 
 
 user_error_toolset = FunctionToolset[None](id='user_error_child_tools')
@@ -343,6 +433,124 @@ async def test_child_workflow_retry_policy_skips_subclasses_of_non_retryable_err
 
     cause = _workflow_failure_cause(exc_info.value)
     assert (cause.type, cause.message) == ('ContentFilterError', 'Content filter triggered.')
+    child_id = _child_start(await client.get_workflow_handle(workflow_id).fetch_history()).workflow_id
+    child_history = await client.get_workflow_handle(child_id).fetch_history()
+    assert child_history.events[0].workflow_execution_started_event_attributes.attempt == 1
+
+
+_RETRYING_CHILD_WORKFLOW = ChildWorkflowConfig(
+    retry_policy=RetryPolicy(maximum_attempts=3, initial_interval=timedelta(milliseconds=1))
+)
+fallback_group_toolsets = {
+    retryable: FunctionToolset[None](id=f'fallback_group_child_tools_{retryable}') for retryable in (True, False)
+}
+
+
+@fallback_group_toolsets[True].tool_plain(metadata={'temporal': {'child_workflow': _RETRYING_CHILD_WORKFLOW}})
+async def partly_retryable_fallback_group_child_tool() -> str:
+    raise FallbackExceptionGroup('All models failed.', [ValueError('Unavailable.'), UserError('Misconfigured.')])
+
+
+@fallback_group_toolsets[False].tool_plain(metadata={'temporal': {'child_workflow': _RETRYING_CHILD_WORKFLOW}})
+async def non_retryable_fallback_group_child_tool() -> str:
+    raise FallbackExceptionGroup(
+        'All models failed.', [UserError('Misconfigured.'), ContentFilterError('Content filter triggered.')]
+    )
+
+
+fallback_group_agents = {
+    retryable: _metadata_error_agent(f'fallback_group_child_workflow_agent_{retryable}', toolset)
+    for retryable, toolset in fallback_group_toolsets.items()
+}
+
+
+@workflow.defn
+class FallbackGroupChildWorkflowAgentWorkflow:
+    @workflow.run
+    async def run(self, retryable: bool) -> str:
+        return (await fallback_group_agents[retryable].run('call the tool')).output
+
+
+@pytest.mark.parametrize('retryable', [True, False], ids=['some_member_retryable', 'no_member_retryable'])
+async def test_child_workflow_retries_a_fallback_group_unless_no_member_is_retryable(
+    client: Client, retryable: bool
+) -> None:
+    """A child's `FallbackExceptionGroup` is retried like an activity's: unless every member is non-retryable."""
+    workflow_id = f'test_child_workflow_retries_a_fallback_group_unless_no_member_is_retryable_{retryable}'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackGroupChildWorkflowAgentWorkflow],
+        plugins=[AgentPlugin(agent) for agent in fallback_group_agents.values()],
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                FallbackGroupChildWorkflowAgentWorkflow.run, retryable, id=workflow_id, task_queue=TASK_QUEUE
+            )
+
+    cause = _workflow_failure_cause(exc_info.value)
+    assert (cause.type, cause.non_retryable) == ('FallbackExceptionGroup', not retryable)
+    child_id = _child_start(await client.get_workflow_handle(workflow_id).fetch_history()).workflow_id
+    child_history = await client.get_workflow_handle(child_id).fetch_history()
+    assert child_history.events[0].workflow_execution_started_event_attributes.attempt == (3 if retryable else 1)
+
+
+policy_named_fallback_group_toolset = FunctionToolset[None](id='policy_named_fallback_group_child_tools')
+
+
+@policy_named_fallback_group_toolset.tool_plain(
+    metadata={
+        'temporal': {
+            'child_workflow': ChildWorkflowConfig(
+                retry_policy=RetryPolicy(
+                    maximum_attempts=3,
+                    initial_interval=timedelta(milliseconds=1),
+                    non_retryable_error_types=['ModelRateLimitError'],
+                )
+            )
+        }
+    }
+)
+async def policy_named_fallback_group_child_tool() -> str:
+    raise FallbackExceptionGroup(
+        'All models failed.',
+        [
+            ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name=model_name)
+            for model_name in ('primary', 'backup')
+        ],
+    )
+
+
+policy_named_fallback_group_agent = _metadata_error_agent(
+    'policy_named_fallback_group_child_workflow_agent', policy_named_fallback_group_toolset
+)
+
+
+@workflow.defn
+class PolicyNamedFallbackGroupChildWorkflowAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await policy_named_fallback_group_agent.run('call the tool')).output
+
+
+async def test_child_workflow_does_not_retry_a_fallback_group_whose_errors_the_retry_policy_names(
+    client: Client,
+) -> None:
+    """A child's retry policy matches a group's members by class name, as it matches the same error raised alone."""
+    workflow_id = 'test_child_workflow_does_not_retry_a_fallback_group_whose_errors_the_retry_policy_names'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PolicyNamedFallbackGroupChildWorkflowAgentWorkflow],
+        plugins=[AgentPlugin(policy_named_fallback_group_agent)],
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                PolicyNamedFallbackGroupChildWorkflowAgentWorkflow.run, id=workflow_id, task_queue=TASK_QUEUE
+            )
+
+    cause = _workflow_failure_cause(exc_info.value)
+    assert (cause.type, cause.non_retryable) == ('FallbackExceptionGroup', True)
     child_id = _child_start(await client.get_workflow_handle(workflow_id).fetch_history()).workflow_id
     child_history = await client.get_workflow_handle(child_id).fetch_history()
     assert child_history.events[0].workflow_execution_started_event_attributes.attempt == 1
@@ -650,14 +858,6 @@ class DelegatingAgentWorkflow:
         return (await delegating_agent.run('delegate this')).output
 
 
-def _scheduled_activity_types(history: WorkflowHistory) -> list[str]:
-    return [
-        event.activity_task_scheduled_event_attributes.activity_type.name
-        for event in history.events
-        if event.HasField('activity_task_scheduled_event_attributes')
-    ]
-
-
 async def test_child_workflow_runs_nested_durable_agent(client: Client) -> None:
     workflow_id = 'test_child_workflow_runs_nested_durable_agent'
     # The agent is also listed in `__pydantic_ai_agents__`; its child workflow is registered once.
@@ -670,8 +870,65 @@ async def test_child_workflow_runs_nested_durable_agent(client: Client) -> None:
     history = await client.get_workflow_handle(workflow_id).fetch_history()
     child_history = await client.get_workflow_handle(_child_start(history).workflow_id).fetch_history()
     # The nested agent's model request is a durable activity in the child's history, not the parent's.
-    assert _scheduled_activity_types(child_history) == ['agent__nested_sub_agent__model_request']
-    assert 'agent__nested_sub_agent__model_request' not in _scheduled_activity_types(history)
+    assert scheduled_activity_types(child_history) == ['agent__nested_sub_agent__model_request']
+    assert 'agent__nested_sub_agent__model_request' not in scheduled_activity_types(history)
+
+
+@workflow.defn
+class SplitWorkersDelegatingWorkflow:
+    # No `__pydantic_ai_agents__`, so the client's `PydanticAIPlugin` registers no activities on the workflow worker.
+    @workflow.run
+    async def run(self) -> str:
+        return (await delegating_agent.run('delegate this')).output
+
+
+async def test_activity_only_worker_registers_no_child_workflows(client: Client) -> None:
+    workflow_id = 'test_activity_only_worker_registers_no_child_workflows'
+    durability = TemporalDurability.from_agent(delegating_agent)
+    assert durability is not None
+    _, child_workflows = worker_registrations(durability)
+    assert child_workflows
+
+    # By default, the plugin registers the agent's child workflow on whatever worker it's attached to.
+    default_config = AgentPlugin(delegating_agent).configure_worker({'workflows': []})
+    assert default_config.get('workflows') == child_workflows  # pyright: ignore[reportUnknownMemberType]
+
+    # An activity-only plugin doesn't record the child workflow as registered in this process, so the workflow-side
+    # guard still fails a run whose workflow worker lacks it. The `worker_registrations` call above recorded it for
+    # the workflow worker below, which registers the child workflow classes itself.
+    registered = set(registered_child_workflow_names)
+    registered_child_workflow_names.clear()
+    try:
+        activity_plugin = AgentPlugin(delegating_agent, register_workflows=False)
+        assert registered_child_workflow_names == set()
+    finally:
+        registered_child_workflow_names.update(registered)
+
+    workflow_worker = Worker(
+        client, task_queue=TASK_QUEUE, workflows=[SplitWorkersDelegatingWorkflow, *child_workflows]
+    )
+    activity_worker = Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        plugins=[activity_plugin, AgentPlugin(sub_agent, register_workflows=False)],
+    )
+    assert workflow_worker.config(active_config=True).get('activities') == []  # pyright: ignore[reportUnknownMemberType]
+    assert activity_worker.config(active_config=True).get('workflows') == []  # pyright: ignore[reportUnknownMemberType]
+
+    # Every activity, in the parent and in the child, can only run on the activity-only worker.
+    async with workflow_worker, activity_worker:
+        result = await client.execute_workflow(
+            SplitWorkersDelegatingWorkflow.run, id=workflow_id, task_queue=TASK_QUEUE
+        )
+
+    assert 'success (no tool calls)' in result
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    child_start = _child_start(history)
+    assert child_start.workflow_type.name == (
+        'agent__delegating_agent__toolset__delegation_tools__call_tool__child_workflow'
+    )
+    child_history = await client.get_workflow_handle(child_start.workflow_id).fetch_history()
+    assert scheduled_activity_types(child_history) == ['agent__nested_sub_agent__model_request']
 
 
 class _ChildWorkflow(Protocol):
@@ -854,3 +1111,89 @@ async def test_parent_cancellation_reaches_child_without_livelock(
         assert isinstance(child_error.value.__cause__, TemporalCancelledError)
     else:
         assert isinstance(child_error.value.__cause__, TemporalCancelledError | TerminatedError)
+
+
+def _fail_attempt(failing_attempts: int) -> None:
+    if workflow.info().attempt <= failing_attempts:
+        raise ApplicationError('The child attempt failed after delegating.')
+
+
+usage_delegate_agent, usage_lead_agent = usage_agents(
+    delegate_name='usage_delegate_agent',
+    lead_name='usage_lead_agent',
+    durability=TemporalDurability[None],
+    child_workflow={
+        'temporal': {
+            'child_workflow': ChildWorkflowConfig(
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=1))
+            )
+        }
+    },
+    fail_attempt=_fail_attempt,
+)
+
+
+@workflow.defn
+class ChildUsageWorkflow:
+    __pydantic_ai_agents__ = [usage_lead_agent, usage_delegate_agent]
+
+    @workflow.run
+    async def run(self, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None) -> str:
+        return await run_lead(usage_lead_agent, prompt, total_tokens_limit, cost_limit)
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'total_tokens_limit', 'cost_limit', 'expected'),
+    [
+        *[('delegate once', tokens, cost, outcome) for tokens, cost, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, None, PARALLEL_OUTCOME),
+        # Only the attempt that succeeded adds its usage.
+        ('fail 1', None, None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
+        (
+            'fail 2',
+            None,
+            None,
+            'ChildWorkflowError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
+        ),
+    ],
+)
+async def test_child_workflow_usage_rolls_up_into_the_parent(
+    client: Client, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None, expected: str
+) -> None:
+    workflow_id = f'test_child_workflow_usage_rolls_up_{prompt}_{total_tokens_limit}_{cost_limit}'.replace(' ', '_')
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow]):
+        result = await client.execute_workflow(
+            ChildUsageWorkflow.run, args=[prompt, total_tokens_limit, cost_limit], id=workflow_id, task_queue=TASK_QUEUE
+        )
+
+    assert result == expected
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_child_workflow_usage_history_recorded_before_the_roll_up_replays(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history without the patch marker replays without the roll-up, even where adding it would trip a limit."""
+    workflow_id = 'test_child_workflow_usage_history_before_roll_up'
+    patched = workflow.patched
+
+    def before_the_roll_up(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:child_workflow_usage' and patched(patch_id)
+
+    with monkeypatch.context() as before:
+        before.setattr(workflow, 'patched', before_the_roll_up)
+        async with Worker(
+            client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+        ):
+            result = await client.execute_workflow(
+                ChildUsageWorkflow.run, args=['delegate once', 50], id=workflow_id, task_queue=TASK_QUEUE
+            )
+
+    assert result == snapshot('usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1')
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

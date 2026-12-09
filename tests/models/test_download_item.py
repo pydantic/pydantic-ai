@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable, Coroutine
+from collections.abc import Sequence
 from unittest.mock import patch
 
 import anyio
@@ -8,17 +8,22 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, VideoUrl
+from pydantic_ai.images.base import ImageGenerationInput, ImageGenerationModel
+from pydantic_ai.images.result import ImageGenerationResult
+from pydantic_ai.images.settings import ImageGenerationSettings
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models import (
     ModelRequestContext,
     ModelRequestParameters,
     UserError,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     download_item,
 )
 from pydantic_ai.models.batch import BatchRequest
 
 from ..conftest import IsInstance, IsStr, try_import
+from .conftest import mock_downloads, serve_images
 
 with try_import() as openai_imports_successful:
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
@@ -34,17 +39,6 @@ with try_import() as openai_imports_successful:
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
-
-
-def _mock_downloads(
-    monkeypatch: pytest.MonkeyPatch,
-    handle_request: Callable[[httpx2.Request], httpx2.Response]
-    | Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
-) -> None:
-    def create_http_client(*, timeout: int) -> httpx2.AsyncClient:
-        return httpx2.AsyncClient(transport=httpx2.MockTransport(handle_request))
-
-    monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client)
 
 
 @pytest.mark.parametrize(
@@ -106,7 +100,7 @@ async def test_download_item_rejects_oversized_body(
             request=request,
         )
 
-    _mock_downloads(monkeypatch, handle_request)
+    mock_downloads(monkeypatch, handle_request)
 
     with (
         patch('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 512),
@@ -123,7 +117,7 @@ def _serve_text_files(monkeypatch: pytest.MonkeyPatch, size: int) -> list[str]:
         downloaded.append(str(request.url))
         return httpx2.Response(200, content=b'x' * size, headers={'content-type': 'text/plain'}, request=request)
 
-    _mock_downloads(monkeypatch, handle_request)
+    mock_downloads(monkeypatch, handle_request)
     return downloaded
 
 
@@ -263,6 +257,61 @@ async def test_download_item_outside_a_model_request_has_no_total(monkeypatch: p
             assert len(downloaded['data']) == 1024
 
 
+async def test_internal_download_requires_a_download_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The library's own download path refuses to run outside a per-request budget, and runs inside one.
+
+    Not a VCR test: the guard is internal and no model request is sent.
+    """
+    _serve_text_files(monkeypatch, 16)
+    item = DocumentUrl(url='https://93.184.215.14/doc0.txt')
+
+    with pytest.raises(RuntimeError, match=r'open one with `_open_request_download_budget\(\)`'):
+        await _download_item(item, data_format='bytes')
+
+    with _open_request_download_budget():
+        assert len((await _download_item(item, data_format='bytes'))['data']) == 16
+
+
+async def test_image_generation_downloads_share_one_total_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each `ImageGenerationModel.generate` call has a download total of its own, with no per-model code.
+
+    Not a VCR test: the files are served locally at sizes set against the total, and the test model sends no request.
+    """
+    images = serve_images(monkeypatch)
+
+    class DownloadingImageModel(ImageGenerationModel):
+        @property
+        def model_name(self) -> str:
+            return 'downloading'  # pragma: no cover
+
+        @property
+        def system(self) -> str:
+            return 'test'  # pragma: no cover
+
+        async def generate(
+            self,
+            prompt: str,
+            *,
+            images: Sequence[ImageGenerationInput] | None = None,
+            settings: ImageGenerationSettings | None = None,
+        ) -> ImageGenerationResult:
+            for image in images or ():
+                assert isinstance(image, ImageUrl)
+                await _download_item(image, data_format='bytes')
+            return ImageGenerationResult(images=[], prompt=prompt, model_name='downloading', provider_name='test')
+
+    class InheritingImageModel(DownloadingImageModel):
+        """A subclass that inherits `generate` keeps its parent's budget, without wrapping it twice."""
+
+    with patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560):
+        for model in (DownloadingImageModel(), InheritingImageModel()):
+            with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
+                await model.generate('draw', images=images)
+            # Two files fit only in a total of this call's own, not in what the failed call left.
+            await model.generate('draw', images=images[:2])
+    assert InheritingImageModel.generate is DownloadingImageModel.generate
+
+
 async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
     """Downloads running at the same time in one request can't each claim what is left of the total.
 
@@ -279,7 +328,7 @@ async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypat
         await both_arrived.wait()
         return httpx2.Response(200, content=b'x' * 1024, headers={'content-type': 'text/plain'}, request=request)
 
-    _mock_downloads(monkeypatch, handle_request)
+    mock_downloads(monkeypatch, handle_request)
     outcomes: list[str] = []
 
     async def download(i: int) -> None:
@@ -397,7 +446,7 @@ async def test_download_item_media_type_precedence(
     def handle_request(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, content=b'\x89PNG', headers=headers, request=request)
 
-    _mock_downloads(monkeypatch, handle_request)
+    mock_downloads(monkeypatch, handle_request)
 
     downloaded_item = await download_item(url, data_format='base64_uri')
     assert downloaded_item == {

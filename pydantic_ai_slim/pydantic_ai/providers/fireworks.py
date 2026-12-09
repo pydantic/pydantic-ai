@@ -1,15 +1,20 @@
 from __future__ import annotations as _annotations
 
 import os
+import re
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.google import google_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import (
     OpenAIJsonSchemaTransformer,
     OpenAIModelProfile,
@@ -30,6 +35,9 @@ else:
         AsyncHTTPClient as _OpenAIHTTPClient,
         _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
+
+
+_FIREWORKS_P_VERSION_RE = re.compile(r'(?<=\d)p(?=\d)')
 
 
 class FireworksProvider(_OpenAISDKProvider):
@@ -69,10 +77,13 @@ class FireworksProvider(_OpenAISDKProvider):
                     profile = profile_func(model_name)
                     break
 
-        # Fireworks spells GLM-5.3 `glm-5p3`, and also serves it through routers, e.g. `accounts/fireworks/routers/glm-5p3-fast`.
+        # Fireworks spells version dots as `p` (`glm-5p3`, `kimi-k2p6`), and also serves models through routers,
+        # e.g. `accounts/fireworks/routers/glm-5p3-fast`. The name sent on the wire keeps Fireworks' spelling.
         model_name = model_name.removeprefix('accounts/fireworks/routers/')
         if model_name.startswith('glm-5p3'):
             profile = _glm_5_3_schema_profile(model_name.replace('glm-5p3', 'glm-5.3', 1))
+        elif model_name.startswith('kimi-'):
+            profile = moonshotai_model_profile(_FIREWORKS_P_VERSION_RE.sub('.', model_name))
 
         # As the Fireworks API is OpenAI-compatible, let's assume we also need OpenAIJsonSchemaTransformer,
         # unless json_schema_transformer is set explicitly.
@@ -89,10 +100,12 @@ class FireworksProvider(_OpenAISDKProvider):
     def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, openai_client: AsyncOpenAI | None = None) -> None: ...
@@ -100,11 +113,12 @@ class FireworksProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('FIREWORKS_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(

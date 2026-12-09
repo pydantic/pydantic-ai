@@ -13,6 +13,7 @@ import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.messages import (
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -28,12 +29,10 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeReplStore, CodeModeToolset
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.code_mode.repl_store import MemoryReplStore
 
 from .._recording_durability import RecordingDurability
-
-READINESS_WAIT_TIMEOUT = 10
-"""Seconds to wait for a background tool to reach a step; generous so loaded xdist workers do not flake."""
 
 
 def add(a: int, b: int) -> int:
@@ -93,6 +92,17 @@ def foreign(state: bytes) -> bytes:
     return b'not a monty dump'
 
 
+def with_record(record: bytes | None) -> Callable[[bytes], bytes]:
+    """Replace a saved state's file record line with `record`, or cut the state off before it when `None`."""
+
+    def damage(state: bytes) -> bytes:
+        header, limits, _record, dump = state.split(b'\n', 3)
+        prefix = header + b'\n' + limits + b'\n'
+        return prefix + b'[]' if record is None else prefix + record + b'\n' + dump
+
+    return damage
+
+
 def agent_with(
     store: CodeModeReplStore[None], scripts: Mapping[str, Mapping[str, object]] = SCRIPTS, *, eager: bool = False
 ) -> Agent[None, str]:
@@ -115,6 +125,30 @@ def snippet_agent(store: CodeModeReplStore[None], snippets: Sequence[Mapping[str
     return agent
 
 
+def picture() -> ImageUrl:
+    """Return a picture."""
+    return ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+
+def kept_file_agent(store: CodeModeReplStore[None]) -> tuple[Agent[None, str], list[object]]:
+    """An agent whose `keep` run keeps a tool's file in the REPL and whose `return` run returns it.
+
+    Also returns the `run_code` results the model was sent.
+    """
+    seen: list[object] = []
+    scripts = {'keep': {'code': 'p = await picture()'}, 'return': {'code': 'p'}}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        if isinstance(part, ToolReturnPart):
+            seen.append(part.content)
+        return _reply(messages, scripts)
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[CodeMode[None](repl_store=store)])
+    agent.tool_plain(picture)
+    return agent, seen
+
+
 class TestCodeModeReplStore:
     @pytest.mark.parametrize('eager', [False, True])
     async def test_state_carries_over_to_the_next_run(self, eager: bool) -> None:
@@ -128,6 +162,28 @@ class TestCodeModeReplStore:
         fresh = (await agent.run('get', conversation_id='c2')).output
         assert fresh.startswith('retry: Type error') and '`x` used when not defined' in fresh
         assert store.loads == ['c1', 'c1', 'c2']
+
+    async def test_a_file_kept_in_the_repl_is_returned_as_a_file_in_the_next_run(self) -> None:
+        store = MemoryReplStore()
+        agent, seen = kept_file_agent(store)
+
+        await agent.run('keep', conversation_id='c1')
+        await agent.run('return', conversation_id='c1')
+
+        assert seen[-1] == ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+    async def test_a_state_saved_without_a_file_record_returns_its_files_as_data(self) -> None:
+        store = MemoryReplStore()
+        agent, seen = kept_file_agent(store)
+        await agent.run('keep', conversation_id='c1')
+        # A state saved before the file record was kept: the v1 header, and no record line.
+        header, limits, _record, dump = store.states['c1'].split(b'\n', 3)
+        assert header + b'\n' == b'pydantic-ai-harness code-mode REPL v2\n'
+        store.states['c1'] = b'pydantic-ai-harness code-mode REPL v1\n' + limits + b'\n' + dump
+
+        await agent.run('return', conversation_id='c1')
+
+        assert isinstance(seen[-1], dict) and seen[-1]['kind'] == 'image-url'
 
     async def test_streamed_statements_run_in_the_restored_repl(self) -> None:
         store = MemoryReplStore()
@@ -177,6 +233,10 @@ class TestCodeModeReplStore:
         [
             pytest.param(truncated, 'could not restore the saved REPL state', id='truncated'),
             pytest.param(foreign, 'saved in another format', id='foreign'),
+            pytest.param(with_record(b'['), 'saved in another format', id='record_not_json'),
+            pytest.param(with_record(b'{}'), 'saved in another format', id='record_not_a_list'),
+            pytest.param(with_record(b'[1]'), 'saved in another format', id='record_not_digests'),
+            pytest.param(with_record(None), 'saved in another format', id='record_without_dump'),
         ],
     )
     async def test_unloadable_state_starts_a_fresh_repl(
@@ -314,9 +374,12 @@ class TestCodeModeReplStore:
     async def test_a_save_past_the_timeout_is_abandoned(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A timeout already spent stops the save before it reaches the store, as a hung dump or store would be."""
+        """A save still running when the timeout passes is abandoned, so a store that stops responding keeps nothing.
+
+        The store hangs because the dump alone may finish before the cancellation reaches it.
+        """
         monkeypatch.setattr('pydantic_ai_harness.code_mode._repl_store.SAVE_TIMEOUT_SECONDS', 0)
-        store = MemoryReplStore()
+        store = MemoryReplStore(save_hangs=True)
         agent = agent_with(store)
 
         with caplog.at_level(logging.WARNING):

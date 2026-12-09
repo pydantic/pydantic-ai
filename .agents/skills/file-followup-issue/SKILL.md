@@ -83,6 +83,7 @@ Confirm labels against the [checked-in catalog](../pushing-commits-to-the-repo/l
   This explicitly requests Pydanty triage, which team-authored issues otherwise skip.
 - **Immediate work:** create with `--assignee <maintainer-login> --label pydanty:skip`.
   Assign the human maintainer who owns the work. The label suppresses Pydanty triage and `retry-pr` triggers.
+  Without triage, the issue gets no priority: add one `p:` label. The `p:` label is the priority; don't put it in the title.
   Carry that ownership onto the PR using the [PR skill](../pushing-commits-to-the-repo/SKILL.md#carry-maintainer-ownership-onto-the-pr).
 
 Do not apply these maintainer routes for an external contributor. External contributors cannot

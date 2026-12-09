@@ -38,19 +38,21 @@ from openai.types.chat.completion_create_params import (
 from openai.types.shared import ReasoningEffort
 from pydantic import JsonValue, ValidationError
 
-from ... import UnexpectedModelBehavior, _utils, usage
+from ... import _utils, usage
 from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
 from ..._http import to_httpx2_timeout
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
+    has_yaml_structured_suffix as _has_yaml_structured_suffix,
+    is_str_dict as _is_str_dict,
     is_text_like_media_type as _is_text_like_media_type,
     now_utc as _now_utc,
     number_to_datetime,
 )
-from ...exceptions import UserError
+from ..._warnings import alias_deprecated_hooks
+from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
 from ...messages import (
     AudioUrl,
     BinaryContent,
@@ -82,17 +84,18 @@ from ...messages import (
     VideoUrl,
 )
 from ...native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, WebSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole, validate_openai_profile
 from ...providers import Provider, infer_provider
-from ...settings import CacheSetting, ModelSettings
+from ...settings import CacheSetting, ModelSettings, ThinkingLevel
 from ...tools import ToolDefinition
 from .. import (
     Model,
     ModelRequestParameters,
     OpenAIChatCompatibleProvider,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -100,7 +103,6 @@ from .. import (
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from .._decode_errors import map_decode_errors
 from .._sdk_retries import with_max_retries
@@ -131,8 +133,13 @@ from ._citations import map_chat_content
 from ._errors import check_azure_content_filter, is_azure, map_api_errors
 from ._model_names import OpenAIModelName
 from ._model_response_streaming import ModelResponseStreamedResponse
-from ._reasoning import drop_sampling_params_for_reasoning, reasoning_active, resolve_openai_thinking_effort
-from ._response_fields import map_usage
+from ._reasoning import (
+    drop_sampling_params_for_reasoning,
+    reasoning_active,
+    resolve_openai_thinking_effort,
+    supports_reasoning_effort_none,
+)
+from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
 from ._settings import (
     OpenAIChatModelSettings,
     drop_unsupported_params,
@@ -191,6 +198,19 @@ def merge_leading_system_messages(
     return [merged, *openai_messages[leading_count:]]
 
 
+_CHAT_AUDIO_FORMATS: dict[str, Literal['wav', 'mp3']] = {
+    'audio/wav': 'wav',
+    'audio/x-wav': 'wav',
+    'audio/mpeg': 'mp3',
+    'audio/mp3': 'mp3',
+}
+"""The audio Chat Completions' `input_audio` takes, by media type."""
+
+
+def _chat_audio_format_error(media_type: str) -> str:
+    return f'OpenAI Chat Completions takes WAV and MP3 audio only, not {media_type!r}.'
+
+
 def system_prompt_message(role: OpenAISystemPromptRole | None, content: str) -> chat.ChatCompletionMessageParam:
     """A system prompt or instruction as a message with the role the profile sends them as, `'system'` by default."""
     if role == 'developer':
@@ -231,24 +251,37 @@ def backfill_sent_thinking_field(
             message[sent_field] = ''
 
 
+_DEPRECATED_HOOKS = {'_validate_completion': 'validate_completion', '_streamed_response_cls': 'streamed_response_cls'}
+"""The hooks `OpenAIChatModel` renamed from a private name, by their old name."""
+
+
 @dataclass(init=False)
 class OpenAIChatModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI API.
 
     Internally, this uses the [OpenAI Python client](https://github.com/openai/openai-python) to interact with the API.
 
-    Apart from `__init__`, all methods are private or match those of the base class.
+    Apart from `__init__`, all methods are private or match those of the base class, except the hooks
+    [`validate_completion`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion] and
+    [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls], which subclasses may
+    override to work with an OpenAI-compatible server whose responses don't match the OpenAI schema.
     """
 
-    # Chat Completions has no video content part.
+    # Chat Completions has no video content part, and `input_audio` takes only WAV and MP3.
     _unsupported_file_inputs = frozenset({'video'})
+    _supported_media_types = {'audio': frozenset({'audio/wav', 'audio/mpeg'})}
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset({'top_k'})
 
     _model_name: OpenAIModelName = field(repr=False)
     _provider: Provider[AsyncOpenAI] = field(repr=False)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
     def __init__(
         self,
@@ -315,12 +348,19 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         return super()._no_batch_api_message()
 
     def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
-        """Leave the `'12h'` cache retention out of `supported_cache_retentions`, before the user's `profile=` applies.
+        """Turn off what Chat Completions doesn't serve, before the user's `profile=` applies.
 
-        Chat Completions rejects `prompt_cache_options.ttl='12h'` with a 400 (verified live on every GPT-5.6, GPT-6
-        and GPT-6.1 model), while the Responses API on the same models accepts it, and the providers declare their
-        tiers per model rather than per API.
+        `supports_compaction_on_demand` is off: `OpenAIProvider` sets it for the Responses API's compaction endpoint,
+        Chat Completions has none, and `OpenAIChatModel` doesn't implement `compact_messages`. The `'12h'` cache
+        retention is left out of `supported_cache_retentions`: Chat Completions rejects `prompt_cache_options.ttl='12h'`
+        with a 400 (verified live on every GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 model), while the Responses API on the same
+        models accepts it, and the providers declare their tiers per model rather than per API.
+
+        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
         """
+        profile = merge_profile(profile, ModelProfile(supports_compaction_on_demand=False))
+        if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
+            profile = merge_profile(profile, ModelProfile(deprecation=None))
         retentions = profile.get('supported_cache_retentions', ())
         if '12h' not in retentions:
             return profile
@@ -376,10 +416,23 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 _profile,
                 ModelProfile(supported_document_media_types=document_media_types & TEXT_DOCUMENT_MEDIA_TYPES),
             )
-        if not _profile.get('openai_chat_supports_web_search', False):
+        if not self._supports_web_search(_profile):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
+        if (provider := self.provider) is not None and (
+            provider.name == 'openai' or is_azure(provider.client, provider.name)
+        ):
+            # The OpenAI profile allows image output for models that generate images through the Responses API's image
+            # generation tool, which OpenAI's Chat Completions doesn't offer.
+            _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
         return cast(OpenAIModelProfile, _profile)
+
+    def _supports_web_search(self, profile: ModelProfile) -> bool:
+        """Whether the model sends `WebSearchTool`, given its resolved profile.
+
+        This method may be overridden by subclasses of `OpenAIChatModel` whose API declares web search another way.
+        """
+        return profile.get('openai_chat_supports_web_search', False)
 
     def prepare_request(
         self,
@@ -389,7 +442,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # Check for WebSearchTool before base validation to provide a helpful error message
         if (
             any(isinstance(tool, WebSearchTool) for tool in model_request_parameters.native_tools)
-            and not self.profile.get('openai_chat_supports_web_search', False)
+            and not self._supports_web_search(self.profile)
             and not any(t.unless_native == 'web_search' for t in model_request_parameters.function_tools)
         ):
             raise UserError(
@@ -442,7 +495,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if thinking is None:
             return OMIT
         if thinking is False and 'openai_chat_thinking_false_body' in self.profile:
-            # The profile's body fields stand in for `reasoning_effort`; see `_thinking_false_extra_body`.
+            # The profile's body fields stand in for `reasoning_effort`; see `_chat_extra_body`.
             return OMIT
         effort = resolve_openai_thinking_effort(
             thinking,
@@ -450,25 +503,6 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             supports_max=self.profile.get('openai_chat_supports_max_reasoning_effort', False),
         )
         return OMIT if effort is None else effort
-
-    def _thinking_false_extra_body(
-        self,
-        model_settings: OpenAIChatModelSettings,
-        model_request_parameters: ModelRequestParameters,
-    ) -> object | None:
-        """The request's `extra_body`, plus the profile's `openai_chat_thinking_false_body` fields for `thinking=False`.
-
-        Keys the caller set in `extra_body` win, and nothing is added when `openai_reasoning_effort` is set.
-        """
-        extra_body = model_settings.get('extra_body')
-        thinking_false_body = self.profile.get('openai_chat_thinking_false_body')
-        if (
-            thinking_false_body is None
-            or model_request_parameters.thinking is not False
-            or model_settings.get('openai_reasoning_effort')
-        ):
-            return extra_body
-        return {**thinking_false_body, **cast(dict[str, Any], extra_body or {})}
 
     @asynccontextmanager
     async def request_stream(
@@ -525,6 +559,29 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         web_search_options = self._get_web_search_options(model_request_parameters)
         profile = self.profile
 
+        # A flagged model rejects any request that sends tools while reasoning is on, output tools included, with a
+        # 400 pointing at `/v1/responses` or `reasoning_effort='none'`. `thinking=False` maps to `'none'` only where
+        # the model accepts it; elsewhere it maps to the lowest effort, which the API rejects too. The error is the
+        # category of that 400, so `FallbackModel` and `except ModelAPIError` handle it as they handle the 400.
+        if (
+            tools
+            and profile.get('openai_chat_function_tools_require_reasoning_off', False)
+            and reasoning_active(profile, model_settings, model_request_parameters)
+        ):
+            remedy = ''
+            if supports_reasoning_effort_none(profile):
+                # An explicit `openai_reasoning_effort` wins over `thinking`, so `thinking=False` alone wouldn't help.
+                remedy = (
+                    ", or set `openai_reasoning_effort='none'`"
+                    if model_settings.get('openai_reasoning_effort') is not None
+                    else ', or disable reasoning with `thinking=False`'
+                )
+            raise ModelRequestRejectedError(
+                self.model_name,
+                f'OpenAI rejects tools, output tools included, while reasoning is enabled on {self.model_name!r} over '
+                f'Chat Completions. Use `OpenAIResponsesModel`{remedy} instead.',
+            )
+
         openai_messages = await self._map_messages(messages, model_request_parameters, model_settings=model_settings)
         self._finalize_cache_breakpoints(tools, openai_messages)
 
@@ -569,6 +626,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                     seed=model_settings.get('seed', OMIT),
                     reasoning_effort=self._translate_thinking(model_settings, model_request_parameters),
                     user=model_settings.get('openai_user', OMIT),
+                    safety_identifier=model_settings.get('openai_safety_identifier', OMIT),
                     web_search_options=web_search_options or OMIT,
                     # The SDK types `ultrafast` as Responses-only; rejecting it is left to the API.
                     service_tier=cast(Any, resolve_openai_service_tier(model_settings)),
@@ -591,17 +649,31 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                         'ChatPromptCacheOptions | Omit', model_settings.get('openai_prompt_cache_options', OMIT)
                     ),
                     extra_headers=extra_headers,
-                    extra_body=self._thinking_false_extra_body(model_settings, model_request_parameters),
+                    extra_body=_chat_extra_body(self.profile, model_settings, model_request_parameters.thinking),
                 )
             except APIStatusError as e:
+                # A status a retrying transport gave up on arrives as `httpx2.HTTPStatusError` instead, which isn't
+                # checked here: it stays a `ModelHTTPError`, so fallback moves on to the next model, see
+                # https://github.com/pydantic/pydantic-ai/pull/11934.
                 if model_response := check_azure_content_filter(e, self.client, self.system, self.model_name):
                     return model_response
                 raise
 
-    def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
-        """Hook that validates chat completions before processing.
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+        """Validate a non-streamed chat completion before it's mapped to a `ModelResponse`.
 
-        This method may be overridden by subclasses of `OpenAIChatModel` to apply custom completion validations.
+        Override this in a subclass when an OpenAI-compatible server returns a response that doesn't match the OpenAI
+        schema even after the leniency of [`LenientChatCompletion`][pydantic_ai.models.openai.LenientChatCompletion]:
+        repair the payload, then validate it. The default validates `response.model_dump(warnings=False)` as a
+        `LenientChatCompletion`, which raises a `ValidationError` that ends the run with a
+        [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError] if the payload doesn't match.
+
+        Args:
+            response: The chat completion as parsed by the OpenAI SDK, which doesn't validate it.
+
+        Returns:
+            A `LenientChatCompletion` (or a subclass) built from the possibly repaired payload, for example with
+            `LenientChatCompletion.model_validate(payload)` after editing `response.model_dump(warnings=False)`.
         """
         return LenientChatCompletion.model_validate(response.model_dump(warnings=False))
 
@@ -621,6 +693,16 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         This method may be overridden by subclasses of `OpenAIChatModel` to apply custom mappings.
         """
         return map_provider_details(response.choices[0])
+
+    def _first_choice(self, response: chat.ChatCompletion) -> chat_completion.Choice:
+        """The completion's first choice, or a `ModelEmptyResponseError` if it has none."""
+        if not response.choices:
+            raise ModelEmptyResponseError(
+                self.model_name,
+                f'Empty response from {self.system} chat completions endpoint: no choices',
+                body=response.model_dump(warnings=False),
+            )
+        return response.choices[0]
 
     def _unmapped_provider_details(
         self, response: chat.ChatCompletion, content_parts: list[object], *, include: bool
@@ -652,8 +734,10 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # * if the endpoint returns plain text, the return type is a string
         # Thus we validate it fully here.
         if not isinstance(response, chat.ChatCompletion):
-            raise UnexpectedModelBehavior(
-                f'Invalid response from {self.system} chat completions endpoint, expected JSON data'
+            raise ModelInvalidResponseError(
+                self.model_name,
+                f'Invalid response from {self.system} chat completions endpoint, expected JSON data',
+                body=response,
             )
 
         timestamp = _now_utc()
@@ -667,11 +751,17 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         content_parts = raw_non_text_content_parts(response)
 
         try:
-            response = self._validate_completion(response)
+            response = self.validate_completion(response)
         except ValidationError as e:
-            raise UnexpectedModelBehavior(f'Invalid response from {self.system} chat completions endpoint: {e}') from e
+            raise ModelInvalidResponseError(
+                self.model_name,
+                f'Invalid response from {self.system} chat completions endpoint: {e}',
+                # The completion as the SDK built it, without validating it, after the `created` and `finish_reason`
+                # fill-ins above.
+                body=response.model_dump(warnings=False),
+            ) from e
 
-        choice = response.choices[0]
+        choice = self._first_choice(response)
         finish_reason = self._map_finish_reason(choice.finish_reason)
         if missing_finish_reason:
             # Restore the missing value after validation, so it's not reported as the provider's.
@@ -704,10 +794,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 provider_name=self._provider.name,
                 provider_url=self._provider.base_url,
                 canonical_system=self._canonical_system_stamp,
+                pricing_provider=self._pricing_provider_stamp,
                 finish_reason='content_filter',
             )
 
-        items: list[ModelResponsePart] = []
+        items = self._process_native_tool_calls(choice.message)
 
         if thinking_parts := self._process_thinking(choice.message):
             items.extend(thinking_parts)
@@ -739,14 +830,22 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
             finish_reason=finish_reason,
         )
+
+    def _process_native_tool_calls(self, message: chat.ChatCompletionMessage) -> list[ModelResponsePart]:
+        """Hook that maps the native tool calls the API ran before it answered, and their thinking, to parts.
+
+        This method may be overridden by subclasses of `OpenAIChatModel` whose API returns these calls.
+        """
+        return []
 
     def _fill_missing_finish_reason(self, response: chat.ChatCompletion) -> bool:
         """Fill in the finish reason of a response that came without one, and say whether it did."""
         # Some OpenAI-compatible providers omit the finish reason (e.g. local Ollama) or send an empty one (e.g. Snowflake
         # Cortex), which fails validation. The response is treated as `_missing_finish_reason` says, like a stream that
-        # ends without one (subclasses may also handle an empty one in `_validate_completion`), but that's not reported
+        # ends without one (subclasses may also handle an empty one in `validate_completion`), but that's not reported
         # as the provider's value.
         if not response.choices or (choice := response.choices[0]).finish_reason:
             return False
@@ -833,15 +932,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             first_chunk = await peekable_response.peek()
         if isinstance(first_chunk, _utils.Unset):
-            raise UnexpectedModelBehavior(  # pragma: no cover
-                'Streamed response ended without content or tool calls'
-            )
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         # When using Azure OpenAI and a content filter is enabled, the first chunk will contain a `''` model name,
         # so we set it from a later chunk in `OpenAIChatStreamedResponse`.
         model_name = first_chunk.model or self.model_name
 
-        streamed_response = self._streamed_response_cls(
+        streamed_response = self.streamed_response_cls(
             model_request_parameters=model_request_parameters,
             _model_name=model_name,
             _model_profile=self.profile,
@@ -852,18 +949,24 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             _model_settings=model_settings,
         )
         streamed_response.canonical_system = self._canonical_system_stamp
+        streamed_response.pricing_provider = self._pricing_provider_stamp
         return streamed_response
 
     @property
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
-        """Returns the `StreamedResponse` type that will be used for streamed responses.
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+        """The `StreamedResponse` type used for streamed responses.
 
-        This method may be overridden by subclasses of `OpenAIChatModel` to provide their own `StreamedResponse` type.
+        Override this in a subclass to return your own subclass of
+        [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], for example one that repairs
+        non-conforming chunks in [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
         """
         return OpenAIStreamedResponse
 
     def _map_usage(self, response: chat.ChatCompletion) -> usage.RequestUsage:
-        return map_usage(response, self._provider.name, self._provider.base_url, self.model_name)
+        request_usage = map_usage(response, self._provider.name, self._provider.base_url, self.model_name)
+        if self.profile.get('openai_chat_completion_tokens_omit_reasoning', False):
+            add_reasoning_tokens_omitted_from_completion_tokens(request_usage, response.usage)
+        return request_usage
 
     def _get_tool_choice(
         self,
@@ -940,6 +1043,20 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # `_translate_thinking` sends an explicit effort instead of the one unified `thinking` maps to.
         return ('openai_reasoning_effort',) if model_settings.get('openai_reasoning_effort') else ()
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_chat_extra_body` lets keys the request sets in `extra_body` win over the profile's fields that hide
+        # thinking for `thinking_summary=False`.
+        omit_thinking = self.profile.get('openai_chat_thinking_summary_false_body')
+        extra_body = model_settings.get('extra_body')
+        if (
+            model_settings.get('thinking_summary') is False
+            and omit_thinking
+            and _is_str_dict(extra_body)
+            and any(key in extra_body for key in omit_thinking)
+        ):
+            return ('extra_body',)
+        return ()
+
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
         return bool(self._settings_overriding_thinking(model_settings))
 
@@ -948,7 +1065,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     ) -> bool:
         """Allow provider subclasses to express conditional forcing support.
 
-        Overrides should raise `UserError` when the user explicitly requested forcing.
+        Overrides should raise `UserError` when the user explicitly requested forcing, or
+        `ModelRequestRejectedError` where the API would reject the request.
         """
         return support_openai_tool_forcing(
             self.model_name,
@@ -989,15 +1107,14 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     def _auto_thinking_field(self, part: ThinkingPart) -> str | None:
         """The custom field `part` goes back in under `openai_chat_send_back_thinking_parts='auto'`, or `None` for tags.
 
-        It goes back in a field when it came from a custom field of this same provider. `id='content'` means it came
-        from tags in the content, not a custom field.
+        It goes back in a field when it came from this same provider and its id is the profile's
+        `openai_chat_thinking_field`, or, with none set, `reasoning` or `reasoning_content`. Any other id is not a
+        field: `id='content'` marks thinking parsed from tags, and an `OpenAIResponsesModel` reasoning item id
+        (`rs_...`) shares this provider's `system`.
         """
         custom_field = self.profile.get('openai_chat_thinking_field', None)
-        if (
-            part.id
-            and part.id != 'content'
-            and part.provider_name == self.system
-            and (not custom_field or part.id == custom_field)
+        if part.provider_name == self.system and part.id in (
+            (custom_field,) if custom_field else ('reasoning', 'reasoning_content')
         ):
             return part.id
         return None
@@ -1038,7 +1155,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                     self._map_response_thinking_part(item)
                 elif isinstance(item, ToolCallPart):
                     self._map_response_tool_call_part(item)
-                elif isinstance(item, NativeToolCallPart | NativeToolReturnPart):  # pragma: no cover
+                elif isinstance(item, NativeToolCallPart | NativeToolReturnPart):
                     self._map_response_builtin_part(item)
                 elif isinstance(item, FilePart):  # pragma: no cover
                     self._map_response_file_part(item)
@@ -1100,8 +1217,6 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             profile = self._model.profile
             include_method = profile.get('openai_chat_send_back_thinking_parts', 'auto')
 
-            # Auto-detect: if thinking came from a custom field and from the same provider, use field mode
-            # id='content' means it came from tags in content, not a custom field
             if include_method == 'auto':
                 if field := self._model._auto_thinking_field(item):
                     # Store both content and field name for later use in _into_message_param
@@ -1126,7 +1241,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         def _map_response_thinking_as_text(self, item: ThinkingPart) -> None:
             text, carry_in_user_turn = render_replayed_thinking(item.content, self._model.profile)
-            if not carry_in_user_turn:
+            if not carry_in_user_turn and item.content:
                 self.texts.append(text)
             elif item.content:
                 # An empty wrapper in the user turn would tell the model the assistant thought nothing.
@@ -1395,14 +1510,25 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if metadata := item.vendor_metadata:
             image_url['detail'] = metadata.get('detail', 'auto')
         if item.force_download:
-            image_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            image_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url['url'] = image_content['data']
         return ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
+
+    @staticmethod
+    def _is_inlined_as_text(item: BinaryContent) -> bool:
+        """Whether `item` is inlined as a text block.
+
+        An `image/*+yaml` type is an image, and a `+yaml` type Pydantic AI's media type table has an extension for is a
+        document: both keep their own part.
+        """
+        return _is_text_like_media_type(item.media_type) or (
+            _has_yaml_structured_suffix(item.media_type) and not item.is_image and not item.is_document
+        )
 
     async def _map_binary_content_item(self, item: BinaryContent) -> ChatCompletionContentPartParam:
         """Map a BinaryContent item to a chat completion content part."""
         profile = self.profile
-        if _is_text_like_media_type(item.media_type):
+        if self._is_inlined_as_text(item):
             # Inline text-like binary content as a text block
             return self._inline_text_file_part(
                 item.data.decode('utf-8'),
@@ -1415,11 +1541,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 image_url['detail'] = metadata.get('detail', 'auto')
             return ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
         elif item.is_audio:
-            assert item.format in ('wav', 'mp3')
+            audio_format = _CHAT_AUDIO_FORMATS.get(item.media_type)
+            if audio_format is None:
+                raise UserError(_chat_audio_format_error(item.media_type))
             if profile.get('openai_chat_audio_input_encoding', 'base64') == 'uri':
-                audio = InputAudio(data=item.data_uri, format=item.format)
+                audio = InputAudio(data=item.data_uri, format=audio_format)
             else:
-                audio = InputAudio(data=item.base64, format=item.format)
+                audio = InputAudio(data=item.base64, format=audio_format)
             return ChatCompletionContentPartInputAudioParam(input_audio=audio, type='input_audio')
         elif item.is_document:
             if not profile.get('openai_chat_supports_document_input', True):
@@ -1438,22 +1566,34 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     async def _map_audio_url_item(self, item: AudioUrl) -> ChatCompletionContentPartInputAudioParam:
         """Map an AudioUrl to a chat completion audio content part."""
+        # Checked before downloading, by the same table as binary audio, so a format the API won't take is refused
+        # without fetching it.
+        audio_format = _CHAT_AUDIO_FORMATS.get(item.media_type)
+        if audio_format is None:
+            raise UserError(_chat_audio_format_error(item.media_type))
         profile = self.profile
         data_format = 'base64_uri' if profile.get('openai_chat_audio_input_encoding', 'base64') == 'uri' else 'base64'
-        downloaded_item = await download_item(item, data_format=data_format, type_format='extension')
-        assert downloaded_item['data_type'] in (
-            'wav',
-            'mp3',
-        ), f'Unsupported audio format: {downloaded_item["data_type"]}'
-        audio = InputAudio(data=downloaded_item['data'], format=downloaded_item['data_type'])
+        downloaded_item = await _download_item(item, data_format=data_format, type_format='extension')
+        audio = InputAudio(data=downloaded_item['data'], format=audio_format)
         return ChatCompletionContentPartInputAudioParam(input_audio=audio, type='input_audio')
+
+    def _sends_file_url(self, item: DocumentUrl) -> bool:
+        """Whether `item` goes out as its URL rather than downloaded.
+
+        OpenAI Chat API's FileFile only supports base64-encoded data, not URLs. Some providers (e.g., OpenRouter)
+        support URLs via the profile flag.
+        """
+        return not item.force_download and self.profile.get('openai_chat_supports_file_urls', False)
+
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        if isinstance(item, BinaryContent):
+            return self._is_inlined_as_text(item)
+        return not self._sends_file_url(item) and _is_text_like_media_type(item.media_type)
 
     async def _map_document_url_item(self, item: DocumentUrl) -> ChatCompletionContentPartParam:
         """Map a DocumentUrl to a chat completion content part."""
         profile = self.profile
-        # OpenAI Chat API's FileFile only supports base64-encoded data, not URLs.
-        # Some providers (e.g., OpenRouter) support URLs via the profile flag.
-        if not item.force_download and profile.get('openai_chat_supports_file_urls', False):
+        if self._sends_file_url(item):
             return File(
                 file=FileFile(
                     file_data=item.url,
@@ -1462,7 +1602,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 type='file',
             )
         if _is_text_like_media_type(item.media_type):
-            downloaded_text = await download_item(item, data_format='text')
+            downloaded_text = await _download_item(item, data_format='text')
             return self._inline_text_file_part(
                 downloaded_text['data'],
                 media_type=item.media_type,
@@ -1471,7 +1611,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         else:
             if not profile.get('openai_chat_supports_document_input', True):
                 self._raise_document_input_not_supported_error()
-            downloaded_item = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded_item = await _download_item(item, data_format='base64_uri', type_format='extension')
             return File(
                 file=FileFile(
                     file_data=downloaded_item['data'],
@@ -1574,3 +1714,29 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             text=self._format_inlined_text_file(text, media_type=media_type, identifier=identifier),
             type='text',
         )
+
+
+alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)  # TODO(v3): remove
+
+
+def _chat_extra_body(
+    profile: OpenAIModelProfile, model_settings: OpenAIChatModelSettings, thinking: ThinkingLevel | None
+) -> object:
+    """The request's `extra_body`, over the profile's body fields for `thinking=False` and `thinking_summary=False`.
+
+    Keys the request sets in `extra_body` win. The `thinking=False` fields are left out when `openai_reasoning_effort`
+    is set, since they stand in for it.
+    """
+    extra_body = model_settings.get('extra_body')
+    defaults: dict[str, Any] = {}
+    if thinking is False and not model_settings.get('openai_reasoning_effort'):
+        defaults.update(profile.get('openai_chat_thinking_false_body') or {})
+    if model_settings.get('thinking_summary') is False:
+        defaults.update(profile.get('openai_chat_thinking_summary_false_body') or {})
+    if not defaults:
+        return extra_body
+    if extra_body is None:
+        return defaults
+    if _is_str_dict(extra_body):
+        return {**defaults, **extra_body}
+    return extra_body

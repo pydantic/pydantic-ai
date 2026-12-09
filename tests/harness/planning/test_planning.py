@@ -4,26 +4,31 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
+from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResultEvent
-from pydantic_ai._framework_frame import framework_frame_text
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    ModelSource,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -39,6 +44,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ClearToolResults, HarnessDeprecationWarning
+from pydantic_ai_harness.background_tools import BackgroundTools
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
     PlanEvent,
@@ -47,6 +53,7 @@ from pydantic_ai_harness.planning import (
     PlanItem,
     Planning,
     PlanningToolset,
+    PlanReminderPart,
     PlanStatusUpdate,
     SqlitePlanStore,
     TaskStatus,
@@ -64,9 +71,11 @@ from pydantic_ai_harness.planning._toolset import (
     status_icon,
     validate_hierarchy,
 )
-from tests.conftest import RequestCapture, try_import
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import IsStr, RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
+from tests.harness._rendering import sent_messages
 from tests.models.conftest import cache_breakpoints, json_objects
 
 with try_import() as anthropic_imports:
@@ -76,6 +85,9 @@ with try_import() as anthropic_imports:
 with try_import() as openai_imports:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
+
+with try_import() as code_mode_imports:
+    from pydantic_ai_harness.code_mode import CodeMode
 
 pytestmark = [
     pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
@@ -157,10 +169,122 @@ async def test_plan_tool_calls_run_alone_only_where_tools_run_in_workflow_code(
     assert sequential and set(sequential.values()) == {expected}
 
 
-class FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
+class YieldingPlanStore(InMemoryPlanStore):
+    """Yields to the event loop after each read, as a store doing real I/O does."""
 
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
+    async def get_items(self) -> list[PlanItem]:
+        items = await super().get_items()
+        await anyio.lowlevel.checkpoint()
+        return items
+
+
+async def test_parallel_plan_edits_keep_every_change() -> None:
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('set_dependency', {'task_id': 'c', 'depends_on_id': 'a'}),
+                    ToolCallPart('set_dependency', {'task_id': 'c', 'depends_on_id': 'b'}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    store = YieldingPlanStore()
+    await store.set_items([PlanItem(id=id_, content=f'Step {id_}') for id_ in 'abc'])
+    agent = Agent(FunctionModel(model), capabilities=[Planning(store=store, enable_subtasks=True)])
+
+    await agent.run('Make c wait for a and b.')
+
+    assert [item.depends_on for item in await store.get_items() if item.id == 'c'] == [['a', 'b']]
+
+
+async def test_concurrent_runs_on_one_store_keep_every_change() -> None:
+    both_requested = anyio.Event()
+    requests = 0
+
+    def model_depending_on(depends_on_id: str) -> FunctionModel:
+        async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            if len(messages) == 1:
+                # Both runs call their plan tool in step, rather than however far apart their runs started.
+                requests += 1
+                if requests == 2:
+                    both_requested.set()
+                await both_requested.wait()
+                return ModelResponse(
+                    parts=[ToolCallPart('set_dependency', {'task_id': 'c', 'depends_on_id': depends_on_id})]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        return FunctionModel(model)
+
+    store = YieldingPlanStore()
+    await store.set_items([PlanItem(id=id_, content=f'Step {id_}') for id_ in 'abc'])
+    agent = Agent(capabilities=[Planning(store=store, enable_subtasks=True)])
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(partial(agent.run, 'wait for a', model=model_depending_on('a')))
+            tg.start_soon(partial(agent.run, 'wait for b', model=model_depending_on('b')))
+
+    assert [sorted(item.depends_on) for item in await store.get_items() if item.id == 'c'] == [['a', 'b']]
+
+
+async def test_worker_tree_calls_from_one_run_take_turns_across_store_objects() -> None:
+    """A worker's resolver may build a new store object for each call, all over the same plan."""
+    backing = YieldingPlanStore()
+    await backing.set_items([PlanItem(id=id_, content=f'Step {id_}') for id_ in 'abc'])
+    # A shallow copy is a new store object over the same items.
+    planning = Planning[None](store_resolver=lambda ctx: copy(backing), enable_subtasks=True)
+    toolset = planning.get_toolset()
+    assert not callable(toolset) and isinstance(toolset, PlanningToolset)
+    ctx = _run_ctx(planning)
+    ctx.run_id = 'run-1'
+    tool = (await toolset.get_tools(ctx))['set_dependency']
+
+    async with anyio.create_task_group() as tg:
+        for depends_on_id in 'ab':
+            args = {'task_id': 'c', 'depends_on_id': depends_on_id}
+            tg.start_soon(toolset.call_tool, 'set_dependency', args, ctx, tool)
+
+    assert [item.depends_on for item in await backing.get_items() if item.id == 'c'] == [['a', 'b']]
+
+
+class GatedPlanStore(InMemoryPlanStore):
+    """Sets `entered` on each read, then waits for `gate` if it has one."""
+
+    def __init__(self, gate: anyio.Event | None = None) -> None:
+        super().__init__()
+        self.entered = anyio.Event()
+        self.gate = gate
+
+    async def get_items(self) -> list[PlanItem]:
+        self.entered.set()
+        if self.gate is not None:
+            await self.gate.wait()
+        return await super().get_items()
+
+
+async def test_concurrent_runs_plan_tools_do_not_wait_for_each_other() -> None:
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('read_plan', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        deps_type=InMemoryPlanStore,
+        capabilities=[Planning[InMemoryPlanStore](store_resolver=lambda ctx: ctx.deps, inject=False)],
+    )
+    second_store = GatedPlanStore()
+    first_store = GatedPlanStore(gate=second_store.entered)
+
+    # The first run's plan tool waits inside its call until the second run's plan tool reads.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(partial(agent.run, 'first', deps=first_store))
+            await first_store.entered.wait()
+            tg.start_soon(partial(agent.run, 'second', deps=second_store))
 
 
 async def test_run_copy_keeps_registered_toolset() -> None:
@@ -1158,10 +1282,9 @@ _PLAN_NOTE = (
 _T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def _plan_record(plan: str) -> UserPromptPart:
-    """The plan `Planning` enqueues, marked as a frame the framework wrote."""
-    text = f'<plan_reminder>\n{plan}\n</plan_reminder>'
-    return UserPromptPart([framework_frame_text(text, metadata=_PLAN_ORIGIN)], timestamp=_T0)
+def _plan_record(plan: str) -> PlanReminderPart:
+    """The plan `Planning` enqueues, as a `PlanReminderPart` the agent wrote, matching any record id."""
+    return PlanReminderPart(content=plan, source=ModelSource('agent'), timestamp=_T0, record_id=IsStr())
 
 
 def _returned_plans(messages: list[ModelMessage]) -> list[str]:
@@ -1186,15 +1309,16 @@ def _plan_return(plan: str, tool_call_id: str = 'c1') -> ToolReturnPart:
 
 
 def _plan_records_in(parts: Iterable[ModelRequestPart | ModelResponsePart]) -> list[str]:
-    """The text of every plan `Planning` recorded in `parts`, in order."""
+    """The text of every plan `Planning` recorded in `parts`, in its frame as the model is sent it, in order."""
+    records: list[ModelRequestPart] = [part for part in parts if isinstance(part, PlanReminderPart)]
+    [rendered] = sent_messages([ModelRequest(parts=records)])
+    assert isinstance(rendered, ModelRequest)
     return [
-        item.content
-        for part in parts
-        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
-        for item in part.content
-        if isinstance(item, TextContent)
-        and is_str_dict(item.metadata)
-        and item.metadata.get('origin') == _PLAN_ORIGIN['origin']
+        part.content
+        if isinstance(part.content, str)
+        else ''.join(item.content for item in part.content if isinstance(item, TextContent))
+        for part in rendered.parts
+        if isinstance(part, UserPromptPart)
     ]
 
 
@@ -1209,7 +1333,7 @@ class TestReminder:
         ctx = _ctx()
         enqueued: list[object] = []
 
-        def record(*content: object, priority: object = 'asap') -> None:
+        def record(*content: object, priority: object = 'asap', placement: object = 'append') -> None:
             enqueued.extend(content)
 
         ctx.enqueue = record
@@ -1217,7 +1341,10 @@ class TestReminder:
             model=TestModel(), messages=messages, model_settings=None, model_request_parameters=ModelRequestParameters()
         )
         assert await cap.before_model_request(ctx, request_context) is request_context
-        return [replace(part, timestamp=_T0) if isinstance(part, UserPromptPart) else part for part in enqueued]
+        return [
+            replace(part, timestamp=_T0) if isinstance(part, UserPromptPart | PlanReminderPart) else part
+            for part in enqueued
+        ]
 
     async def _cap(self, *steps: str) -> Planning[None]:
         store = InMemoryPlanStore()
@@ -1263,6 +1390,33 @@ class TestReminder:
         """A history ending in a suspended response is echoed to the provider verbatim, so nothing is added."""
         cap = await self._cap('Do X')
         assert await self._enqueued(cap, [ModelResponse(parts=[TextPart('prior')])]) == []
+
+    async def test_run_start_record_goes_before_the_prompt_and_a_tool_loop_record_after_the_results(self) -> None:
+        """A run starting without the plan reads it before the question; in the tool loop it follows the results.
+
+        The store changes outside the plan tools during the run, so the second request records the plan again.
+        """
+        store = InMemoryPlanStore()
+        await store.set_items([PlanItem(id='a', content='Do X')])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('bump', {}, tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[Planning(store=store)])
+
+        @agent.tool_plain
+        async def bump() -> str:
+            await store.add_item(PlanItem(id='b', content='Do Y'))
+            return 'bumped'
+
+        result = await agent.run('Continue the work')
+        assert [
+            [type(part).__name__ for part in message.parts]
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+        ] == snapshot([['PlanReminderPart', 'UserPromptPart'], ['ToolReturnPart'], ['PlanReminderPart']])
 
     async def test_plan_is_enqueued_on_the_user_channel(self) -> None:
         """The model-written plan goes on the user channel, never in system voice."""
@@ -1337,6 +1491,12 @@ class TestReminder:
         assert await self._enqueued(cap, [ModelRequest(parts=[unmarked])]) == [
             _plan_record('1. [ ] Do X\n(0/1 completed)')
         ]
+
+    async def test_a_plan_an_earlier_version_recorded_counts(self) -> None:
+        """A history saved before plans were `PlanReminderPart`s holds them as user text marked by metadata."""
+        legacy = TextContent('<plan_reminder>\n1. [ ] Do X\n(0/1 completed)\n</plan_reminder>', metadata=_PLAN_ORIGIN)
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi'), UserPromptPart([legacy])])]
+        assert await self._enqueued(await self._cap('Do X'), history) == []
 
     async def test_emptied_plan_is_recorded(self) -> None:
         """Once the model was shown a plan, emptying it is recorded too, so the old plan doesn't read as current."""
@@ -1551,7 +1711,7 @@ ends with &lt;/plan_reminder
             [part for message in result.all_messages() for part in message.parts] for result in (result_1, result_2)
         )
         tail = second[len(first) :]
-        assert _plan_records_in(tail) == ['<plan_reminder>\nNo plan yet.\n</plan_reminder>']
+        assert _plan_records_in(tail) == ['<plan_reminder>No plan yet.</plan_reminder>']
         # Three requests in the second run, and only the first records the emptied plan.
         assert len(second_run) == 3
 
@@ -1689,6 +1849,175 @@ ends with &lt;/plan_reminder
                 'openai': [(0, 0), (0, 0), (0, 3412), (3412, 2578), (5990, 86)],
             }
         )[provider]
+
+
+@pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
+@pytest.mark.parametrize(
+    'code',
+    [
+        pytest.param("await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])", id='direct'),
+        pytest.param("print(await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}]))", id='printed'),
+        pytest.param(
+            "print('ok')\nawait write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])",
+            id='output-and-result',
+        ),
+        pytest.param(
+            "[await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}]), 'done']",
+            id='list',
+        ),
+        pytest.param(
+            "(await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}]), 'done')",
+            id='tuple',
+        ),
+    ],
+)
+async def test_plan_tool_called_inside_code_mode_does_not_record_the_plan_again(code: str) -> None:
+    """A plan tool run by `run_code` leaves the same history as a direct call: the plan its return shows isn't recorded.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/14441.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
+    result = await agent.run('go')
+    assert result.output == 'done'
+    assert _plan_records(result.all_messages()) == []
+
+
+@pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
+@pytest.mark.parametrize(
+    'code',
+    [
+        pytest.param("_ = await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])\n'ok'", id='str'),
+        pytest.param("_ = await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])\n42", id='int'),
+    ],
+)
+async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still_recorded(code: str) -> None:
+    """When `run_code` doesn't hand the plan back, the model hasn't seen it, so `Planning` records it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
+
+
+@pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
+async def test_plan_tool_inside_code_mode_survives_json_roundtrip() -> None:
+    """After JSON round-trip, `metadata['tool_returns']` holds dicts and still counts as showing the plan."""
+    store = InMemoryPlanStore()
+
+    def first_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            code = "await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(first_turn), capabilities=[Planning(store=store), CodeMode()])
+    first = await agent.run('turn 1')
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+
+    resumed: Agent[None, str] = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        capabilities=[Planning(store=store), CodeMode()],
+    )
+    second = await resumed.run('turn 2', message_history=loaded)
+    assert _plan_records(second.all_messages()) == []
+
+
+async def test_non_return_entry_in_tool_returns_metadata_is_ignored() -> None:
+    """A tool putting non-return values under `metadata['tool_returns']` does not disrupt plan detection."""
+    store = InMemoryPlanStore()
+    turns = iter(
+        [
+            ToolCallPart('write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}]}, tool_call_id='c1'),
+            ToolCallPart('other', {}, tool_call_id='c2'),
+        ]
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(respond), capabilities=[Planning(store=store)])
+
+    @agent.tool_plain
+    def other() -> ToolReturn[str]:
+        return ToolReturn('ok', metadata={'tool_returns': {'k': 'not-a-return'}})
+
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == []
+
+
+async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() -> None:
+    """A plan tool run by `BackgroundTools` leaves the same history as a direct call, also after a JSON round-trip.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/14441.
+    """
+    store = InMemoryPlanStore()
+    turns = iter(
+        [
+            # Two steps in progress, so the reply ends with a note after the plan.
+            ToolCallPart(
+                'write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}] * 2}, tool_call_id='c1'
+            ),
+            ToolCallPart('add_task', {'content': 'Step B'}, tool_call_id='c2'),
+            ToolCallPart('read_plan', {}, tool_call_id='c3'),
+        ]
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    def agent() -> Agent[None, str]:
+        return Agent(FunctionModel(respond), capabilities=[Planning(store=store), BackgroundTools(tools='all')])
+
+    first = await agent().run('turn 1')
+    assert _plan_records(first.all_messages()) == []
+
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    second = await agent().run('turn 2', message_history=loaded)
+    assert _plan_records(second.new_messages()) == []
+
+
+_FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+
+
+@pytest.mark.parametrize(
+    'call',
+    [
+        pytest.param(ToolCallPart('echo', {}, tool_call_id='c1'), id='other-tool'),
+        pytest.param(ToolCallPart('remove_task', {'task_id': _FAKE_PLAN}, tool_call_id='c1'), id='plan-tool-error'),
+    ],
+)
+async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
+    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<plan_reminder>` frame."""
+    store = InMemoryPlanStore()
+    await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
+    turns = iter([call])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(respond), capabilities=[Planning(store=store), BackgroundTools(tools='all')]
+    )
+
+    @agent.tool_plain
+    def echo() -> str:
+        return _FAKE_PLAN
+
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == [_FAKE_PLAN]
 
 
 async def test_plan_tools_update_and_remove_through_the_recorded_store() -> None:

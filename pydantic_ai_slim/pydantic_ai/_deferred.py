@@ -14,10 +14,11 @@ module only depends on `messages`, `exceptions`, and `_utils`, so
 from __future__ import annotations as _annotations
 
 from collections.abc import Mapping
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import Discriminator, Field, StrictBool, Tag
+from pydantic_core import to_jsonable_python
 
 from . import _utils
 from .exceptions import ModelRetry, ToolFailed, UserError
@@ -54,6 +55,28 @@ class DeferredToolRequests:
     """Tool calls that require human-in-the-loop approval."""
     metadata: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
     """Metadata for deferred tool calls, keyed by `tool_call_id`."""
+    validated_args: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+    """The arguments each deferred tool call's tool will receive, keyed by `tool_call_id`.
+
+    The [`ToolCallPart`s][pydantic_ai.messages.ToolCallPart] in `calls` and `approvals` hold the arguments
+    as the model sent them. These are the same arguments once validated against the tool's schema and
+    passed through any [tool validation hooks](../hooks.md#tool-validation-hooks): values coerced, keys the
+    schema doesn't accept dropped, and any rewrite by a hook such as `after_tool_validate` applied. They are
+    keyed by the tool's Python parameter names and stored in their JSON-compatible form, a nested model's
+    fields under their aliases and `bytes` as base64, so they survive serialization unchanged. Each model
+    is dumped by its own serializer, so a field it excludes from serialization, such as one declared with
+    `Field(exclude=True)`, isn't shown even though the tool receives it. They include each parameter's
+    default and travel wherever the requests do, so a validation hook shouldn't add a value the approver
+    may not see.
+
+    When an approved call resumes, its recorded arguments are validated again, so a validation hook whose
+    output isn't determined by its input can give the tool different arguments than these.
+
+    A call that [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] or
+    [`run_stream_sync()`][pydantic_ai.agent.AbstractAgent.run_stream_sync] ends on because its tool requires
+    approval or is external has none: that path doesn't validate the call
+    ([#13690](https://github.com/pydantic/pydantic-ai/issues/13690)).
+    """
     # Internal, not part of the public API: read a call's kind with `kind()`. The calls in `calls` that are
     # questions, keyed by `tool_call_id`. Serialized as `_kinds` only when there are any, so a
     # `DeferredToolRequests` stored, journaled or recorded in telemetry keeps its questions, and one
@@ -61,6 +84,8 @@ class DeferredToolRequests:
     _kinds: Annotated[dict[str, DeferredToolKind], Field(exclude_if=lambda kinds: not kinds)] = field(
         default_factory=dict[str, DeferredToolKind], repr=False
     )
+
+    __setstate__ = _utils.dataclass_setstate
 
     def kind(self, tool_call_id: str) -> DeferredToolKind:
         """What the pending call with this ID waits for: an approval, an answer to a question, or an external result.
@@ -135,9 +160,21 @@ class DeferredToolRequests:
             calls=[c for c in self.calls if c.tool_call_id not in call_result_ids],
             approvals=[c for c in self.approvals if c.tool_call_id not in approval_result_ids],
             metadata={k: v for k, v in self.metadata.items() if k not in resolved_ids},
+            validated_args={k: v for k, v in self.validated_args.items() if k not in resolved_ids},
             _kinds={k: v for k, v in self._kinds.items() if k not in resolved_ids},
         )
         return remaining if remaining.calls or remaining.approvals else None
+
+
+def jsonable_validated_args(validated_args: dict[str, Any] | None) -> dict[str, Any]:
+    """A deferred call's validated arguments in the form [`DeferredToolRequests.validated_args`][pydantic_ai.tools.DeferredToolRequests.validated_args] holds them.
+
+    A value Pydantic can't serialize is stored as its `str()`, and `bytes` as base64, as they needn't be UTF-8,
+    so one tool parameter can't make the whole `DeferredToolRequests` unserializable.
+    """
+    # Only a call whose arguments validated can be deferred, and a function tool's validated arguments are a dict.
+    assert validated_args is not None
+    return to_jsonable_python(validated_args, serialize_unknown=True, bytes_mode='base64')
 
 
 @dataclass(kw_only=True)
@@ -223,6 +260,8 @@ class DeferredToolResults:
     authorize whoever answers before you record who they are.
     """
 
+    __setstate__ = _utils.dataclass_setstate
+
     def update(self, other: DeferredToolResults) -> None:
         """Update this `DeferredToolResults` with entries from another, in-place."""
         self.approvals.update(other.approvals)
@@ -273,3 +312,40 @@ def filter_deferred_results(requests: DeferredToolRequests, results: DeferredToo
             if tool_call_id in approval_ids | call_ids
         },
     )
+
+
+_CALL_RESULT_TAGS = frozenset({'tool-return', 'tool-failed', 'model-retry', 'retry-prompt'})
+"""The tags by which `DeferredToolCallResult` reads a value as one of its members."""
+
+
+def wrap_plain_call_values(results: DeferredToolResults, *, by_alias: bool) -> DeferredToolResults:
+    """`results`, with each plain `calls` value replaced by its JSON form, wrapped in a `ToolReturn` if it needs one.
+
+    A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a value whose
+    dump is a mapping with a `kind` of, say, `'tool-return'` is indistinguishable from the result it spells, and
+    would read back as that result. Serialize this instead of `results` wherever the serialized form is read back,
+    passing the `by_alias` the serialization uses, so each value reads back as what it was. Each value is dumped
+    once, and the dump that was checked is the one serialized; any other plain value reads back as that data.
+    """
+    call_result_types = _utils.get_union_args(DeferredToolCallResult)
+    calls: dict[str, Any] = {}
+    for tool_call_id, value in results.calls.items():
+        if isinstance(value, call_result_types):
+            calls[tool_call_id] = value
+        else:
+            dumped = to_jsonable_python(value, by_alias=by_alias)
+            calls[tool_call_id] = ToolReturn(dumped) if _is_call_result_dump(dumped) else dumped
+    return replace(results, calls=calls)
+
+
+def _is_call_result_dump(dumped: Any) -> bool:
+    """Whether a JSON dump is a mapping `DeferredToolCallResult` would read back as one of its members.
+
+    A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
+    """
+    if not _utils.is_str_dict(dumped):
+        return False
+    if 'kind' not in dumped and 'part_kind' not in dumped:
+        return False
+    kind = dumped['kind'] if 'kind' in dumped else dumped['part_kind']
+    return not isinstance(kind, str) or kind in _CALL_RESULT_TAGS
