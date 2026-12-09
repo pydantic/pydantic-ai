@@ -1,3 +1,9 @@
+"""Tests for the `pydantic_evals.pytest` plugin and helpers.
+
+They run the plugin and helpers in-process (or via `pytester`) and make no HTTP requests, so there is nothing to
+record and none of these is a VCR test.
+"""
+
 from __future__ import annotations
 
 import builtins
@@ -36,11 +42,7 @@ with try_import() as imports_successful:
 
 pytest_plugins = ['pytester']
 
-pytestmark = [
-    pytest.mark.anyio,
-    pytest.mark.vcr,
-    pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed'),
-]
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')
 
 
 def _passing_dataset() -> Dataset[str, str, None]:
@@ -67,7 +69,7 @@ async def test_assert_evaluation_passes_returns_report() -> None:
 
 
 def test_assert_evaluation_passes_sync_invokes_report_check() -> None:
-    seen: list[EvaluationReport[Any, Any, Any]] = []
+    seen: list[EvaluationReport[str, str, None]] = []
     assert_evaluation_passes_sync(_passing_dataset(), str.upper, report_check=seen.append)
 
     assert len(seen) == 1
@@ -158,6 +160,92 @@ def test_assert_evaluation_passes_sync_truncates_failed_assertions() -> None:
 
     with pytest.raises(pytest.fail.Exception, match='2 more'):
         assert_evaluation_passes_sync(dataset, str.upper, max_concurrency=1)
+
+
+def _failing_task(text: str) -> str:
+    raise ValueError('task boom')
+
+
+def _evaluator_failure_dataset() -> Dataset[str, str, None]:
+    return Dataset[str, str, None](
+        name='eval-fail',
+        cases=[Case(inputs='hello', expected_output='HELLO')],
+        evaluators=[EqualsExpected(), _RaisingEvaluator()],
+    )
+
+
+def _report_evaluator_failure_dataset() -> Dataset[str, str, None]:
+    return Dataset[str, str, None](
+        name='report-eval-fail',
+        cases=[Case(inputs='hello', expected_output='HELLO')],
+        evaluators=[EqualsExpected()],
+        report_evaluators=[_RaisingReportEvaluator()],
+    )
+
+
+def test_assert_evaluation_passes_sync_allows_task_failures_when_disabled() -> None:
+    report = assert_evaluation_passes_sync(
+        _passing_dataset(),
+        _failing_task,
+        fail_on_task_failures=False,
+        require_assertions=False,
+        min_assertion_pass_rate=None,
+    )
+
+    assert len(report.failures) == 1
+
+
+def test_assert_evaluation_passes_sync_allows_evaluator_failures_when_disabled() -> None:
+    report = assert_evaluation_passes_sync(_evaluator_failure_dataset(), str.upper, fail_on_evaluator_failures=False)
+
+    assert len(report.cases[0].evaluator_failures) == 1
+
+
+def test_assert_evaluation_passes_sync_allows_report_evaluator_failures_when_disabled() -> None:
+    report = assert_evaluation_passes_sync(
+        _report_evaluator_failure_dataset(), str.upper, fail_on_report_evaluator_failures=False
+    )
+
+    assert len(report.report_evaluator_failures) == 1
+
+
+async def test_assert_evaluation_passes_fails_on_failing_dataset() -> None:
+    dataset = Dataset[str, str, None](
+        name='wrong',
+        cases=[Case(name='basic', inputs='hello', expected_output='NOPE')],
+        evaluators=[EqualsExpected()],
+    )
+
+    async def upper(text: str) -> str:
+        return text.upper()
+
+    with pytest.raises(pytest.fail.Exception, match='1 failed assertion'):
+        await assert_evaluation_passes(dataset, upper)
+
+
+async def test_assert_evaluation_passes_invokes_report_check() -> None:
+    seen: list[EvaluationReport[str, str, None]] = []
+
+    async def upper(text: str) -> str:
+        return text.upper()
+
+    await assert_evaluation_passes(_passing_dataset(), upper, report_check=seen.append)
+
+    assert len(seen) == 1
+    assert seen[0].name == 'upper'
+
+
+def test_assert_evaluation_passes_sync_omits_reasons_when_disabled() -> None:
+    dataset = Dataset[str, str, None](
+        name='reasoned',
+        cases=[Case(name='basic', inputs='hello')],
+        evaluators=[_FailWithReason()],
+    )
+
+    with pytest.raises(pytest.fail.Exception, match='basic: _FailWithReason') as exc_info:
+        assert_evaluation_passes_sync(dataset, str.upper, include_reasons=False)
+
+    assert 'because reasons' not in str(exc_info.value)
 
 
 def test_invalid_min_assertion_pass_rate_raises() -> None:
@@ -432,6 +520,81 @@ def test_eval_report_failures_mode_shows_failing_reports(pytester: pytest.Pytest
 
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(['*Pydantic Evals*'])
+
+
+def test_eval_mark_passes_evaluate_kwargs(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.mark.eval(dataset, name='custom', repeat=2)
+            async def test_uppercase(text: str) -> str:
+                return text.upper()
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(['*Evaluation Summary: custom*', '*basic [[]1/2]*', '*basic [[]2/2]*'])
+
+
+def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            from dataclasses import dataclass
+
+            from pydantic_evals.evaluators import Evaluator
+
+
+            @dataclass
+            class Raising(Evaluator):
+                def evaluate(self, ctx) -> bool:
+                    raise RuntimeError('evaluator boom')
+
+
+            raising = Dataset(
+                name='raising',
+                cases=[Case(name='basic', inputs='hello', expected_output='HELLO')],
+                evaluators=[EqualsExpected(), Raising()],
+            )
+
+
+            @pytest.mark.eval(raising, fail_on_evaluator_failures=False)
+            async def test_uppercase(text: str) -> str:
+                return text.upper()
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
+
+
+def test_eval_report_failures_mode_shows_reports_failing_report_check(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            from pydantic_evals.reporting import EvaluationReport
+
+
+            def check(report: EvaluationReport) -> None:
+                raise AssertionError('custom check failed')
+
+
+            @pytest.mark.eval(dataset, report_check=check)
+            async def test_uppercase(text: str) -> str:
+                return text.upper()
+            """
+        )
+    )
+
+    result = _run(pytester, '--pydantic-evals-report=failures')
+
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(['*custom check failed*', '*Pydantic Evals*'])
 
 
 def _patch_logfire_url(monkeypatch: pytest.MonkeyPatch, url: str | None) -> None:
