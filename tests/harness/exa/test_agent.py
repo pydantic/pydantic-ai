@@ -413,6 +413,8 @@ class TestExaAgent:
         [
             (0, 1, 'poll_interval must be positive, got 0'),
             (1000, -1, 'timeout must be positive, got -1'),
+            (1000, float('inf'), 'timeout must be positive, got inf'),
+            (1000, float('nan'), 'timeout must be positive, got nan'),
         ],
     )
     def test_polling_bounds_validated(self, poll_interval: int, timeout: float, message: str) -> None:

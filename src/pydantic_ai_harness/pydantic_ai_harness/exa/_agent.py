@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, field
@@ -333,7 +334,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
                 'ExaAgent', 'timeout_ms', 'timeout', note=', which takes seconds, not milliseconds', stacklevel=4
             )
             self.timeout, self.timeout_ms = self.timeout_ms / 1000, None
-        if self.timeout <= 0:
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError(f'timeout must be positive, got {self.timeout}')
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:

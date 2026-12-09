@@ -16,3 +16,8 @@ def test_timeout_ms_is_a_deprecated_form_of_timeout() -> None:
             assert ExaAgent[None](timeout_ms=milliseconds).timeout == milliseconds / 1000
     with pytest.raises(TypeError, match='Pass `timeout` only'):
         ExaAgent[None](timeout_ms=60_000, timeout=6)
+
+
+def test_spec_timeout_ms_is_a_deprecated_form_of_timeout() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match=r'`ExaAgent\(timeout=\.\.\.\)`'):
+        assert ExaAgent[None].from_spec(timeout_ms=120_000).timeout == 120
