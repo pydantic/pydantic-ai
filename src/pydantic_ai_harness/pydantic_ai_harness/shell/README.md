@@ -365,7 +365,7 @@ workspace.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.shell import RUN_SCOPED_TOOL_NAMES, Shell
+from pydantic_ai_harness import RUN_SCOPED_TOOL_NAMES, Shell
 
 Shell(
     allowed_commands=[],           # allowlist (mutually exclusive with denied)
