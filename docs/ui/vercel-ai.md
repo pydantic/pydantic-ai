@@ -36,6 +36,7 @@ app = FastAPI()
 
 store = InMemoryConversationStore()  # (1)!
 
+
 def authenticated_user_id(request: Request) -> str:
     """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
     raise HTTPException(status_code=401)
@@ -47,13 +48,14 @@ async def chat(request: Request) -> Response:
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
-        conversation_store=store,
+        conversation_store=store,  # (3)!
         conversation_scope=user_id,
     )
 ```
 
 1. Use a database-backed store in production; see [Persistence](../persistence.md).
 2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
+3. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](./overview.md#saving-to-a-conversation-store).
 
 The `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting `useChat` hold it; see [why](./overview.md#keeping-the-history-on-the-server).
 
