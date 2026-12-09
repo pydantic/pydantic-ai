@@ -874,6 +874,7 @@ Fix the file and call load_plugin again.\
 
 @pytest.mark.parametrize('started', [True, False])
 async def test_a_cancelled_start_leaves_no_toolset_open(started: bool) -> None:
+    """Unit test: a run cancelled while a served toolset is still starting can't be timed through a request sequence."""
     events: list[str] = []
     starting = asyncio.current_task()
     assert starting is not None
@@ -896,6 +897,29 @@ async def test_a_cancelled_start_leaves_no_toolset_open(started: bool) -> None:
         await _Owned[None].enter(Starting(), RunContext(deps=None, model=TestModel(), usage=RunUsage()))
     starting.uncancel()
     assert events == (['closed'] if started else ['start cancelled'])
+
+
+async def test_a_cancelled_close_still_finishes_closing() -> None:
+    """Unit test: a cancellation landing mid-disconnect can't be timed through a request sequence."""
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+    events: list[str] = []
+
+    class Slow(FunctionToolset[None]):
+        async def __aexit__(self, *args: Any) -> None:
+            closing.set()
+            await finish.wait()
+            events.append('closed')
+
+    owned = await _Owned[None].enter(Slow(), RunContext(deps=None, model=TestModel(), usage=RunUsage()))
+    closer = asyncio.create_task(owned.close())
+    await closing.wait()
+    closer.cancel()
+    await asyncio.sleep(0)  # real-wait: one loop turn, so the cancellation reaches the close
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closer
+    assert events == ['closed']
 
 
 async def test_a_toolset_owning_a_task_group_closes_when_the_run_ends(
