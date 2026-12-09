@@ -119,6 +119,18 @@ def test_remote_turns_run_as_activities_and_resume_from_history(durable_worker: 
     assert portal_threads() == []
 
 
+def test_turns_are_cut_to_their_escaped_payload_size(
+    durable_worker: InMemoryWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Azure Durable Task sends JSON with non-ASCII text escaped, so prints that fit in UTF-8 are still cut."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    agent = _make_agent([], CodeMode(monty_sandbox=stored_session_pool), 'print("中" * 400)')
+    with registered_agent(durable_worker, agent):
+        output = completed(durable_worker, schedule_agent(durable_worker, agent, deps=None))
+    assert '[the rest is not shown: a turn returns at most 2000 bytes]' in output
+    assert '中' * 400 not in output
+
+
 _SECRET = 'token-4d1f9c'
 
 

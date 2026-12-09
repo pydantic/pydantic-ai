@@ -45,7 +45,6 @@ import pytest
 from anyio.from_thread import start_blocking_portal
 from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
-from pydantic_core import to_json
 from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
 
 try:
@@ -89,7 +88,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode, PlanMode
-from pydantic_ai_harness._monty_turns import MontyTurn, fit_turn, from_wire, to_wire, wire_bytes
+from pydantic_ai_harness._monty_turns import from_wire, to_wire
 from pydantic_ai_harness.plan_mode import (
     EXIT_PLAN_MODE_TOOL_NAME,
     PlanApprovalDecision,
@@ -1625,19 +1624,6 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert [text for text in expected if text in output] == expected
     assert output.count(_CUT.format(limit)) == expected.count(_CUT.format(limit))
     assert len(output) < 3000
-
-
-@pytest.mark.parametrize('escaped', [False, True])
-def test_turns_fit_their_payload_as_the_engine_encodes_it(monkeypatch: pytest.MonkeyPatch, escaped: bool) -> None:
-    """Azure Durable Task escapes non-ASCII text in JSON and Temporal sends UTF-8, so a turn is cut to that size."""
-    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
-    monkeypatch.setattr('pydantic_ai_harness._monty_turns._WIRE_CHUNK', 7)  # escapes straddle chunks
-    turn = MontyTurn('complete', prints='é' * 600 + '😀' * 100 + '中' * 200)
-    encoded = json.dumps(json.loads(to_json(turn)), separators=(',', ':'), ensure_ascii=escaped).encode()
-    assert wire_bytes(turn, escaped=escaped) == len(encoded)
-    fitted = fit_turn(turn, escaped=escaped)
-    assert fitted.prints.endswith(_CUT.format(2000))
-    assert wire_bytes(fitted, escaped=escaped) <= 2000
 
 
 async def test_remote_turns_keep_the_utf8_budget_under_temporal(
