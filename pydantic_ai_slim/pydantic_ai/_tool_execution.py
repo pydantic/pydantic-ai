@@ -23,7 +23,13 @@ from typing_extensions import TypeVar
 
 from pydantic_ai._run_context import EventStreamBuffer
 from pydantic_ai._utils import cancel_and_drain
-from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall
+from pydantic_ai.tool_manager import (
+    ParallelExecutionMode,
+    ToolManager,
+    ValidatedToolCall,
+    _InnerCallDeferred,  # pyright: ignore[reportPrivateUsage]
+    _InnerDeferral,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
@@ -249,6 +255,17 @@ def _with_deferred_tool_requests(
     return pending
 
 
+def _without_calls(requests: DeferredToolRequests, tool_call_ids: set[str]) -> DeferredToolRequests:
+    """`requests` without the calls in `tool_call_ids`."""
+    return DeferredToolRequests(
+        calls=[call for call in requests.calls if call.tool_call_id not in tool_call_ids],
+        approvals=[call for call in requests.approvals if call.tool_call_id not in tool_call_ids],
+        metadata={k: v for k, v in requests.metadata.items() if k not in tool_call_ids},
+        validated_args={k: v for k, v in requests.validated_args.items() if k not in tool_call_ids},
+        _kinds={k: v for k, v in requests._kinds.items() if k not in tool_call_ids},  # pyright: ignore[reportPrivateUsage]
+    )
+
+
 def _duplicate_tool_call_ids(calls: Sequence[_messages.ToolCallPart]) -> list[str]:
     """Return duplicate `tool_call_id` values, in the order each ID is first encountered as a duplicate."""
     seen: set[str] = set()
@@ -326,12 +343,21 @@ class _CallResults:
         default_factory=dict[int, tuple[_DeferredBucket, dict[str, object] | None]]
     )
     """Where each deferred call is collected, and the metadata it was deferred with."""
+    inner_deferrals: dict[int, list[_InnerDeferral]] = dataclasses.field(
+        default_factory=dict[int, list[_InnerDeferral]]
+    )
+    """The calls each call made through `RunContext.call_tool` that need approval or are deferred, which the run
+    reports in place of the call that made them."""
     reveals_pruned: bool = False
     """Whether `_prune_duplicate_tool_reveals`, which must run once, has run on `function_parts`."""
 
     def unsettled(self, indices: Sequence[int]) -> list[int]:
         """The calls in `indices` that have neither a return nor a deferral yet."""
-        return [index for index in indices if index not in self.function_parts and index not in self.deferrals]
+        return [
+            index
+            for index in indices
+            if index not in self.function_parts and index not in self.deferrals and index not in self.inner_deferrals
+        ]
 
 
 @dataclasses.dataclass
@@ -583,6 +609,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # The validated calls whose tool deferred them as questions, so an answer given during the run
     # passes the tool's result hooks, as it did when the tool waited for the answer itself.
     question_calls: dict[str, ValidatedToolCall[DepsT]] = dataclasses.field(init=False)
+    # Each deferred call made through `RunContext.call_tool`, with the response's call that made it, by its ID.
+    inner_deferral_parents: dict[str, tuple[_messages.ToolCallPart, _messages.ToolCallPart]] = dataclasses.field(
+        init=False
+    )
+    # On resume, the results supplied for the calls a response's call made through `RunContext.call_tool`, by the
+    # response call's ID and then their own: the response's call runs again, and makes them again.
+    inner_call_results: dict[str, dict[str, DeferredToolResult]] = dataclasses.field(init=False)
 
     def __post_init__(self) -> None:
         self.final_result_was_set_externally = self.final_result is not None
@@ -590,6 +623,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.deferred_metadata = {}
         self.deferred_validated_args = {}
         self.question_calls = {}
+        self.inner_deferral_parents = {}
+        self.inner_call_results = {}
 
         # Classify each call once, preserving emission order for the per-index views below.
         tool_calls_by_kind: dict[ToolDefinitionKind | Literal['unknown'], list[_messages.ToolCallPart]] = defaultdict(
@@ -597,8 +632,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         )
         call_kinds: list[ToolDefinitionKind | Literal['unknown']] = []
         for call in self.tool_calls:
-            tool_def = self.tool_manager.get_tool_def(call.tool_name)
-            kind = tool_def.kind if tool_def else 'unknown'
+            kind = self._kind_of(call.tool_name)
             call_kinds.append(kind)
             tool_calls_by_kind[kind].append(call)
         self.call_kinds = call_kinds
@@ -617,6 +651,43 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_indices = [i for i in range(len(self.tool_calls)) if self.is_executable_output(i)]
         self.schema = self.ctx.deps.output_schema
 
+    def _kind_of(self, tool_name: str) -> ToolDefinitionKind | Literal['unknown']:
+        """The kind of the tool a call the model made names: `'unknown'` for a tool it isn't offered.
+
+        A tool only a gate tool calls has a definition, but the model calling it directly is calling a tool it
+        doesn't know.
+        """
+        tool = (self.tool_manager.tools or {}).get(tool_name)
+        return tool.tool_def.kind if tool is not None else 'unknown'
+
+    def _split_inner_call_results(
+        self, tool_call_results: dict[str, DeferredToolResult | Literal['skip']]
+    ) -> dict[str, DeferredToolResult | Literal['skip']]:
+        """Move the results for calls the response's calls made through `RunContext.call_tool` to `inner_call_results`.
+
+        Such a call's ID is `'<response call ID>:<n>'`, for a response call whose tool sets `calls_tools`. Returns the
+        rest: the results for the response's own calls.
+        """
+        callers = [
+            call
+            for call in self.tool_calls
+            if (tool := (self.tool_manager.tools or {}).get(call.tool_name)) is not None and tool.tool_def.calls_tools
+        ]
+        response_ids = {call.tool_call_id for call in self.tool_calls}
+        direct: dict[str, DeferredToolResult | Literal['skip']] = {}
+        for tool_call_id, value in tool_call_results.items():
+            # The longest ID that prefixes it, as a call's own ID may contain `:` too.
+            parent = max(
+                (call for call in callers if tool_call_id.startswith(f'{call.tool_call_id}:')),
+                key=lambda call: len(call.tool_call_id),
+                default=None,
+            )
+            if tool_call_id in response_ids or parent is None:
+                direct[tool_call_id] = value
+            else:
+                self.inner_call_results.setdefault(parent.tool_call_id, {})[tool_call_id] = value
+        return direct
+
     def _resumed_results_to_run(
         self, tool_call_results: dict[str, DeferredToolResult | Literal['skip']]
     ) -> dict[str, DeferredToolResult]:
@@ -629,6 +700,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         request), so results may cover more than the eligible calls but never more than the
         response's calls. The check below relies on that convention.
         """
+        tool_call_results = self._split_inner_call_results(tool_call_results)
         eligible_calls = [
             call
             for call, kind in zip(self.tool_calls, self.call_kinds, strict=True)
@@ -642,7 +714,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 'Tool call results cannot be matched unambiguously because the message history contains '
                 f'duplicate tool_call_id values: {duplicate_ids}'
             )
-        result_tool_call_ids = set(tool_call_results.keys())
+        # A call that made calls the results are for runs again, to make them again.
+        result_tool_call_ids = set(tool_call_results.keys()) | self.inner_call_results.keys()
         eligible_call_ids = {call.tool_call_id for call in eligible_calls}
         response_tool_call_ids = {call.tool_call_id for call in self.tool_calls}
         if not (eligible_call_ids <= result_tool_call_ids <= response_tool_call_ids):
@@ -654,7 +727,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     def _is_resume_eligible(self, index: int) -> bool:
         # On resume, calls without a supplied result were executed in a previous step; skip.
-        return self.tool_call_results is None or self.tool_calls[index].tool_call_id in self.calls_to_run_results
+        tool_call_id = self.tool_calls[index].tool_call_id
+        return (
+            self.tool_call_results is None
+            or tool_call_id in self.calls_to_run_results
+            or tool_call_id in self.inner_call_results
+        )
 
     def is_executable_output(self, index: int) -> bool:
         return self.call_kinds[index] == 'output' and self._is_resume_eligible(index)
@@ -979,9 +1057,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # The outcome is checked here as well as inside the predicate so a batch of successful
             # returns doesn't pay a tool-def lookup each to be discarded.
             if isinstance(part, _messages.ToolReturnPart) and part.outcome == 'retried':
-                tool_def = self.tool_manager.get_tool_def(part.tool_name)
-                kind = tool_def.kind if tool_def is not None else 'unknown'
-                if self._is_retry_wins_trigger(part, kind=kind):
+                if self._is_retry_wins_trigger(part, kind=self._kind_of(part.tool_name)):
                     self.retry_wins_triggered = True
 
     async def _call_tool(
@@ -997,6 +1073,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             validated = None
             call = tool_call
 
+        if validated is not None and (inner_calls := validated.ctx._inner_calls) is not None:  # pyright: ignore[reportPrivateUsage]
+            # The results a resumed run supplies for the calls this call made through `RunContext.call_tool`.
+            inner_calls.results = self.inner_call_results.get(call.tool_call_id, {})
+            if self.tool_call_metadata:
+                inner_calls.metadata = {k: v for k, v in self.tool_call_metadata.items() if k in inner_calls.results}
+        parts, tool_user_content = await self._call_tool_parts(validated, call, tool_call_result=tool_call_result)
+        if validated is not None and (inner_calls := validated.ctx._inner_calls) is not None and inner_calls.records:  # pyright: ignore[reportPrivateUsage]
+            return_part = parts[0]
+            assert isinstance(return_part, _messages.ToolReturnPart)
+            parts[0] = dataclasses.replace(return_part, inner_calls=list(inner_calls.records))
+        return parts, tool_user_content
+
+    async def _call_tool_parts(
+        self,
+        validated: ValidatedToolCall[DepsT] | None,
+        call: _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
         tool_result: Any
         try:
             match tool_call_result:
@@ -1240,6 +1335,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Read the deferral rather than catch it: its traceback would keep this frame, and through it the
             # caller's, which holds the task that holds the deferral.
             match None if task.cancelled() else task.exception():
+                case _InnerCallDeferred() as deferral:
+                    results.inner_deferrals[index] = deferral.deferrals
                 case exceptions.CallDeferred() as deferral:
                     results.deferrals[index] = deferral.kind, deferral.metadata
                 case exceptions.ApprovalRequired() as deferral:
@@ -1300,6 +1397,23 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             )
             if metadata is not None:
                 deferred_metadata[call.tool_call_id] = metadata
+        for index in sorted(results.inner_deferrals):
+            # In place of the call that made them: it runs again on resume, and makes them again.
+            for deferral in results.inner_deferrals[index]:
+                inner_call = deferral.call
+                deferred_calls[deferral.kind].append(inner_call)
+                self.inner_deferral_parents[inner_call.tool_call_id] = inner_call, tool_calls[index]
+                if deferral.validated_args is not None:
+                    deferred_validated_args[inner_call.tool_call_id] = deferral.validated_args
+                if deferral.metadata is not None:
+                    deferred_metadata[inner_call.tool_call_id] = deferral.metadata
+
+    def _deferral_order(self) -> list[_messages.ToolCallPart]:
+        """The response's calls, each followed by the deferred calls it made through `RunContext.call_tool`."""
+        made: dict[str, list[_messages.ToolCallPart]] = defaultdict(list)
+        for inner_call, parent in self.inner_deferral_parents.values():
+            made[parent.tool_call_id].append(inner_call)
+        return [made_call for call in self.tool_calls for made_call in (call, *made[call.tool_call_id])]
 
     # --- Retry-wins and deferred resolution ---------------------------------
 
@@ -1358,12 +1472,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # `run_stream()` ends on the calls deferred by their tool's kind before any tool runs. Calls a tool
                 # deferred while running (`CallDeferred`, `ApprovalRequired`) are still pending, so add them too, in
                 # tool-call order as `run()` reports them.
+                order = self._deferral_order()
                 _with_deferred_tool_requests(
                     self.final_result.output,
                     _deferred_tool_requests(
-                        self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+                        self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=order
                     ),
-                    order=self.tool_calls,
+                    order=order,
                 )
         else:
             for event in self._close_deferred_calls():
@@ -1375,9 +1490,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         Every tool call needs a result in the history. Unlike a call skipped for the final result, these ran
         and emitted their `FunctionToolCallEvent` then, so only the result event is emitted here.
         """
-        deferred = [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
+        # A call made through `RunContext.call_tool` is answered by its parent's return, once.
+        deferred = {
+            (
+                call := self.inner_deferral_parents.get(deferred_call.tool_call_id, (None, deferred_call))[1]
+            ).tool_call_id: call
+            for bucket in _DEFERRED_BUCKETS
+            for deferred_call in self.deferred_calls[bucket]
+        }
         positions = {call.tool_call_id: index for index, call in enumerate(self.tool_calls)}
-        for call in sorted(deferred, key=lambda call: positions[call.tool_call_id]):
+        for call in sorted(deferred.values(), key=lambda call: positions[call.tool_call_id]):
             part = _messages.ToolReturnPart(
                 tool_name=call.tool_name,
                 content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
@@ -1529,8 +1651,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 f'Deferred tool calls must have unique tool_call_id values; duplicate ids: {duplicate_ids}'
             )
 
+        order = self._deferral_order()
         deferred_tool_requests: DeferredToolRequests | None = _deferred_tool_requests(
-            self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+            self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=order
         )
 
         # Emit the batch of deferred requests so stream consumers can observe the pending
@@ -1542,7 +1665,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # Results are fed back through the existing tool-execution pipeline so that
         # approvals, denials, retries, and ToolReturn unwrapping all behave identically
         # to the UserPromptNode resume path.
-        handler_results = await self.tool_manager.resolve_deferred_tool_calls(deferred_tool_requests)
+        # A call made through `RunContext.call_tool` was offered to the handlers when it was made: it's not asked again.
+        handler_requests = _without_calls(deferred_tool_requests, set(self.inner_deferral_parents))
+        handler_results = (
+            await self.tool_manager.resolve_deferred_tool_calls(handler_requests)
+            if handler_requests.calls or handler_requests.approvals
+            else None
+        )
         if handler_results is None:
             self._end_on_deferred_tool_requests(deferred_tool_requests)
             return
@@ -1601,7 +1730,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             deferred_tool_requests = _with_deferred_tool_requests(
                 deferred_tool_requests,
                 _deferred_tool_requests(
-                    new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self.tool_calls
+                    new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self._deferral_order()
                 ),
             )
 
@@ -1798,6 +1927,8 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         match payload:
             case _OutputCallResult():
                 results.output_results[index] = payload
+            case _InnerCallDeferred():
+                results.inner_deferrals[index] = payload.deferrals
             case exceptions.CallDeferred():
                 results.deferrals[index] = payload.kind, payload.metadata
             case exceptions.ApprovalRequired():

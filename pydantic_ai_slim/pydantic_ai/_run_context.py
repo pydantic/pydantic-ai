@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from .models import AbstractModel
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
-    from .tool_manager import ToolManager
+    from .tool_manager import ToolManager, _InnerCalls  # pyright: ignore[reportPrivateUsage]
     from .tools import ToolDefinition
     from .usage import RunUsage, UsageLimits
     from .workspaces import Workspace, WorkspaceRef
@@ -610,6 +610,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     state.
     """
 
+    _inner_calls: _InnerCalls | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The calls the executing tool made through `call_tool`, set by the `ToolManager` on the context of a call to a tool
+    whose definition sets `calls_tools`. It only lives as long as that call.
+    """
+
     @property
     def model_id(self) -> str | None:
         """The identifier from which the run's active `model` was resolved.
@@ -1003,6 +1010,52 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 '`submit_output` can only be called during an agent run, in the same process as the run itself.'
             )
         await submitter.submit(self, tool_name, args)
+
+    async def call_tool(self, tool_name: str, args: str | dict[str, Any] | None = None) -> Any:
+        """Call another tool of the run from a tool whose definition sets [`calls_tools`][pydantic_ai.tools.ToolDefinition.calls_tools].
+
+        The call is a tool call in its own right, made through the run's tool manager as a call the model makes is:
+        its arguments are validated, every capability's `before_tool_execute`, `wrap_tool_execute` and
+        `after_tool_execute` hooks run for it under the tool's own name, it gets its own tool span, and a tool that
+        needs approval asks for it. It counts toward
+        [`tool_calls_limit`][pydantic_ai.usage.UsageLimits.tool_calls_limit] and the tool's own retries, while the
+        calling tool's own call doesn't count toward the limit. The calls a tool makes are numbered in the order it
+        makes them, and the `n`-th gets the `tool_call_id` `'<calling tool_call_id>:<n>'`, so running the calling tool
+        again makes the same calls under the same IDs.
+
+        It is recorded on the calling tool's return, in
+        [`ToolReturnPart.inner_calls`][pydantic_ai.messages.ToolReturnPart.inner_calls], and the run's event stream
+        gets a [`FunctionToolCallEvent`][pydantic_ai.messages.FunctionToolCallEvent] and a
+        [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for it, with
+        `parent_tool_call_id` set. None of it is sent to the model: what the calling tool returns is.
+
+        If the call needs approval, or is deferred, and no
+        [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler resolves it, the calling
+        tool stops there and the run ends with the call in
+        [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests], under its own ID. Resuming the run with
+        [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults] for that ID runs the calling tool again from the
+        start, and when it makes that call again, the call gets the result: an approval runs it, a denial doesn't.
+
+        Args:
+            tool_name: The name of the tool to call: any tool of the run's current step, including one that is only
+                reachable this way, except an output tool or another tool that sets `calls_tools`.
+            args: The arguments, as a dict or a JSON object encoded as a string.
+
+        Returns:
+            What the tool returned, which may be a [`ToolReturn`][pydantic_ai.messages.ToolReturn].
+
+        Raises:
+            UserError: If this isn't called from a tool whose definition sets `calls_tools`, while it runs.
+            ModelRetry: If the call's arguments failed validation, the tool isn't one this can call, or the tool or a
+                hook asked for a retry. Let it propagate, so the model is asked to correct the call.
+            ToolFailed: If the tool failed, or the call was denied.
+        """
+        if self.tool_manager is None:
+            # Outside a run, or inside a durable unit, which has no tool manager to make the call on.
+            raise UserError(
+                '`call_tool` can only be called from a tool whose definition sets `calls_tools`, while it runs.'
+            )
+        return await self.tool_manager.handle_inner_call(self, tool_name, args)
 
     @property
     def _live_output_submitter(self) -> OutputSubmitter | None:

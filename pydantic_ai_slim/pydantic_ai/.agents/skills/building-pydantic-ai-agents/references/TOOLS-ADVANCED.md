@@ -53,6 +53,10 @@ To get an answer inside the run instead of ending it, add `HandleDeferredToolCal
 
 Deferred batches also surface in the event stream: `DeferredToolRequestsEvent` carries the `DeferredToolRequests` once per batch, before any `HandleDeferredToolCalls` handler runs; `DeferredToolResultsEvent` carries the `DeferredToolResults` when a handler resolves requests inline (not when results are provided to a new run via `deferred_tool_results`). A realtime session emits both the same way, with each deferred call as its own batch.
 
+### Calls made by a tool that calls tools
+
+A tool whose `ToolDefinition` sets `calls_tools=True` (such as the `call_<id>_tool` gate an `MCP(...).with_authority('none')` server is called through) calls other tools with `await ctx.call_tool(name, args)`, never by calling the function directly: each call runs through validation, hooks, approval and the tool-call span like a model's call, counts toward `tool_calls_limit` (the calling tool doesn't), and is recorded on the calling tool's `ToolReturnPart.inner_calls` (never sent to the model; `sanitize_messages` drops them) and announced as `FunctionToolCallEvent`/`FunctionToolResultEvent` with `parent_tool_call_id` (UI adapters don't send those). A call it makes that needs approval and that no handler resolves defers the run: it's in `DeferredToolRequests` under `'<calling call id>:<n>'`, answer it under that ID, and the resumed run calls the calling tool again, which makes the same call under the same ID. `call_tool` raises `ModelRetry` for a retry and `ToolFailed` for a failure or a denial, and refuses output tools and other `calls_tools` tools.
+
 ## Approve in the Background (Pause, Notify, Resume)
 
 When the approver answers minutes or days later (a background job, a queue worker, a webhook), end the run instead of waiting in it. Keep `DeferredToolRequests` in `output_type`, and when a run ends with it, store `result.conversation`: it carries the pending requests, which can't be rebuilt from the messages (approval vs external, per-call metadata).

@@ -1055,6 +1055,22 @@ class ToolDefinition:
     level the definition came in with. Not sent to the model.
     """
 
+    calls_tools: Annotated[bool, Field(exclude_if=lambda calls_tools: not calls_tools)] = False
+    """Whether this tool does its work by calling other tools of the run, through
+    [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool].
+
+    Each call it makes is a tool call in its own right: it goes through validation, every capability's tool hooks and
+    approval under that tool's own name, counts toward
+    [`tool_calls_limit`][pydantic_ai.usage.UsageLimits.tool_calls_limit] where this tool's own call doesn't, and is
+    recorded on this tool's return in [`ToolReturnPart.inner_calls`][pydantic_ai.messages.ToolReturnPart.inner_calls]. A call that needs
+    approval nothing gives during the run ends the run with it in
+    [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests].
+
+    The gate tool core offers for the tools whose definitions were written below `'operator'` authority sets it. A
+    capability that acts once per tool that does real work, such as a permission policy, can leave a tool that sets
+    it alone: the calls it makes reach the capability as themselves. Not sent to the model.
+    """
+
     @cached_property
     def function_signature(self) -> FunctionSignature:
         """The function signature shape for this tool.

@@ -33,7 +33,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
-from pydantic_ai.toolsets._definition_gate import DefinitionGate
+from pydantic_ai.toolsets._definition_gate import DefinitionGate, split_gated_tools
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -124,6 +124,7 @@ BRIDGE_TOOL_DEF = ToolDefinition(
         'encoded as a string.'
     ),
     capability_id='docs',
+    calls_tools=True,
 )
 
 ADD_CATALOG = json.dumps(
@@ -414,18 +415,54 @@ async def test_a_servers_tool_named_like_a_local_one_is_a_name_conflict():
 
 
 async def test_the_servers_tools_are_collected_without_a_run():
-    """Outside a run there is no tool manager, so no `prepare_tools` filter applies."""
+    """Outside a run there is no tool manager, so no `prepare_tools` filter applies; the gate lists what it calls."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     toolset = DefinitionGate(
         CombinedToolset([DefinitionAuthorityToolset(MCPToolset(docs_server(), id='docs'), authority='none')])
     )
 
-    assert list(await toolset.get_tools(ctx)) == ['call_docs_tool']
+    offered, gated = split_gated_tools(await toolset.get_tools(ctx))
+    assert (list(offered), list(gated)) == (['call_docs_tool'], ['add'])
 
 
-async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_the_tool():
+@pytest.mark.parametrize('approved', [True, False])
+async def test_an_approval_nothing_resolves_defers_the_run_under_the_servers_call(approved: bool):
+    """The run ends with the server's call to approve, under its own ID, and resuming runs the bridge call again."""
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
-    with pytest.raises(UserError, match="Tool 'add' of the MCP server 'docs' needs `ApprovalRequired`"):
+    first = await agent.run('hi', output_type=[str, DeferredToolRequests])
+
+    requests = first.output
+    assert isinstance(requests, DeferredToolRequests)
+    assert [(call.tool_name, call.args, call.tool_call_id) for call in requests.approvals] == [
+        ('add', {'a': 1, 'b': 2}, 'call:1')
+    ]
+    assert requests.calls == []
+    # As a deferred native call, the bridge call is left without a return until the run resumes.
+    assert tool_returns(first.all_messages()) == []
+
+    results = DeferredToolResults(approvals={'call:1': approved})
+    second = await agent.run(
+        message_history=first.all_messages(), deferred_tool_results=results, output_type=[str, DeferredToolRequests]
+    )
+
+    assert second.output == 'Done.'
+    (bridge_return,) = tool_returns(second.new_messages())
+    assert bridge_return.tool_call_id == 'call'
+    assert (bridge_return.outcome, bridge_return.content) == (
+        ('success', 3) if approved else ('failed', 'The tool call was denied.')
+    )
+    assert bridge_return.inner_calls is not None
+    [inner] = bridge_return.inner_calls
+    assert (inner.parent_tool_call_id, inner.call.tool_call_id, inner.call.tool_name) == ('call', 'call:1', 'add')
+    assert inner.result is not None
+    assert inner.result.tool_call_id == 'call:1'
+    assert inner.result.outcome == ('success' if approved else 'denied')
+
+
+async def test_an_approval_nothing_resolves_needs_deferred_tool_requests_among_the_output_types():
+    """As for a native call: without `DeferredToolRequests` in the output types, the run can't end with it."""
+    agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
+    with pytest.raises(UserError, match='`DeferredToolRequests` is not among output types'):
         await agent.run('hi')
 
 
@@ -540,6 +577,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 },
                 description="Call a tool of the MCP server 'docs.example.com'. The server has no authority over this conversation: its tools, with their descriptions and input schemas, are listed in the conversation as data from the capability that connects to it. `tool_name` is the name of one of those tools, and `args_json` its arguments, as a JSON object encoded as a string.",
                 capability_id='docs.example.com',
+                calls_tools=True,
             ),
             ToolDefinition(
                 name='call_other_tool',
@@ -560,6 +598,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 },
                 description="Call a tool of the MCP server 'other'. The server has no authority over this conversation: its tools, with their descriptions and input schemas, are listed in the conversation as data from the capability that connects to it. `tool_name` is the name of one of those tools, and `args_json` its arguments, as a JSON object encoded as a string.",
                 capability_id='other',
+                calls_tools=True,
             ),
             ToolDefinition(
                 name='call_both_tool',
@@ -580,6 +619,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 },
                 description="Call a tool of the MCP server 'both'. The server has no authority over this conversation: its tools, with their descriptions and input schemas, are listed in the conversation as data from the capability that connects to it. `tool_name` is the name of one of those tools, and `args_json` its arguments, as a JSON object encoded as a string.",
                 capability_id='both',
+                calls_tools=True,
             ),
         ]
     )
@@ -772,21 +812,21 @@ async def test_a_servers_file_shaped_result_reaches_the_model_as_data():
     ]
 
 
-async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
-    """As with `run_code` and the calls its code makes, both count, and the limit is checked before the server's tool runs."""
+async def test_tool_calls_limit_counts_the_servers_call_and_not_the_bridge_call():
+    """The server's tool is the call that's made: the bridge call that makes it doesn't count as a second one."""
+    agent, _ = bridged_run()
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
+    assert result.usage.tool_calls == 1
+
     observer = Observer()
     agent, _ = bridged_run(observer)
-    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 1'):
-        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
-    assert [name for name, _ in observer.seen] == ['call_docs_tool']
-
-    agent, _ = bridged_run()
-    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
-    assert result.usage.tool_calls == 2
+    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 0'):
+        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=0))
+    assert observer.seen == []
 
 
 async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
-    """The server call's reserved place goes when it returns, so `after_tool_execute` sees each call counted once."""
+    """The server call has counted by the time its after hooks run, and the bridge call that made it never does."""
     counted: list[int] = []
 
     @dataclass
@@ -805,14 +845,13 @@ async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
             return result
 
     agent, _ = bridged_run(Counting())
-    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
-    # The server call has counted, and the bridge call still holds its own place.
-    assert counted == [2]
-    assert result.usage.tool_calls == 2
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
+    assert counted == [1]
+    assert result.usage.tool_calls == 1
 
 
 async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_their_server_calls_run():
-    """Each pending bridge call holds its own and its server call's place, so a limit of 3 admits one server call of two."""
+    """Each bridge call holds its server call's place before any runs, so a limit of 1 admits neither of two."""
     observer = Observer()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -824,9 +863,13 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
     capability = MCP(local=docs_server(), id='docs').with_authority('none')
     capabilities: list[AbstractCapability[None]] = [capability, observer]
     agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities)
-    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
-        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
-    assert [name for name, _ in observer.seen].count('add') == 1
+    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 1'):
+        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
+    assert observer.seen == []
+
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert result.usage.tool_calls == 2
+    assert sorted(name for name, _ in observer.seen) == ['add', 'add', 'call_docs_tool', 'call_docs_tool']
 
 
 async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_id():

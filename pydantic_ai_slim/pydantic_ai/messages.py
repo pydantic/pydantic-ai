@@ -2910,6 +2910,18 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     the provider's prompt cache.
     """
 
+    inner_calls: Annotated[list[InnerToolCall] | None, pydantic.Field(exclude_if=lambda calls: calls is None)] = None
+    """The calls this tool made to other tools of the run through
+    [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool], in the order it made them, or `None` if it
+    made none.
+
+    Only a tool whose definition sets [`calls_tools`][pydantic_ai.tools.ToolDefinition.calls_tools] makes them, such
+    as the gate tool that calls the tools whose definitions were written below `'operator'` authority. A record of what
+    ran, for your code: it is never sent to the model, and a run never reads it back. Resuming from this history runs
+    the calling tool again rather than replaying them, and [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    drops them from history a client sends.
+    """
+
     part_kind: Literal['tool-return'] = 'tool-return'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -4715,6 +4727,32 @@ class ToolCallPart(BaseToolCallPart[ArgsT_co]):
         round-trips through [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter].
         """
         return _narrow_call(part, tool_kind)
+
+
+@dataclass(repr=False, kw_only=True)
+class InnerToolCall:
+    """A call one tool made to another tool of the run through [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool].
+
+    Recorded on the calling tool's return, in [`ToolReturnPart.inner_calls`][pydantic_ai.messages.ToolReturnPart.inner_calls].
+    The call went through validation, every capability's tool hooks and approval under its own tool's name, as a call
+    the model made would, but the model never sees it: the calling tool's return is what goes back to the model.
+    """
+
+    parent_tool_call_id: str
+    """The `tool_call_id` of the call that made this one."""
+
+    call: ToolCallPart
+    """The call, with the tool's own name and arguments.
+
+    Its `tool_call_id` is `'<parent_tool_call_id>:<n>'`, for the `n`-th call the parent made, counting from 1, so
+    running the parent call again, as resuming a run does, makes the same calls under the same IDs.
+    """
+
+    result: ToolReturnPart | None = None
+    """How the call ended, as a return for the model would record it: its `outcome` tells a success from a denial,
+    a failure or a retry. `None` if it hadn't ended when the calling tool did."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
 
 
 @dataclass(repr=False)
@@ -7159,6 +7197,9 @@ def sanitize_messages(
       resetting it to `None`. It decides what a [UI adapter](../ui/overview.md#tool-visibility) sends a client of a
       tool's result, so only the server sets it: a call from this history that the run executes, such as one the
       user approved, is stamped again from its tool's definition before it runs.
+    - [`ToolReturnPart.inner_calls`][pydantic_ai.messages.ToolReturnPart.inner_calls], resetting it to `None`. It
+      records the calls a tool made to other tools of the run, which only that run writes: a run never reads it back,
+      but your code and UIs may.
     - The framework-reserved `__pydantic_ai__` key from
       [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and
       [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata], keeping your own keys
@@ -7733,6 +7774,9 @@ def _sanitize_tool_return_part(
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
+    if isinstance(part, ToolReturnPart) and part.inner_calls is not None:
+        # A record of the calls the tool made itself: only the run that made them writes it.
+        part = replace(part, inner_calls=None)
     if type(part) is base:
         return replace(part, content=content, ui_visibility=None)
     if content == part.content:
@@ -8655,6 +8699,16 @@ class FunctionToolCallEvent(ToolCallEvent):
     [`ToolCallEvent.args_valid`][pydantic_ai.messages.ToolCallEvent.args_valid].
     """
 
+    parent_tool_call_id: Annotated[str | None, pydantic.Field(exclude_if=lambda tool_call_id: tool_call_id is None)] = (
+        None
+    )
+    """The `tool_call_id` of the call that made this one through
+    [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool], or `None` for a call the model made.
+
+    Such a call is never sent to the model: it is recorded in its parent's
+    [`ToolReturnPart.inner_calls`][pydantic_ai.messages.ToolReturnPart.inner_calls].
+    """
+
     event_kind: Literal['function_tool_call'] = 'function_tool_call'
     """Event type identifier, used as a discriminator."""
 
@@ -8694,6 +8748,16 @@ class FunctionToolResultEvent(ToolResultEvent):
 
     content: str | Sequence[UserContent] | None = None
     """The content that will be sent to the model as a UserPromptPart following the result."""
+
+    parent_tool_call_id: Annotated[str | None, pydantic.Field(exclude_if=lambda tool_call_id: tool_call_id is None)] = (
+        None
+    )
+    """The `tool_call_id` of the call that made this one through
+    [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool], or `None` for a call the model made.
+
+    The result of such a call is never sent to the model: it is recorded in its parent's
+    [`ToolReturnPart.inner_calls`][pydantic_ai.messages.ToolReturnPart.inner_calls], and `content` is `None`.
+    """
 
     event_kind: Literal['function_tool_result'] = 'function_tool_result'
     """Event type identifier, used as a discriminator."""

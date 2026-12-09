@@ -238,6 +238,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
     ) -> dict[str, Any]:
         """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered."""
+        if tool_def.calls_tools:
+            # It only calls other tools, and each call it makes is decided on its own.
+            return args
         mode = self.mode_for(ctx)
         decision = self._settle(ctx, call.tool_name, await self._decide(ctx, mode, tool_def=tool_def, args=args))
         _trace(ctx, mode, decision)
@@ -276,7 +279,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
-        if not (ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)):
+        if tool_def.calls_tools or not (
+            ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)
+        ):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or _nests_tool_return(result):
