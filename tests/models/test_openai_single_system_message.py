@@ -6,9 +6,9 @@ for gpt-oss there: the standing system prompt, the framing announcement and the 
 leading system message. On Chat Completions, gpt-oss's family profile merges the leading system messages already, and
 every other request is unchanged, including gpt-oss on other Responses hosts.
 
-The tests before the last use a mock transport rather than recordings: their claim is the exact request body, which
-cassette matching doesn't check, across a route and profile matrix that has no recordings. The last test records the
-real exchange on Mantle.
+Every test but `test_mantle_gpt_oss_responses_follows_the_instructions` uses a mock transport rather than
+recordings: their claim is the exact request body, which cassette matching doesn't check, across a route and profile
+matrix that has no recordings. That one records the real exchange on Mantle.
 """
 
 from __future__ import annotations as _annotations
@@ -33,6 +33,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai._framing import lookalike_note_announcement
+from pydantic_ai.messages import STANDING_PROMPT_PLANTED_KEY
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
@@ -727,6 +728,41 @@ async def test_a_compaction_item_does_not_keep_the_current_instructions_out(
     assert 'instructions' not in body and 'previous_response_id' not in body
     assert body['input'] == [
         {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{new_instructions}'},
+        {'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'encrypted'},
+        {'role': 'user', 'content': 'What color is the sky?'},
+    ]
+
+
+async def test_a_compaction_item_does_not_keep_the_standing_prompt_out():
+    """The standing system prompt is sent in the leading message even when the compaction item was stamped as keeping it.
+
+    A host that follows only the first system message may not follow what the item retains, so the standing prompt
+    leads the request too: a duplicate when the item does retain it is the lesser cost. Not a VCR test: the claim is
+    the request body, which cassette matching doesn't check.
+    """
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_or_responses(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = flagged_compatible_responses(OpenAIModelProfile())(client)
+        compaction = CompactionPart(
+            id='cmp_1',
+            provider_name=model.system,
+            provider_details={'encrypted_content': 'encrypted', STANDING_PROMPT_PLANTED_KEY: True},
+        )
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart(SYSTEM_PROMPT), UserPromptPart('Earlier question')]),
+            ModelResponse(parts=[compaction], provider_name=model.system),
+        ]
+        agent = Agent(model, instructions=INSTRUCTIONS)
+        await agent.run('What color is the sky?', message_history=history)
+
+    [body] = bodies
+    assert body['input'] == [
+        {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{SYSTEM_PROMPT}\n\n{INSTRUCTIONS}'},
         {'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'encrypted'},
         {'role': 'user', 'content': 'What color is the sky?'},
     ]

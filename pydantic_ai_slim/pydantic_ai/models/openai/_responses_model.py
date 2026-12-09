@@ -1671,6 +1671,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             messages,
             model_settings,
             wire_request_parameters,
+            # A host that follows only the first system message may not follow the standing prompt a compaction item
+            # retains, so it's sent in the leading message too: a duplicate when the item does retain it is the lesser cost.
+            standing_prompt_retained=not profile.get('honors_only_first_system_message', False),
             previous_response_id=previous_response_id,
             server_computer_calls=server_computer_calls,
         )
