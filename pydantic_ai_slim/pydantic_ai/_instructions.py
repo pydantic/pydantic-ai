@@ -865,7 +865,9 @@ def restated_lowered_instructions(
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
     kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
     return [
-        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        InstructionDeltaPart(
+            id=instruction_id, content=content, source=_delta_source_for_authority(instruction_id, authority)
+        )
         for instruction_id, (content, authority) in LoweredInstructions.of(original).values.items()
         if instruction_id not in kept and _loaded_block_capability_id(instruction_id) not in loaded
     ]
