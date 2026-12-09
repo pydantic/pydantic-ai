@@ -88,9 +88,7 @@ def start_version_check(cache: VersionCache | None) -> threading.Thread | None:
         # recorded here rather than in a thread: a script whose run finishes at once exits before a
         # daemon thread gets to write it, and would announce the check on every run without ever
         # making it. Without a cache file to remember the announcement in, the check is never made.
-        # `RuntimeError` is a home directory `Path.home()` can't determine.
-        with suppress(OSError, RuntimeError):
-            _write_cache({'checked_at': None, 'latest': {}})
+        _record_announcement()
         return None
 
     now = time.time()
@@ -116,12 +114,15 @@ def announce() -> bool:
         # Once per process: an unwritable cache would otherwise announce again on every banner, e.g. Pax's `/clear`.
         return False
     _announced_here.set()
-    try:
-        _write_cache({'checked_at': None, 'latest': {}})
-    except Exception:
-        # As in the library's banner, a cache that can't be written means the check is never made.
-        pass
+    _record_announcement()
     return True
+
+
+def _record_announcement() -> None:
+    """Remember that a banner announced the check, so the next one makes it; a cache that can't be written never does."""
+    # `RuntimeError` is a home directory `Path.home()` can't determine.
+    with suppress(OSError, RuntimeError):
+        _write_cache({'checked_at': None, 'latest': {}})
 
 
 def claim_due_check() -> float | None:
