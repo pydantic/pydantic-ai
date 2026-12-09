@@ -910,7 +910,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
         if server_computer_calls is None:
             previous_response_id, new_messages, server_computer_calls = None, messages, {}
-        server_tool_search_call_ids = self._server_stored_tool_search_call_ids(messages, new_messages)
         messages = new_messages
         # The endpoint doesn't take `configuration_update` items: the compacted window carries no effort change.
         # Removed after resolving the response to continue, which matches the history as stored.
@@ -930,7 +929,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             previous_response_id=previous_response_id,
             standing_prompt_retained=False,
             server_computer_calls=server_computer_calls,
-            server_tool_search_call_ids=server_tool_search_call_ids,
         )
         if instructions_override is not None:
             instructions = instructions_override
