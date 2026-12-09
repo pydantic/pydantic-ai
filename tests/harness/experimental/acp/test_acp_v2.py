@@ -1183,6 +1183,75 @@ class TestV2ModelsAndPersistence:
         assert len(no_store_client.updates) == 1
         assert isinstance(no_store_client.updates[0], v2_schema.SessionReplayComplete)
 
+        # A config failure during resident resume (with or without a store) leaves the live session intact.
+        plain_no_store = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='alive')))
+        plain_no_store.on_connect(V2WireClient())
+        await plain_no_store.initialize(protocol_version=2, info=_CLIENT_INFO)
+        live = await plain_no_store.new_session(cwd='/ws1')
+        with pytest.raises(RequestError) as e_cfg:
+            await plain_no_store.resume_session(
+                session_id=live.session_id,
+                cwd='/ws2',
+                mcp_servers=[v2_schema.StdioMcpServer(name='m', command='echo', args=[])],
+            )
+        assert e_cfg.value.code == -32602
+        assert plain_no_store.session_history(live.session_id) == []
+
+        # Concurrent close while no-store resume awaits session_config raises session-not-found.
+        close_adapter: PydanticAIACPv2Agent[None, str]
+
+        async def close_during_resume(session: ACPv2Session) -> ACPSessionConfig[None]:
+            if session.cwd == '/ws-close':
+                await close_adapter.close_session(session_id=session.session_id)
+            return ACPSessionConfig(deps=None)
+
+        close_adapter = PydanticAIACPv2Agent(Agent(TestModel()), session_config=close_during_resume)
+        close_adapter.on_connect(V2WireClient())
+        await close_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        closing = await close_adapter.new_session(cwd='/ws-open')
+        with pytest.raises(RequestError) as e_closed:
+            await close_adapter.resume_session(session_id=closing.session_id, cwd='/ws-close')
+        assert e_closed.value.code == -32002
+
+        # No-store resume resets remembered always_allow grants so workspace-relative approvals don't leak.
+        async def call_write_cfg(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if any(isinstance(p, ToolReturnPart) for p in messages[-1].parts):
+                yield 'done'
+                return
+            yield {
+                0: DeltaToolCall(
+                    name='write_cfg',
+                    json_args='{"path": "config.ini"}',
+                    tool_call_id=f'c-{len(messages)}',
+                )
+            }
+
+        perm_agent = Agent(FunctionModel(stream_function=call_write_cfg))
+
+        @perm_agent.tool_plain(requires_approval=True)
+        def write_cfg(path: str) -> str:
+            return f'wrote {path}'
+
+        perm_calls = 0
+
+        def approve_always(_req: v2_schema.RequestPermissionRequest) -> v2_schema.RequestPermissionResponse:
+            nonlocal perm_calls
+            perm_calls += 1
+            return v2_schema.RequestPermissionResponse(
+                outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='allow_always')
+            )
+
+        perm_client = V2WireClient(decider=approve_always)
+        perm_adapter = PydanticAIACPv2Agent(perm_agent)
+        perm_sid = await _start_v2(perm_adapter, perm_client, cwd='/ws1')
+        await perm_adapter.prompt(session_id=perm_sid, prompt=[_v2_text('go')])
+        await perm_client.wait_for_idle()
+        assert perm_calls == 1
+        await perm_adapter.resume_session(session_id=perm_sid, cwd='/ws2')
+        await perm_adapter.prompt(session_id=perm_sid, prompt=[_v2_text('go again')])
+        await perm_client.wait_for_idle(count=2)
+        assert perm_calls == 2
+
         store = InMemorySessionStore()
         adapter = PydanticAIACPv2Agent(Agent(TestModel()), session_store=store)
         adapter.on_connect(V2WireClient())
@@ -1315,6 +1384,51 @@ class TestV2ModelsAndPersistence:
         assert idle.stop_reason == 'cancelled'
         assert idle.usage is not None
         assert adapter.session_history(sid)
+
+    async def test_resume_during_post_commit_save_preserves_resident_history(self) -> None:
+        saving = asyncio.Event()
+
+        class _BlockingStore(InMemorySessionStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = False
+
+            async def save(self, session_id: str, session: StoredSession) -> None:
+                if self.block:
+                    self.block = False
+                    saving.set()
+                    await asyncio.Event().wait()
+                await super().save(session_id, session)
+
+        store = _BlockingStore()
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='saved-turn')), session_store=store)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        store.block = True
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
+        await asyncio.wait_for(saving.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        # Resume while the turn's post-commit save is blocked: the committed turn must not be lost.
+        client.updates.clear()
+        await adapter.resume_session(
+            session_id=sid,
+            cwd='/ws2',
+            replay_from=v2_schema.ReplayFromStartVariant(),
+        )
+        assert adapter.session_history(sid)
+        assert client.texts() == 'saved-turn'
+        stored = await store.load(sid)
+        assert stored is not None and len(stored.messages) == len(adapter.session_history(sid) or [])
+
+        # A config failure on stored resume also leaves the live resident session intact.
+        with pytest.raises(RequestError) as e_cfg:
+            await adapter.resume_session(
+                session_id=sid,
+                cwd='/ws3',
+                mcp_servers=[v2_schema.StdioMcpServer(name='m', command='echo', args=[])],
+            )
+        assert e_cfg.value.code == -32602
+        assert adapter.session_history(sid) == stored.messages
 
 
 class TestDualStackRouterAndClientToolsetFallback:

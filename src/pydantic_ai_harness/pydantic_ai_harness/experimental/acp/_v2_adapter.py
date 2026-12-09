@@ -430,41 +430,65 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             return v2_schema.ResumeSessionResponse(config_options=options)
         return v2_schema.ResumeSessionResponse()
 
+    async def _load_stored_resumed_state(
+        self, store: SessionStore, session_id: str, cwd: str, mcp_servers: V2McpServers
+    ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
+        stored = await load_stored_session(store, session_id)
+        if stored is None:
+            raise session_not_found(session_id)
+        # Build replacement config before popping/cancelling any resident session so a config
+        # failure leaves the live session intact.
+        config = await self._build_config(session_id, cwd, mcp_servers)
+        prior = self._sessions.pop(session_id, None)
+        prior_ahead = False
+        if prior is not None:
+            await self._cancel_all_turns(prior)
+            # Re-read the store in case a turn finished saving while `_build_config` awaited,
+            # and keep `prior` if a completed turn committed before its save was cancelled.
+            stored = await load_stored_session(store, session_id) or stored
+            if len(prior.history) > len(stored.messages):
+                prior_ahead = True
+                stored = StoredSession(
+                    messages=list(prior.history),
+                    updates=list(prior.v1_transcript),
+                    v2_updates=list(prior.transcript),
+                    model=prior.model,
+                )
+        state = V2SessionState(
+            session_id=session_id,
+            config=config,
+            cwd=cwd,
+            history=list(stored.messages),
+            transcript=list(stored.v2_updates),
+            v1_transcript=list(stored.updates),
+            model=stored.model,
+        )
+        if prior_ahead:
+            await self._persist(state)
+        return state, list(stored.v2_updates)
+
     async def _load_resumed_state(
         self, session_id: str, cwd: str, mcp_servers: V2McpServers
     ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
         if self._session_store is not None:
-            stored = await load_stored_session(self._session_store, session_id)
-            if stored is None:
-                raise session_not_found(session_id)
-            prior = self._sessions.pop(session_id, None)
-            if prior is not None:
-                await self._cancel_all_turns(prior)
-            config = await self._build_config(session_id, cwd, mcp_servers)
-            state = V2SessionState(
-                session_id=session_id,
-                config=config,
-                cwd=cwd,
-                history=list(stored.messages),
-                transcript=list(stored.v2_updates),
-                v1_transcript=list(stored.updates),
-                model=stored.model,
-            )
-            return state, list(stored.v2_updates)
-
+            return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
+        if session_id not in self._sessions:
+            raise session_not_found(session_id)
+        # Build replacement config before popping/cancelling the resident session so a config
+        # failure never discards the live session.
+        config = await self._build_config(session_id, cwd, mcp_servers)
         resident = self._sessions.pop(session_id, None)
         if resident is None:
             raise session_not_found(session_id)
         await self._cancel_all_turns(resident)
-        config = await self._build_config(session_id, cwd, mcp_servers)
+        # Do not carry remembered `always_allow`/`always_reject` across a resume that rebuilds
+        # `cwd`/MCP config: default permission scopes are workspace-relative.
         state = V2SessionState(
             session_id=session_id,
             config=config,
             cwd=cwd,
             history=list(resident.history),
             model=resident.model,
-            always_allow=set(resident.always_allow),
-            always_reject=set(resident.always_reject),
         )
         return state, []
 
