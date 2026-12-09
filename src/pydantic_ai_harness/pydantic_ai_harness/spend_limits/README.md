@@ -343,7 +343,7 @@ SpendLimits(price=lambda response: Decimal('0.002') if response.model_name == 'i
 
 Known token totals for incomplete usage are lower bounds, even when `price` supplies the cost. When a response omits usage and a token budget is configured, `SpendLimits` emits `UsageLimitUnavailableWarning` if the run can continue; check the provider's usage reporting, or promote the warning to an error to stop when the token ceiling cannot be verified.
 
-Under durable execution, `price` and each budget's `scope` and ceiling callables must be deterministic for the same response and run context. A ceiling is read in orchestration, so a changed value can flip a replayed refusal. Pricing runs in orchestration, outside the journaled accrual, so a changed price can make `on_spend` disagree with the recorded counter or turn a successful recovery into a pricing error. A changed scope selects a different store key than the recorded accrual, which `SpendLimits` reports as a `UserError` naming the determinism requirement.
+Under durable execution, `price` and each budget's `scope` and ceiling callables must be deterministic for the same response and run context. A ceiling is read in orchestration, so a changed value can flip a replayed refusal. Pricing runs in orchestration, outside the journaled accrual, so a changed price can make `SpendRecordedEvent` disagree with the recorded counter or turn a successful recovery into a pricing error. A changed scope selects a different store key than the recorded accrual, which `SpendLimits` reports as a `UserError` naming the determinism requirement.
 
 ## Composition
 
@@ -353,7 +353,7 @@ State outlives a run on purpose, so `for_run` is not overridden: a daily budget 
 
 `SpendLimits` accrues every response the provider billed, even one a hook nested inside it rejects or replaces, so its position among capabilities doesn't change what it counts. A cached response, or one supplied with `SkipModelRequest`, never reached the provider and is not charged.
 
-Core merges a continuation chain (Anthropic `pause_turn`, OpenAI background mode) into one response, which `on_spend` and `SpendRecordedEvent` report once with its combined usage. The counters instead grow at each segment boundary by what the merged response adds over what is already applied, so `price` also sees each intermediate response:
+Core merges a continuation chain (Anthropic `pause_turn`, OpenAI background mode) into one response, which `SpendRecordedEvent` reports once with its combined usage. The counters instead grow at each segment boundary by what the merged response adds over what is already applied, so `price` also sees each intermediate response:
 
 - A boundary `price` cannot price adds no USD and the merged response catches up, so pricing errors and `on_unpriced` apply to the merged response alone.
 - Tokens add up to the merged response, and USD to the highest amount any boundary was priced at, so a boundary priced above the merged response is not taken back as a credit.

@@ -413,7 +413,6 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
             Rows ordered by similarity, each with a `score` field. If the table has a column by
             that name, the field takes `similarity_` prefixes until it is free.
         """
-        # Pass index_name positionally so subclasses overriding the old `idx` signature still work.
         return self.similarity_search(table, query, column, columns, limit, index_name)
 
     def _metadata(self, t: pxt.Table) -> pxt.TableMetadata:
