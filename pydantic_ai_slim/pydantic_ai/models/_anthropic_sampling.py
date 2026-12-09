@@ -42,4 +42,6 @@ def drop_conflicting_sampling_settings(
     filtered: ModelSettings = {**model_settings}
     for setting in conflicting:
         filtered.pop(setting)
+    if (temp := filtered.get('temperature')) is not None and temp > 1:
+        filtered['temperature'] = 1.0
     return filtered

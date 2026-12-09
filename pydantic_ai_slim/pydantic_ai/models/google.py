@@ -1342,6 +1342,10 @@ class GoogleModel(Model[Client]):
         # See `GoogleModelSettings.google_cached_content` for why these three fields are stripped.
         _warn_on_cached_content_strips(cached_content, system_instruction, tools)
 
+        stop_sequences = model_settings.get('stop_sequences')
+        if stop_sequences is not None and len(stop_sequences) > 5:
+            stop_sequences = stop_sequences[:5]
+
         config = GenerateContentConfigDict(
             http_options=http_options,
             system_instruction=None if cached_content else system_instruction,
@@ -1349,7 +1353,7 @@ class GoogleModel(Model[Client]):
             top_p=model_settings.get('top_p'),
             top_k=model_settings.get('top_k'),
             max_output_tokens=model_settings.get('max_tokens'),
-            stop_sequences=model_settings.get('stop_sequences'),
+            stop_sequences=stop_sequences,
             presence_penalty=model_settings.get('presence_penalty') if supports_penalties else None,
             frequency_penalty=model_settings.get('frequency_penalty') if supports_penalties else None,
             seed=model_settings.get('seed'),

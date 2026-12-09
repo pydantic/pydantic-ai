@@ -1581,6 +1581,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         filtered: ModelSettings = {**model_settings}
         for setting in dropped:
             filtered.pop(setting, None)
+        if 'temperature' in kept and kept['temperature'] != wire_settings.get('temperature'):
+            filtered['temperature'] = kept['temperature']
         if dropped & body.keys():
             filtered['extra_body'] = {key: value for key, value in body.items() if key not in dropped}
         return filtered or None

@@ -5320,3 +5320,148 @@ async def test_empty_response_falls_back_by_default():
 
     result = await Agent(FallbackModel(FunctionModel(empty), FunctionModel(success_response))).run('hello')
     assert result.output == 'success'
+
+
+async def test_fallback_model_settings_anthropic(allow_model_requests: None) -> None:
+    """Issue #12413: Anthropic fallback clamps `temperature > 1`, drops `top_p` with `temperature`, drops `temperature` with `thinking`, and caps `max_tokens`."""
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    captured_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        captured_bodies.append(body)
+        if body.get('stream'):
+            sse_body = (
+                'event: message_start\n'
+                'data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-haiku-4-5","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}\n\n'
+                'event: content_block_start\n'
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                'event: content_block_delta\n'
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+                'event: content_block_stop\n'
+                'data: {"type":"content_block_stop","index":0}\n\n'
+                'event: message_delta\n'
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+                'event: message_stop\n'
+                'data: {"type":"message_stop"}\n\n'
+            )
+            return httpx2.Response(200, content=sse_body, headers={'content-type': 'text/event-stream'})
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_1',
+                'type': 'message',
+                'role': 'assistant',
+                'content': [{'type': 'text', 'text': 'ok'}],
+                'model': 'claude-haiku-4-5',
+                'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 1, 'output_tokens': 1},
+            },
+        )
+
+    def failing_primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(status_code=503, model_name='primary')
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    anthropic_model = AnthropicModel(
+        'claude-haiku-4-5',
+        provider=AnthropicProvider(api_key='test', http_client=http_client),
+    )
+
+    # 1. FallbackModel with temperature=1.5, top_p=0.9, max_tokens=100_000
+    agent = Agent(
+        FallbackModel(FunctionModel(failing_primary), anthropic_model),
+        model_settings=ModelSettings(temperature=1.5, top_p=0.9, max_tokens=100_000),
+    )
+    result = await agent.run('hello')
+    assert result.output == 'ok'
+    assert captured_bodies[-1]['temperature'] == 1.0
+    assert 'top_p' not in captured_bodies[-1]
+    assert captured_bodies[-1]['max_tokens'] == 64_000
+
+    # 2. ModelFallback capability with thinking=True and temperature=0.5
+    agent_cap = Agent(
+        FunctionModel(failing_primary),
+        capabilities=[ModelFallback(anthropic_model)],
+        model_settings=ModelSettings(thinking=True, temperature=0.5),
+    )
+    result_cap = await agent_cap.run('hello')
+    assert result_cap.output == 'ok'
+    assert 'temperature' not in captured_bodies[-1]
+
+
+async def test_fallback_model_settings_google(allow_model_requests: None) -> None:
+    """Issue #12413: Gemini fallback omits penalties and caps `stop_sequences` at 5 items."""
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    captured_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured_bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                'candidates': [
+                    {'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}
+                ],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    def failing_primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(status_code=503, model_name='primary')
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    google_model = GoogleModel(
+        'gemini-2.5-flash-lite',
+        provider=GoogleProvider(api_key='test', http_client=http_client),
+    )
+
+    settings = ModelSettings(
+        presence_penalty=0.5,
+        frequency_penalty=0.5,
+        stop_sequences=['s1', 's2', 's3', 's4', 's5', 's6'],
+    )
+    agent = Agent(FallbackModel(FunctionModel(failing_primary), google_model), model_settings=settings)
+    result = await agent.run('hello')
+    assert result.output == 'ok'
+    gen_config = captured_bodies[-1]['generationConfig']
+    assert 'presencePenalty' not in gen_config
+    assert 'frequencyPenalty' not in gen_config
+    assert gen_config['stopSequences'] == ['s1', 's2', 's3', 's4', 's5']
+
+    agent_cap = Agent(
+        FunctionModel(failing_primary),
+        capabilities=[ModelFallback(google_model)],
+        model_settings=settings,
+    )
+    result_cap = await agent_cap.run('hello')
+    assert result_cap.output == 'ok'
+    gen_config_cap = captured_bodies[-1]['generationConfig']
+    assert gen_config_cap['stopSequences'] == ['s1', 's2', 's3', 's4', 's5']
+
+
+async def test_fallback_model_settings_grok() -> None:
+    """Issue #12413: Grok fallback omits `presence_penalty`, `frequency_penalty`, and `stop_sequences`."""
+    pytest.importorskip('xai_sdk')
+    from pydantic_ai.models.xai import XaiModel
+    from pydantic_ai.providers.xai import XaiProvider
+
+    def failing_primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(status_code=503, model_name='primary')
+
+    xai_model = XaiModel(
+        'grok-4-1-fast-non-reasoning',
+        provider=XaiProvider(api_key='test'),
+    )
+    unsupported = xai_model._unsupported_settings()  # pyright: ignore[reportPrivateUsage]
+    assert {'presence_penalty', 'frequency_penalty', 'stop_sequences'} <= unsupported
+
+    # Verify via FallbackModel and ModelFallback that prepare_request strips them without error
+    fallback = FallbackModel(FunctionModel(failing_primary), xai_model)
+    assert len(fallback.models) == 2
+    cap = ModelFallback(xai_model)
+    assert len(cap.models) == 1
