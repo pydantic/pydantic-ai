@@ -1971,6 +1971,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                     )
                 tool_call_results[part.tool_call_id] = 'skip'
 
+        await _record_unloads_before_resumed_calls(ctx)
+
         # Skip ModelRequestNode and go directly to CallToolsNode
         return CallToolsNode[DepsT, NodeRunEndT](
             last_model_response,
@@ -6861,6 +6863,45 @@ def _reveal_tools_of_loads_before_run(
 
     request.parts = _with_reveals(request.parts, reveals)
     return _with_reveals(records, reveals)
+
+
+async def _record_unloads_before_resumed_calls(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+) -> None:
+    """Record the unloads `before_run` queued ahead of the calls a run resumed with `deferred_tool_results` runs.
+
+    Those calls run before the run's first model request, which would otherwise deliver the unloads, so a call
+    approved before the application unloaded its capability would still run. The unloads are recorded as those
+    queued as a run pauses are (see `_record_capability_unloads_at_end`): on a request after the paused response,
+    marked as part of the pause, with the withdrawal of the instructions they take out of scope and the removal of
+    the capability's tools. The calls' tools are then resolved without the capability, so they're refused. Loads
+    queued in `before_run` stay queued for the first request.
+    """
+    queue = ctx.state.pending_messages
+    assert isinstance(queue, _enqueue.PendingMessageQueue)
+    if not (unloads := queue.pop_capability_unloads()):
+        return
+    request = _messages.ModelRequest(parts=_with_unload_withdrawals(ctx.state.message_history, unloads))
+    fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+    mark_deferred_pause(request)
+    ctx.state.appended_messages.append(ctx.state.message_history, request)
+
+    _refresh_loaded_capability_ids(ctx)
+    _refresh_discovered_tool_names(ctx)
+    run_context = replace(
+        build_run_context(ctx),
+        retry=ctx.state.output_retries_used,
+        max_retries=ctx.deps.tool_manager.default_max_retries,
+    )
+    ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+    await _record_prepared_tools_of_unloads(ctx, run_context, unloads, resolved=ctx.deps.tool_manager.tool_defs)
+    records = _reveal_tools_of_loads_before_run(ctx, request, unloads)
+    ctx.state.event_stream_buffer.extend(
+        _messages.CapabilityLoadDeltaEvent(part=part)
+        if isinstance(part, _messages.CapabilityLoadDeltaPart)
+        else _messages.ToolAvailabilityDeltaEvent(part=part)
+        for part in records
+    )
 
 
 def _tool_change_of_load(

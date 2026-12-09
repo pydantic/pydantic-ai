@@ -1137,6 +1137,112 @@ async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause(
     assert code_unloaded_capability_ids(resumed.all_messages()) == {'refunds': False}
 
 
+async def test_an_approved_call_is_refused_when_before_run_revokes_its_capability() -> None:
+    """A `before_run` revocation applies to the approved calls a resumed run executes, ahead of executing them."""
+    executed: list[str] = []
+    toolset = FunctionToolset[object]()
+
+    @toolset.tool_plain(requires_approval=True)
+    def refund(order_id: str) -> str:
+        executed.append(order_id)
+        return f'{order_id}: refunded'
+
+    refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[toolset], defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'order_id': 'A1'}, tool_call_id='approve')])
+        return make_text_response('done')
+
+    paused = await Agent(FunctionModel(model_fn), capabilities=[refunds], output_type=[str, DeferredToolRequests]).run(
+        'Refund me.'
+    )
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    hooks = Hooks[object]()
+
+    @hooks.on.before_run
+    async def revoke(ctx: RunContext[object]) -> None:
+        ctx.unload_capability('refunds', reloadable=False)
+
+    resumed = await Agent(
+        FunctionModel(model_fn), capabilities=[refunds, hooks], output_type=[str, DeferredToolRequests]
+    ).run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=paused.output.build_results(approvals={'approve': True}),
+    )
+
+    assert executed == []
+    assert _tool_returns(resumed.new_messages())['refund'] == snapshot(
+        "Tool 'refund' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+    assert code_unloaded_capability_ids(resumed.all_messages()) == {'refunds': False}
+    # Recorded ahead of the call's refusal, as an unload queued at the pause would have been.
+    unload_request = resumed.new_messages()[0]
+    assert isinstance(unload_request, ModelRequest)
+    assert unload_request.parts == snapshot(
+        [
+            CapabilityLoadDeltaPart(
+                unloaded=['refunds'], reloadable=False, prepared_tools=PreparedToolsRecord(hash='ad5b67b9c2caf9a0')
+            ),
+            ToolAvailabilityDeltaPart(tools_removed=['refund']),
+        ]
+    )
+    assert unload_request.metadata == snapshot({'__pydantic_ai__': {'deferred_pause': True}})
+
+    # Restarting from the history the unload was recorded in refuses the call again, also without the hook.
+    restart_at = resumed.all_messages().index(unload_request) + 1
+    restarted = await Agent(
+        FunctionModel(model_fn), capabilities=[refunds], output_type=[str, DeferredToolRequests]
+    ).run(
+        message_history=resumed.all_messages()[:restart_at],
+        deferred_tool_results=paused.output.build_results(approvals={'approve': True}),
+    )
+    assert executed == []
+    assert _tool_returns(restarted.new_messages()) == _tool_returns(resumed.new_messages())
+
+
+async def test_a_resumed_run_without_an_unload_runs_the_approved_call() -> None:
+    """A run resumed with `deferred_tool_results` and no unload queued records nothing ahead of the approved call."""
+    executed: list[str] = []
+    toolset = FunctionToolset[object]()
+
+    @toolset.tool_plain(requires_approval=True)
+    def refund(order_id: str) -> str:
+        executed.append(order_id)
+        return f'{order_id}: refunded'
+
+    refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[toolset], defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'order_id': 'A1'}, tool_call_id='approve')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[refunds], output_type=[str, DeferredToolRequests])
+    paused = await agent.run('Refund me.')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    resumed = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=paused.output.build_results(approvals={'approve': True}),
+    )
+
+    assert executed == ['A1']
+    assert resumed.output == 'done'
+    assert [[type(part).__name__ for part in message.parts] for message in resumed.new_messages()] == [
+        ['ToolReturnPart'],
+        ['TextPart'],
+    ]
+    assert _tool_returns(resumed.new_messages()) == {'refund': 'A1: refunded'}
+
+
 async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_streamed_run() -> None:
     """A streamed run doesn't return a call to an external tool of a capability the application revoked."""
     external = Capability[object](
