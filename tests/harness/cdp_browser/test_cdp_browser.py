@@ -24,6 +24,7 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
+from pydantic import JsonValue
 
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability
@@ -46,8 +47,10 @@ from pydantic_ai_harness.cdp_browser import (
     CDPBrowserToolset,
     EgressPolicy,
     EgressRequest,
+    OutsideUpload,
     _client as client_module,
     _toolset as toolset_module,
+    uploads_outside,
 )
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -2082,3 +2085,52 @@ class TestCDPBrowserProfile:
         assert CDPBrowser(user_data_dir='~/p') == CDPBrowser(user_data_dir=Path('~/p'))
         assert CDPBrowser[None].from_spec().extra_args == ()
         assert CDPBrowser(extra_args=['--lang=en']) == CDPBrowser(extra_args=('--lang=en',))
+
+
+@pytest.mark.parametrize(
+    ('method', 'params', 'outside'),
+    [
+        pytest.param('Runtime.evaluate', {'files': ['/x']}, False, id='not_an_upload'),
+        pytest.param('DOM.setFileInputFiles', None, False, id='no_params'),
+        pytest.param('DOM.setFileInputFiles', {'files': '/x'}, False, id='files_not_a_list'),
+        pytest.param('Input.dispatchDragEvent', {'data': None}, False, id='no_drag_data'),
+        pytest.param('Input.dispatchDragEvent', None, False, id='no_drag_params'),
+        pytest.param('Input.dispatchDragEvent', {'data': {'files': ['/x']}}, True, id='drop'),
+        pytest.param('Page.setInterceptFileChooserDialog', {'files': ['/x']}, False, id='chooser'),
+    ],
+)
+async def test_uploads_outside_params(tmp_path: Path, method: str, params: JsonValue, outside: bool):
+    secret = str(tmp_path / 'x')
+    params = json.loads(json.dumps(params).replace('"/x"', json.dumps(secret)))
+    if method == 'Input.dispatchDragEvent' and isinstance(params, dict) and isinstance(params['data'], dict):
+        # Code Mode can pass a non-string key, which `json.dumps` sends as a string.
+        params['data'] = {**params['data'], 0: None}  # pyright: ignore[reportArgumentType]
+    result = await uploads_outside(method, params, root=tmp_path / 'root')
+    assert [u.written for u in result] == ([secret] if outside else [])
+
+
+async def test_uploads_outside(tmp_path: Path):
+    root, secret = tmp_path / 'root', tmp_path / 'secret'
+    root.mkdir()
+    secret.write_text('key')
+    (root / 'cover.png').write_text('png')
+    (root / 'link').symlink_to(secret)
+    network = ['//server/share/a', '\\\\server\\share\\a', '/\\server\\share\\a', '\\/server/share/a']
+    files = [str(root / 'cover.png'), str(root / 'link'), str(secret), *network]
+    outside = await uploads_outside('DOM.setFileInputFiles', {'files': files}, root=root)
+    assert outside == [
+        *(OutsideUpload(file, None) for file in network),
+        OutsideUpload(str(root / 'link'), secret.resolve()),
+        OutsideUpload(str(secret), secret.resolve()),
+    ]
+    # Code Mode passes a tuple, which Chrome receives as a JSON array.
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': (str(secret),)}, root=root) == [
+        OutsideUpload(str(secret), secret.resolve())
+    ]
+    # Params `json.dumps` can't send never reach Chrome.
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [str(secret)], 'x': object()}, root=root) == []
+    assert await uploads_outside('Runtime.evaluate', {'files': [str(secret)]}, root=root) == []
+    with pytest.raises(ModelRetry, match='by absolute path'):
+        await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)
+    with pytest.raises(ModelRetry, match='NUL'):
+        await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root=root)

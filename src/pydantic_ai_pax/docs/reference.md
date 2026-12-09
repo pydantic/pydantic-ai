@@ -4435,6 +4435,9 @@ it is used, keeps that one browser for every prompt of the session, delegated
 and background tasks included, which share its tab one command at a time (closing it
 when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
 load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
+path: a file inside the workspace goes through, and one outside it asks first in every
+permission mode, since a page can send an uploaded file to any site it may reach.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
