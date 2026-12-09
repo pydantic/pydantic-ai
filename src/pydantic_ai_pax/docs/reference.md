@@ -64,7 +64,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
+| `/exit` | Quit, listing queued input and unread steering, which are not saved; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/sandbox` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -112,7 +112,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and F2 reviews them. |
 | `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. F4 inspects/changes it. |
 | `display.thinking` | `true` | Show the model's thinking as it streams. |
-| `display.task_models` | `true` | Name the model each subagent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
+| `display.task_models` | `true` | Name the model each sub-agent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
 | `display.spinner` | `working` | Working animation; /spinner previews the choices. An unknown name shows working. |
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
@@ -833,7 +833,8 @@ Use Ctrl+J there, or a terminal that supports modified-key reporting, such as
 Kitty or xterm. Pax enables xterm and Kitty keyboard reporting only while the
 editor is active and releases it for menus and on exit.
 Ctrl+R searches history; Enter accepts a search
-result without submitting it. Ctrl+D exits when the draft is empty. Ctrl+C at
+result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, queued messages and steering the
+model has not read are not saved, and Pax lists them as it quits. Ctrl+C at
 input clears the line; during a run it cancels the turn and returns to input. No cancelled run is automatically retried.
 
 ## Models and accounts
@@ -2213,13 +2214,13 @@ Every field is independently selectable and reorderable:
 
 | Field | Shows |
 |---|---|
-| `model` | Selected model, or the focused subagent's model when its figures are shown |
+| `model` | Selected model, or the focused sub-agent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
 | `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only`; `auto mode (no sandbox)` while the agent's commands run straight on this machine, with neither a [`/sandbox`](#sandboxes-sandbox) nor [bubblewrap](#bubblewrap-sandbox-bubblewrap) around them |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs and the subagent it belongs to |
+| `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2264,7 +2265,7 @@ and preserve its saved value. Other invalid saved values remain errors.
 The optional `assistant_age` field reads `last text: 2m 3s`. Only a nonempty
 main-assistant text part start or text delta resets it. Empty text, thinking,
 tool calls and results, user messages, and descendant activity do not. It keeps
-tracking the main assistant even when the footer shows a focused subagent.
+tracking the main assistant even when the footer shows a focused sub-agent.
 While `assistant_age` is enabled, Pax saves the observed live text time in
 response metadata and restores it on resume, rewind, or conversation switch.
 Disabling the field stops those metadata writes without erasing existing history.
@@ -2287,17 +2288,17 @@ until a response has price data.
 After `/compact`, the footer keeps the previous figure until the next turn;
 `/cost` and `/usage` read the retained history immediately.
 
-While the main run waits on a subagent, the footer shows that subagent's own
+While the main run waits on a sub-agent, the footer shows that sub-agent's own
 figures instead: the model it is using, its context over that model's window,
 its streamed output estimate, and its activity followed by its name and short
 task ID, such as `claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204 streamed
 tokens | running: grep (Explore [abcd1234])`. An activity with no name is the
-main run's own, and the web UI's activity names a subagent the same way. The
-newest such subagent wins, so a nested child takes the row from its parent.
+main run's own, and the web UI's activity names a sub-agent the same way. The
+newest such sub-agent wins, so a nested child takes the row from its parent.
 When it settles, the row returns to the next one still running, then to the
 main conversation, with its figures as they were. Background tasks, and
 children below one, stay in the task panel and leave the footer to the main
-run. A subagent's figures show `?` until its model reports them.
+run. A sub-agent's figures show `?` until its model reports them.
 
 The shell owns a pinned editor below a Termflow live transcript panel. It uses
 Termflow's cell buffer and changed-cell painter, not a second terminal canvas or
@@ -3174,8 +3175,8 @@ delegation is disabled.
 The `coder` plugin loads [Agent Skills](https://agentskills.io/specification)
 (`<folder>/<skill>/SKILL.md`) from these folders, in this order:
 
-1. `.agents/skills` and `.claude/skills` in the project
-2. `~/.agents/skills` and `~/.claude/skills` in your home directory
+1. `~/.agents/skills` and `~/.claude/skills` in your home directory
+2. `.agents/skills` and `.claude/skills` in the project
 
 Project folders are looked for in the directory you launch Pax in, then in
 each directory above it up to the root of its git repository, nearest directory
@@ -3211,7 +3212,8 @@ Pax quietly ignores the other behavioral fields some clients support, such as
 `allowed-tools` or `model`, so skills shared with those clients load as they are.
 
 When two folders have a skill with the same name, the earlier folder wins:
-project skills over personal ones, nearer directories over further ones, and
+personal skills over project ones, as in Claude Code, so a repository can't
+shadow a skill of your own; nearer directories over further ones; and
 `.agents` over `.claude` in the same directory. A skill reached
 twice, such as through a symlinked `.agents/skills`, or a byte-identical copy,
 counts once. Pax prints one line for each skipped skill when it starts: a
@@ -3260,7 +3262,7 @@ The docs are this reference, the [README](../README.md), the
 [plugin contract](../PLUGINS.md), the customization guide, the
 [declarative plugins](declarative-plugins.md) design note, and the README of each
 Pydantic AI Harness capability Pax uses, such as `harness/shell` and
-`harness/subagents`. They ship with the installed packages and are read only when a
+`harness/sub_agents`. They ship with the installed packages and are read only when a
 tool is called, never included in every prompt or loaded capability. No network
 access or source checkout is needed.
 
@@ -3306,7 +3308,8 @@ opens, not historical branch names. Missing directories, non-Git workspaces, and
 unavailable Git fall back to directory labels. Separate repositories with the
 same name remain separate and use paths to distinguish them. Transcript previews
 keep the original saved path; resuming does not change directories or migrate
-saved data.
+saved data. Resuming does not bring back input that was still queued, or steering
+the model had not read, when the session closed; Pax listed it then.
 
 In the browser, <kbd>a</kbd> archives the selected session: it leaves the list and
 the web UI's sidebar, except its **Archived** view, and nothing is deleted.
@@ -4276,6 +4279,9 @@ provider, and relies on argument repair and retries instead. A `NativeOutput` sc
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+When a tool raises an exception, such as a plugin's tool hitting a bug or an MCP server
+dropping its connection, the model gets a failed tool result that names the tool and the
+exception type, and the turn goes on; see [Tool errors](../PLUGINS.md#tool-errors).
 The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/refine` has the model review its last answer and give it again, revised, as a turn of its own. Add words to say what to look at, such as `/refine check the error handling`. To have every answer reviewed without asking, add harness [Refine Output](../../../docs/harness/refine-output.md): `/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows the first answer followed by the revised one.
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
@@ -4402,7 +4408,10 @@ pax = "pax"
 ```
 
 Then `aoe add --tool pax -l`. The plugin does nothing outside an AoE session.
-See [the plugin guide](../PLUGINS.md#agent-of-empires-integration) for details and limitations.
+For a script that restarts Pax, it also writes an `idle` file beside AoE's status file: `true`
+only while restarting loses nothing, queued input and background work counted, which AoE's
+`idle` status does not count; see [the plugin guide](../PLUGINS.md#agent-of-empires-integration) for
+details and limitations.
 
 ### Telemetry and references
 
@@ -4774,6 +4783,11 @@ plugin_settings = {'coder': {'unrestricted_filesystem': False, 'agent_folders': 
 
 `capabilities` adds your own capabilities. They are bound beside the built-ins, so
 delegated tasks carry them too.
+
+Unlike in `pax`, an exception a tool raises ends the run. To send it to the model as a
+failed tool result instead, pass harness
+[`ReportToolErrors`](../../../docs/harness/report-tool-errors.md):
+`capabilities=[ReportToolErrors()]`.
 
 #### Serving it over ACP
 

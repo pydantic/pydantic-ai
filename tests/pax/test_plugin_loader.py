@@ -1488,6 +1488,7 @@ async def test_one_session_ends_its_own_plugins_before_the_process_ones(tmp_path
     harness.write('alpha')
     (harness.store.plugins_dir / 'shared.py').write_text(SHARED)
     await harness.loader.load_all()
+    assert harness.loader.live_session.idle, 'without an idle check, a session is idle when not busy'
     await harness.loader.close('exit')
     assert harness.text.index('alpha stopped exit') < harness.text.index('shared stopped exit')
 
@@ -1517,7 +1518,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.send_input('typed')
             host.submit_prompt('submitted')
             host.interrupt()
-            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks}')
+            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks} {host.idle}')
             assert await host.resolve_model('chosen') == f'{host.workspace.name}:chosen'
             assert host.model_settings('chosen') == {'temperature': 0.1 if host.workspace.name == 'a' else 0.2}
 
@@ -1544,6 +1545,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             setting=lambda key: f'{name}-{key}',
             workspace=lambda: tmp_path / name,
             running=lambda: name == 'b',
+            idle=lambda: name == 'a',
             live_id=name,
             resolve_model=resolve_model,
             model_settings=lambda model: ModelSettings(temperature=0.1 if name == 'a' else 0.2),
@@ -1553,7 +1555,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     await a.load_all()
     await b.load_all()
     await b.fire(TurnEnd(text='hi', outcome='completed'))
-    assert calls == ['b send typed', 'b submit submitted', 'b interrupt', 'b b-theme None']
+    assert calls == ['b send typed', 'b submit submitted', 'b interrupt', 'b b-theme None False']
     calls.clear()
     with handling(a.live_session):
         live = a.entries()[0].loaded
@@ -1563,6 +1565,8 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
     assert (other.running, other.workspace, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
+    assert a.live_session.idle and not other.idle
+    assert live.plugin.host.idle and not live.plugin.host.process_idle, 'a is idle, b is not'
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
     other.send_input('hi')
     assert other.interrupt() and calls == ['b send hi', 'b interrupt']
