@@ -63,7 +63,7 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, process_tool_calls
+from pydantic_ai._tool_execution import last_response_index, pending_output, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -7143,6 +7143,13 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             raise exceptions.UserError(f'Tool call {tool_call_id!r} already submitted an output with `submit_output`.')
         # Recorded before processing, so a concurrent second submission from the same call is refused too.
         submission = submissions[tool_call_id] = _output.OutputSubmission()
+        if (pending := await pending_output(self.ctx.deps, ctx)) is not None:
+            # Not processed, so an output function with side effects doesn't run for an output that isn't used.
+            # The tool returns as usual, and its return is replaced by the refusal.
+            submission.status = 'refused'
+            submission.refusal = pending.refusal(None)
+            submission.refused_for = pending.refused_for
+            return
 
         target = _output.output_submission_targets(self.ctx.deps.output_schema).get(tool_name)
         try:

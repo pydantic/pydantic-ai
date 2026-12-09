@@ -12,7 +12,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
@@ -465,6 +465,50 @@ async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emit
     assert (result.output, saved) == ('answer 0', ['answer 0'])
 
 
+async def test_a_submission_while_work_runs_isnt_processed(emitted: _Emitted):
+    """A tool's `submit_output` while work runs is refused before the output function runs, and the tool's return stays."""
+    saved: list[str] = []
+
+    def save(response: str) -> str:
+        saved.append(response)
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='finish', args={})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(save))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        await ctx.submit_output('final_result', {'response': f'answer {len(saved)}'})
+        return 'submitted'
+
+    result = await agent.run('go')
+
+    assert (result.output, saved) == ('answer 0', ['answer 0'])
+    refused = next(
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'finish'
+    )
+    assert refused.content == (
+        'Output not used as the final result - work this run started is still running. '
+        'Give your final result again once you have read what follows.'
+    )
+
+
 async def test_a_refused_output_leaves_a_call_needing_approval_pending(emitted: _Emitted):
     """A call needing approval alongside a refused output isn't closed for the output: the run asks for it."""
 
@@ -548,8 +592,8 @@ def test_a_refusal_for_work_still_pending_from_the_last_one_holds_the_request():
 async def test_a_capability_that_recorded_the_run_before_the_refusal_keeps_the_output():
     """A durability capability can keep an output its engine recorded as accepted, even behind a wrapper."""
 
-    class RecordedBefore(AbstractCapability[Any]):
-        async def _refuses_output_while_pending(self, ctx: RunContext[Any]) -> bool:
+    class RecordedBefore(AbstractCapability[object]):
+        async def _refuses_output_while_pending(self, ctx: RunContext[object]) -> bool:
             return False
 
     calls = 0

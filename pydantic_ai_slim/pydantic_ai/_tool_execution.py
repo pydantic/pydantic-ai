@@ -30,7 +30,7 @@ from pydantic_graph.basenode import NodeRunEndT
 from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
-from ._enqueue import PendingMessageQueue, run_queue, within_ceiling
+from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -53,6 +53,7 @@ from .tools import (
 
 if TYPE_CHECKING:
     from ._agent_graph import GraphAgentDeps, GraphAgentState
+    from ._run_context import RunContext
 
 DepsT = TypeVar('DepsT')
 TaskResultT = TypeVar('TaskResultT')
@@ -281,6 +282,37 @@ def tool_bound_retry_part(error: ToolRetryError) -> _messages.ToolReturnPart:
     part = error.tool_retry
     assert isinstance(part, _messages.ToolReturnPart)
     return part
+
+
+@dataclasses.dataclass(frozen=True)
+class PendingOutput:
+    """What an output can't be used without: `'drain'` work still running, or content queued for the model."""
+
+    work: int
+    queued: bool
+    refused_for: frozenset[str] | None
+    """The pending work's IDs when nothing was queued, for the registry's hold (`InFlightRegistry._record_refusal`)."""
+
+    def refusal(self, tool_name: str | None) -> str:
+        return pending_output_refusal(self.work, queued=self.queued, tool_name=tool_name)
+
+
+async def pending_output(deps: GraphAgentDeps[Any, Any], run_context: RunContext[Any]) -> PendingOutput | None:
+    """What an output made now would be made without, if anything, so it isn't used, under every `end_strategy`.
+
+    `None` when nothing is pending, or when a durable engine that recorded this run accepting the output replays it
+    that way. Otherwise the queued content is released to reach the model with the next request, `'when_idle'`
+    content too, since the run would otherwise have ended here.
+    """
+    draining = deps.in_flight._draining()  # pyright: ignore[reportPrivateUsage]
+    queue = run_queue(run_context)
+    if not draining and not queue:
+        return None
+    if not await deps.root_capability._refuses_output_while_pending(run_context):  # pyright: ignore[reportPrivateUsage]
+        return None
+    queued = bool(queue)
+    queue.release_when_idle()
+    return PendingOutput(len(draining), queued, None if queued else frozenset(work.id for work in draining))
 
 
 @dataclasses.dataclass
@@ -584,6 +616,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # `refused_for`: the work an output was refused for in this step with nothing queued, for the registry's hold
     # (`InFlightRegistry._record_refusal`); `None` if no output was refused, or one was for queued content.
     refused_for: frozenset[str] | None = dataclasses.field(default=None, init=False)
+    # `refused_submissions`: the returns of tool calls whose `RunContext.submit_output` was refused, with the refusal
+    # that replaces their content.
+    refused_submissions: list[tuple[_messages.ToolReturnPart, str]] = dataclasses.field(
+        default_factory=list[tuple[_messages.ToolReturnPart, str]], init=False
+    )
     deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = dataclasses.field(init=False)
     deferred_metadata: dict[str, dict[str, Any]] = dataclasses.field(init=False)
     deferred_validated_args: dict[str, dict[str, Any]] = dataclasses.field(init=False)
@@ -682,6 +719,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             async with aclosing(self._run_strategy()) as events:
                 async for event in events:
                     yield event
+            for part, refusal in self.refused_submissions:
+                self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
             self._raise_if_submission_exhausted()
 
             self._apply_retry_wins()
@@ -751,7 +790,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if (pending := await self._pending()) is not None:
             # Refused before it runs, so an output function with side effects doesn't run for an output not used.
             refusal = _output.build_retried_tool_return(
-                exceptions.ModelRetry(self._refusal_message(*pending, tool_name=call.tool_name)),
+                exceptions.ModelRetry(pending.refusal(call.tool_name)),
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
                 tool_kind=call.tool_kind,
@@ -872,6 +911,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         if submission.exhausted is not None and self.submission_exhausted is None:
             self.submission_exhausted = submission.exhausted
+        if submission.status == 'refused':
+            if isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success':
+                assert submission.refusal is not None
+                self.refused_submissions.append((part, submission.refusal))
+                if submission.refused_for is not None:
+                    self.refused_for = submission.refused_for
+            return
         if submission.status != 'accepted':
             return
         if not (isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success'):
@@ -1380,32 +1426,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
-    async def _pending(self) -> tuple[int, PendingMessageQueue] | None:
-        """The work the run waits for and the content queued for the model, if an output can't be used now.
-
-        An output made while `'drain'` work runs or content is queued is made without that work's result or that
-        content, so it isn't used, under every `end_strategy`. `None` when nothing is pending, or when a durable
-        engine that recorded this run accepting the output replays it that way.
-        """
+    async def _pending(self) -> PendingOutput | None:
+        """What an output can't be used without right now; `None` for an output `run_stream()` already committed."""
         if self.final_result_was_set_externally:
             return None
         run_context = self.tool_manager.ctx
         assert run_context is not None  # A step's tool manager is always bound to the run.
-        draining = self.ctx.deps.in_flight._draining()  # pyright: ignore[reportPrivateUsage]
-        queue = run_queue(run_context)
-        if not draining and not queue:
-            return None
-        if not await self.ctx.deps.root_capability._refuses_output_while_pending(run_context):  # pyright: ignore[reportPrivateUsage]
-            return None
-        if not queue:
-            self.refused_for = frozenset(work.id for work in draining)
-        # Queued content reaches the model with the next request: `'when_idle'` content too, since the run would
-        # otherwise have ended here.
-        queue.release_when_idle()
-        return len(draining), queue
-
-    def _refusal_message(self, work: int, queue: PendingMessageQueue, *, tool_name: str | None) -> str:
-        return pending_output_refusal(work, queued=bool(queue), tool_name=tool_name)
+        pending = await pending_output(self.ctx.deps, run_context)
+        if pending is not None and pending.refused_for is not None:
+            self.refused_for = pending.refused_for
+        return pending
 
     async def _refuse_output_while_pending(self) -> None:
         """Refuse the winning output if work the run waits for was started, or content queued, after it was made.
@@ -1428,7 +1458,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         part = self.winning_output_part
         assert part is not None
         submitted = all(self.tool_calls[i].tool_call_id != part.tool_call_id for i in self.output_indices)
-        message = self._refusal_message(*pending, tool_name=None if submitted else part.tool_name)
+        message = pending.refusal(None if submitted else part.tool_name)
         refusal = (
             dataclasses.replace(part, content=message)
             if submitted

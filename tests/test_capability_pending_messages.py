@@ -826,8 +826,8 @@ async def test_enqueue_when_idle_refuses_an_output_tool_call_and_reaches_the_nex
 
     assert result.output == Answer(value=2)
     assert call_count == 3
-    # The `when_idle` follow-up lands as its own request after the first (superseded) output-tool
-    # call, redirecting the run so the second output-tool call produces the real output.
+    # The first output-tool call is refused while the `when_idle` follow-up is pending, so the follow-up
+    # lands as its own request and the second output-tool call produces the real output.
     assert result.all_messages() == snapshot(
         [
             ModelRequest(
