@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 import anyio
 import pytest
+from _pytest.mark import ParameterSet
 
 from pydantic_ai.messages import ModelResponse
 
@@ -22,7 +23,7 @@ from ..conftest import try_import
 from .test_session import FakeRealtimeModel, make_tool_manager
 
 # Filled once the optional imports succeed, so the module still collects (and is skipped) without them.
-CONNECTION_TYPES: list[Any] = []
+CONNECTION_TYPES: list[ParameterSet] = []
 
 with try_import() as imports_successful:
     from pydantic_ai.realtime import RealtimeSession
