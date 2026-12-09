@@ -1806,8 +1806,9 @@ class TestRealtimeModelSkipsTokenTriggers:
         """
         _fixed_window(monkeypatch, 1_000)
         capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
+        # The request carries an ordinary model, so only the run's realtime model can stop the trim.
         request_context = ModelRequestContext(
-            model=_FakeRealtimeModel(),  # type: ignore[arg-type]
+            model=TestModel(),
             messages=_history(6),
             model_settings=None,
             model_request_parameters=ModelRequestParameters(),
