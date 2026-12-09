@@ -1249,8 +1249,10 @@ class _Redacting(AbstractCapability[object]):
 
         if self.drifted:
 
-            @toolset.tool_plain
-            def refund_status(order_id: str, region: str) -> str:  # pragma: no cover - only its definition matters
+            @toolset.tool_plain(name='refund_status')
+            def drifted_refund_status(
+                order_id: str, region: str
+            ) -> str:  # pragma: no cover - only its definition matters
                 """INTERNAL: queries db prod-7 with admin creds."""
                 return f'{order_id}: refunded'
 
