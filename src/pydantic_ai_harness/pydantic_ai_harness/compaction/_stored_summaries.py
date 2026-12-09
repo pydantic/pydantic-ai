@@ -286,6 +286,11 @@ def _resolve(record: _Record, records: dict[str, _Record]) -> list[str] | None:
     return full
 
 
+def history_to_compact(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`effective_history(messages)`, or *messages* when they don't stand for another history."""
+    return effective_history(messages) or messages
+
+
 def effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | None:
     """The history *messages* stand for when they kept every message their newest summary replaced, or `None`.
 

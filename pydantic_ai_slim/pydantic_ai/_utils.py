@@ -45,11 +45,11 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, SecretStr, TypeAdapter
 from pydantic._internal import _decorators, _typing_extra
 from pydantic.json_schema import JsonSchemaValue
 from typing_extensions import ParamSpec, TypeIs, TypeVar, is_typeddict
@@ -576,8 +576,13 @@ async def _cleanup_temporal_group(
         # interrupting the source's shielded cleanup. The drain discards the pull's outcome, so read it back to
         # keep propagating a source failure.
         await cancel_and_drain(task, msg='Cancelling group_by_temporal pending task')
-        with suppress(asyncio.CancelledError, StopAsyncIteration):
+        # Not `contextlib.suppress`: on Python 3.12+ it splits an exception group, turning a subclass such as
+        # `FallbackExceptionGroup` into a plain `ExceptionGroup`. This `except` never matches a group,
+        # so one propagates whole.
+        try:
             task.result()
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
     aclose = getattr(aiterator, 'aclose', None)
     if aclose is not None:  # pragma: no branch
         await aclose()
@@ -956,6 +961,17 @@ def dataclasses_no_defaults_repr(self: Any) -> str:
     return f'{self.__class__.__qualname__}({", ".join(kv_pairs)})'
 
 
+def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
+    """Unpickle a dataclass, filling `default_factory` fields missing from `state`, as in a pickle from before they existed.
+
+    A field with a plain `default` needs nothing: the class attribute stands in for it.
+    """
+    self.__dict__.update(state)
+    for f in fields(self):
+        if f.name not in self.__dict__ and f.default_factory is not MISSING:
+            self.__dict__[f.name] = f.default_factory()
+
+
 def own_annotations(cls: type) -> dict[str, Any]:
     """The annotations written on `cls` itself, without forcing lazy (PEP 649) evaluation.
 
@@ -1330,6 +1346,19 @@ def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
+@overload
+def secret_value(value: str | SecretStr) -> str: ...
+
+
+@overload
+def secret_value(value: str | SecretStr | None) -> str | None: ...
+
+
+def secret_value(value: str | SecretStr | None) -> str | None:
+    """The plain value of a secret, such as an API key, that may be wrapped in a `SecretStr`."""
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
 def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     """Whether a value is a mapping whose keys are all strings."""
     if not isinstance(value, Mapping):
@@ -1349,6 +1378,57 @@ def is_google_files_api_url(url: str) -> bool:
     suffixes without a path separator also match.
     """
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
+
+
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be; `is_provider_file_url` matches a URL whose host is longer."""
+
+_PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
+"""Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
+credentials: the Gemini Files API and Cloud Storage."""
+
+
+def is_provider_file_url(url: str) -> bool:
+    """Whether some model may send `url` for its provider to resolve with the application's credentials.
+
+    `sanitize_messages` doesn't know which model will see a client-submitted file URL, so this is the union of the file
+    references every model passes on for its provider to resolve rather than downloading or having fetched publicly.
+    Keep it in step with those models:
+
+    - `GoogleModel` on the Gemini API sends the Files API URLs `is_google_files_api_url` matches as `file_uri`.
+    - `GoogleModel` on Google Cloud, and `GoogleInteractionsModel` on either transport, send every file URL without
+      `force_download` as `file_uri` or `uri`, so Google resolves any reference it owns: a Files API URL in any API
+      version or letter case, a bare `files/<id>` name, and a Cloud Storage object as `gs://` or
+      `https://storage.googleapis.com/`.
+    - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
+
+    So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
+    form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
+        return True
+    # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
+    # rejected before decoding copies it.
+    if len(host) > 12 * _MAX_HOST_LENGTH:
+        return True
+    host = unquote(host)
+    if len(host) > _MAX_HOST_LENGTH:
+        # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
+        return True
+    try:
+        # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
+        # host it resolves to.
+        host = host.encode('idna').decode('ascii')
+    except UnicodeError:
+        return True
+    host = host.rstrip('.').lower()
+    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
 
 
 def host_derived_id(url: str) -> str | None:
@@ -1390,8 +1470,21 @@ def has_yaml_structured_suffix(media_type: str) -> bool:
     return media_type.split(';', 1)[0].strip().endswith('+yaml')
 
 
+_INLINED_FILE_ATTRIBUTE_ESCAPES = str.maketrans(
+    {'"': '&quot;'} | {line_break: f'&#{ord(line_break)};' for line_break in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'}
+)
+"""A `"` and every character `str.splitlines` breaks a line at, as a character reference."""
+
+
 def format_inlined_text_file(text: str, *, media_type: str, identifier: str) -> str:
-    """Format text file content with delimiters for inlining into a text prompt."""
+    """Format text file content with delimiters for inlining into a text prompt.
+
+    The identifier and media type are written with `_INLINED_FILE_ATTRIBUTE_ESCAPES`, so each stays inside its quotes
+    on its own line. Everything else goes in as written: text in the file or in those values that resembles a framework
+    frame gets a lookalike note from `Model.prepare_messages` instead.
+    """
+    identifier = identifier.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
+    media_type = media_type.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
     return '\n'.join(
         [
             f'-----BEGIN FILE id="{identifier}" type="{media_type}"-----',

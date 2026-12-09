@@ -161,6 +161,8 @@ KnownModelName = TypeAliasType(
         'gateway/google-cloud:gemini-4-carbon',
         'gateway/google-cloud:gemini-4-hydrogen',
         'gateway/google-cloud:gemini-4-neon',
+        'gateway/google-cloud:gemini-nano-banana-2.1',
+        'gateway/google-cloud:gemini-nano-banana-3',
         'gateway/google:gemini-3-pro-image',
         'gateway/google:gemini-3.1-flash-image',
         'gateway/google:gemini-3.1-flash-lite',
@@ -172,6 +174,8 @@ KnownModelName = TypeAliasType(
         'gateway/google:gemini-4-carbon',
         'gateway/google:gemini-4-hydrogen',
         'gateway/google:gemini-4-neon',
+        'gateway/google:gemini-nano-banana-2.1',
+        'gateway/google:gemini-nano-banana-3',
         'gateway/groq:openai/gpt-oss-120b',
         'gateway/groq:openai/gpt-oss-20b',
         'gateway/groq:qwen/qwen3.8-27b',
@@ -195,6 +199,8 @@ KnownModelName = TypeAliasType(
         'google-cloud:gemini-4-carbon',
         'google-cloud:gemini-4-hydrogen',
         'google-cloud:gemini-4-neon',
+        'google-cloud:gemini-nano-banana-2.1',
+        'google-cloud:gemini-nano-banana-3',
         'google-decisions:gemini-decision-1',
         'google-interactions:gemini-3-pro-image',
         'google-interactions:gemini-3.1-flash-image',
@@ -207,6 +213,8 @@ KnownModelName = TypeAliasType(
         'google-interactions:gemini-4-carbon',
         'google-interactions:gemini-4-hydrogen',
         'google-interactions:gemini-4-neon',
+        'google-interactions:gemini-nano-banana-2.1',
+        'google-interactions:gemini-nano-banana-3',
         'google:gemini-3-pro-image',
         'google:gemini-3.1-flash-image',
         'google:gemini-3.1-flash-lite',
@@ -218,6 +226,8 @@ KnownModelName = TypeAliasType(
         'google:gemini-4-carbon',
         'google:gemini-4-hydrogen',
         'google:gemini-4-neon',
+        'google:gemini-nano-banana-2.1',
+        'google:gemini-nano-banana-3',
         'groq:openai/gpt-oss-120b',
         'groq:openai/gpt-oss-20b',
         'groq:qwen/qwen3.8-27b',
@@ -320,4 +330,7 @@ KnownModelName = TypeAliasType(
 `KnownModelName` is provided as a concise way to specify a model. It lists the models to pick from, not every
 model a provider accepts: per provider and model line, the newest model of the newest generation and of the
 previous one. Any other `'<provider>:<model>'` string works too.
+
+Being listed here does not make a model a good choice for your agent. Choose one with the
+[Pydantic AI Model Registry](https://pydantic.dev/models/), which has each model's prices and benchmark scores.
 """

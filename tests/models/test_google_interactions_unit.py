@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
     CompactionPart,
+    DocumentUrl,
     FilePart,
     ImageUrl,
     InstructionDeltaPart,
@@ -306,7 +307,8 @@ def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.Monkey
     ('model_name', 'google_cloud', 'profile', 'expected'),
     [
         pytest.param('gemini-4-neon', False, None, ('low', 'xhigh'), id='neon-gemini-api'),
-        pytest.param('gemini-4-neon', True, None, ('minimal', 'high'), id='neon-google-cloud'),
+        # Vertex rejects `MINIMAL` on Neon too, so its levels are the same on both transports.
+        pytest.param('gemini-4-neon', True, None, ('low', 'xhigh'), id='neon-google-cloud'),
         pytest.param(
             'gemini-4-neon',
             False,
@@ -318,10 +320,10 @@ def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.Monkey
         pytest.param('gemini-3.1-flash-image', True, None, ('minimal', 'medium'), id='flash-image-google-cloud'),
     ],
 )
-def test_gemini_api_thinking_levels_follow_the_client_transport(
+def test_interactions_thinking_levels_match_google_model(
     model_name: str, google_cloud: bool, profile: GoogleModelProfile | None, expected: tuple[str, str]
 ):
-    """Models whose thinking levels `GoogleModel` applies on the Gemini API only get them on Interactions there too.
+    """Interactions sends the levels `GoogleModel` would: per transport for Flash Image, the same on both for Neon.
 
     `thinking=False` and a deeper effort (`xhigh` on Neon, `medium` on Flash Image) pin each side. Not a VCR test:
     the level is decided before the request is built; the body-matched `google-interactions-*` cases in
@@ -1116,7 +1118,7 @@ async def test_prompt_content_and_file_references(
 ):
     """Pin native references and forced-download bytes while controlling the local download response."""
     downloader = AsyncMock(return_value={'data': b'png', 'data_type': 'image/png'})
-    monkeypatch.setattr('pydantic_ai.models.google_interactions.download_item', downloader)
+    monkeypatch.setattr('pydantic_ai.models.google_interactions._download_item', downloader)
     parts: list[ModelRequestPart] = [
         SystemPromptPart('system'),
         UserPromptPart(''),
@@ -2015,6 +2017,69 @@ async def test_uploaded_file_uri_validation(mock_google: MockGoogle, cloud: bool
         with pytest.raises(UserError, match='UploadedFile for Google Interactions'):
             await model_request(model, messages)
         assert mock_google.requests == []
+
+
+@pytest.mark.parametrize('cloud', [False, True])
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        'https://GENERATIVELANGUAGE.googleapis.com/v1/files/abc123',
+        'files/abc123',
+        'https://storage.googleapis.com/bucket/uploads/u1/report.pdf',
+    ],
+)
+async def test_client_file_urls_naming_provider_files_are_not_sent(
+    mock_google: MockGoogle, cloud: bool, url: str, allow_model_requests: None
+):
+    """The model sends a file URL to Google as a `uri` for Google to resolve, so client history must not carry one that
+    names a file in the application's storage: `sanitize_messages` drops it, and a public URL still goes through."""
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=120)
+    provider = (
+        GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        if cloud
+        else GoogleProvider(api_key='test-key', http_client=http_client)
+    )
+    model = GoogleInteractionsModel('gemini-test', provider=provider)
+    public = 'https://example.com/report.pdf'
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(
+                    [
+                        'Quote these.',
+                        DocumentUrl(url, media_type='application/pdf'),
+                        DocumentUrl(public, media_type='application/pdf'),
+                    ]
+                )
+            ]
+        )
+    ]
+
+    await model_request(model, history)
+    assert mock_google.requests[-1]['input'] == [
+        {
+            'type': 'user_input',
+            'content': [
+                {'type': 'text', 'text': 'Quote these.'},
+                {'type': 'document', 'uri': url, 'mime_type': 'application/pdf'},
+                {'type': 'document', 'uri': public, 'mime_type': 'application/pdf'},
+            ],
+        }
+    ]
+
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = sanitize_messages(history)
+    await model_request(model, sanitized)
+    assert mock_google.requests[-1]['input'] == [
+        {
+            'type': 'user_input',
+            'content': [
+                {'type': 'text', 'text': 'Quote these.'},
+                {'type': 'document', 'uri': public, 'mime_type': 'application/pdf'},
+            ],
+        }
+    ]
 
 
 @pytest.mark.parametrize('strict_profile,strict_tool', [(False, None), (True, False)])
