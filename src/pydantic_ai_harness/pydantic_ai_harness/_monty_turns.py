@@ -451,7 +451,7 @@ async def run_monty_turn(
     ) as session:
         turn = await _run_turn(session, request, mount=mount, capture=capture)
     printed = capture.output
-    return _fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())))
+    return fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())))
 
 
 async def _run_turn(
@@ -543,21 +543,28 @@ async def _state_after(session: AsyncMontySession, request: TurnRequest, failure
 
 def oversized(request: TurnRequest) -> str | None:
     """Why `request` is more than a turn may take, or `None` when it fits."""
-    size = len(to_json(request))
+    size = wire_bytes(request)
     if size <= TURN_PAYLOAD_BYTES:
         return None
     return f'the sandbox would receive {size} bytes in one step, more than the {TURN_PAYLOAD_BYTES} it can take'
 
 
-def _fit_turn(turn: MontyTurn) -> MontyTurn:
+def wire_bytes(value: object) -> int:
+    """`value`'s JSON size as Temporal and Azure Durable Task send it: non-ASCII text escaped, six bytes a UTF-16 unit."""
+    text = to_json(value).decode()
+    ascii_chars = len(text.encode('ascii', 'ignore'))
+    return ascii_chars + 6 * (len(text.encode('utf-16-le')) // 2 - ascii_chars)
+
+
+def fit_turn(turn: MontyTurn) -> MontyTurn:
     """`turn`, its longest text halved, pass after pass, until the encoded turn fits `TURN_PAYLOAD_BYTES`.
 
-    Measured on the encoded turn, so JSON escaping and error text count. A result picked to cut first
+    Measured as `wire_bytes`, so JSON escaping and error text count. A result picked to cut first
     becomes the text the model would read; a result that fits keeps its types. A nested call's arguments are never cut:
     `_answer_in_turn` keeps them to half the budget, so the texts always hold the excess.
     """
     shown: str | None = None
-    while len(to_json(turn)) > TURN_PAYLOAD_BYTES:
+    while wire_bytes(turn) > TURN_PAYLOAD_BYTES:
         failure = turn.failure or MontyFailure('other')
         output = shown if shown is not None else turn.output or ''  # an unrendered result counts at its wire size
         texts: dict[str, str] = {

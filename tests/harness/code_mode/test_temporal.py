@@ -45,6 +45,7 @@ import pytest
 from anyio.from_thread import start_blocking_portal
 from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
+from pydantic_core import to_json
 from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
 
 try:
@@ -88,7 +89,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode, PlanMode
-from pydantic_ai_harness._monty_turns import from_wire, to_wire
+from pydantic_ai_harness._monty_turns import MontyTurn, fit_turn, from_wire, to_wire, wire_bytes
 from pydantic_ai_harness.plan_mode import (
     EXIT_PLAN_MODE_TOOL_NAME,
     PlanApprovalDecision,
@@ -1624,6 +1625,16 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert [text for text in expected if text in output] == expected
     assert output.count(_CUT.format(limit)) == expected.count(_CUT.format(limit))
     assert len(output) < 3000
+
+
+def test_turns_fit_their_payload_with_non_ascii_escaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both engines send JSON with non-ASCII text escaped, so a turn is cut to its escaped size, not its UTF-8 size."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 1000)
+    turn = MontyTurn('complete', prints='é' * 200 + '😀' * 50)
+    assert wire_bytes(turn) == len(json.dumps(json.loads(to_json(turn)), separators=(',', ':')))
+    fitted = fit_turn(turn)
+    assert fitted.prints.endswith(_CUT.format(1000))
+    assert wire_bytes(fitted) <= 1000
 
 
 async def test_remote_turns_charge_cut_prints_to_the_print_cap(
