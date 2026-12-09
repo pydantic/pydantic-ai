@@ -23,12 +23,15 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-require-verification',
         'coder-session-recall',
         'coder-cache-notices',
+        'coder-report-stale-files',
         'logfire-variables-key',
         'compaction-background',
         'compaction-threshold-tokens',
+        'compaction-search-history',
         'mcp-defer-loading',
         'mcp-authority',
         'aoe-titles',
+        'sandbox-bubblewrap',
         'repo-context-global-files',
     }
 )
