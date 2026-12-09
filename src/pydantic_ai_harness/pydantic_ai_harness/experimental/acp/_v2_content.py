@@ -93,20 +93,30 @@ def _relative_patch_path(path: str, cwd: str) -> str:
     return norm_path.lstrip('/')
 
 
+def _git_patch_path(prefix: str, rel: str) -> str:
+    """Format a git patch path, C-quoting it when it contains characters that could break patch headers."""
+    path = f'{prefix}/{rel}'
+    if any(ch in path for ch in ('"', '\\')) or any(ord(ch) < 0x20 for ch in path):
+        return json.dumps(path, ensure_ascii=False)
+    return path
+
+
 def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -> str:
     """Build a unified `git_patch` string for an add or modify file diff."""
     rel = _relative_patch_path(path, cwd)
     old_lines = [] if old_text is None else old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
-    fromfile = '/dev/null' if old_text is None else f'a/{rel}'
-    tofile = f'b/{rel}'
+    a_path = _git_patch_path('a', rel)
+    b_path = _git_patch_path('b', rel)
+    fromfile = '/dev/null' if old_text is None else a_path
+    tofile = b_path
     formatted_lines: list[str] = []
     for line in difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile):
         if line.endswith('\n'):
             formatted_lines.append(line)
         else:
             formatted_lines.append(line + '\n\\ No newline at end of file\n')
-    header = f'diff --git a/{rel} b/{rel}\n'
+    header = f'diff --git {a_path} {b_path}\n'
     if old_text is None:
         header += 'new file mode 100644\n'
     return header + ''.join(formatted_lines)

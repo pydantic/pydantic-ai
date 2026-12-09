@@ -363,7 +363,7 @@ class TestV2ToolsAndTerminalStreaming:
             ),
             DeltaToolCall(
                 name='write_file',
-                json_args=json.dumps({'path': '/ws/src/new.py', 'content': 'x = 1\n'}),
+                json_args=json.dumps({'path': '/ws/src/new\tfile.py', 'content': 'x = 1\n'}),
                 tool_call_id='c-write',
             ),
             DeltaToolCall(
@@ -483,12 +483,13 @@ class TestV2ToolsAndTerminalStreaming:
         assert 'content' not in edit_updates[1].model_fields_set
         assert edit_updates[1].status == 'completed'
 
-        # Write diff has AddDiffChange + new file mode header.
+        # Write diff has AddDiffChange + new file mode header, and quotes special chars in headers.
         write_start = [u for u in tool_updates if u.tool_call_id == 'c-write'][0]
         assert write_start.content is not None
         assert isinstance(write_start.content[0], v2_schema.DiffToolCallContent)
         assert isinstance(write_start.content[0].changes[0], v2_schema.AddDiffChange)
         assert write_start.content[0].patch is not None
+        assert 'diff --git "a/src/new\\tfile.py" "b/src/new\\tfile.py"\n' in write_start.content[0].patch.text
         assert 'new file mode 100644' in write_start.content[0].patch.text
 
         # Custom rich preserved locations with line number and all content variants.
@@ -509,8 +510,9 @@ class TestV2ToolsAndTerminalStreaming:
             yield {
                 0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo hi'}), tool_call_id='c-stream'),
                 1: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'false'}), tool_call_id='c-run'),
-                2: DeltaToolCall(name='custom_exec', json_args=json.dumps({}), tool_call_id='c-lazy'),
-                3: DeltaToolCall(name='custom_out', json_args=json.dumps({}), tool_call_id='c-lazy-out'),
+                2: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'sleep'}), tool_call_id='c-to'),
+                3: DeltaToolCall(name='custom_exec', json_args=json.dumps({}), tool_call_id='c-lazy'),
+                4: DeltaToolCall(name='custom_out', json_args=json.dumps({}), tool_call_id='c-lazy-out'),
             }
 
         toolset = FunctionToolset[None]()
@@ -526,7 +528,9 @@ class TestV2ToolsAndTerminalStreaming:
 
         @toolset.tool_plain
         def run_command(command: str) -> str:
-            return 'boom\n[exit code: 2]'
+            if command == 'sleep':
+                return '[exit code: 0]\n[Command timed out after 30s]'
+            return '[exit code: 0]\nboom\n[exit code: 2]'
 
         @toolset.tool
         async def custom_exec(ctx: RunContext[None]) -> str:
@@ -563,9 +567,12 @@ class TestV2ToolsAndTerminalStreaming:
         assert stream_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=7)
 
         run_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-run']
-        assert ''.join(run_chunks) == 'boom\n[exit code: 2]'
+        assert ''.join(run_chunks) == '[exit code: 0]\nboom\n[exit code: 2]'
         run_terms = [u for u in term_updates if u.terminal_id == 'c-run']
         assert run_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=2)
+
+        timeout_terms = [u for u in term_updates if u.terminal_id == 'c-to']
+        assert timeout_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
 
         lazy_terms = [u for u in term_updates if u.terminal_id == 'c-lazy']
         assert lazy_terms[0].command == 'custom'
@@ -629,7 +636,17 @@ class TestV2ApprovalsAndCancellation:
                 return
             yield {
                 0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-sh'),
-                1: DeltaToolCall(name='delete_file', json_args=json.dumps({'path': 'a.txt'}), tool_call_id='c-del'),
+                1: DeltaToolCall(
+                    name='run_command',
+                    json_args=json.dumps({'command': 'echo bg', 'mode': 'background'}),
+                    tool_call_id='c-sh-bg',
+                ),
+                2: DeltaToolCall(name='delete_file', json_args=json.dumps({'path': 'a.txt'}), tool_call_id='c-del'),
+                3: DeltaToolCall(
+                    name='ssh_exec',
+                    json_args=json.dumps({'host': 'prod', 'command': 'ls'}),
+                    tool_call_id='c-ssh',
+                ),
             }
 
         agent = Agent(FunctionModel(stream_function=stream))
@@ -640,11 +657,21 @@ class TestV2ApprovalsAndCancellation:
             return 'ok'
 
         @agent.tool_plain(requires_approval=True)
+        def run_command(command: str, mode: str = 'foreground') -> str:
+            executed.append(f'run:{command}:{mode}')
+            return 'ok'
+
+        @agent.tool_plain(requires_approval=True)
         def delete_file(path: str) -> str:
             executed.append(f'del:{path}')
             return 'deleted'
 
-        decisions = iter(['allow_always', 'reject_always'])
+        @agent.tool_plain(requires_approval=True)
+        def ssh_exec(host: str, command: str) -> str:
+            executed.append(f'ssh:{host}:{command}')
+            return 'ok'
+
+        decisions = iter(['allow_always', 'allow_always', 'reject_always', 'allow_once'])
 
         def decide(req: v2_schema.RequestPermissionRequest) -> v2_schema.RequestPermissionResponse:
             return v2_schema.RequestPermissionResponse(
@@ -660,17 +687,34 @@ class TestV2ApprovalsAndCancellation:
             idle1 = await client.wait_for_idle(count=1)
             assert idle1.stop_reason == 'end_turn'
 
-            # Second turn uses remembered always_allow / always_reject without asking again.
+            # Second turn uses remembered always_allow / always_reject; ssh_exec asks again.
+            decisions = iter(['reject_once'])
             await conn.prompt(session_id=session.session_id, prompt=[_v2_text('turn 2')])
             idle2 = await client.wait_for_idle(count=2)
             assert idle2.stop_reason == 'end_turn'
 
-        assert len(client.permission_requests) == 2
+        assert len(client.permission_requests) == 5
         assert isinstance(client.permission_requests[0].subject, v2_schema.CommandPermissionSubjectVariant)
         assert client.permission_requests[0].subject.command == 'echo ok'
+        # Extra arguments or unrecognized execute tools use ToolCallPermissionSubjectVariant so no args are dropped.
         assert isinstance(client.permission_requests[1].subject, v2_schema.ToolCallPermissionSubjectVariant)
-        assert client.permission_requests[1].subject.tool_call.name == 'delete_file'
-        assert executed == ['shell:echo ok', 'shell:echo ok']
+        assert client.permission_requests[1].subject.tool_call.name == 'run_command'
+        assert client.permission_requests[1].subject.tool_call.raw_input == {
+            'command': 'echo bg',
+            'mode': 'background',
+        }
+        assert isinstance(client.permission_requests[2].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert client.permission_requests[2].subject.tool_call.name == 'delete_file'
+        assert isinstance(client.permission_requests[3].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert client.permission_requests[3].subject.tool_call.name == 'ssh_exec'
+        assert client.permission_requests[3].subject.tool_call.raw_input == {'host': 'prod', 'command': 'ls'}
+        assert executed == [
+            'shell:echo ok',
+            'run:echo bg:background',
+            'ssh:prod:ls',
+            'shell:echo ok',
+            'run:echo bg:background',
+        ]
         assert any(isinstance(u, v2_schema.RequiresActionSessionStateUpdate) for u in client.updates)
 
     async def test_permission_cancel_and_other_outcome_and_dynamic_approval(self) -> None:

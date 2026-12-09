@@ -749,6 +749,7 @@ async def test_v2_terminal_auth_is_offered_through_open_acp_router(
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],
+            'env': [],
             'type': 'terminal',
         }
     ]

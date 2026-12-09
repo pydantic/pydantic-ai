@@ -122,7 +122,10 @@ async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
                 # A session's instructions are fixed at its first prompt, so each change gets a new session.
                 store.set('workspace.untrusted_paths', untrusted)
                 session = await conn.new_session(cwd=str(folder), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+                await conn.prompt(
+                    session_id=session.session_id,
+                    prompt=[acp.schema.TextContentBlock(type='text', text='hello')],
+                )
     assert ['Root rule.' in instructions for instructions in seen] == [True, False]
 
 

@@ -101,7 +101,8 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
-_EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]', re.MULTILINE)
+_EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]$', re.MULTILINE)
+_TIMED_OUT_RE = re.compile(r'^\[[Cc]ommand timed out after [^\]\n]+\]$', re.MULTILINE)
 
 
 def _raw_input(call: ToolCallPart) -> object:
@@ -138,8 +139,11 @@ def _terminal_exit_code(
         return recorded[tool_call_id]
     if status != 'completed':
         return None
-    if isinstance(raw_output, str) and (match := _EXIT_CODE_RE.search(raw_output)):
-        return int(match.group(1))
+    if isinstance(raw_output, str):
+        if _TIMED_OUT_RE.search(raw_output.rstrip().rsplit('\n', 1)[-1]):
+            return None
+        if matches := list(_EXIT_CODE_RE.finditer(raw_output)):
+            return int(matches[-1].group(1))
     return 0
 
 
@@ -600,10 +604,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             known_non_approval_names=known_non_approval_names,
         )
         turn.updates.extend(v2_schema.UserMessageChunk(message_id=user_message_id, content=block) for block in prompt)
-        await conn.session_update(session_id=state.session_id, update=v2_schema.RunningSessionStateUpdate())
 
         captured: list[ModelMessage] = []
         try:
+            await conn.session_update(session_id=state.session_id, update=v2_schema.RunningSessionStateUpdate())
             while True:
                 with capture_run_messages() as captured:
                     async with self._agent.run_stream_events(
@@ -738,16 +742,14 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             )
             await self._send_update(turn, update)
 
-    def _tool_call_fields(
-        self, call: ToolCallPart, cwd: str, *, default_kind: v1_schema.ToolKind | None
-    ) -> _V2ToolCallFields:
+    def _tool_call_fields(self, call: ToolCallPart, cwd: str) -> _V2ToolCallFields:
         presentation = self._tool_presenter(call)
         presentation = absolutize(presentation, cwd) if presentation is not None else ToolCallPresentation()
         v2_content = v1_presentation_to_v2_content(presentation.content, cwd) or None
         v2_locations = v1_locations_to_v2(presentation.locations) or None
         return _V2ToolCallFields(
             title=presentation.title or call.tool_name,
-            kind=presentation.kind or default_kind,
+            kind=presentation.kind,
             content=v2_content,
             locations=v2_locations,
         )
@@ -756,7 +758,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if call.tool_call_id in turn.started:
             return
         turn.started.add(call.tool_call_id)
-        fields = self._tool_call_fields(call, turn.cwd, default_kind=None)
+        fields = self._tool_call_fields(call, turn.cwd)
         status: Literal['pending', 'in_progress'] = (
             'pending' if call.tool_name in turn.approval_names else 'in_progress'
         )
@@ -964,10 +966,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     async def _request_permission(
         self, turn: _V2TurnState, state: V2SessionState[AgentDepsT], call: ToolCallPart, scope: Hashable
     ) -> bool | ToolDenied:
-        fields = self._tool_call_fields(call, turn.cwd, default_kind='execute')
+        fields = self._tool_call_fields(call, turn.cwd)
         args = call.args_as_dict()
         command = args.get('command')
-        if fields.kind == 'execute' and isinstance(command, str) and command:
+        if fields.kind == 'execute' and isinstance(command, str) and command and args.keys() == {'command'}:
             subject: V2PermissionSubject = v2_schema.CommandPermissionSubjectVariant(
                 command=command, cwd=turn.cwd, tool_call_id=call.tool_call_id
             )
