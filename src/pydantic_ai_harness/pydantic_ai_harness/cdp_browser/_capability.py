@@ -123,7 +123,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     signed-in sites and page state, across every run of the agent, concurrent ones included (their commands run one at a
     time), until `aclose()` is called (or the capability's `async with` block ends). A Chrome that exits between runs,
     such as a window someone closed, is replaced by the next call. After `aclose()` the capability is closed for good,
-    as `BrowserUse`'s is: a later browser call raises rather than start a Chrome nothing would close.
+    as `BrowserUse`'s is: a later run raises rather than start a Chrome nothing would close, and runs already in
+    progress keep the browser until the last of them ends.
     """
 
     id: str | None = 'cdp_browser'
@@ -194,9 +195,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return toolset
 
     async def aclose(self) -> None:
-        """Close an `'agent'`-scoped capability for good, once in-flight calls finish; a no-op in `'run'` scope.
+        """Close an `'agent'`-scoped capability for good; a no-op in `'run'` scope.
 
-        A later browser call raises, even if no run had started Chrome yet.
+        A later run raises, even if no run had started Chrome yet. Runs in progress keep Chrome until the last ends.
         """
         if self.session_scope == 'agent':
             await self.get_toolset().aclose()

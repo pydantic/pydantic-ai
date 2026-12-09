@@ -533,20 +533,20 @@ class TestCDPBrowser:
             assert len(chrome.launches) == 1
         assert chrome.process.returncode is not None
 
-    async def test_aclose_waits_for_an_in_flight_call(self, chrome: FakeChrome):
+    async def test_aclose_during_a_run_closes_chrome_when_it_ends(self, chrome: FakeChrome):
         toolset = CDPBrowserToolset[None](session_scope='agent')
         async with toolset:
-            async with anyio.create_task_group() as tg:
-
-                async def hung_call() -> None:
-                    with pytest.raises(ModelRetry):
-                        await toolset.browser_cdp('Runtime.evaluate', {'expression': 'hang'}, timeout=0.05)
-
-                tg.start_soon(hung_call)
-                await chrome.hanging.wait()
-                await toolset.aclose()
-        methods = [method for _, method, _ in chrome.received]
-        assert methods.index('Runtime.terminateExecution') < methods.index('Browser.close')
+            await toolset.aclose()
+            await toolset.aclose()
+            assert 'Browser.close' not in commands(chrome, None)
+            assert await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'}) == {
+                'result': {'type': 'string', 'value': 'Example Domain'}
+            }
+        assert commands(chrome, None).count('Browser.close') == 1
+        with pytest.raises(RuntimeError, match='is closed'):
+            async with toolset:
+                pass  # pragma: no cover
+        assert len(chrome.launches) == 1
 
     async def test_aclose_before_a_browser_starts_still_closes(self, chrome: FakeChrome):
         async with CDPBrowser[None]():
@@ -556,55 +556,6 @@ class TestCDPBrowser:
         with pytest.raises(RuntimeError, match='is closed'):
             await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('after closing')
         assert chrome.launches == []
-
-    async def test_concurrent_aclose_calls_all_finish(self, chrome: FakeChrome):
-        toolset = CDPBrowserToolset[None](session_scope='agent')
-        async with toolset:
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                async with anyio.create_task_group() as tg:
-
-                    async def hung_call() -> None:
-                        with pytest.raises(ModelRetry):
-                            await toolset.browser_cdp('Runtime.evaluate', {'expression': 'hang'}, timeout=0.05)
-
-                    tg.start_soon(hung_call)
-                    await chrome.hanging.wait()
-                    tg.start_soon(toolset.aclose)
-                    tg.start_soon(toolset.aclose)
-        assert commands(chrome, None).count('Browser.close') == 1
-
-    async def test_aclose_waits_for_a_call_that_is_starting_chrome(
-        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
-    ):
-        toolset = CDPBrowserToolset[None](session_scope='agent')
-        toolset._lazy = True  # pyright: ignore[reportPrivateUsage]
-        starting, release = anyio.Event(), anyio.Event()
-        start = toolset._start  # pyright: ignore[reportPrivateUsage]
-
-        async def slow_start() -> None:
-            starting.set()
-            await release.wait()
-            await start()
-
-        monkeypatch.setattr(toolset, '_start', slow_start)
-        results: list[object] = []
-        async with toolset, anyio.create_task_group() as tg:
-
-            async def call() -> None:
-                results.append(
-                    await toolset.browser_cdp(
-                        'Runtime.evaluate', {'expression': 'document.title', 'returnByValue': True}
-                    )
-                )
-
-            tg.start_soon(call)
-            await starting.wait()
-            tg.start_soon(toolset.aclose)
-            while not toolset._closed:  # pyright: ignore[reportPrivateUsage]
-                await anyio.lowlevel.checkpoint()
-            release.set()
-        assert results == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
-        assert commands(chrome, None)[-1] == 'Browser.close'
 
     async def test_agent_scope_runs_commands_one_at_a_time(self, chrome: FakeChrome):
         async with CDPBrowserToolset[None](session_scope='agent') as toolset, anyio.create_task_group() as tg:
