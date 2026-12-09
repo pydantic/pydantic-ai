@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import AsyncExitStack
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -33,8 +34,15 @@ from typing_extensions import TypeAliasType
 
 from .. import _agent_graph, _instructions, _system_prompt
 from .._capability_parts import render_capability_parts_for_live_channel
+from .._deferred import ToolApproved
 from .._deferred_capabilities import LoadCapabilityCallPart, registered_loaded_capability_ids
-from .._enqueue import EnqueueContent, PendingMessage, PendingMessagePriority, PendingMessageQueue
+from .._enqueue import (
+    EnqueueContent,
+    PendingMessage,
+    PendingMessagePlacement,
+    PendingMessagePriority,
+    PendingMessageQueue,
+)
 from .._framing import SYSTEM_TAG, frame
 from .._instrumentation import annotate_tool_call_otel_metadata
 from .._parts_manager import tool_def_ui_visibility
@@ -669,6 +677,34 @@ class _RealtimePendingMessages(PendingMessageQueue):
     def has_priority(self, priority: PendingMessagePriority) -> bool:
         with self._lock:
             return any(pending.priority == priority for pending in self)
+
+
+@dataclass
+class _ToolCallSlot:
+    """A realtime tool call's `max_tool_concurrency` slot, held while the call may run until it settles.
+
+    As in a standard run, a deferred call doesn't wait on its handler (which may be waiting on a person) holding a
+    slot: it gives the slot back while the handler decides and takes one again only if it was approved to run.
+    """
+
+    call: ToolCallPart
+    _held: AsyncExitStack = field(default_factory=AsyncExitStack)
+
+    async def take(self, tool_manager: ToolManager[Any]) -> None:
+        await self._held.enter_async_context(tool_manager.acquire_tool_call_capacity(self.call.tool_name))
+
+    async def give_back(self) -> None:
+        await self._held.aclose()
+
+    async def take_back_if_approved(self, tool_manager: ToolManager[Any], results: DeferredToolResults) -> None:
+        if isinstance(results.to_tool_call_results().get(self.call.tool_call_id), ToolApproved):
+            await self.take(tool_manager)
+
+    async def __aenter__(self) -> None:
+        await self._held.__aenter__()
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        await self._held.__aexit__(*exc_info)
 
 
 class RealtimeSession:
@@ -1957,6 +1993,7 @@ class RealtimeSession:
         self,
         *content: EnqueueContent,
         priority: PendingMessagePriority = 'asap',
+        placement: PendingMessagePlacement = 'append',
     ) -> str | None:
         """Enqueue content to be delivered to the model when the session is ready for it.
 
@@ -1987,18 +2024,24 @@ class RealtimeSession:
                     progress is allowed to finish first.
                 `'when_idle'` — only once the model is idle: no response is in flight and all
                     `'asap'` items have been delivered.
+            placement: Accepted for parity with
+                [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], with the same restriction:
+                `'before_prompt'` takes only [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
+                kinds. A realtime session has no prompt request to place content in, so it's delivered as
+                `'append'` delivers it.
 
         Returns:
             The `enqueue_id` of the queued message, or `None` when there was nothing to enqueue.
 
         Raises:
-            UserError: If the session has not been entered or is closed, or the content cannot be
-                delivered over the live input channel.
+            UserError: If the session has not been entered or is closed, the content cannot be
+                delivered over the live input channel, or content placed `'before_prompt'` is anything
+                but data capability parts.
         """
         if not self._entered:
             raise UserError('Enter the realtime session with `async with` before enqueuing content.')
         self._ensure_can_send()
-        pending = PendingMessage.from_content(*content, priority=priority)
+        pending = PendingMessage.from_content(*content, priority=priority, placement=placement)
         if pending is None:
             return None
         self._pending_messages.append(pending)
@@ -2799,6 +2842,11 @@ class RealtimeSession:
         """
         self._queue_put(DeferredToolRequestsEvent(requests))
 
+    async def _give_back_slot_and_announce(self, slot: _ToolCallSlot, requests: DeferredToolRequests) -> None:
+        """Free a deferred call's `max_tool_concurrency` slot while a handler decides, then announce the request."""
+        await slot.give_back()
+        await self._announce_deferred_requests(requests)
+
     async def _execute_tool(
         self,
         call_part: ToolCallPart,
@@ -2817,14 +2865,19 @@ class RealtimeSession:
         # span's OTel context, so the capability's tool span nests under the session span as a sibling
         # of the `chat` spans. The session-level `realtime` span and per-response `chat` spans below
         # stay hand-managed for now — they move onto exchange-level capability hooks when those land.
+        # Taken only once the calls it waits for are done, so a call never holds a slot an earlier one needs.
+        slot = _ToolCallSlot(call_part)
+
         async def on_validate(args_valid: bool) -> None:
             self._queue_put(FunctionToolCallEvent(part=call_part, args_valid=args_valid))
             validation_done.set()
             for prerequisite in execution_prerequisites:
                 await prerequisite.wait()
+            await slot.take(tool_manager)
 
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
             self._queue_put(DeferredToolResultsEvent(results))
+            await slot.take_back_if_approved(tool_manager, results)
 
         # Replaced by the step-synchronized manager below, before the call runs.
         tool_manager = self._tool_manager
@@ -2861,12 +2914,13 @@ class RealtimeSession:
                 # so re-reading the attribute there could run against a different run-step's manager.
                 tool_manager = self._tool_manager
 
-            tool_result = await tool_manager.handle_call(
-                call_part,
-                on_validate=on_validate,
-                on_deferred_requests=self._announce_deferred_requests,
-                on_inline_deferred=on_inline_deferred,
-            )
+            async with slot:
+                tool_result = await tool_manager.handle_call(
+                    call_part,
+                    on_validate=on_validate,
+                    on_deferred_requests=partial(self._give_back_slot_and_announce, slot),
+                    on_inline_deferred=on_inline_deferred,
+                )
         except ToolRetryError as e:
             result_part = tool_bound_retry_part(e)
             user_content = None

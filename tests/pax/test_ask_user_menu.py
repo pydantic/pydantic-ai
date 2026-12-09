@@ -11,7 +11,7 @@ import anyio
 import pytest
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.style import Style
 from rich.text import Text
 from termflow.ansi import make_clipboard_copy
@@ -44,6 +44,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, INLINE_OFF, LEAVE, MODES_OFF, PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
+from pydantic_ai_pax.ui.prompt.terminal import NOWHERE
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -117,7 +118,10 @@ def test_shift_tab_cycles_back_through_the_choices(question: Question) -> None:
 async def test_shift_tab_through_the_terminal(question_pipe: PipeInput) -> None:
     # Shift+Tab wraps from `Refactor` to `Other`, then moves up to `Patch`.
     question_pipe.send_text('\x1b[Z\x1b[Z\r')
-    response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
+    console = Console(file=io.StringIO())
+    # A host with no composer, as outside the shell, leaves the question to the picker.
+    host = PluginHost(name='ask_user', console=console, settings={})
+    response = await TerminalAnswerer(full_screen=ScreenLog(), console=console, composer=host.ask_in_composer)(
         AskUserRequest(questions=(APPROACH,))
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
@@ -291,7 +295,7 @@ async def test_call_header_names_the_questions_without_raw_json(sandboxed: bool)
     if sandboxed:
         call = ToolCallPart('ask_user_question', questions, tool_call_id='code__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='code__1', call=call))
-        assert output.getvalue() == '● run_code\n\n● ask_user_question Approach, Targets\n\n'
+        assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
     else:
         await renderer.on_stream_event(FunctionToolCallEvent(ToolCallPart('ask_user_question', questions)))
         assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
@@ -344,7 +348,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert loaded.plugin.has_render
+    assert '1 renderer' in loaded.summary()
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )
@@ -713,6 +717,20 @@ def test_pasted_shortcuts_are_literal_and_history_search_is_disabled() -> None:
     assert menu.choose('enter') == 'first\nsecond'
 
 
+def test_typed_other_answer_wraps_at_word_boundaries() -> None:
+    """Typing the Other answer wraps it whole-word at the terminal edge."""
+    answer = 'Best pick for persistence layer in a multi-agent app'
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    menu.choose('up')
+    for key in answer:
+        assert menu.choose(key) is None
+    assert menu.editing_custom
+    rows = [Text.from_ansi(row).plain for row in menu.custom.rows(width=40, limit=8)]
+    assert rows == ['Best pick for persistence layer in a ', 'multi-agent app ']
+    painted = [Text.from_ansi(row).plain for row in menu.frame(width=40, height=24)]
+    assert all(cell_len(row) <= 40 for row in painted)
+
+
 async def test_question_decoder_eof_declines(question_pipe: PipeInput) -> None:
     question_pipe.close()
     response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
@@ -857,3 +875,43 @@ async def test_wheel_and_page_keys_scroll_the_transcript_while_answering(questio
     assert '\x1b]52;c;' in terminal.getvalue(), 'the drag copied the transcript'
     assert 'How should we do it?' not in terminal.lines()
     assert 'line 50' in terminal.lines()
+
+
+async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unseen_picker() -> None:
+    """When a hidden session's composer returns `None`, the picker parks instead of reading unseen keys.
+
+    This is not a VCR or shell test: no model request runs, and the `NOWHERE` guard only triggers when a
+    stub or non-waiting composer returns `None` without binding a terminal.
+    """
+
+    async def no_composer(
+        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+    ) -> AskUserResponse | None:
+        return None
+
+    screen = ScreenLog()
+    answerer = TerminalAnswerer(full_screen=screen, console=Console(file=NOWHERE), composer=no_composer)
+    answers: list[AskUserResponse] = []
+
+    async def ask() -> None:
+        answers.append(await answerer(AskUserRequest(questions=(APPROACH,))))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        assert screen.events == [] and answers == []
+        group.cancel_scope.cancel()
+
+
+async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
+    """Calling `answer_questions` directly without `console=` keeps working for plugin callers.
+
+    This is not a VCR test: it exercises the public `TerminalAnswerer.answer_questions` signature directly.
+    """
+    output = io.StringIO()
+    answerer = TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=output))
+    response = await answerer.answer_questions(
+        request=AskUserRequest(questions=(APPROACH,)), key_source=iter(['2']).__next__
+    )
+    assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
+    assert 'How should we do it?' in output.getvalue()

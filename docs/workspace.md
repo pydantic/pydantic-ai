@@ -55,6 +55,16 @@ You rarely write these tools yourself: [`Coder`](harness/coder.md), [`Shell`](ha
 [`FileSystem`](harness/filesystem.md) from the Pydantic AI Harness give the model file, search and shell
 tools that work in whatever workspace the run has.
 
+!!! warning "`LocalWorkspace(root)` does not confine commands to `root`"
+    With `capabilities=[LocalWorkspace(root), Coder()]`, only [`Coder`](harness/coder.md)'s file tools
+    (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass
+    `unrestricted_filesystem=True`). `LocalWorkspace(root)` only sets where commands start and where
+    relative paths resolve, so `Coder`'s `shell` tool and any other commands can reach paths outside
+    `root`. When you need confinement, use a [sandbox workspace](#supported-workspaces) for isolation,
+    add [`Permissions`](harness/permissions.md) to require approval or rules for `shell` calls, or
+    compose [`FileSystem`](harness/filesystem.md) without [`Shell`](harness/shell.md) to limit the agent
+    to file tools scoped to `root`.
+
 ## Run it in a sandbox
 
 <span id="move-it-into-a-sandbox"></span>
@@ -62,7 +72,7 @@ tools that work in whatever workspace the run has.
 `LocalWorkspace` runs the model's commands on your machine, as you. To run them somewhere isolated, swap
 it for a sandbox. Your tools, such as the `execute` tool above or `Coder` here, now run there:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs an E2B API key" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
@@ -100,6 +110,7 @@ up](#cleaning-up) shows how to handle that.
 | [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
+| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
 | [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
 | [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
 
@@ -488,9 +499,14 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 - A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, keyed by the run,
   so a new worker continues in the same directory. It is removed when the run ends.
 - Commands in one run that change directory at the same time can overwrite each other's state.
-- A retried `start_command` reattaches to its job instead of starting a second process.
-- If a launch failed partway, the retry reports a pending launch. Once the process has stopped, remove its
-  files under `.pydantic-ai-harness/shell/`.
+- A retried `start_command` or `shell` call reattaches to its job instead of starting a second process.
+- If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call
+  with an error rather than asking the model to call the tool again. Temporal retries the activity under its
+  retry policy. Once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`.
+- On Temporal, a `shell` call whose attempt timed out or whose worker shut down leaves its command running
+  while the retry policy has an attempt left, and the retry reattaches to it. Cancelling the run stops the
+  command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal
+  reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
 
 ### Settings belong on the capability
 
@@ -525,11 +541,12 @@ Anything you wrap around a workspace for one run would be dropped, so:
 [`WindowsWorkspace`][pydantic_ai.capabilities.WindowsWorkspace]. It takes the same options and isolates
 nothing either.
 
-- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise.
+- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise. Either way, errors reach
+  `stderr` as text.
 - Commands get only the variables Windows tools need to start, plus `env`.
 - A timeout or cancellation ends the processes a command started.
 
-```python {test="skip"}
+```python {test="skip - runs only on Windows"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WindowsWorkspace
 

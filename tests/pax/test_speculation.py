@@ -152,16 +152,36 @@ class TestSandboxCallOrder:
 
         output = io.StringIO()
         renderer = StreamRenderer(Console(file=output), stop_loading=lambda: None, renderers=[plugin])
+        code = ToolCallPart(tool_name='run_code', args={'code': 'await read_file(path="a.py")'}, tool_call_id='parent')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
         call = ToolCallPart(tool_name='read_file', args={'path': 'a.py'}, tool_call_id='parent__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='parent__1', call=call))
         assert seen == ['run_code', 'read_file']
         assert output.getvalue().count('drawn by plugin') == 2
 
+    async def test_inner_calls_shown_first_leave_no_argless_run_code_header(self) -> None:
+        output = io.StringIO()
+        renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None)
+        call = ToolCallPart(tool_name='read_file', args={'path': 'a.py'}, tool_call_id='eager__1')
+        await renderer.on_stream_event(SandboxCallStartedEvent(call=call))
+        code = ToolCallPart(tool_name='run_code', args={'code': 'await read_file(path="a.py")'}, tool_call_id='eager')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
+        await renderer.finish()
+        assert output.getvalue() == '● read_file a.py\n\n'
+
+    async def test_run_code_without_inner_calls_shows_its_code(self) -> None:
+        output = io.StringIO()
+        renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None)
+        code = ToolCallPart(tool_name='run_code', args={'code': 'print(1)'}, tool_call_id='plain')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
+        await renderer.finish()
+        assert output.getvalue() == '● run_code code="print(1)"\n\n'
+
     def test_each_run_code_header_renders_once(self) -> None:
         order = SandboxCallOrder()
         call = ToolCallPart(tool_name='read_file', tool_call_id='eager__1')
-        assert len(order.tool_events(SandboxCallStartedEvent(call=call)) or []) == 2
-        assert len(order.tool_events(SandboxCallStartedEvent(call=call)) or []) == 1
+        assert order.tool_events(SandboxCallStartedEvent(call=call)) == [FunctionToolCallEvent(call)]
+        assert order.tool_events(SandboxCallStartedEvent(call=call)) == [FunctionToolCallEvent(call)]
         late = FunctionToolCallEvent(ToolCallPart(tool_name='run_code', tool_call_id='eager'))
         assert order.tool_events(late) == []
 

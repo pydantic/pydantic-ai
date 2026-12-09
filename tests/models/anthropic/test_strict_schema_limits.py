@@ -9,13 +9,13 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import BaseModel, create_model
 
-from pydantic_ai import Agent, DeprecatedModelWarning, Tool
+from pydantic_ai import Agent, DeprecatedModelWarning, ExternalToolset, Tool, ToolDefinition
 from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError, ModelSchemaTooComplexError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestParameters
@@ -26,6 +26,7 @@ from pydantic_ai.output import NativeOutput, OutputObjectDefinition, ToolOutput
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import AnthropicModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.toolsets import AbstractToolset
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
@@ -151,6 +152,26 @@ class ExplicitStrictCase:
     output_type: Any
     tools: list[Tool[Any]]
     error: str
+    toolsets: list[AbstractToolset[Any]] = field(default_factory=list[AbstractToolset[Any]])
+
+
+# A recursive subschema under draft-07 `definitions`, where zod v4, through the MCP TypeScript SDK, writes one.
+_RECURSIVE_DEFINITIONS_TOOL = ToolDefinition(
+    name='save_tree',
+    parameters_json_schema={
+        'type': 'object',
+        'properties': {'root': {'$ref': '#/definitions/Node'}},
+        'required': ['root'],
+        'definitions': {
+            'Node': {
+                'type': 'object',
+                'properties': {'children': {'type': 'array', 'items': {'$ref': '#/definitions/Node'}}},
+                'required': ['children'],
+            }
+        },
+    },
+    strict=True,
+)
 
 
 EXPLICIT_STRICT_CASES = {
@@ -160,6 +181,13 @@ EXPLICIT_STRICT_CASES = {
     ),
     'native-output-recursive': ExplicitStrictCase(
         NativeOutput(Node), [], 'a recursive schema, which strict mode does not support'
+    ),
+    # Strict mode moves draft-07 `definitions` under `$defs`, where the recursion shows.
+    'strict-tool-recursive-definitions': ExplicitStrictCase(
+        str,
+        [],
+        'a recursive schema, which strict mode does not support',
+        toolsets=[ExternalToolset([_RECURSIVE_DEFINITIONS_TOOL])],
     ),
     # Counted across all strict schemas: 21 optional parameters in the output and 4 in the strict tool's.
     'native-output-and-strict-tool-optional': ExplicitStrictCase(
@@ -185,7 +213,9 @@ async def test_explicit_strict_over_limits_raises_before_sending(
 
     The error is raised before a request is sent, which is why there's no cassette.
     """
-    agent = Agent(anthropic_model('claude-sonnet-4-5'), output_type=case.output_type, tools=case.tools)
+    agent = Agent(
+        anthropic_model('claude-sonnet-4-5'), output_type=case.output_type, tools=case.tools, toolsets=case.toolsets
+    )
 
     with pytest.raises(ModelRequestRejectedError, match=case.error) as exc_info:
         await agent.run(_PROMPT, model_settings={'thinking': True})

@@ -5,14 +5,16 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
+from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 
 # Re-exported: plugins imported them from here before `paths` existed.
@@ -29,6 +31,49 @@ _PLUGIN_NAMES = {'logfire': 'observability'}
 _STORED_PLUGIN_NAMES = {name: stored for stored, name in _PLUGIN_NAMES.items()}
 _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 """Factories are stored under `pydantic_clai2`, which older builds import too; `PluginSettings` renames it on read."""
+_LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logfire(?::\w+)?')
+_LOGFIRE_SERVICE_NAME = 'logfire-service-name'
+"""The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
+_EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
+"""Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
+_LEGACY_BINDING_ACTIONS: tuple[Literal['send', 'steer', 'newline'], ...] = ('send', 'steer', 'newline')
+_LEGACY_BINDING_DEFAULTS: dict[str, str] = {'send': 'enter', 'steer': 'alt-enter', 'newline': 'shift-enter'}
+_LEGACY_BINDABLE_KEYS: frozenset[str] = frozenset(
+    {
+        'enter',
+        'alt-enter',
+        'shift-enter',
+        'super-enter',
+        'alt-shift-enter',
+        'super-shift-enter',
+        'ctrl-s',
+        'alt-s',
+        'alt-n',
+        'f3',
+    }
+)
+
+
+def _split_stored_bindings(bindings: InputBindings) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
+    """Split bindings into a v2.78/v2.79-compatible dict and extended overrides older builds ignore."""
+    legacy: dict[str, JsonValue] = {
+        action: key
+        for action in _LEGACY_BINDING_ACTIONS
+        if (key := canonical_key(bindings.key(action))) in _LEGACY_BINDABLE_KEYS
+    }
+    omitted_defaults = {_LEGACY_BINDING_DEFAULTS[a] for a in _LEGACY_BINDING_ACTIONS if a not in legacy}
+    while colliding := [action for action, key in legacy.items() if key in omitted_defaults]:
+        for action in colliding:
+            del legacy[action]
+            omitted_defaults.add(_LEGACY_BINDING_DEFAULTS[action])
+    defaults = InputBindings()
+    extended: dict[str, JsonValue] = {
+        action: canonical_key(bindings.key(action)) for action in _LEGACY_BINDING_ACTIONS if action not in legacy
+    }
+    for action in ('question', 'queue'):
+        if (key := canonical_key(bindings.key(action))) != defaults.key(action):
+            extended[action] = key
+    return legacy, extended
 
 
 def canonical_plugin_id(plugin_id: str) -> str:
@@ -125,7 +170,7 @@ class SettingsStore:
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS approved_files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)'
             )
-            # The project-file values `/project approve` approved, by the absolute folder holding `.clai` and
+            # The project-file values `/project approve` approved, by the absolute folder holding `.pax` (or `.clai`) and
             # `/set` key, sit beside the rest for the same reason: builds that do not ask never read them.
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS approved_project_settings (root TEXT NOT NULL, key TEXT NOT NULL, '
@@ -147,6 +192,15 @@ class SettingsStore:
                 'CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'
             )
             connection.execute('PRAGMA user_version = 1')
+            # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
+            # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
+            connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
+            connection.execute('BEGIN IMMEDIATE')
+            if not connection.execute(
+                'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
+            ).fetchone():
+                _migrate_logfire_service_name(connection)
+                connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -160,11 +214,16 @@ class SettingsStore:
     def overrides(self) -> dict[str, JsonValue]:
         """Read recognized preferences without modifying unknown stored entries."""
         with self._connect() as connection:
-            return {
+            rows = {
                 key: _JSON.validate_json(value)
                 for key, value in connection.execute('SELECT key, value_json FROM settings')
-                if key in SETTING_FIELDS
+                if key in SETTING_FIELDS or key == _EXTENDED_BINDINGS_KEY
             }
+        extended = rows.pop(_EXTENDED_BINDINGS_KEY, None)
+        # Main `input.bindings` is always written alongside `.v2`; missing means an older build reset it, and its keys win.
+        if isinstance(extended, dict) and isinstance(base := rows.get('input.bindings'), dict):
+            rows['input.bindings'] = {**extended, **base}
+        return rows
 
     def load(self) -> Settings:
         """Resolve persisted overrides against built-in defaults."""
@@ -199,14 +258,25 @@ class SettingsStore:
 
     def set(self, key: str, value: JsonValue) -> None:
         """Validate before committing a single override."""
-        resolve_settings({key: value})
+        resolved = resolve_settings({key: value})
         # Older builds reject `main`, so it keeps the name they know; reading it back gives `main`.
-        stored = STORED_MAIN_CHANNEL if key == 'updates.channel' and value == 'main' else value
+        stored: JsonValue = STORED_MAIN_CHANNEL if key == 'updates.channel' and value == 'main' else value
+        extended_bindings: dict[str, JsonValue] | None = None
+        if key == 'input.bindings':
+            stored, extended_bindings = _split_stored_bindings(resolved.input_bindings)
         with self._connect() as connection:
             connection.execute(
                 'INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json',
                 (key, _JSON.dump_json(stored).decode()),
             )
+            if key == 'input.bindings':
+                if extended_bindings:
+                    connection.execute(
+                        'INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json',
+                        (_EXTENDED_BINDINGS_KEY, _JSON.dump_json(extended_bindings).decode()),
+                    )
+                else:
+                    connection.execute('DELETE FROM settings WHERE key = ?', (_EXTENDED_BINDINGS_KEY,))
 
             if key == 'model' and isinstance(value, str):
                 connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (value,))
@@ -312,8 +382,10 @@ class SettingsStore:
         with self._connect() as connection:
             connection.execute('DELETE FROM accounts WHERE provider = ? AND profile = ?', (provider, profile or ''))
 
-    def move_account(self, *, provider: str, profile: str | None, offset: int) -> None:
-        """Move an account `offset` places within its provider, clamped to the ends."""
+    def move_account(
+        self, *, provider: str, profile: str | None, offset: int, fixed: Collection[str | None] = ()
+    ) -> None:
+        """Move an account `offset` places within its provider, clamped to the ends; `fixed` profiles keep their places."""
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             order = [
@@ -322,10 +394,14 @@ class SettingsStore:
                     'SELECT profile FROM accounts WHERE provider = ? ORDER BY position, profile', (provider,)
                 )
             ]
-            if (profile or '') not in order:
+            pinned = {name or '' for name in fixed}
+            movable = [name for name in order if name not in pinned]
+            if (profile or '') not in movable:
                 return
-            index = order.index(profile or '')
-            order.insert(max(0, min(len(order) - 1, index + offset)), order.pop(index))
+            index = movable.index(profile or '')
+            movable.insert(max(0, min(len(movable) - 1, index + offset)), movable.pop(index))
+            moved = iter(movable)
+            order = [name if name in pinned else next(moved) for name in order]
             connection.executemany(
                 'UPDATE accounts SET position = ? WHERE provider = ? AND profile = ?',
                 [(position, provider, name) for position, name in enumerate(order)],
@@ -337,6 +413,8 @@ class SettingsStore:
             raise ValueError(f'Unknown setting: {key}')
         with self._connect() as connection:
             connection.execute('DELETE FROM settings WHERE key = ?', (key,))
+            if key == 'input.bindings':
+                connection.execute('DELETE FROM settings WHERE key = ?', (_EXTENDED_BINDINGS_KEY,))
 
     def plugins(self) -> list[PluginSettings]:
         """Return declarations in stable identifier order without importing code."""
@@ -528,6 +606,26 @@ class SettingsStore:
     def plugins_dir(self) -> Path:
         """Folder scanned for drop-in plugins, next to the settings database."""
         return self.path.parent / 'plugins'
+
+
+def _migrate_logfire_service_name(connection: sqlite3.Connection) -> None:
+    """Move a saved Logfire `service_name` off `pydantic-clai2`, the default before the rename.
+
+    The settings menu and project setup save every option, so the old default was saved by anyone who changed
+    any of them. Any other name was chosen and stays. An older Pax that saves the old default again afterwards
+    keeps it, as this runs once.
+    """
+    for plugin_id, declaration in connection.execute('SELECT id, declaration FROM plugins').fetchall():
+        saved = _saved_declaration(declaration)
+        factory, settings = saved.get('factory'), saved.get('settings')
+        if (
+            isinstance(factory, str)
+            and _LOGFIRE_FACTORY.fullmatch(factory)
+            and isinstance(settings, dict)
+            and settings.get('service_name') == 'pydantic-clai2'
+        ):
+            settings['service_name'] = 'pydantic-ai-pax'
+            connection.execute('UPDATE plugins SET declaration = ? WHERE id = ?', (setting_json(saved), plugin_id))
 
 
 def _saved_declaration(declaration: str) -> dict[str, JsonValue]:
