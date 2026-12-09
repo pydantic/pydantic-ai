@@ -522,8 +522,8 @@ def refuse_link(path: Path, profile: Path) -> None:
     """Refuse a link inside `profile`, which could make the reset change files outside it."""
     if path.is_symlink():
         raise RuntimeError(
-            f'{path.relative_to(profile)} in {profile} is a link, so CDPBrowser cannot reset its site state: '
-            'replace it with a directory, or use another user_data_dir.'
+            f'{path.relative_to(profile)} in {profile} is a link, so `CDPBrowser` cannot reset its site state: '
+            'replace it with a directory, or use another `user_data_dir`.'
         )
 
 
