@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Pax 0.x: adds the built-in `plugin_loading` plugin, enabled by default (#15546): it gives the model `load_plugin`, which asks for approval outside `/permissions full` and while plan mode is on, and is denied headless unless `/permissions full`; `/plugins disable plugin_loading` opts out. Every other declaration is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15546"
+}

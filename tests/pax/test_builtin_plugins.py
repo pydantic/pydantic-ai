@@ -46,6 +46,7 @@ CURATED = {
     'refinement',
     'system_one',
     'detect_loops',
+    'plugin_loading',
     'planning',
     'persistence',
     'timers',

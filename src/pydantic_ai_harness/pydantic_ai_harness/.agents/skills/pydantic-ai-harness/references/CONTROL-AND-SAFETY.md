@@ -976,7 +976,8 @@ print([part.content for part in parts if isinstance(part, ToolReturnPart)])
 - Under Temporal, a failed tool activity reaches the workflow as `ActivityError` after its retry policy gives
   up; `ReportToolErrors` leaves it alone, so the run fails as without it.
 - `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, `SkipToolExecution`, `RunCancelled` pass
-  through; `UsageLimitExceeded` and `UserError` still end the run, and so does a tool that exhausts its
+  through; `UsageLimitExceeded`, `UserError` and `WorkspaceUnavailableError` (a lost workspace) still end
+  the run, and so does a tool that exhausts its
   `retries` (`Coder` reports those instead). Output tools and argument validation aren't affected.
 - A `ToolGuardrail` `result_guard` screens the reported text. `on_tool_execute_error` hooks aren't called
   for a reported exception, in any order; narrow `exceptions` to leave a type to such a hook. Under `CodeMode`, a
