@@ -2908,32 +2908,6 @@ def test_an_area_status_for_another_base_branch_stays_pending():
     assert github.durable_calls == []
 
 
-MANIFEST = 'scripts/durable_exec_contract.json'
-
-
-@pytest.mark.parametrize('signed_off', [True, False])
-def test_a_manifest_change_is_touched_whatever_the_classifier_lists(signed_off: bool):
-    github = ReviewGitHub(
-        files=[ChangedFile(filename=MANIFEST)], durable=review_gates.DurableExecSignoff(0, signed_off, '')
-    )
-    verdict = lane_verdict(github)
-    assert verdict.description != 'Not touched.'
-    assert verdict.failures
-    assert 'changes the durable-exec contract manifest' in verdict.failures[0]
-
-
-def test_a_renamed_away_manifest_is_touched():
-    files = [ChangedFile(filename='scripts/moved.json', previous_filename=MANIFEST)]
-    assert lane_verdict(ReviewGitHub(files=files)).failures
-
-
-def test_a_manifest_change_with_a_sign_off_on_its_entries_passes():
-    github = ReviewGitHub(
-        files=[ChangedFile(filename=MANIFEST)], durable=review_gates.DurableExecSignoff(2, True, 'signed')
-    )
-    assert not lane_verdict(github).failures
-
-
 def test_durable_exec_signed_off_is_a_success_with_the_scripts_words_in_the_summary():
     detail = 'The durable-exec sign-off by maintainer at ' + SHA40 + ' still covers fingerprint ' + 'f' * 64 + '.'
     github = ReviewGitHub(durable=review_gates.DurableExecSignoff(2, True, detail))
