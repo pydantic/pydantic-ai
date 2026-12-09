@@ -621,6 +621,8 @@ class TestPermissionRules:
             ('rm -{rf,} build', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('/bin/r[m] -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('/bin/r[m] -f build', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            ('git [c[][o[][n[][f[][i[][g[]* x', [PermissionRule('deny', command='git config')], 'deny'),
+            ('git [c[][o[][n[][f[][i[][g[]?* x', [PermissionRule('deny', command='git config')], 'allow'),
             ('ls *.py', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ('echo $(date)', [PermissionRule('allow', tools=['run_command'])], 'allow'),
             (

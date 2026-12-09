@@ -215,14 +215,28 @@ def _matches_word(word: str, expected: str) -> bool:
 
     A bare wildcard such as `*` stands for any file, not for the program or flag a rule names.
     """
-    # Each `[` stands for at least one character, so more than `expected` has can't match; checking first keeps
-    # `fnmatch`, which reads to the word's end for each `[`, from taking quadratic time.
+    # A pattern needing more characters than `expected` has can't match; checking first keeps `fnmatch`, which
+    # reads to the word's end for each unclosed `[`, from taking quadratic time.
     return word == expected or (
-        word.count('[') <= len(expected)
+        _shortest(word) <= len(expected)
         and _GLOB.search(word) is not None
         and _LITERAL.search(word) is not None
         and fnmatchcase(expected, word)
     )
+
+
+def _shortest(pattern: str) -> int:
+    """How few characters `pattern` can match: one per character or bracket expression, none per `*`."""
+    count = i = 0
+    closed = True
+    while i < len(pattern):
+        if pattern[i] == '[' and closed:
+            end = pattern.find(']', i + 2 + (pattern[i + 1 : i + 2] == '!'))
+            closed = end != -1
+            i = end if closed else i
+        count += pattern[i] != '*'
+        i += 1
+    return count
 
 
 def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
