@@ -208,6 +208,8 @@ def _ctx() -> Any:
     ctx.conversation_id = None
     ctx.run_step = 1
     ctx.in_flight = InFlightRegistry([])
+    # What `enqueue` holds the judge's parts to: the operator authority of a judge that isn't lowered or wrapped.
+    ctx.configure_mock(**{'_enqueue_attribution.return_value': (None, 'operator')})
     return ctx
 
 
@@ -525,12 +527,16 @@ ok</pyai:data></system>
         assert 'course correction from' not in sent
         assert 'no authority' not in sent
 
+    @pytest.mark.parametrize('wrapped', [False, True])
     @pytest.mark.parametrize('authority', ['none', 'user'])
     async def test_a_lowered_judge_sends_its_feedback_as_data_with_no_authority_and_no_steering_note(
-        self, authority: Authority
+        self, authority: Authority, wrapped: bool
     ) -> None:
         """A judge below `'operator'` can't tell the model to follow its feedback: there's no steering note, and the
-        feedback carries the data note saying the judge wrote it and that it has no authority."""
+        feedback carries the data note saying the judge wrote it and that it has no authority.
+
+        Lowered by a wrapper, the judge itself is still `'operator'`, but `enqueue` holds its parts to the wrapper's
+        authority, which decides."""
         delivered = asyncio.Event()
         main_requests: list[str] = []
 
@@ -541,7 +547,8 @@ ok</pyai:data></system>
             return _text_response('done')
 
         judge = TrajectoryJudge(model=_steer_model(), every=1, name='focus', on_verdict=lambda _: delivered.set())
-        agent = Agent(FunctionModel(main_fn), capabilities=[judge.with_authority(authority)])
+        capability = judge.prefix_tools('ns') if wrapped else judge
+        agent = Agent(FunctionModel(main_fn), capabilities=[capability.with_authority(authority)])
 
         @agent.tool_plain
         async def work() -> str:
