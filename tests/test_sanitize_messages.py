@@ -11,7 +11,7 @@ import inspect
 import typing
 import warnings
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal, TypeGuard
@@ -102,7 +102,7 @@ def test_sanitize_messages_keeps_resolved_trailing_tool_call():
     ]
 
     kept = sanitize_messages(messages, resolved_tool_call_ids=['call-1'])
-    assert kept == snapshot(messages)
+    assert kept == [messages[0], replace(messages[1], metadata={'__pydantic_ai__': {'client_tool_evidence': True}})]
 
     with pytest.warns(UserWarning, match=r'unresolved tool call.*do_thing'):
         dropped = sanitize_messages(messages)
@@ -232,7 +232,7 @@ def test_sanitize_messages_keeps_resolved_call_exposed_by_dropped_tail():
 
     with pytest.warns(UserWarning, match=r'Parts carrying the system voice were stripped'):
         sanitized = sanitize_messages(messages, resolved_tool_call_ids=['call-1'])
-    assert sanitized == [messages[0]]
+    assert sanitized == [replace(messages[0], metadata={'__pydantic_ai__': {'client_tool_evidence': True}})]
 
 
 def test_sanitize_messages_strips_dangling_call_but_keeps_other_tail_parts():
@@ -541,7 +541,10 @@ def test_sanitize_messages_drops_a_deferred_pause_record_silently():
         warnings.simplefilter('error')
         sanitized = sanitize_messages(messages)
 
-    assert message(sanitized, ModelRequest, index=-1).metadata == {'tenant': 'acme'}
+    assert message(sanitized, ModelRequest, index=-1).metadata == {
+        'tenant': 'acme',
+        '__pydantic_ai__': {'client_tool_evidence': True},
+    }
 
 
 def test_sanitize_messages_keeps_application_metadata_silently():
@@ -700,6 +703,8 @@ _LAST = _request(_prompt('Next.'))
 """A request that ends a history, so no tool call is left dangling at its end."""
 _UNSTATED_LOADS: dict[str, object] = {'__pydantic_ai__': {'unstated_loads': True}}
 """The mark `sanitize_messages` puts on a request with client-supplied loads, so their instructions are stated again."""
+_CLIENT_TOOLS: dict[str, object] = {'__pydantic_ai__': {'client_tool_evidence': True}}
+"""The mark `sanitize_messages` puts on a message naming tools, so a run doesn't take them for ones the model was given."""
 
 _UI_VISIBILITY = Rewrite(
     'reset',
@@ -713,8 +718,8 @@ _UI_VISIBILITY = Rewrite(
                 _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', ui_visibility='public', timestamp=_T)),
             ],
             after=[
-                _response(ToolCallPart('look', tool_call_id='call-1')),
-                _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', timestamp=_T)),
+                _response(ToolCallPart('look', tool_call_id='call-1'), metadata=_CLIENT_TOOLS),
+                _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', timestamp=_T), metadata=_CLIENT_TOOLS),
             ],
         ),
     ),
@@ -856,7 +861,8 @@ POLICY: dict[type, Fields | Dropped] = {
                                     TextContent('Seen.', metadata={'mine': 1}),
                                     tool_call_id='call-1',
                                     timestamp=_T,
-                                )
+                                ),
+                                metadata=_CLIENT_TOOLS,
                             )
                         ],
                         warns=r'`TextContent.metadata` was dropped from 1 client-submitted',
@@ -1065,7 +1071,10 @@ POLICY: dict[type, Fields | Dropped] = {
                             _request(ToolAvailabilityDeltaPart(tools_added=['look'], tools_removed=['old'])),
                             _LAST,
                         ],
-                        after=[_request(ToolAvailabilityDeltaPart(tools_added=['look'])), _LAST],
+                        after=[
+                            _request(ToolAvailabilityDeltaPart(tools_added=['look']), metadata=_CLIENT_TOOLS),
+                            _LAST,
+                        ],
                         kept_with=SanitizeOptions(strip_system_prompts=False),
                     ),
                 ),
@@ -1600,7 +1609,12 @@ def test_rewrites_and_drops_apply(sentinel: Sentinel):
     assert sanitized == sentinel.after
     assert ModelMessagesTypeAdapter.dump_json(sentinel.before) == sent, 'sanitizing must not change its input'
     if sentinel.kept_with is not None:
-        assert sanitize_messages(sentinel.before, **sentinel.kept_with) == sentinel.before
+        assert _without_client_tools_mark(sanitize_messages(sentinel.before, **sentinel.kept_with)) == sentinel.before
+
+
+def _without_client_tools_mark(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` without the `_CLIENT_TOOLS` mark, which `sanitize_messages` sets whatever the options."""
+    return [replace(m, metadata=None) if m.metadata == _CLIENT_TOOLS else m for m in messages]
 
 
 def test_kept_fields_survive_sanitizing():
@@ -1662,3 +1676,19 @@ def _is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
 
 
 _NO_DEFAULT = object()
+
+
+def test_sanitizing_history_again_keeps_the_client_tools_mark_without_a_warning():
+    """A client sending back history the server sanitized and returned gets the same marks, and no warning about them."""
+    messages: list[ModelMessage] = [
+        _request(_prompt('Hi.')),
+        _response(ToolCallPart('look', tool_call_id='call-1')),
+        _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', timestamp=_T)),
+        _response(TextPart('Done.')),
+    ]
+    once = sanitize_messages(messages)
+    assert [message.metadata for message in once] == [None, _CLIENT_TOOLS, _CLIENT_TOOLS, None]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert sanitize_messages(once) == once

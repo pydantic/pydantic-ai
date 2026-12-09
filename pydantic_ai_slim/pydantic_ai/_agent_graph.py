@@ -161,6 +161,7 @@ from .messages import (
     _is_deferred_pause_record,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _merge_consecutive_messages,  # pyright: ignore[reportPrivateUsage]
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     _repair_dangling_tool_calls,  # pyright: ignore[reportPrivateUsage]
 )
 from .models._batch_model import check_collectable
@@ -7062,9 +7063,13 @@ def _given_tool_names(
 
     `in_tools`, this run's own `tools`; the tools `discovered` names that an earlier run revealed, or that this run
     revealed and a request has carried (a reveal can name a tool with no definition, which no request shows); and
-    the function tools history shows it calling (see `_used_tool_names`).
+    the function tools history shows it calling (see `_used_tool_names`). What a client wrote doesn't count: a
+    message `sanitize_messages` marked as naming client tools can name any tool, and recording its removal would
+    tell the model in the system voice what the client chose.
     """
-    earlier_runs = [message for message in messages if message.run_id != ctx.state.run_id]
+    earlier_runs = [
+        message for message in messages if message.run_id != ctx.state.run_id and not _names_client_tools(message)
+    ]
     revealed = discovered & (ctx.deps.offered_tool_names | parse_discovered_tools(earlier_runs))
     used = _used_tool_names(messages) - {tool.name for tool in parameters.output_tools}
     return in_tools | revealed | used
@@ -7078,7 +7083,8 @@ def _used_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
     request and never went through a `ToolAvailabilityDeltaPart`: nothing records the `tools` a request was sent
     with, and recording them on every run would change every stored history. Only a call that ran, failed or was
     denied counts: one answered with a retry may have named a tool that didn't exist, and one that was skipped or
-    interrupted never reached a tool. An output tool's call isn't a function tool's.
+    interrupted never reached a tool. An output tool's call isn't a function tool's, and a call in a response from a
+    client (see `_names_client_tools`) isn't evidence of anything.
     """
     window = _messages.post_compaction_window(messages)
     answered = {
@@ -7091,7 +7097,7 @@ def _used_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
     return {
         part.tool_name
         for message in window
-        if isinstance(message, _messages.ModelResponse)
+        if isinstance(message, _messages.ModelResponse) and not _names_client_tools(message)
         for part in message.parts
         if isinstance(part, _messages.ToolCallPart) and part.tool_call_id in answered and not is_output_tool_part(part)
     }
