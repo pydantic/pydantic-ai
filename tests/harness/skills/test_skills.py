@@ -23,6 +23,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -278,13 +279,21 @@ class TestSkills:
         run = _Run()
         agent: Agent[None, str] = Agent(_model(run, 'beta'))
 
-        await agent.run(
+        result = await agent.run(
             'go',
             capabilities=[Skills('trusted'), Skills('vendor').with_authority('none')],
             workspace=LocalWorkspaceBackend(tmp_path),
         )
 
-        # Stated as the application's, a loaded skill's instructions come in a `<pyai:context>` statement.
+        # It loaded, and its instructions are held at the vendor library's authority...
+        loaded = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and part.content.startswith('# Skill: beta')
+        ]
+        assert [part.authority for part in loaded] == ['none']
+        # ...so they aren't stated as the application's, in a `<pyai:context>` statement.
         assert run.loaded is None
 
     async def test_two_libraries_sharing_a_skill_name_collide(self, tmp_path: Path) -> None:
