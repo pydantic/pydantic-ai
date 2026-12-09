@@ -168,7 +168,7 @@ async def getaddrinfo(host: str) -> tuple[str, ...]:  # pragma: no cover
     `scripts/cdp_browser_smoke.py`.
     """
     infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    return tuple(sorted({str(info[4][0]) for info in infos}))
+    return tuple(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
 RequestKind = Literal['navigation', 'subframe', 'data', 'subresource']

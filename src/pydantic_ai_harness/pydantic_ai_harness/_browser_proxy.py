@@ -14,17 +14,22 @@ never pauses, through a listener applying the run's whole policy.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address
+from itertools import zip_longest
 
 import anyio
 
 from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, resolve_host, url_host
 
+Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
+
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long a connection gets to name its destination and reach it."""
+STAGGER_SECONDS = 0.25
+"""How long a connection attempt runs alone before the next address is tried alongside it (RFC 8305)."""
 CLOSE_GRACE_SECONDS = 1.0
 """How long a closed connection's unsent data gets to reach its peer before it is dropped."""
 READ_SIZE = 65_536
@@ -152,8 +157,56 @@ async def open_destination(
     checked = replace(request, resolved_addresses=addresses or (), resolution_failed=needs_lookup and addresses is None)
     if policy.refuse(checked) is not None or (needs_lookup and not addresses):
         return None
-    targets = addresses or (parsed,)
-    for address in targets[:-1]:
-        with suppress(OSError):
-            return await asyncio.open_connection(address, port)
-    return await asyncio.open_connection(targets[-1], port)
+    return await dial_first(addresses or (parsed,), port)
+
+
+async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Connect to the first of `addresses` that answers, and raise the last error when none does.
+
+    The addresses are the IP literals the policy checked, so no attempt looks the name up again. They are tried in
+    the resolver's order, alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for
+    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it. The first to connect wins and the rest are
+    cancelled, so an address that drops packets does not hold up the ones behind it.
+    """
+    remaining = interleave_families(addresses)
+    attempts: list[asyncio.Task[Connection]] = []
+    pending: set[asyncio.Task[Connection]] = set()
+    winner: Connection | None = None
+    error: BaseException = OSError('no address to connect to')
+    try:
+        while remaining or pending:
+            if remaining:
+                attempt = asyncio.ensure_future(asyncio.open_connection(remaining.pop(0), port))
+                attempts.append(attempt)
+                pending.add(attempt)
+            done, pending = await asyncio.wait(
+                pending, timeout=STAGGER_SECONDS if remaining else None, return_when=asyncio.FIRST_COMPLETED
+            )
+            for attempt in done:
+                failure = attempt.exception()
+                if failure is None:
+                    winner = attempt.result()
+                    return winner
+                error = failure
+        raise error
+    finally:
+        await cancel_attempts(attempts, winner)
+
+
+def interleave_families(addresses: Sequence[str]) -> list[str]:
+    """Alternate between IPv6 and IPv4 addresses, starting with the family of the first and keeping each one's order."""
+    first_is_ipv6 = ':' in addresses[0]
+    same_family = [a for a in addresses if (':' in a) == first_is_ipv6]
+    other_family = [a for a in addresses if (':' in a) != first_is_ipv6]
+    return [a for pair in zip_longest(same_family, other_family) for a in pair if a is not None]
+
+
+async def cancel_attempts(attempts: Sequence[asyncio.Task[Connection]], winner: Connection | None) -> None:
+    """Cancel the attempts still running, and close the connection of any that finished without being chosen."""
+    for attempt in attempts:
+        attempt.cancel()
+    outcomes: Sequence[object] = ()
+    with anyio.CancelScope(shield=True):
+        outcomes = await asyncio.gather(*attempts, return_exceptions=True)
+    for _, connected in (o for o in outcomes if isinstance(o, tuple) and o is not winner):
+        connected.close()
