@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import os
 import socket
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -4985,9 +4984,9 @@ class TestConnectionProxy:
 
     @pytest.fixture(autouse=True)
     def no_proxy_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        for name in list(os.environ):
-            if name.lower().endswith('_proxy'):
-                monkeypatch.delenv(name)
+        for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.upper(), raising=False)
         monkeypatch.setattr(toolset_module, 'getproxies', getproxies_environment)
 
     @pytest.mark.parametrize('variable', ['http_proxy', 'HTTPS_PROXY', 'all_proxy'])
