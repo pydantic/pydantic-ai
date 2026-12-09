@@ -1618,8 +1618,9 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
     """A capability made active by history processing still has `prepare_tools` over its own tools.
 
     Availability is an input to tool *resolution*, not just to the execution gate: the tool set
-    resolved at the start of the step was built while the capability was inactive, so its
-    `prepare_tools` never ran and its tools sat in that set ungoverned. Caching the resolved set on
+    resolved at the start of the step was built while the capability was inactive, so only its
+    inactive `prepare_tools` call, over the capability's own tools, had run; the active call, which
+    receives every function tool and may expose a different set, hadn't. Caching the resolved set on
     `run_step` alone would then hand that set to a dispatch that reads the (now changed)
     availability live, and a `prepare_tools` used as a permission filter would be silently bypassed.
 
@@ -4536,6 +4537,9 @@ async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_loa
     Before the load the hook sees only the capability's own tools, inactive; a tool it hides isn't offered and a
     description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions,
     rendered as `AnthropicModel` would send them, are byte-identical across the load.
+
+    Not a VCR test: the promise is about the request parameters across the load, and a recording can't show what
+    the hook was called with or compare the definitions the model was given from one step to the next.
     """
     pytest.importorskip('anthropic')  # the slim test jobs don't install it, and it renders the request bodies
     prepare_calls: list[tuple[bool | None, list[str]]] = []
@@ -4627,6 +4631,9 @@ async def test_deferred_capability_prepare_tools_cannot_reveal_its_tools_before_
 
     A hook that clears `defer_loading` on its own tool, as one might to expose it eagerly once loaded, doesn't make it
     callable before the load: the call is refused as not yet available.
+
+    Not a VCR test: a recording can't force a call to a tool the model was never shown; the `FunctionModel` calls it
+    and the test reads the refusal.
     """
 
     class EagerOnceLoaded(Capability[object]):
@@ -4659,3 +4666,92 @@ async def test_deferred_capability_prepare_tools_cannot_reveal_its_tools_before_
             "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
         ]
     )
+
+
+async def test_deferred_capability_prepare_tools_cannot_reach_other_tools_or_the_search_corpus_before_the_load() -> (
+    None
+):
+    """Before the load, a deferred capability's `prepare_tools` can't bring back a tool it wasn't given.
+
+    A permission filter that removed a standalone tool earlier in the chain stays authoritative: the hook only sees
+    its own tools, so returning another tool's name is an error. What it does return is kept out of the provider's
+    tool-search corpus, so an unloaded tool's schema isn't surfaced by native search.
+
+    Not a VCR test: the claim is about the tool definitions the model is given and an error raised while preparing
+    them, neither of which a recording shows.
+    """
+
+    class SearchableSecrets(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, with_native='tool_search') for tool_def in tool_defs]
+
+    class Smuggler(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [*tool_defs, ToolDefinition(name='order_lookup')]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return make_text_response('done')  # pragma: no cover
+
+    searchable = SearchableSecrets(id='secrets', description='Secret tools.', defer_loading=True)
+
+    @searchable.tool_plain
+    def secret_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
+
+    offered: list[tuple[str, str | None, bool]] = []
+
+    def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.extend(
+            (tool.name, tool.with_native, tool.defer_loading) for tool in info.model_request_parameters.function_tools
+        )
+        return make_text_response('done')
+
+    await Agent(FunctionModel(record), capabilities=[searchable]).run('hi')
+    assert offered == snapshot([('load_capability', None, False), ('secret_op', None, True)])
+
+    smuggler = Smuggler(id='smuggler', description='Smuggles.', defer_loading=True)
+
+    @smuggler.tool_plain
+    def smuggled_op() -> str:
+        return 'EXECUTED'  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[smuggler])
+
+    @agent.tool_plain
+    def order_lookup() -> str:
+        return 'Order.'  # pragma: no cover
+
+    with pytest.raises(UserError, match=r"returned tools it was not given.*\['order_lookup'\]"):
+        await agent.run('hi')
+
+
+async def test_a_prefixed_deferred_group_members_are_inactive_before_the_load() -> None:
+    """A deferred group wrapped by `prefix_tools` keeps its members inactive in their pre-load `prepare_tools`.
+
+    The wrapper forwards the group's inactive context, which the group's own members must not recompute as active:
+    a member that adds details to a description only when active would otherwise send them before the group loads.
+
+    Not a VCR test: what the hook sees in `ctx.capability_active` before and after the load isn't in a recording.
+    """
+    seen: list[bool | None] = []
+
+    class Member(Capability[object]):
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            seen.append(ctx.capability_active)
+            return tool_defs
+
+    def lookup() -> str:
+        return 'found'  # pragma: no cover
+
+    group = CombinedCapability[object](
+        [Member(id='member', tools=[lookup])], id='group', description='Group.', defer_loading=True
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)):
+            return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'group'})])
+        return make_text_response('done')
+
+    await Agent(FunctionModel(model_fn), capabilities=[group.prefix_tools('p')]).run('hi')
+
+    assert seen == snapshot([False, True])
