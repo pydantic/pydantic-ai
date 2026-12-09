@@ -7,7 +7,7 @@ import gc
 import os
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +57,8 @@ def test_network_is_a_deprecated_name_for_network_options() -> None:
         match=r'`E2BSandbox\(network=\.\.\.\)` has been renamed to `E2BSandbox\(network_options=\.\.\.\)`',
     ):
         capability = E2BSandbox[None](network={'allow_public_traffic': False})
-    assert capability.network_options == {'allow_public_traffic': False}
+    assert capability.network_options == capability.network == {'allow_public_traffic': False}
+    assert replace(capability).network_options == {'allow_public_traffic': False}
     with pytest.raises(TypeError, match='Pass `network_options` only'):
         E2BSandbox[None](network={}, network_options={})
 
