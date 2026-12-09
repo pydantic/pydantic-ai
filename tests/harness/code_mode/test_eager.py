@@ -16,6 +16,7 @@ from pydantic_monty import AsyncSnapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ImageUrl,
@@ -37,6 +38,7 @@ from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
+from pydantic_ai_harness.code_mode._eager import PUMP_KIND
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
@@ -51,6 +53,7 @@ def build_run_context() -> RunContext[None]:
         messages=[],
         run_step=0,
         pending_messages=[],
+        _in_flight=InFlightRegistry([]),
     )
 
 
@@ -103,7 +106,11 @@ async def prepared_eager_toolset(
         run_code = manager.tools['run_code']
         active = run_code.toolset
         assert isinstance(active, CodeModeToolset)
-        yield capability, active, ctx, run_code
+        try:
+            yield capability, active, ctx, run_code
+        finally:
+            # A run closes its registry before its toolsets exit, which is what cancels the eager pumps.
+            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:
@@ -670,7 +677,9 @@ class TestEagerCodeMode:
                 [PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta={'restart': True}, tool_call_id='c1'))],
             )
 
+            # The pump is cancelled through its registry handle, before the retry step can run.
             assert cancelled.is_set()
+            assert ctx.in_flight.live(kind=PUMP_KIND) == ()
             assert stale_calls == []
 
     async def test_incomplete_compound_statement_waits_until_it_is_closed(self):
@@ -926,7 +935,7 @@ class TestEagerCodeMode:
 
         assert calls == ['queued', 'tail']
 
-    async def test_toolset_exit_cancels_an_unfinished_fragment(self):
+    async def test_run_end_cancels_an_unfinished_fragment_through_the_registry(self):
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
@@ -951,8 +960,11 @@ class TestEagerCodeMode:
                 ],
             )
             await asyncio.wait_for(started.wait(), timeout=5)
+            [pump] = ctx.in_flight.live(kind=PUMP_KIND)
+            assert (pump.id, pump.on_end) == ('c1', 'cancel')
 
         assert cancelled.is_set()
+        assert pump.state == 'cancelled'
 
     async def test_late_restart_abandons_a_pump_held_by_a_non_cooperative_tool(self, monkeypatch: pytest.MonkeyPatch):
         """Discarding an in-flight call waits for the cancelled pump only within the budget.

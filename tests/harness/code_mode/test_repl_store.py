@@ -12,6 +12,7 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     ImageUrl,
     ModelMessage,
@@ -413,7 +414,9 @@ class TestCodeModeReplStore:
         capability = CodeMode[None](eager=True, repl_store=store)
         root = capability.get_wrapper_toolset(ReleasingToolset(tools=[Tool(stubborn)]))
         assert isinstance(root, CodeModeToolset)
-        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1')
+        ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1', _in_flight=InFlightRegistry([])
+        )
         async with root:
             ctx.tool_manager = await ToolManager(toolset=root).for_run_step(ctx)
             code = 'x = await stubborn()\nx\n'
@@ -425,6 +428,8 @@ class TestCodeModeReplStore:
             async for _ in capability.wrap_run_event_stream(ctx, stream=events()):
                 pass
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # A run closes its registry before its toolsets exit, which cancels the pump.
+            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
         await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert store.loads == ['c1']
