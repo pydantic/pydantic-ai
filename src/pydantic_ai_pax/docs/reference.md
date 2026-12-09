@@ -3174,8 +3174,8 @@ delegation is disabled.
 The `coder` plugin loads [Agent Skills](https://agentskills.io/specification)
 (`<folder>/<skill>/SKILL.md`) from these folders, in this order:
 
-1. `.agents/skills` and `.claude/skills` in the project
-2. `~/.agents/skills` and `~/.claude/skills` in your home directory
+1. `~/.agents/skills` and `~/.claude/skills` in your home directory
+2. `.agents/skills` and `.claude/skills` in the project
 
 Project folders are looked for in the directory you launch Pax in, then in
 each directory above it up to the root of its git repository, nearest directory
@@ -3211,7 +3211,8 @@ Pax quietly ignores the other behavioral fields some clients support, such as
 `allowed-tools` or `model`, so skills shared with those clients load as they are.
 
 When two folders have a skill with the same name, the earlier folder wins:
-project skills over personal ones, nearer directories over further ones, and
+personal skills over project ones, as in Claude Code, so a repository can't
+shadow a skill of your own; nearer directories over further ones; and
 `.agents` over `.claude` in the same directory. A skill reached
 twice, such as through a symlinked `.agents/skills`, or a byte-identical copy,
 counts once. Pax prints one line for each skipped skill when it starts: a

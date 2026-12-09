@@ -61,6 +61,8 @@ LatestGoogleImageGenerationModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini image generation models, served identically by the Gemini API and Google Cloud (Vertex AI).
 
@@ -104,7 +106,10 @@ class GoogleImageGenerationSettings(ImageGenerationSettings, total=False):
     # ALL FIELDS MUST BE `google_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
 
     google_image_config: ImageConfigDict
-    """Google image generation configuration, including aspect ratio and image size."""
+    """Google image generation configuration, including aspect ratio and image size.
+
+    `image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on a model known not to serve that size.
+    """
 
 
 # `eq=False`: a model bound to a live provider client compares by identity. `_settings` lives on the
