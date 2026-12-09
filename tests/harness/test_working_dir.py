@@ -182,6 +182,7 @@ class TestWorkingDir:
 def test_a_copy_keeps_the_pinned_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: Callable[..., FileSystem[object] | Shell[object]]
 ) -> None:
+    """Not a VCR test: it checks constructor and copy state, with no model request to record."""
     (tmp_path / 'a' / 'dir').mkdir(parents=True)
     monkeypatch.chdir(tmp_path / 'a')
     capability = make(working_dir='dir')
