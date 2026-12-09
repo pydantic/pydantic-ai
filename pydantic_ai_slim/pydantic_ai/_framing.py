@@ -928,6 +928,33 @@ def lookalike_tags(text: str) -> list[str]:
     return tags
 
 
+_TAG_START: Final = re.compile('[' + re.escape(''.join(_COULD_FOLD_TO_A_TAG)) + ']')
+"""A character that could start a tag `_comparable` reads, encoded or not."""
+
+
+def neutralize_lookalike_frames(text: str) -> str:
+    """`text` with every framing tag in it escaped, in any spelling the lookalike check reads as one.
+
+    For text that goes where no lookalike note can say who wrote it, such as a realtime session's turn. A tag
+    `resembles_frame` reads, through every spelling `_comparable` sees through, has its `<` escaped as `&lt;`, or the
+    `&` it starts with as `&amp;` when it's entity-encoded, so the model reads it as text. `neutralize_tags` then
+    escapes the other framing tags, the registered ones included.
+
+    Each possible tag is read up to the next character that could start another, so the pass stays linear in the
+    length of the text, and a tag cut off there counts, as one cut off at the end of the text does.
+    """
+    starts = [match.start() for match in _TAG_START.finditer(text)]
+    pieces: list[str] = []
+    last = 0
+    for start, end in zip(starts, [*starts[1:], len(text)]):
+        if _lookalike_frame.match(_comparable(text[start:end])) is not None:
+            pieces.append(text[last:start])
+            pieces.append('&amp;' if text[start] in '&\uff06\ufe60' else '&lt;')
+            last = start + 1
+    pieces.append(text[last:])
+    return neutralize_tags(''.join(pieces))
+
+
 def resembles_frame(text: str) -> bool:
     """Whether `text` contains something a model could read as a framework frame: a system-voice tag or a data frame tag.
 

@@ -26,7 +26,7 @@ from ._framing import (
     capability_frame_tags,
     frame_tag_lookalike,
     lookalike_tags,
-    neutralize_tags,
+    neutralize_lookalike_frames,
     resembles_frame,
 )
 from .exceptions import UserError
@@ -503,8 +503,8 @@ def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> li
 
     The live channel puts the rendered text in the conversation's own turn, where no lookalike note can say who wrote
     a framing tag in a body. So in the body of a part with less than operator authority, every framing tag (`<system>`
-    included) is neutralized as `&lt;`, as the harness's frames did before they became capability parts. The stored
-    parts are left as they are.
+    included) is neutralized as `&lt;`, as the harness's frames did before they became capability parts, in every
+    spelling the lookalike check reads as one (`neutralize_lookalike_frames`). The stored parts are left as they are.
 
     TODO(#12507): give the live channel lookalike notes instead, and send these bodies as written.
     """
@@ -526,13 +526,13 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
         return part
     content = part.model_content()
     if isinstance(content, str):
-        return replace(part, content=neutralize_tags(content))
+        return replace(part, content=neutralize_lookalike_frames(content))
     if isinstance(content, StructuredContent):
-        return part
+        return replace(part, content=replace(content, content=neutralize_lookalike_frames(content.content)))
     items = [
-        neutralize_tags(item)
+        neutralize_lookalike_frames(item)
         if isinstance(item, str)
-        else replace(item, content=neutralize_tags(item.content))
+        else replace(item, content=neutralize_lookalike_frames(item.content))
         if isinstance(item, TextContent)
         else item
         for item in content
