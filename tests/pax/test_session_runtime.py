@@ -102,6 +102,17 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
 
 
+async def test_a_turn_leaves_the_shared_codex_provider_open(tmp_path: Path) -> None:
+    """The process owns each Codex provider: `/accounts` usage still reaches it after a turn on its model ends."""
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'a')
+    model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex:gpt-5')
+    assert model is not None
+    async with model:
+        pass
+    assert not process.codex_providers['openai-codex'].client.is_closed()
+
+
 async def test_runtimes_share_the_process_services(tmp_path: Path) -> None:
     """One task owner, one naming worker and one Codex sign-in, whichever session uses them."""
     process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
