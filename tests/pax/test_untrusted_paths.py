@@ -188,39 +188,49 @@ def test_untrusted_paths_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         '[submodule "a"]\n\tpath = "linked"\n[submodule "b"]\n\tpath = real\n[submodule "c"]\n\turl = x\n'
     )
 
-    paths = untrusted_paths_authority(['/abs/shared', '~/code', '~no-such-user-pax/x'], working_dir=folder)
-    assert paths is not None
+    def lowered(*extra: str) -> dict[str, Authority]:
+        return untrusted_paths_authority(extra, working_dir=folder) or {}
+
+    def own(path: str) -> str:
+        return str(folder.resolve() / path)
+
+    paths = lowered('/abs/shared', '~/code', '~no-such-user-pax/x')
     assert set(paths.values()) == {'none'}
-    assert {'real', 'node_modules', '/abs/shared', str(Path('~/code').expanduser())} <= paths.keys()
-    assert {'vendor', 'linked'} <= paths.keys()
-    assert 'escape' not in str(untrusted_paths_authority(['../escape'], working_dir=folder))
+    assert {own('real'), own('node_modules'), '/abs/shared', str(Path('~/code').expanduser())} <= paths.keys()
+    assert {own('vendor'), own('linked')} <= paths.keys()
+    assert 'escape' not in str(lowered('../escape'))
     assert not any(key.startswith('~') for key in paths), 'an unknown `~user` is skipped'
     assert untrusted_paths_authority([], working_dir=folder, authority='none') is None
 
-    # Other sections in `.gitmodules` add no submodules.
     # A submodule path is relative to the folder: `~` and absolute paths there name nothing outside it.
     (folder / '.gitmodules').write_text('[submodule "a"]\n\tpath = ~/.claude\n[submodule "b"]\n\tpath = /etc\n')
-    assert (
-        not {str(Path('~/.claude').expanduser()), '~/.claude', '/etc'}
-        & (untrusted_paths_authority([], working_dir=folder) or {}).keys()
-    )
+    paths = lowered()
+    assert own('~/.claude') in paths
+    assert not {str(Path('~/.claude').expanduser()), '~/.claude', '/etc'} & paths.keys()
     # Git reads section names in any case, and a quoted `#` isn't a comment.
     (folder / '.gitmodules').write_text('[SubModule "a"]\n\tpath = "dep #1" # pinned\n')
-    assert 'dep #1' in (untrusted_paths_authority([], working_dir=folder) or {})
+    assert own('dep #1') in lowered()
+    # Other sections add no submodules.
     (folder / '.gitmodules').write_text('[core]\n\tpath = other\n')
-    assert 'other' not in (untrusted_paths_authority([], working_dir=folder) or {})
-    assert '.' not in (untrusted_paths_authority([], working_dir=folder) or {})
+    assert own('other') not in lowered()
+    assert own('.') not in lowered()
     (folder / '.gitmodules').unlink()
-    assert 'real' not in (untrusted_paths_authority([], working_dir=folder) or {})
+    assert own('real') not in lowered()
 
-    # A `.gitmodules` git can't read, too many submodules, or no git: the whole folder gets no authority.
-    (folder / '.gitmodules').write_text('not a config')
-    assert (untrusted_paths_authority([], working_dir=folder) or {}).get('.') == 'none'
-    (folder / '.gitmodules').write_text(''.join(f'[submodule "{n}"]\n\tpath = s{n}\n' for n in range(1001)))
-    assert (untrusted_paths_authority([], working_dir=folder) or {}).get('.') == 'none'
+    # A `.gitmodules` git can't read, or too large, too many submodules or too much output, or no git: the whole
+    # folder gets no authority.
+    long_name = 'n' * 60_000
+    for gitmodules in (
+        'not a config',
+        '#' * (1 << 20) + '\n',
+        ''.join(f'[submodule "{n}"]\n\tpath = s{n}\n' for n in range(1001)),
+        f'[submodule "{long_name}"]\n' + '\tpath = s\n' * 30,
+    ):
+        (folder / '.gitmodules').write_text(gitmodules)
+        assert lowered().get(own('.')) == 'none'
     monkeypatch.setattr('pydantic_ai_pax.runtime.session.git_executable', lambda: str(tmp_path / 'no-git'))
     (folder / '.gitmodules').write_text('[submodule "b"]\n\tpath = real\n')
-    assert (untrusted_paths_authority([], working_dir=folder) or {}).get('.') == 'none'
+    assert lowered().get(own('.')) == 'none'
 
 
 def test_a_global_file_inside_an_untrusted_path_loses_its_grant(tmp_path: Path) -> None:

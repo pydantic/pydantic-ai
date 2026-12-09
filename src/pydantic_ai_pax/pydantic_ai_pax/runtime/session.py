@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -600,17 +601,21 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
 
 _MAX_SUBMODULES = 1000
 """More submodules than this lower the whole folder rather than add a rule each."""
+_MAX_GITMODULES_BYTES = 1 << 20
+"""A `.gitmodules`, or git's output for it, larger than this lowers the whole folder."""
 
 
 def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
     Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
-    lists more than `_MAX_SUBMODULES`: a submodule Pax can't place gets no authority, nor does anything beside it.
+    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it.
     """
     if not (gitmodules := working_dir / '.gitmodules').is_file():
         return []
     try:
+        if gitmodules.stat().st_size > _MAX_GITMODULES_BYTES:
+            return ['.']
         command = [
             git_executable(),
             'config',
@@ -621,14 +626,25 @@ def _submodule_paths(working_dir: Path) -> list[str]:
             '--get-regexp',
             r'^submodule\..*\.path$',
         ]
-        result = subprocess.run(command, capture_output=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            timer = threading.Timer(10, process.kill)
+            timer.start()
+            try:
+                assert process.stdout is not None
+                output = process.stdout.read(_MAX_GITMODULES_BYTES + 1)
+                if len(output) > _MAX_GITMODULES_BYTES:
+                    process.kill()
+                    return ['.']
+                returncode = process.wait()
+            finally:
+                timer.cancel()
+    except OSError:
         return ['.']
-    if result.returncode == 1 and not result.stdout:  # No submodule has a path.
+    if returncode == 1 and not output:  # No submodule has a path.
         return []
-    entries = result.stdout.decode('utf-8', errors='replace').split('\0')
+    entries = output.decode('utf-8', errors='replace').split('\0')
     paths = [path for entry in entries if (path := entry.partition('\n')[2])]
-    return ['.'] if result.returncode or len(paths) > _MAX_SUBMODULES else paths
+    return ['.'] if returncode or len(paths) > _MAX_SUBMODULES else paths
 
 
 def _resolved(path: Path) -> Path | None:
@@ -657,7 +673,8 @@ def untrusted_paths_authority(
         return Path(os.path.normpath(root / path)).is_relative_to(root)
 
     own = (*DEFAULT_UNTRUSTED_PATHS, *_submodule_paths(root))
-    entries: dict[str, Authority] = {path: 'none' for path in own if not path.startswith('~') and inside(path)}
+    # Absolute, so a submodule path like `~deps` stays in the folder rather than being read as a home directory.
+    entries: dict[str, Authority] = {str(root / path): 'none' for path in own if inside(path)}
     for raw in extra:
         with suppress(RuntimeError):  # An unknown `~user`.
             if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
