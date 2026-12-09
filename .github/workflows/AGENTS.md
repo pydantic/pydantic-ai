@@ -843,7 +843,8 @@ scheduled run reads the new value without a pull request.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
-label and that area's owner reviews it. #16568 adds the labeler.
+label and that area's owner reviews it. The labeler that adds those labels is #16568, which has not
+merged yet; until it does, nothing requests these reviews automatically.
 
 GitHub requests a review from the owners of each path a PR changes. That request is not a merge
 gate. The `main` ruleset has no `pull_request` rule, so it does not require code-owner review, and
