@@ -763,7 +763,10 @@ async def test_load_capability_tool_name_conflict_raises() -> None:
 
 
 async def test_deferred_tools_placeholder_tool_name_conflict_raises() -> None:
-    """The placeholder name some models declare in a run with a deferred capability is reserved, like `load_capability`."""
+    """The placeholder name some models declare in a run with a deferred capability is reserved, like `load_capability`.
+
+    Not a VCR test: the `UserError` is raised while building the run's tools, before any model request exists to record.
+    """
     toolset = FunctionToolset()
 
     @toolset.tool_plain
