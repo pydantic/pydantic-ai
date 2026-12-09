@@ -1208,6 +1208,34 @@ def test_codex_rollback_drops_turns_as_codex_does(tmp_path: Path) -> None:
     assert imported(compacted) == (kinds, ['first'])
 
 
+def test_codex_compaction_kept_message_splits_typed_text_from_context(tmp_path: Path) -> None:
+    def item(payload: dict[str, object]) -> dict[str, object]:
+        return {'type': 'response_item', 'payload': payload}
+
+    def block(text: str) -> dict[str, object]:
+        return {'type': 'input_text', 'text': text}
+
+    mixed = {
+        'type': 'message',
+        'role': 'user',
+        'content': [block('<environment_context>cwd</environment_context>'), block('fix the parser')],
+    }
+    summary = 'Another language model started to solve this problem. Summary'
+    lines = [
+        item({'type': 'message', 'role': 'user', 'content': [block('fix the parser')]}),
+        item({'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'on it'}]}),
+        {'type': 'compacted', 'payload': {'replacement_history': [mixed, {**mixed, 'content': [block(summary)]}]}},
+    ]
+    path = write_jsonl(tmp_path / 'mixed.jsonl', lines)
+    requests = [part for m in codex_sessions.messages(path) if isinstance(m, ModelRequest) for part in m.parts]
+    kept = [p for p in requests if (imported_kind(p) or '').startswith('compaction_retained')]
+    # Codex's context stays data, though it came in the same message as what the user typed, which stays theirs.
+    assert [(type(p).__name__, context(p)[1]) for p in kept] == [
+        ('CodexContextPart', '<environment_context>cwd</environment_context>'),
+        ('UserPromptPart', 'fix the parser'),
+    ]
+
+
 def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
     day = Path.home() / '.codex' / 'sessions' / '2026' / '10' / '01'
 

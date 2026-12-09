@@ -493,10 +493,39 @@ def _retained_context(history: HistoryBuilder, retained: list[JsonObject], *, at
             continue
         kind = _retained_kind(item)
         if kind == _RETAINED_USER:
-            # A prompt the user typed stays theirs; the model may see only this copy, past an encrypted summary.
-            history.request(imported_context(body, source=SOURCE, kind=kind, files=files, at=at), at=at)
+            _retained_prompt(history, item, at=at)
         else:
             history.request(codex_part(body, files, kind=kind, role=text(item.get('role')), at=at), at=at)
+
+
+def _retained_prompt(history: HistoryBuilder, item: JsonObject, *, at: datetime) -> None:
+    """A user message compaction kept, block by block as `_message` reads it: what the user typed stays theirs.
+
+    The model may see only this copy, past an encrypted summary. Context Codex added to the same message stays data.
+    """
+    kinds = _kinds(item)
+    typed: list[str] = []
+    files: list[UserContent] = []
+
+    def prompt() -> None:
+        if typed or files:
+            part = imported_context('\n\n'.join(typed), source=SOURCE, kind=_RETAINED_USER, files=files, at=at)
+            history.request(part, at=at)
+        typed.clear()
+        files.clear()
+
+    for index, block in enumerate(objects(item.get('content'))):
+        body = text(block.get('text'))
+        if block.get('type') == 'input_image' and (url := text(block.get('image_url'))):
+            files.append(_image(url))
+        elif not body:
+            continue
+        elif _typed(body, kinds[index] if index < len(kinds) else ''):
+            typed.append(body)
+        else:
+            prompt()
+            history.request(codex_part(body, kind=_RETAINED_CONTEXT, role='user', at=at), at=at)
+    prompt()
 
 
 def _retained_kind(item: JsonObject) -> str:
