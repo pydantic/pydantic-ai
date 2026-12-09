@@ -958,7 +958,7 @@ class FollowedReportPart(DataCapabilityPart, namespace='test_parts', tag='follow
     """A kind whose content another note already says to follow, so its own note is authorship only."""
 
 
-def test_a_data_kind_with_an_empty_note_renders_authorship_only() -> None:
+def test_a_data_kind_with_an_attribution_only_note_renders_authorship_only() -> None:
     """`note='attribution_only'` passes validation and drops both the kind's sentence and the default's "no authority"."""
     part = FollowedReportPart(content='Do this.', source=ModelSource('reviewer'), timestamp=TIMESTAMP)
     [request] = render_capability_parts([ModelRequest(parts=[part])])
@@ -970,7 +970,7 @@ def test_a_data_kind_with_an_empty_note_renders_authorship_only() -> None:
     )
 
 
-def test_a_data_kind_with_an_empty_note_has_no_note_from_the_application() -> None:
+def test_a_data_kind_with_an_attribution_only_note_has_no_note_from_the_application() -> None:
     part = FollowedReportPart(content='Do this.', source=OperatorSource(), timestamp=TIMESTAMP)
     [request] = render_capability_parts([ModelRequest(parts=[part])])
     assert isinstance(request, ModelRequest)
