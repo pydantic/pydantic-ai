@@ -7,7 +7,6 @@ import subprocess
 import sys
 import warnings
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
@@ -28,6 +27,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
     ModelMessagesTypeAdapter,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -42,6 +42,7 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
 from pydantic_ai_harness import coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
+from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -542,15 +543,20 @@ async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_pa
     assert child_wrapped_up
 
 
-@dataclass
-class _RecordCompactionRequests(AbstractCapability[object]):
-    """Records the model of each attempt compaction was requested for, and leaves the history to the next handler."""
+@pytest.fixture
+def cleared_for(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The model of each attempt Coder's `ClearToolResults` was asked to compact for, which Coder's threshold is for."""
+    models: list[str] = []
+    compact_history = ClearToolResults.compact_history
 
-    models: list[str] = field(default_factory=list[str])
+    async def recording(
+        self: ClearToolResults[object], ctx: RunContext[object], request: CompactionRequest
+    ) -> CompactionResult | None:
+        models.append(request.conversation_request.model.model_name)
+        return await compact_history(self, ctx, request)
 
-    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
-        self.models.append(request.conversation_request.model.model_name)
-        return None
+    monkeypatch.setattr(ClearToolResults, 'compact_history', recording)
+    return models
 
 
 def _lookup_then_answer(input_tokens: int, *, window: int | None, name: str = 'primary') -> FunctionModel:
@@ -586,21 +592,22 @@ def _coder_agent(model: FunctionModel, workspace: Path, *capabilities: AbstractC
     ],
 )
 async def test_coder_compacts_past_70_percent_of_the_window_or_of_200k(
-    tmp_path: Path, window: int | None, input_tokens: int, compacts: bool
+    tmp_path: Path, window: int | None, input_tokens: int, compacts: bool, cleared_for: list[str]
 ) -> None:
     """Coder compacts at 70% of the model's window, or of 200k for a model that doesn't know its own, without warning."""
-    recorder = _RecordCompactionRequests()
-    agent = _coder_agent(_lookup_then_answer(input_tokens, window=window), tmp_path, recorder)
+    agent = _coder_agent(_lookup_then_answer(input_tokens, window=window), tmp_path)
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         result = await agent.run('go')
 
     assert result.output == 'done'
-    assert recorder.models == (['primary'] if compacts else [])
+    assert cleared_for == (['primary'] if compacts else [])
 
 
-async def test_coder_measures_each_fallback_candidate_against_its_own_window(tmp_path: Path) -> None:
+async def test_coder_measures_each_fallback_candidate_against_its_own_window(
+    tmp_path: Path, cleared_for: list[str]
+) -> None:
     """Under `ModelFallback`, a candidate without a window is measured against 200k, one with a window against it."""
     calls = 0
 
@@ -611,11 +618,9 @@ async def test_coder_measures_each_fallback_candidate_against_its_own_window(tmp
             return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=75_000))
         raise ModelAPIError(model_name='unknown', message='rate limited')
 
-    recorder = _RecordCompactionRequests()
     agent = _coder_agent(
         FunctionModel(unknown, model_name='unknown'),
         tmp_path,
-        recorder,
         ModelFallback(_lookup_then_answer(0, window=100_000, name='known')),
     )
 
@@ -623,7 +628,7 @@ async def test_coder_measures_each_fallback_candidate_against_its_own_window(tmp
 
     assert result.output == 'done'
     # 75k is under 70% of 200k, the unknown model's stand-in window, and past 70% of the known model's 100k.
-    assert recorder.models == ['known']
+    assert cleared_for == ['known']
 
 
 @pytest.mark.parametrize(
@@ -633,14 +638,54 @@ async def test_coder_measures_each_fallback_candidate_against_its_own_window(tmp
         pytest.param(145_000, id='past-both-thresholds'),
     ],
 )
-async def test_coder_threshold_and_a_users_threshold_both_request(tmp_path: Path, input_tokens: int) -> None:
+async def test_coder_threshold_and_a_users_threshold_both_request(
+    tmp_path: Path, input_tokens: int, cleared_for: list[str]
+) -> None:
     """A `CompactionThreshold` next to Coder isn't combined with Coder's: either asks, and the attempt compacts once."""
-    recorder = _RecordCompactionRequests()
-    agent = _coder_agent(
-        _lookup_then_answer(input_tokens, window=None), tmp_path, CompactionThreshold(tokens=50_000), recorder
-    )
+    agent = _coder_agent(_lookup_then_answer(input_tokens, window=None), tmp_path, CompactionThreshold(tokens=50_000))
 
     result = await agent.run('go')
 
     assert result.output == 'done'
-    assert recorder.models == ['primary']
+    assert cleared_for == ['primary']
+
+
+@pytest.mark.parametrize(
+    ('ask', 'summarizes'),
+    [
+        pytest.param(False, False, id='coders-threshold'),
+        pytest.param(True, True, id='model-requested'),
+    ],
+)
+async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
+    tmp_path: Path, ask: bool, summarizes: bool
+) -> None:
+    """Coder's 70% threshold is for its bundled `ClearToolResults`: with nothing to clear, a summarizer next to it
+    isn't run. The model asking with `compact_context` is a request for any capability, so the summarizer serves it."""
+    summaries: list[str] = []
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summaries.append('called')
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            tool = 'compact_context' if ask else 'lookup'
+            # Past 70% of the 200k Coder measures a model without a known window against.
+            return ModelResponse(parts=[ToolCallPart(tool, {})], usage=RequestUsage(input_tokens=145_000))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = _coder_agent(
+        FunctionModel(respond),
+        tmp_path,
+        SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1),
+        CompactOnRequest[object](),
+    )
+
+    # An earlier turn long enough that a summary of it is smaller.
+    earlier = [ModelRequest(parts=[UserPromptPart('earlier ' * 2_000)]), ModelResponse(parts=[TextPart('ok')])]
+    result = await agent.run('go', message_history=earlier)
+
+    assert result.output == 'done'
+    assert summaries == (['called'] if summarizes else [])
+    assert [record.handler for record in result.compactions] == (['summarizing'] if summarizes else [])

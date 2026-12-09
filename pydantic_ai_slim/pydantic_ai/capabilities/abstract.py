@@ -557,6 +557,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._has_compact_history
 
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], handlers: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether a `compact_history` hook of `handlers`, or of a capability holding or bundled by one, can run.
+
+        A request scoped to capabilities none of the run's is or holds is dropped, as one nothing could serve.
+        """
+        return self._handles_compact_history(ctx) and _serves_compaction_for(self, handlers)
+
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
 
@@ -2064,6 +2071,34 @@ def durable_container_spec(capabilities: Sequence[AbstractCapability[Any]]) -> D
         if (spec := leaf._durable_container_spec()) is not None:  # pyright: ignore[reportPrivateUsage]
             return spec
     return None
+
+
+def _held_capabilities(capability: AbstractCapability[Any]) -> Generator[AbstractCapability[Any]]:
+    """`capability` and every capability it holds, through wrappers and combined capabilities."""
+    from .combined import CombinedCapability
+    from .wrapper import WrapperCapability
+
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _held_capabilities(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability.capabilities:
+            yield from _held_capabilities(child)
+
+
+def _serves_compaction_for(capability: AbstractCapability[Any], handlers: Sequence[AbstractCapability[Any]]) -> bool:
+    """Whether `capability` compacts for a request scoped to `handlers`.
+
+    It does when it is one of them, wraps one, like a plugin's guard, or is part of one, like a capability `Coder`
+    bundles: a combined capability is flattened into the agent's, so its children are what's left to match. Matched
+    by identity: the run's capabilities are the objects the agent was given, unless a `for_run` returned a new one.
+    """
+    held = list(_held_capabilities(capability))
+    return any(
+        any(handler is candidate for candidate in held)
+        or any(capability is part for part in _held_capabilities(handler))
+        for handler in handlers
+    )
 
 
 def _combination_roots(capability: AbstractCapability[AgentDepsT]) -> Sequence[AbstractCapability[AgentDepsT]]:

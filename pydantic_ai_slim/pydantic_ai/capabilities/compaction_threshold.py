@@ -44,6 +44,21 @@ class CompactionThreshold(AbstractCapability[Any]):
         capabilities=[CompactionThreshold(fraction=0.8), NativeCompaction()],
     )
     ```
+
+    With `handler`, only that capability compacts at this threshold, and the others only with `fallback=True`, so a
+    threshold that comes with its own way of compacting doesn't make another compaction capability compact sooner
+    than its own threshold:
+
+    ```python
+    from pydantic_ai import Agent
+    from pydantic_ai.capabilities import CompactionThreshold, NativeCompaction
+
+    native = NativeCompaction()
+    agent = Agent(
+        'anthropic:claude-sonnet-5',
+        capabilities=[CompactionThreshold(fraction=0.6, handler=native), native],
+    )
+    ```
     """
 
     _: KW_ONLY
@@ -69,6 +84,16 @@ class CompactionThreshold(AbstractCapability[Any]):
     the first request on.
     """
 
+    handler: AbstractCapability[Any] | None = None
+    """The capability to compact with past the threshold, the same object the agent is given, or `None` for any.
+
+    See `handler` on [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction]. Not
+    available in an [agent spec](../agent-spec.md), which can't refer to another capability.
+    """
+
+    fallback: bool = False
+    """Whether the other capabilities may compact past the threshold when `handler` declines. Only valid with `handler`."""
+
     id: str | None = 'compaction_threshold'
     """One-off: an agent compacts past one threshold, so the id is fixed by default.
 
@@ -90,6 +115,29 @@ class CompactionThreshold(AbstractCapability[Any]):
             raise UserError('`CompactionThreshold.context_window` must be positive.')
         if self.context_window is not None and self.tokens is not None:
             raise UserError('`CompactionThreshold.context_window` only applies to `fraction`, not `tokens`.')
+        if self.fallback and self.handler is None:
+            raise UserError('`CompactionThreshold.fallback` only applies with a `handler`.')
+
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        id: str | None = 'compaction_threshold',
+        description: str | None = None,
+        defer_loading: bool = False,
+        fraction: float | None = None,
+        tokens: int | None = None,
+        context_window: int | None = None,
+    ) -> CompactionThreshold:
+        """Create from spec arguments: everything but `handler` and `fallback`, as a spec can't refer to a capability."""
+        return cls(
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+            fraction=fraction,
+            tokens=tokens,
+            context_window=context_window,
+        )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -107,7 +155,7 @@ class CompactionThreshold(AbstractCapability[Any]):
             )
             > limit
         ):
-            ctx.request_compaction(reason='threshold')
+            ctx.request_compaction(reason='threshold', handler=self.handler, fallback=self.fallback)
         return request_context
 
     def _limit(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> int | None:

@@ -42,6 +42,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     Hooks,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -825,6 +826,177 @@ async def test_merged_requests_keep_both_focuses():
     )
     # The same focus twice is kept once.
     assert await compacted_with(('manual', 'the decisions'), ('manual', 'the decisions')) == ('manual', 'the decisions')
+
+
+# --- Requests scoped to a handler ---
+
+
+@dataclass
+class RequestFor(AbstractCapability[Any]):
+    """Requests compaction from `before_model_request` on the first step, once per `(handler, fallback)` pair."""
+
+    requests: list[tuple[AbstractCapability[Any] | None, bool]]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            for handler, fallback in self.requests:
+                ctx.request_compaction(reason='threshold', handler=handler, fallback=fallback)
+        return request_context
+
+
+@dataclass
+class Scoped(AbstractCapability[Any]):
+    """Records being asked and the names of the handlers the request was for, and leaves it to the next capability."""
+
+    name: str
+    asked: list[tuple[str, tuple[str, ...] | None, bool]]
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        handlers = None if request.handlers is None else tuple(getattr(h, 'name', '?') for h in request.handlers)
+        self.asked.append((self.name, handlers, request.fallback))
+        return None
+
+
+def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_a_scoped_request_is_served_only_by_its_handler():
+    """Only the handler compacts, even after a capability ahead of it that would; the record names it."""
+    asked: list[str] = []
+    second = Ordered('second', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(second, False)]), Ordered('first', asked), second, Ordered('third', asked)],
+    )
+    result = await agent.run('hi')
+    assert asked == ['second']
+    assert [record.handler for record in result.compactions] == ['second']
+
+
+async def test_a_scoped_request_the_handler_declines_leaves_the_history():
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    other: list[str] = []
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(scoped, False)]), scoped, Ordered('other', other)])
+    result = await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), False)]
+    assert other == []
+    assert result.compactions == []
+
+
+async def test_a_scoped_request_with_a_fallback_goes_to_the_others_after_its_handler():
+    """The handler is asked first, then the others in capability order, the ones ahead of it included."""
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    compacted: list[str] = []
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(scoped, True)]), Scoped('before', asked), scoped, Ordered('after', compacted)],
+    )
+    result = await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), True), ('before', ('scoped',), True)]
+    assert compacted == ['after']
+    assert [record.handler for record in result.compactions] == ['after']
+
+
+@pytest.mark.parametrize(
+    ('requests', 'asked', 'scope', 'fallback'),
+    [
+        pytest.param([('a', False), (None, False)], ['before', 'a', 'b', 'after'], None, False, id='then-unscoped'),
+        pytest.param([(None, False), ('a', False)], ['before', 'a', 'b', 'after'], None, False, id='after-unscoped'),
+        pytest.param([('b', False), ('a', False)], ['a', 'b'], ('b', 'a'), False, id='two-handlers'),
+        pytest.param([('a', False), ('a', False)], ['a'], ('a',), False, id='one-handler-twice'),
+        pytest.param(
+            [('a', False), ('b', True)], ['a', 'b', 'before', 'after'], ('a', 'b'), True, id='either-falls-back'
+        ),
+    ],
+)
+async def test_merged_scoped_requests(
+    requests: list[tuple[str | None, bool]], asked: list[str], scope: tuple[str, ...] | None, fallback: bool
+):
+    """A request for any capability makes the merged one for any. Requests for different handlers make one for
+    all of them, served in capability order, with a fallback when either had one."""
+    seen: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    capabilities = {name: Scoped(name, seen) for name in ('before', 'a', 'b', 'after')}
+    request_for = RequestFor([(None if name is None else capabilities[name], fb) for name, fb in requests])
+    await Agent(FunctionModel(_done), capabilities=[request_for, *capabilities.values()]).run('hi')
+    assert [name for name, _, _ in seen] == asked
+    assert {(handlers, fb) for _, handlers, fb in seen} == {(scope, fallback)}
+
+
+async def test_a_fallback_needs_a_handler():
+    with pytest.raises(UserError, match='`fallback=True` only applies to a compaction request scoped to a `handler`'):
+        await Agent(FunctionModel(_done), capabilities=[RequestFor([(None, True)]), Summarize()]).run('hi')
+    agent = Agent(FunctionModel(_done), capabilities=[Summarize()])
+    async with agent.iter('hi') as run:
+        with pytest.raises(UserError, match='`fallback=True` only applies'):
+            run.request_compaction(fallback=True)
+    with pytest.raises(UserError, match=r'`CompactionThreshold\.fallback` only applies with a `handler`'):
+        CompactionThreshold(fallback=True)
+
+
+async def test_a_request_for_a_capability_the_run_does_not_have_is_dropped():
+    asked: list[str] = []
+    stranger = Ordered('stranger', asked)
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(stranger, False)]), Ordered('member', asked)])
+    with pytest.warns(UserWarning, match=r'requested \(reason .threshold.\) for Ordered only, but no capability'):
+        result = await agent.run('hi')
+    assert asked == []
+    assert result.compactions == []
+
+    # With a fallback, the run's own capabilities serve it.
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(stranger, True)]), Ordered('member', asked)])
+    result = await agent.run('hi')
+    assert asked == ['member']
+
+
+async def test_a_request_for_a_wrapped_capability_is_served_by_its_wrapper():
+    asked: list[str] = []
+    inner = Ordered('inner', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(inner, False)]), Ordered('before', asked), WrapperCapability(inner)],
+    )
+    await agent.run('hi')
+    assert asked == ['inner']
+
+
+async def test_a_request_for_a_wrapper_is_served_by_everything_it_wraps():
+    asked: list[str] = []
+    wrapper = WrapperCapability(CombinedCapability([Decline('first', asked), Ordered('second', asked)]))
+    agent = Agent(
+        FunctionModel(_done), capabilities=[RequestFor([(wrapper, False)]), Ordered('before', asked), wrapper]
+    )
+    await agent.run('hi')
+    assert asked == ['first', 'second']
+
+
+async def test_a_request_for_a_combined_capability_is_served_by_its_children():
+    """A combined capability is flattened into the agent's, so the capabilities it bundles serve the request."""
+    asked: list[str] = []
+    bundle = CombinedCapability([Decline('first', asked), Ordered('second', asked)])
+    agent = Agent(FunctionModel(_done), capabilities=[RequestFor([(bundle, False)]), Ordered('before', asked), bundle])
+    await agent.run('hi')
+    assert asked == ['first', 'second']
+
+
+async def test_a_scoped_threshold_requests_compaction_by_its_handler():
+    asked: list[str] = []
+    handler = Ordered('handler', asked)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[CompactionThreshold(tokens=1, handler=handler), Ordered('first', asked), handler],
+    )
+    result = await agent.run('hi', message_history=[ModelRequest(parts=[UserPromptPart('earlier')]), _reply_ok()])
+    assert asked == ['handler']
+    assert [(record.handler, record.reason) for record in result.compactions] == [('handler', 'threshold')]
+
+
+def _reply_ok() -> ModelResponse:
+    return ModelResponse(parts=[TextPart('ok')])
 
 
 async def test_history_written_while_the_compacted_attempt_ran_is_kept():

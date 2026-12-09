@@ -3,6 +3,7 @@
 import io
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -12,8 +13,8 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -23,9 +24,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -455,3 +458,68 @@ async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> 
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
     assert notices(session.messages) == [[], [], [CHANGED], []]
+
+
+@dataclass
+class _ReportedInput(AbstractCapability[None]):
+    """Has the responses report these input tokens in turn, as a provider would."""
+
+    tokens: list[int]
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        response.usage = RequestUsage(input_tokens=self.tokens.pop(0) if self.tokens else 0)
+        return response
+
+
+async def test_coder_plugin_threshold_leaves_the_compaction_plugins_summary_to_its_own_threshold(
+    tmp_path: Path,
+) -> None:
+    """Coder's 70% threshold is for its own `ClearToolResults`; the compaction plugin's summary waits for its 85%."""
+    coder_plugin = CoderPlugin[None].from_host(
+        PluginHost[None](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'sub_agents': False, 'skill_folders': []},
+        )
+    )
+    await coder_plugin.prepare()
+    compaction_plugin = CompactionPlugin.from_host(
+        PluginHost[None](
+            name='compaction',
+            console=Console(file=io.StringIO()),
+            settings={'strategy': 'summarization', 'protected_tokens': 0},
+        )
+    )
+    await compaction_plugin.prepare()
+    responses = 0
+    summarized_after: list[int] = []
+
+    def summarize(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summarized_after.append(responses)
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal responses
+        responses += 1
+        if responses == 3:
+            yield 'done'
+            return
+        yield {0: DeltaToolCall('write_file', json.dumps({'path': f'{responses}.txt', 'content': 'x'}))}
+
+    agent = Agent(
+        FunctionModel(summarize, stream_function=respond_streamed, profile=ModelProfile(context_window=100_000)),
+        deps_type=type(None),
+        capabilities=[
+            *collect(coder_plugin).capabilities,
+            *collect(compaction_plugin).capabilities,
+            LocalWorkspace(tmp_path),
+            # Past Coder's 70% after the first response, and past the compaction plugin's 85% after the second.
+            _ReportedInput([75_000, 90_000]),
+        ],
+    )
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert summarized_after == [2]
