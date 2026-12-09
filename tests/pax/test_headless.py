@@ -10,6 +10,7 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, TextOutput
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -296,12 +297,16 @@ _AGENTS: dict[str, Agent[None, object]] = {
 }
 
 
+def _import_agent(name: str) -> tuple[AbstractAgent[None, object], str | None]:
+    return _AGENTS[name], None
+
+
 def run_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *args: str
 ) -> tuple[int | str | None, str, str]:
     """Run `pax --database ... ARGS` in-process with `-a NAME` naming one of `_AGENTS`; the exit code, stdout, and stderr."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(agent_import, 'import_agent', _AGENTS.__getitem__)
+    monkeypatch.setattr(agent_import, 'import_agent', _import_agent)
     monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), *args])
     with pytest.raises(SystemExit) as exited:
         cli.run()
@@ -466,3 +471,29 @@ def test_cli_failure_goes_to_stderr(
     code, out, err = run_cli(tmp_path, monkeypatch, capsys, '-a', 'fail', '--output-format', 'json', 'go')
     assert (code, out) == (1, '')
     assert err.endswith('model is down\n')
+
+
+def test_pax_model_env_prefers_pax_and_falls_back_to_clai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`PAX_MODEL` wins over `CLAI_MODEL`, and `CLAI_MODEL` still works when `PAX_MODEL` is unset."""
+    store = SettingsStore(tmp_path / 'config.db')
+    seen: list[str | None] = []
+
+    async def fake_run_headless(*, settings: Settings, **_: object) -> int:
+        seen.append(settings.model)
+        return 0
+
+    monkeypatch.setattr('pydantic_ai_pax.cli.headless.run_headless', fake_run_headless)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(store.path), '-p', 'hi'])
+
+    monkeypatch.delenv('PAX_MODEL', raising=False)
+    monkeypatch.setenv('CLAI_MODEL', 'legacy:model')
+    with pytest.raises(SystemExit) as first:
+        cli.run()
+    assert first.value.code == 0
+
+    monkeypatch.setenv('PAX_MODEL', 'pax:model')
+    with pytest.raises(SystemExit) as second:
+        cli.run()
+    assert second.value.code == 0
+
+    assert seen == ['legacy:model', 'pax:model']

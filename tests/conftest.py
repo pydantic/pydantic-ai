@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
+from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
@@ -29,6 +30,7 @@ from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
 from coverage import Coverage
 from genai_prices.types import ModelInfo, ModelPrice, PriceContext
+from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
@@ -297,6 +299,24 @@ def google_user_agents(request: httpx2.Request) -> list[str]:
     ]
 
 
+def google_genai_merges_user_agent_spellings() -> bool:
+    """Whether google-genai folds a client's `User-Agent`, in any spelling, into its own lowercase `user-agent`.
+
+    From 3.4. Earlier releases keep the caller's spelling as a second key, so the request sends two user-agent lines.
+    """
+    return Version(version('google-genai')) >= Version('3.4.0')
+
+
+def caller_client_api_version() -> str:
+    """The Gemini API version requests reach through a client the caller built without setting one.
+
+    `v1beta`, google-genai 2's default, which Pydantic AI also sends per request from google-genai 3.7, the first
+    release that reports whether the caller set a version. 3.0 to 3.6 leave the client on their default, `v1`.
+    """
+    sdk_version = Version(version('google-genai'))
+    return 'v1' if Version('3') <= sdk_version < Version('3.7') else 'v1beta'
+
+
 SNAPSHOT_BYTES_COLLAPSE_THRESHOLD = 50
 
 
@@ -492,6 +512,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.listdir', 'pydantic_ai/_display.py', '_version_line'),
     ('io.TextIOWrapper.read', 'pydantic_ai/_display.py', '_version_line'),
     ('io.BufferedReader.read', 'pydantic_ai/_display.py', '_version_line'),
+    # The same banner reads the version check's small cache file to say whether an update is out:
+    # once per process, and only where a banner is actually shown.
+    ('io.BufferedReader.read', 'pydantic_ai/_version_check.py', 'read_cache'),
     # `load_mcp_toolsets` is a sync config-file loader; reading the file is its documented job.
     ('os.stat', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
     ('io.BufferedReader.read', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
@@ -722,6 +745,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
+    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),
@@ -757,6 +782,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
     'tests/harness/daytona_sandbox/fake_daytona.py',
@@ -783,6 +809,9 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
     # on the event loop; the import loads `jsonschema_specifications`' bundled schema files from disk once.
     ('jsonschema_specifications/_core.py', '_schemas'),
+    # `stackone-defender` reads the model's calibration file once per process, in `PromptDefense()`'s
+    # synchronous constructor.
+    ('stackone_defender/classifiers/tier2_classifier.py', '_read_calibration_defaults'),
 )
 
 
@@ -2189,6 +2218,16 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
             elif isinstance(part, (UserPromptPart, SystemPromptPart, TextPart)):  # pragma: no branch
                 view.append(f'{part.part_kind}: {part.content}')
     return view
+
+
+def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
 
 
 def server_history_agent(
