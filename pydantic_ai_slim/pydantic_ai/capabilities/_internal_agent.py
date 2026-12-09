@@ -20,12 +20,12 @@ if TYPE_CHECKING:
 def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]]:
     """The `capabilities` for an internal agent (a judge, summarizer or router) run on behalf of the run `ctx` belongs to.
 
-    The internal agent's model calls are traced under the parent run's instrumentation and content setting,
-    nothing more: the same tracer and `include_content` as the parent, and no spans at all when
-    the parent isn't instrumented. When the parent excludes binary content (`include_binary_content=False`), the
-    internal agent records no content at all, since its prompt holds the parent's transcript as text. An agent run's instrumentation comes from its own `Instrumentation` capability, `instrument=`
-    or `Agent.instrument_all`, never from the parent's, so an internal agent passes this to
-    `Agent(capabilities=...)` or `run(capabilities=...)`.
+    The internal agent's model calls are traced under the parent run's instrumentation and content setting, nothing
+    more: the same tracer and `include_content` as the parent, and no spans at all when the parent isn't instrumented.
+    When the parent excludes binary content (`include_binary_content=False`), the internal agent records no content at
+    all, since its prompt holds the parent's transcript as text. An agent run's instrumentation comes from its own
+    `Instrumentation` capability, `instrument=` or `Agent.instrument_all`, never from the parent's, so an internal agent
+    passes this to `Agent(capabilities=...)` or `run(capabilities=...)`.
 
     An uninstrumented parent gets settings that record nothing rather than none at all: an agent run without
     instrumentation settings shows Pydantic AI's first-run banner, which would then describe the internal agent

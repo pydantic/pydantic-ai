@@ -882,4 +882,8 @@ async def test_file_understanding_describing_run_is_traced_under_the_agent_run(c
         span for span in spans if span['name'].startswith('invoke_agent') and span['name'] != 'invoke_agent parent'
     )
     parent = next(span for span in spans if span['name'] == 'invoke_agent parent')
-    assert describing['context']['trace_id'] == parent['context']['trace_id']
+    # The file is described while the parent prepares its model request, so the describing run nests in that request's
+    # `chat` span, which is a child of the parent run's span.
+    request = next(span for span in spans if span['context']['span_id'] == describing['parent']['span_id'])
+    assert request['name'].startswith('chat ')
+    assert request['parent']['span_id'] == parent['context']['span_id']
