@@ -15,6 +15,18 @@ Paths are relative to `pydantic_ai_slim/pydantic_ai/`.
 
 ## Rules
 
+### Provider facts live next to the code that decides them, with their source and a test
+
+What a provider's API requires, accepts or rejects is a fact about that provider, not a style choice. It lives next to the code that decides it, not in anyone's memory, so reviewers can check it instead of remembering it.
+
+- **Before you change or review an adapter's wire mapping, check the provider itself:**
+  - its SDK's type definitions in the installed package (for example `anthropic.types`, `openai.types`, `google.genai.types`), which are the most reliable source for what a field accepts;
+  - its official API reference, for behavior the types don't show (ordering, limits, what a field means, what the API rejects);
+  - the adapter's recorded cassettes, under `tests/models/cassettes/` or the provider's own `tests/models/<provider>/cassettes/`, which show what the API actually sent back.
+- **The code that decides a provider fact carries a comment** naming the requirement, with a link to the API reference (or the SDK type) that states it. When the fact is a profile flag (see "Gate a capability on a profile flag" below), the comment goes where the flag is set, and the adapter branch that only reads the flag needs none. When the adapter itself encodes the fact, the comment goes on that branch. Examples: a marker only one provider accepts, a placeholder a provider needs under certain conditions, a setting that breaks prompt caching on one provider.
+- **And a test that pins it,** a recorded cassette where possible. A provider changing its behavior should then fail a test, not surface in a user's bug report.
+- **A fact without both is a review finding** in code the PR adds or changes. Adding citations and tests to existing branches is its own PR, like any other alignment (see the top of this file).
+
 ### One method per part type, one dispatch per message kind
 
 - Map each part type in its own method. Call those methods from one exhaustive dispatch per message kind: an `isinstance` chain or a `match` over the part union, ending in `assert_never`. Precedents: `models/anthropic/__init__.py::AnthropicModel._map_model_response` and `models/openai/_chat_model.py::OpenAIChatModel._MapModelResponseContext.map_assistant_message`. — A new part type then adds one flat arm and one method, not a branch nested inside the loop.
