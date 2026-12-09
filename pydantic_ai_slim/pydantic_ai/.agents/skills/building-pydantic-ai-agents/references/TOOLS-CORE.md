@@ -35,6 +35,14 @@ Default choices:
 - `Tool(...)` in `tools=[...]` when the tool should be reusable across agents
 - `FunctionToolset` when multiple related tools should be managed as a group
 
+## Share Thread-Bound Resources With Sync Tools
+
+Sync tools run on worker threads, and parallel tool calls (and concurrent runs) can run them at the same time. Thread-bound or non-thread-safe resources, such as a SQLAlchemy `scoped_session` (its session is thread-local, so a tool on a worker thread doesn't get the session the calling code set up) or one shared `Session`, break in confusing ways. `UseThreadExecutor` doesn't help: it only bounds the pool, and tools still run on its worker threads, possibly concurrently ([docs](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency)).
+
+- Carry the session factory (a `sessionmaker`, not a session) in `deps`, and have each DB tool open its own session, e.g. `with ctx.deps.session_factory() as session:`, so nothing depends on which thread runs it.
+- Or make the tool `async def` and use an async driver/`AsyncSession`, so it runs on the event loop.
+- If tools must share one non-thread-safe resource, guard it with a `threading.Lock`; `sequential=True` serializes tools only within one run, not across concurrent runs. A library that needs single-thread affinity goes behind an `async def` tool that dispatches to a module-level `ThreadPoolExecutor(max_workers=1)` with `run_in_executor`.
+
 ## Describe Enum Options to the Model
 
 An `Enum` parameter or field reaches the model as a bare list of values. Mix in `UseEnumMemberDocstrings` to
@@ -43,8 +51,9 @@ described `const`s. This is the enum counterpart to `model_config = ConfigDict(u
 on a Pydantic model — an `Enum` has no config to carry a flag, and any assigned class attribute becomes a
 member, so a base class is the marker.
 The docstrings are read from source (a notebook cell works). An enum built by calling an opted-in enum class
-(`Priority('Urgency', {...})`) has none, so it warns with `EnumDocstringsUnavailableWarning` and stays a plain
-list: use `Choices()` for options built at run time.
+(`Priority('Urgency', {...})`) has none, and neither does one in a module installed as bytecode only, without its
+`.py` file. Either way it warns with `EnumDocstringsUnavailableWarning` and stays a plain list: install the module's
+`.py` source, or use `Choices()` for options built at run time.
 
 ```python
 from enum import StrEnum
@@ -103,6 +112,42 @@ Inside a realtime tool, `await ctx.realtime_session.close()` hangs up cleanly: t
 not resume, and its call is recorded as interrupted. Use `ctx.cancel()` instead when the session
 context should raise `RunCancelled`; that route also records the call as interrupted.
 
+## Take Trusted Ids and Scope From Deps, Not Tool Parameters
+
+Every tool parameter is filled in by the model, so anything the model can be talked into writing is untrusted: a tenant, user, account or partner id, a role, or a scope or filter that limits which rows a query may touch. Don't expose these as parameters, even with a docstring saying "the current user". Put them in `deps`, set by your application from the authenticated session, and read them with `ctx.deps` in an `@agent.tool`. The model then only chooses what is its to choose, such as the status to filter by, and the tool applies the scope itself.
+
+```python
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+
+
+@dataclass
+class SupportDeps:
+    partner_id: str  # from the authenticated session
+
+
+agent = Agent('openai:gpt-5.2', name='orders_agent', deps_type=SupportDeps)
+
+
+def fetch_orders(partner_id: str, status: str) -> list[str]:
+    return []  # query your database
+
+
+# Don't: the model can pass any partner's id.
+@agent.tool_plain
+def list_orders_unsafe(partner_id: str, status: str) -> list[str]:
+    return fetch_orders(partner_id, status)
+
+
+# Do: the scope comes from deps; the model only picks the status.
+@agent.tool
+def list_orders(ctx: RunContext[SupportDeps], status: str) -> list[str]:
+    return fetch_orders(ctx.deps.partner_id, status)
+```
+
+When the model must choose among ids it may legitimately use, validate its choice against deps in the tool and raise `ModelRetry` listing the allowed ones, the same way an output validator does (see [Validate Output Against Your Domain](./AGENTS-CORE.md#validate-output-against-your-domain)). The same rule applies to dynamic instructions: a function passed to `@agent.instructions` should read the tenant or role from `ctx.deps`, not from anything the model wrote earlier in the run, such as a tool's arguments or result.
+
 ## Use MCP Servers
 
 For URL-based MCP servers, use the `MCP` capability — it runs the MCP server locally by default and lets you opt into the model provider's native MCP support with `native=True`. See the [MCP capability docs](https://pydantic.dev/docs/ai/capabilities/mcp/).
@@ -140,7 +185,7 @@ To keep an MCP server's tool names from colliding with other tools, pass `tool_p
 
 When each user has their own credentials for the MCP server (a multi-user or multi-tenant app), pass a function of the run context as the credentials instead of a fixed value: `MCP(url, authorization_token=lambda ctx: ctx.deps.mcp_token)` on the capability, or `MCPToolset(url, auth=lambda ctx: ctx.deps.mcp_token)` (and likewise `headers=`). It's called at the start of each run, and each run connects in an MCP session of its own with what it returned. Don't share one toolset between users with a fixed `httpx.Auth` that reads the user from a `ContextVar`: one session is opened as one user, and on FastMCP 3 overlapping runs send their requests with the first run's token. A toolset with function credentials never connects outside an agent run, so `async with toolset:` is a no-op and direct calls like `list_tools()` raise `UserError`; use `await toolset.for_run(ctx)` to get a connectable copy. See [per-user authentication](https://pydantic.dev/docs/ai/mcp/client/#per-user-authentication).
 
-When you need to manage the toolset lifecycle yourself, share an MCP server across multiple agents, or use FastMCP-specific configuration that doesn't fit the capability shape, use [`MCPToolset`](https://pydantic.dev/docs/ai/mcp/client/) directly and pass it via `toolsets=[...]`. Its `tool_error_behavior` controls how a tool error from the server surfaces: `'retry'` (default) raises `ModelRetry`, `'failed'` raises `ToolFailed` (recorded as `outcome='failed'`), and `'error'` raises the raw `fastmcp` `ToolError`. For SEP-1686 tools with optional task support, set `prefer_tasks=False` to use normal calls; required tasks still use task-augmented execution.
+When you need to manage the toolset lifecycle yourself, share an MCP server across multiple agents, or use FastMCP-specific configuration that doesn't fit the capability shape, use [`MCPToolset`](https://pydantic.dev/docs/ai/mcp/client/) directly and pass it via `toolsets=[...]`. Its `tool_error_behavior` controls how a tool error from the server surfaces: `'retry'` (default) raises `ModelRetry`, `'failed'` raises `ToolFailed` (recorded as `outcome='failed'`), and `'error'` raises the raw `fastmcp` `ToolError`. For SEP-1686 tools with optional task support, set `prefer_tasks=False` to use normal calls; required tasks still use task-augmented execution. By default the toolset connects and lists its tools once per run, even when the model uses none of them; to avoid that for rarely used servers (such as deferred ones), pass the tools from `await toolset.list_tools()`, taken ahead of time, as `MCPToolset(url, tools=tools)`: `get_tools` then builds from that list without connecting, and the session opens lazily at the first tool call and stays open until the toolset exits. The list is used as given, so refreshing it is up to the app, and it can't be combined with `include_instructions=True`.
 
 An agent inside an MCP server can use `MCPSamplingModel(ctx.session)` to request inference from the connected client. It accepts prior function tool calls, results, and retries via `message_history` using the MCP 2025-11-25 sampling format. This preserves completed tool exchanges; it does not enable new tool calls or multimodal tool results. It sends its request in the middle of the tool call, so the client must connect with FastMCP 3 or a FastMCP 4 `Client(..., mode='legacy')`; on FastMCP 4's default (2026-07-28) protocol the request fails with `NoBackChannelError`. See [MCP sampling](https://pydantic.dev/docs/ai/mcp/server/#mcp-sampling) and [how the server asks](https://pydantic.dev/docs/ai/mcp/client/#how-the-server-asks).
 

@@ -29,6 +29,7 @@ from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 from pydantic_graph import End
 
 DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS = (
@@ -289,7 +290,12 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         ):
             return result
         # A model that answers a redirect without calling a tool has explained a blocker: asking again repeats it.
-        if self._attempts < self.max_attempts and (not self._attempts or self._calls > self._calls_at_redirect):
+        # A response to a `WrapUpAtLimits` request cannot take another turn or call tools.
+        if (
+            self._attempts < self.max_attempts
+            and (not self._attempts or self._calls > self._calls_at_redirect)
+            and not _wrapped_up(ctx.messages)
+        ):
             self._attempts += 1
             self._calls_at_redirect = self._calls
             ctx.tracer.start_span(
@@ -332,6 +338,14 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         if any(_MASKING.search(step) for step in steps):
             return False
         return any(not _PROBE.search(step) and pattern.match(step) for step in steps for pattern in self._verification)
+
+
+def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the request answered by the latest model response carried a `WrapUpPart`."""
+    responses = [index for index, message in enumerate(messages) if isinstance(message, ModelResponse)]
+    start = responses[-2] + 1 if len(responses) >= 2 else 0
+    end = responses[-1] if responses else 0
+    return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
 def _passed(result: object) -> bool | None:

@@ -1,6 +1,6 @@
 """Which media types each provider reads, probed with one small file per type (#12052).
 
-`test_probe` sends every file in `tests/assets/formats/` to each model in `test_multimodal_tool_returns.MODEL_CONFIGS`,
+`test_probe` sends every file in `tests/assets/formats/` to each configuration in `PROBE_MODELS`,
 once in the user prompt and once as a tool result, and records what happened to it in `file_format_support.json`:
 
 - `read`: the answer names what the file shows, so the model read it;
@@ -11,7 +11,8 @@ once in the user prompt and once as a tool result, and records what happened to 
 The probe turns off the profile's own file-input flags, so a file reaches the adapter and the provider even where the
 profile says the model can't read it; that's how the recordings can show the profile is wrong. Re-recording
 (`--record-mode=rewrite`) rewrites the probed entries of `file_format_support.json` and the table in `docs/input.md`
-from what providers answer now; `--record-mode=once` reclassifies the existing recordings without sending anything.
+from what providers answer now. To reclassify the existing recordings without sending anything, run with
+`UPDATE_FILE_FORMAT_SUPPORT=1` and `--record-mode=none`, which fails on a missing recording instead of making one.
 
 `test_profile_agrees_with_probe` needs no recordings: for every probed case, `unsupported_file_input` with the
 model's real profile says the file can't be read exactly where the probe saw it rejected, and says it can where the
@@ -21,9 +22,10 @@ probe saw it read. An `ignored` file isn't checked: the provider took it, so it 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import pytest
 
@@ -47,10 +49,14 @@ from .test_multimodal_tool_returns import (
     vertex_provider,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
 )
 
-with try_import() as xai_available:
+with try_import():
+    from pydantic_ai.providers.bedrock import BedrockProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.xai import XaiProvider
 
-pytestmark = [pytest.mark.vcr]
+# A recording run rewrites `file_format_support.json` from each probe case and renders the docs table from it, so the
+# whole module runs on one xdist worker.
+pytestmark = [pytest.mark.vcr, pytest.mark.xdist_group('file_format_support')]
 
 FORMATS_DIR = Path(__file__).parents[1] / 'assets/formats'
 
@@ -232,6 +238,14 @@ def _support_key(provider: ProviderName, path: FilePath) -> str:
     return f'{provider}/{path}'
 
 
+def _updates_results(request: pytest.FixtureRequest) -> bool:
+    """Whether to write the outcomes and the docs table: when recording, or when asked to reclassify recordings."""
+    return bool(os.environ.get('UPDATE_FILE_FORMAT_SUPPORT')) or request.config.getoption('record_mode') not in (
+        None,
+        'none',
+    )
+
+
 @pytest.mark.moves_cache_prefix(reason='each request is its own one-off conversation, with a different file')
 @pytest.mark.parametrize('path', ['user_prompt', 'tool_return'])
 @pytest.mark.parametrize('provider', PROBED)
@@ -239,9 +253,9 @@ async def test_probe(
     provider: ProviderName,
     path: FilePath,
     api_keys: dict[str, str],  # noqa: F811
-    bedrock_provider: Any,
-    xai_provider: Any,
-    vertex_provider: Any,  # noqa: F811
+    bedrock_provider: BedrockProvider,
+    xai_provider: XaiProvider | None,
+    vertex_provider: GoogleCloudProvider | None,  # noqa: F811
     allow_model_requests: None,
     request: pytest.FixtureRequest,
 ):
@@ -260,7 +274,7 @@ async def test_probe(
         fmt.file: await _probe(model, provider, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS
     }
     key = _support_key(provider, path)
-    if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
+    if _updates_results(request):  # pragma: no cover
         support = load_support()
         support[key] = outcomes
         SUPPORT_FILE.write_text(json.dumps(dict(sorted(support.items())), indent=2) + '\n')
@@ -279,8 +293,6 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
     'google_vertex_interactions': {'image.tiff', 'document.pptx'},
     # OpenAI Chat Completions rejects Office documents.
     'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
-    # Groq's `qwen/qwen3.8-27b` reads only PNG, JPEG, GIF and WebP images.
-    'groq': {'image.heic', 'image.avif', 'image.bmp', 'image.tiff'},
     'anthropic': _PPTX_NOT_JUDGED,
     'bedrock_claude': _PPTX_NOT_JUDGED,
     'bedrock_nova': _PPTX_NOT_JUDGED,
@@ -295,8 +307,8 @@ The test fails both on a new disagreement and on one that went away, so the list
 def test_profile_agrees_with_probe(
     provider: ProviderName,
     api_keys: dict[str, str],  # noqa: F811
-    bedrock_provider: Any,
-    vertex_provider: Any,  # noqa: F811
+    bedrock_provider: BedrockProvider,
+    vertex_provider: GoogleCloudProvider | None,  # noqa: F811
 ):
     if not is_provider_available(provider):  # pragma: no cover
         pytest.skip(f'{provider} is not installed')
@@ -365,7 +377,7 @@ def _read_list(formats: list[Format]) -> str:
 def render_support_table(support: dict[str, dict[str, Outcome]]) -> str:
     """The support table in `docs/input.md`: what each model read in a user prompt, and how tool results differ."""
     lines = [
-        f'| Model | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
+        f'| Provider and API | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
         '|' + '---|' * (len(KIND_COLUMNS) + 2),
     ]
     for provider in sorted(PROBE_MODELS, key=lambda p: CONFIG_LABELS[p]):
@@ -390,7 +402,7 @@ def test_docs_table_is_current(request: pytest.FixtureRequest):
     page = DOCS_PAGE.read_text()
     start, end = page.index(TABLE_START) + len(TABLE_START), page.index(TABLE_END)
     table = '\n' + render_support_table(load_support()) + '\n'
-    if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
+    if _updates_results(request):  # pragma: no cover
         DOCS_PAGE.write_text(page[:start] + table + page[end:])
         return
     assert page[start:end] == table

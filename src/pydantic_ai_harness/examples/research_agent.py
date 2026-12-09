@@ -2,7 +2,7 @@
 
 Run the packaged equivalent without assembling the blocks:
 
-    uvx --with 'pydantic-ai-harness[researcher]' clai -a pydantic_ai_harness.researcher:researcher_agent -m openai:gpt-5.6-sol
+    uvx --with 'pydantic-ai-harness[researcher]' pydantic-ai-pax --agent pydantic_ai_harness.researcher:researcher_agent -m openai:gpt-5.6-sol
 """
 
 import os
@@ -41,7 +41,7 @@ def build_agent(model: Model | str = DEFAULT_MODEL) -> Agent:
             LocalWorkspace('.'),  # Oversized tool results are spilled under `.pydantic-ai-harness/` here.
             WebSearch(local=True),  # Use native search when supported, with DuckDuckGo as the local fallback.
             WebFetch(local=True),  # Use native URL fetching when supported, with a local fallback.
-            SubAgents(agents=[sub_researcher], agent_folders=None),
+            SubAgents(agents=[sub_researcher]),
             ToolOutputLimits(),  # Bound large search responses; spills go to the workspace.
         ],
     )
