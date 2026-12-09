@@ -7119,13 +7119,9 @@ def _with_hook_changes(resolved: dict[str, Any], final: dict[str, Any], new_reso
                 cast('dict[str, Any]', value),
                 new_resolved.get(key) or {},
                 # Header names are case-insensitive, so one a hook renamed by case is still the entry it was given.
-                fold=str.casefold if key == 'extra_headers' else _same_key,
+                fold=str.casefold if key == 'extra_headers' else str,
             )
     return settings
-
-
-def _same_key(key: str) -> str:
-    return key
 
 
 def _with_entry_changes(

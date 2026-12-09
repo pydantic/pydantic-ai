@@ -947,8 +947,21 @@ class _TwoHeaderCredentialed(_Credentialed):
         return ModelSettings(extra_headers={'Authorization': 'secret', 'X-Cap': '1'})
 
 
-async def test_a_hook_that_drops_one_capability_header_does_not_send_its_other_one_after_the_unload() -> None:
-    """A hook that dropped one of the capability's headers and kept its credential doesn't send that credential."""
+@pytest.mark.parametrize(
+    ('base_headers', 'expected'),
+    [
+        ({'Authorization': 'base', 'X-Base': '1'}, {'Authorization': 'base'}),
+        ({'X-Base': '1'}, {}),
+    ],
+    ids=['agent_has_the_header', 'agent_lacks_the_header'],
+)
+async def test_a_hook_that_drops_one_capability_header_does_not_send_its_other_one_after_the_unload(
+    base_headers: dict[str, str], expected: dict[str, str]
+) -> None:
+    """A hook that dropped one of the capability's headers and kept its credential doesn't send that credential.
+
+    The agent's own value for that header takes its place, and without one the header is left out.
+    """
     sent: list[ModelSettings | None] = []
     hooks = Hooks[object]()
 
@@ -970,11 +983,11 @@ async def test_a_hook_that_drops_one_capability_header_does_not_send_its_other_o
     agent = Agent(
         FunctionModel(model_fn),
         capabilities=[_TwoHeaderCredentialed(), hooks],
-        model_settings=ModelSettings(extra_headers={'Authorization': 'base', 'X-Base': '1'}),
+        model_settings=ModelSettings(extra_headers=base_headers),
     )
     await agent.run('hi')
 
-    assert sent[1] == {'extra_headers': {'Authorization': 'base'}}
+    assert sent[1] == {'extra_headers': expected}
 
 
 @pytest.mark.parametrize('extra', [{}, {'x-trace': 'abc'}], ids=['lowercased', 'lowercased_and_added'])
