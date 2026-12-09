@@ -336,6 +336,9 @@ def track_top_level_conversation(conversation_id: str | None) -> Generator[None]
 
 CIRCULAR_REFERENCE_PLACEHOLDER = '<circular reference>'
 
+_PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+_PLAIN_CONTAINER_TYPES = frozenset({list, tuple, dict})
+
 
 def redact_binary_content(value: Any, settings: InstrumentationSettings) -> object:
     """Strip binary data out of a value that's about to be serialized into a span attribute.
@@ -406,6 +409,10 @@ def _walk_binary_content(
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
+    # Plain containers make up most of a large result, so they skip the imports and type checks below.
+    if type(value) in _PLAIN_CONTAINER_TYPES:
+        return _replace_in_container(value, active, media_part, redact)
+
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_metadata_binary
     from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
@@ -413,9 +420,9 @@ def _replace_binary_content(
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
     identity = id(value)
-    if not isinstance(
-        value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
-    ):
+    if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)):
+        if isinstance(value, list | tuple | Mapping):
+            return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
         return value
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER
@@ -459,9 +466,9 @@ def _replace_binary_content(
                     content=redact_walk(part.content),
                     metadata=redact_walk(redact_mcp_metadata_binary(part.metadata)),
                 )
-            case DeferredToolRequests():
-                # Carries the metadata a deferring tool attached, so the run's own output has to drop
-                # the same binary the tool's span already did.
+            case _:
+                # Only `DeferredToolRequests` survives the guards above. It carries the metadata a deferring
+                # tool attached, so the run's own output has to drop the same binary the tool's span already did.
                 return {
                     'calls': walk(value.calls),
                     'approvals': walk(value.approvals),
@@ -471,11 +478,33 @@ def _replace_binary_content(
                     # Kind names, so never binary; serialized only when there are questions, as the type does.
                     **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
                 }
-            case Mapping():
-                return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
-            case _:  # pyright: ignore[reportUnknownVariableType]
-                # Only a list or tuple survives the guard above.
-                return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    finally:
+        active.discard(identity)
+
+
+def _replace_in_container(
+    value: Mapping[Any, Any] | list[Any] | tuple[Any, ...],
+    active: set[int],
+    media_part: Callable[[MultiModalContent], object] | None,
+    redact: bool,
+) -> object:
+    identity = id(value)
+    if identity in active:
+        return CIRCULAR_REFERENCE_PLACEHOLDER
+    active.add(identity)
+    try:
+        # Plain scalars never change, so they skip the call.
+        if isinstance(value, list | tuple):
+            return [
+                item if type(item) in _PLAIN_SCALAR_TYPES else _replace_binary_content(item, active, media_part, redact)
+                for item in value
+            ]
+        return {
+            key: item
+            if type(item) in _PLAIN_SCALAR_TYPES
+            else _replace_binary_content(item, active, media_part, redact)
+            for key, item in value.items()
+        }
     finally:
         active.discard(identity)
 

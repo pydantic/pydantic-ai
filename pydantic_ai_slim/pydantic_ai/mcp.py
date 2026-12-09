@@ -1083,6 +1083,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # Same guard for the resource and prompt listings, bumped by their matching `list_changed` notifications.
+    _resources_cache_generation: int = 0
+    _prompts_cache_generation: int = 0
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
@@ -1531,9 +1534,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._cached_tools = None
 
     def _invalidate_resources_cache(self) -> None:
+        self._resources_cache_generation += 1
         self._cached_resources = None
 
     def _invalidate_prompts_cache(self) -> None:
+        self._prompts_cache_generation += 1
         self._cached_prompts = None
 
     def _server_metadata(
@@ -1959,9 +1964,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 sent = copy.deepcopy(result)
             return _map_mcp_call_tool_result(result)
 
-        # The app gets the model's arguments, which the frontend already has, not ones a hook added (such as a key).
-        # A copy, as a hook may edit them in place.
-        model_args = copy.deepcopy(tool_args)
+        model_args = _app_tool_input(ctx, tool_args)
         if self.process_tool_call is not None:
             return_value = await self.process_tool_call(ctx, call_tool_func, name, tool_args)
         else:
@@ -2000,12 +2003,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
+            generation = self._prompts_cache_generation
             try:
                 mcp_prompts = await self.client.list_prompts()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
             return prompts
 
@@ -2055,12 +2060,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.resources:
                 return []
+            generation = self._resources_cache_generation
             try:
                 mcp_resources = await self.client.list_resources()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
             return resources
 
@@ -2437,6 +2444,30 @@ def _raise_mcp_tool_error(
         raise ToolError(message) from cause
     else:
         assert_never(behavior)
+
+
+def _app_tool_input(ctx: RunContext[Any], tool_args: dict[str, Any]) -> dict[str, Any]:
+    # The app gets the arguments of the model's call, from the latest response with its ID, as an ID may repeat
+    # across responses. If that response repeats it too, the call can't be told apart.
+    try:
+        history = ctx.messages
+    except exceptions.UserError:  # A durable unit's context may carry no history.
+        history = []
+    calls = next(
+        (
+            matches
+            for message in reversed(history)
+            if isinstance(message, messages.ModelResponse)
+            and (matches := [part for part in message.tool_calls if part.tool_call_id == ctx.tool_call_id])
+        ),
+        list[messages.ToolCallPart](),
+    )
+    # Only the arguments that reach the tool as the model sent them. A copy, as the history owns the originals.
+    return {
+        key: copy.deepcopy(value)
+        for key, value in (calls[0].args_as_dict() if len(calls) == 1 else {}).items()
+        if key in tool_args and tool_args[key] == value
+    }
 
 
 def _app_resource_uri(tool_def: ToolDefinition) -> str | None:

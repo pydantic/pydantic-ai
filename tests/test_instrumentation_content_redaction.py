@@ -52,6 +52,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolCallPart,
     ToolDenied,
+    ToolReturn,
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import (
@@ -85,6 +86,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolResultSource,
+    ToolReturnPart,
     UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -157,6 +159,9 @@ SECRETS = {
     'compact': 'SENTINEL-compact-focus',
     'mcp_result_meta': 'SENTINEL-mcp-result-meta',
     'mcp_user_content': 'SENTINEL-mcp-user-content',
+    'tool_return_metadata': 'SENTINEL-metadata-note',
+    'nested_tool_return': 'SENTINEL-nested-tool-return',
+    'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
 }
 
 
@@ -1197,6 +1202,40 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
+    """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
+    settings, exporter = redacted_setup(include_content)
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_nested', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def run_nested() -> ToolReturn:
+        nested = ToolReturnPart(
+            'draw',
+            SECRETS['nested_tool_return'],
+            tool_call_id='nested',
+            metadata={'note': SECRETS['nested_tool_return_metadata']},
+        )
+        return ToolReturn(
+            return_value=SECRETS['tool_return'],
+            metadata={'tool_returns': {'nested': nested}, 'note': SECRETS['tool_return_metadata']},
+        )
+
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'tool_return', 'tool_return_metadata', 'nested_tool_return', 'nested_tool_return_metadata'},
+    )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_when_a_tool_retries_to_exhaustion(include_content: bool) -> None:
     """The retry prompt, and the error chained from it that ends the run."""
     settings, exporter = redacted_setup(include_content)
@@ -1698,6 +1737,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
+    ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
         channels=('capability_instruction', 'capability_data', 'capability_description'),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
