@@ -1336,6 +1336,24 @@ class TestSpeculationInFlight:
             assert toolset.speculation is not None
             assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallLaunchedEvent)]
 
+    async def test_launch_is_skipped_once_the_run_has_ended(self) -> None:
+        async def search(query: str) -> str:
+            """Return a canned result."""
+            return f'result:{query}'  # pragma: no cover - never launched
+
+        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+            run_capability,
+            _toolset,
+            ctx,
+            _run_code,
+        ):
+            # The run's registry has closed, as when a stream event arrives after the run ended: it takes no work.
+            await ctx.in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
+            part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
+            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
+            assert run_capability.speculation_stats.launched == 0
+            assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallLaunchedEvent)]
+
 
 def event_collector(events: list[CapabilityEvent]):
     """An `event_stream_handler` that keeps the capability events, for `agent.run(...)`."""
