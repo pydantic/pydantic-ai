@@ -783,3 +783,32 @@ async def test_a_background_summary_goes_to_the_model_and_settings_the_request_w
     history = [*first.all_messages(), ModelRequest.user_text_prompt('later')]
     compacted = await compaction.take_background_compaction(history, model=route.model, conversation_id='c')
     assert compacted is not None and summaries(compacted) == ['routed summary'], 'held for the routed model'
+
+
+async def test_a_failed_or_cancelled_run_leaves_no_route_behind() -> None:
+    """The request's route is dropped however the run ends, not only in `after_run`, which a failed run skips."""
+    requested = asyncio.Event()
+
+    async def failing(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='call-1')])
+        raise ModelHTTPError(status_code=500, model_name='main', body=None)
+
+    async def hanging(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requested.set()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    compaction = chain(Summarizer())
+
+    with pytest.raises(ModelHTTPError):
+        await agent(Main([]), compaction, before=(RouteTo(FunctionModel(failing), {}),)).run('hi')
+    assert compaction._requested_with == {}  # pyright: ignore[reportPrivateUsage]
+
+    run = asyncio.ensure_future(agent(Main([]), compaction, before=(RouteTo(FunctionModel(hanging), {}),)).run('hi'))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await requested.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert compaction._requested_with == {}  # pyright: ignore[reportPrivateUsage]

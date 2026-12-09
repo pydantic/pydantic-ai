@@ -32,6 +32,7 @@ from pydantic_ai_harness.compaction._shared import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 
+    from pydantic_ai.capabilities import WrapRunHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.run import AgentRunResult
 
@@ -111,7 +112,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
 
     `after_run` starts a background compaction with them, as the run's requests would have; a run that made no
     request starts none. By run, not conversation: concurrent runs on one conversation can be routed to different
-    models, and each run's history goes to its own.
+    models, and each run's history goes to its own. `wrap_run` drops the run's entry however the run ends.
     """
 
     def __post_init__(self) -> None:
@@ -289,9 +290,16 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
                 'repeat on replay. Leave `background_start` unset under durable execution.'
             )
 
+    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        """Drop the run's latest request route when the run ends, including on an error or cancellation."""
+        try:
+            return await handler()
+        finally:
+            self._requested_with.pop(ctx.run_id, None)
+
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Start a background compaction for the finished history, so it can finish before the next run."""
-        conversation = self._requested_with.pop(ctx.run_id, None)
+        conversation = self._requested_with.get(ctx.run_id)
         if self.background_start is not None and conversation is not None:
             ctx = replace(ctx, model=conversation.model, model_settings=conversation.settings)
             trigger = resolve_token_trigger(
