@@ -358,11 +358,19 @@ def test_checked_latest_falls_back_to_pypi(endpoint: httpx.Response) -> None:
     ids=['newer', 'lagging', 'unchecked'],
 )
 async def test_only_the_status_row_uses_the_version_check(checked: str | None, hint: str) -> None:
-    """The endpoint can lag PyPI just after a release, so `/update` always installs PyPI's newest."""
+    """The endpoint can lag PyPI just after a release, so `/update` always installs PyPI's newest.
+
+    Not a VCR test: `checked` and `fetch` are injected to assert which lookup the status row and `/update` each
+    use; no request is made.
+    """
     current = Installed(version='0.50.0', tool=True)
     updates, _ = _updates(['stable'], current=current, fetch=lambda _: '0.53.0', uv=None)
     updates.checked = lambda: checked
     assert updates.segment() == f'update {hint}: /update'
+    # A source checkout's About Pax lookup never asks the version check.
+    source, _ = _updates(['stable'], current=Installed(version='0.50.0'), fetch=lambda _: '0.53.0')
+    source.checked = lambda: pytest.fail('a source checkout asked the version check')
+    assert source.check() is not None
     updates.checked = lambda: pytest.fail('`/update` asked the version check')
     assert 'pydantic-ai-pax==0.53.0' in await updates.command([])
 
@@ -568,7 +576,7 @@ def test_segment_never_checks_when_the_version_check_is_off(monkeypatch: pytest.
     updates, _ = _updates(['stable'], current=TOOL, fetch=fetch)
     assert updates.segment() == ''
     assert fetched == []
-    # Asking for it, as `/update` does, still looks.
+    # Asking for it, as the About Pax menu does, still looks.
     assert updates.check() is not None
     assert fetched == ['stable']
 

@@ -649,7 +649,7 @@ class Updates:
     current: Installed = field(default_factory=installed)
     fetch: Callable[[UpdateChannel], str] = latest
     checked: Callable[[], str | None] = checked_latest
-    """The day's version check, which only the background check uses: `/update` installs what `fetch` finds."""
+    """The day's version check, which only `check` uses, for a `uv tool` install: `/update` installs what `fetch` finds."""
     spawn: Callable[[Callable[[], None]], None] = _in_thread
     """Runs the background check; tests run it inline."""
     clock: Callable[[], float] = time.monotonic
@@ -789,7 +789,7 @@ class Updates:
 
         try:
             # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
-            version = self.checked() if channel == 'stable' else None
+            version = self.checked() if channel == 'stable' and self.current.tool else None
             if version is None or Version(version) <= Version(self.current.version):
                 version = self.fetch(channel)
             update = find_update(channel, self.current, version)
