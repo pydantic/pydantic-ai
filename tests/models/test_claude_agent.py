@@ -160,6 +160,7 @@ async def test_safe_options_and_our_prompt():
                 'ANTHROPIC_API_KEY': '',
                 'ANTHROPIC_AUTH_TOKEN': '',
                 'ANTHROPIC_BASE_URL': '',
+                'ANTHROPIC_UNIX_SOCKET': '',
                 'ANTHROPIC_PROFILE': '',
                 'ANTHROPIC_IDENTITY_TOKEN': '',
                 'ANTHROPIC_IDENTITY_TOKEN_FILE': '',

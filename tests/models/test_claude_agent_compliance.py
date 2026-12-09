@@ -105,6 +105,7 @@ async def test_claude_code_runs_with_exactly_these_options():
                 'ANTHROPIC_API_KEY': '',
                 'ANTHROPIC_AUTH_TOKEN': '',
                 'ANTHROPIC_BASE_URL': '',
+                'ANTHROPIC_UNIX_SOCKET': '',
                 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR': '',
                 'ANTHROPIC_PROFILE': '',
                 'ANTHROPIC_IDENTITY_TOKEN': '',

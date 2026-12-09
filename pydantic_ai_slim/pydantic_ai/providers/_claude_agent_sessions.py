@@ -134,6 +134,8 @@ _ENV = {
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
             'ANTHROPIC_BASE_URL',
+            # A Unix socket Claude Code would send its API traffic through instead of the network.
+            'ANTHROPIC_UNIX_SOCKET',
             'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
             # A profile or workload identity of the `ant` CLI's, which Claude Code also prefers over the login.
             'ANTHROPIC_PROFILE',
