@@ -1393,6 +1393,10 @@ class TestStepPersistenceCapability:
         with pytest.raises(ValueError, match=message):
             StepPersistence.from_spec(**spec)  # pyright: ignore[reportArgumentType]
 
+    def test_from_spec_keeps_an_empty_directory(self) -> None:
+        store = StepPersistence.from_spec(backend='file', directory='').store
+        assert isinstance(store, FileStepStore) and store._root == Path('')  # pyright: ignore[reportPrivateUsage]
+
     def test_a_subclass_keeps_its_own_from_spec(self) -> None:
         class Own(StepPersistence[None]):
             @classmethod

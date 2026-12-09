@@ -229,12 +229,15 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         elif backend == 'file':
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
-            store = FileStepStore(directory or '.step-persistence', max_snapshots_per_run=max_snapshots_per_run)
+            store = FileStepStore(
+                '.step-persistence' if directory is None else directory, max_snapshots_per_run=max_snapshots_per_run
+            )
         elif backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
             store = SqliteStepStore(
-                database=database or '.step-persistence.db', max_snapshots_per_run=max_snapshots_per_run
+                database='.step-persistence.db' if database is None else database,
+                max_snapshots_per_run=max_snapshots_per_run,
             )
         else:
             raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
