@@ -86,7 +86,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
     tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with.
     The run that launched it (in `'agent'` scope, its capability's close) waits for the runs in its process attached to
-    it before closing it; a run in another process loses its tab when the launching run ends.
+    it before closing it, and a run starting meanwhile launches a new Chrome after; a run in another process loses its
+    tab when the launching run ends.
     """
 
     extra_args: Sequence[str] = ()

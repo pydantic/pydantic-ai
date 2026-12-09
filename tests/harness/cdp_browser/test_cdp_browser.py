@@ -1650,6 +1650,62 @@ class TestCDPBrowserProfile:
                     release.set()
         assert len(chrome.launches) == 2
 
+    async def test_a_run_starting_while_its_launch_closes_launches_its_own_chrome(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        """A closing launch takes no new peers, so the launching run waits only for the ones it had."""
+        profile = tmp_path / 'shared'
+        peer_attached, release = anyio.Event(), anyio.Event()
+
+        async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            peer_attached.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def launch() -> None:
+            async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                await peer_attached.wait()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(launch)
+                await anyio.wait_all_tasks_blocked()
+                tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+                await anyio.wait_all_tasks_blocked()
+                tg.start_soon(Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'c')
+                await anyio.wait_all_tasks_blocked()
+                assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
+                release.set()
+        assert len(chrome.launches) == 2
+
+    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(self, chrome: FakeChrome, tmp_path: Path):
+        """Its peers cannot use a Chrome that has exited, so its close returns without them."""
+        profile = tmp_path / 'shared'
+        peer_attached, release, closed = anyio.Event(), anyio.Event(), anyio.Event()
+
+        async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            peer_attached.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def launch() -> None:
+            async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                await peer_attached.wait()
+            closed.set()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(launch)
+                await anyio.wait_all_tasks_blocked()
+                tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+                await anyio.wait_all_tasks_blocked()
+                assert not closed.is_set()
+                await chrome.connections[0].close()
+                try:
+                    await closed.wait()
+                finally:
+                    release.set()
+
     async def test_agent_scoped_sessions_on_one_profile_share_its_chrome(self, chrome: FakeChrome, tmp_path: Path):
         """A second `'agent'`-scoped session on a kept profile opens a tab in the running Chrome, not a second Chrome."""
         profile = tmp_path / 'shared'

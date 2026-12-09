@@ -124,9 +124,10 @@ PROFILE_LOCKS: dict[Path, anyio.Condition] = {}
 
 @dataclass
 class ProfileLaunch:
-    """A Chrome this process launched on a kept profile, and how many runs are attached to it."""
+    """A Chrome this process launched on a kept profile, how many runs are attached to it, and whether it is closing."""
 
     peers: int = 0
+    closing: bool = False
 
 
 PROFILE_LAUNCHES: dict[Path, ProfileLaunch] = {}
@@ -253,6 +254,9 @@ async def connect_or_launch_chrome(
     stack = AsyncExitStack()
     lock = PROFILE_LOCKS.setdefault(profile, anyio.Condition())
     async with lock:
+        # A closing launch takes no new peers, so it waits only for those it had: wait for it to close, then launch.
+        while (closing := PROFILE_LAUNCHES.get(profile)) is not None and closing.closing:
+            await lock.wait()
         try:
             client, attached = await _attach_or_launch(
                 stack,
@@ -290,15 +294,31 @@ async def connect_or_launch_chrome(
             elif launch is not None:
                 # The launching run keeps Chrome, and the egress guard its caller holds, until its peers leave. Not
                 # shielded: a cancelled launching run closes Chrome under them rather than hang.
-                while launch.peers > 0:
-                    await lock.wait()
+                launch.closing = True
+                await _wait_for_peers(lock, launch, client)
         finally:
             try:
                 if not attached and PROFILE_LAUNCHES.get(profile) is launch:
                     del PROFILE_LAUNCHES[profile]
                 await stack.aclose()
             finally:
+                lock.notify_all()
                 lock.release()
+
+
+async def _wait_for_peers(lock: anyio.Condition, launch: ProfileLaunch, client: CDPClient) -> None:
+    """Wait, holding `lock`, until `launch` has no peers or its Chrome is gone, when it can no longer serve them."""
+
+    async def notify_when_closed() -> None:
+        await client.wait_closed()
+        async with lock:
+            lock.notify_all()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(notify_when_closed)
+        while launch.peers > 0 and not client.closed:
+            await lock.wait()
+        tg.cancel_scope.cancel()
 
 
 async def _attach_or_launch(
