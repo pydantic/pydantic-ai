@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,11 +69,17 @@ def announced(cache_file: Path) -> None:
     write_cache(cache_file, checked_at=None, latest={})
 
 
+def announce_check() -> None:
+    """Show the first banner's side of the check: it records the announcement and starts nothing."""
+    assert _version_check.start_version_check(_version_check.read_cache()) is None
+
+
 def run_check() -> None:
-    if (thread := _version_check.start_version_check(_version_check.read_cache())) is not None:
-        assert thread.daemon is True
-        thread.join()
-        assert not thread.is_alive()
+    thread = _version_check.start_version_check(_version_check.read_cache())
+    assert thread is not None
+    assert thread.daemon is True
+    thread.join()
+    assert not thread.is_alive()
 
 
 def test_first_banner_announces_the_check_without_making_it(monkeypatch: pytest.MonkeyPatch, cache_file: Path):
@@ -81,7 +88,7 @@ def test_first_banner_announces_the_check_without_making_it(monkeypatch: pytest.
     assert _version_check.cached_updates(_version_check.read_cache()) == []
     # Recorded before this returns, with no thread to outlive: a script that exits as soon as its run
     # is done would otherwise announce the check on every run and never make it.
-    assert _version_check.start_version_check(_version_check.read_cache()) is None
+    announce_check()
 
     assert requests == []
     assert json.loads(cache_file.read_text(encoding='utf-8')) == snapshot({'checked_at': None, 'latest': {}})
@@ -233,8 +240,8 @@ def test_unwritable_cache_never_checks(monkeypatch: pytest.MonkeyPatch, tmp_path
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
     # Every banner is the first one when the announcement can't be remembered.
-    run_check()
-    run_check()
+    announce_check()
+    announce_check()
 
     assert requests == []
     assert cache_root.read_text(encoding='utf-8') == 'occupied'
@@ -260,8 +267,8 @@ def test_unavailable_home_never_checks(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(Path, 'home', lambda: (_ for _ in ()).throw(RuntimeError('no home')))
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
-    run_check()
-    run_check()
+    announce_check()
+    announce_check()
 
     assert requests == []
 
@@ -272,7 +279,7 @@ def test_corrupt_cache_is_a_miss(monkeypatch: pytest.MonkeyPatch, cache_file: Pa
     requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
 
     assert _version_check.cached_updates(_version_check.read_cache()) == []
-    run_check()
+    announce_check()
 
     assert requests == []
     assert json.loads(cache_file.read_text(encoding='utf-8')) == {'checked_at': None, 'latest': {}}
@@ -465,35 +472,43 @@ class _Distribution:
         return self.installer
 
 
+def _missing_distribution(name: str) -> metadata.Distribution:
+    raise metadata.PackageNotFoundError(name)
+
+
 @pytest.mark.parametrize(
     ('installer', 'prefix', 'expected'),
     [
-        pytest.param('uv\n', 'tool', 'uv-tool', id='uv-tool'),
-        pytest.param('uv\n', 'cache/uv/archive-v0/abc', 'uvx', id='uvx'),
-        pytest.param('uv\n', 'venv', 'uv', id='uv'),
-        pytest.param('pip\n', 'venv', 'pip', id='pip'),
-        pytest.param('my own installer\n', 'venv', None, id='unknown-installer-is-private'),
-        pytest.param(None, 'venv', None, id='no-installer-file'),
+        pytest.param('uv\n', 'tool', ' installer/uv-tool', id='uv-tool'),
+        pytest.param('uv\n', 'cache/uv/archive-v0/abc', ' installer/uvx', id='uvx'),
+        pytest.param('uv\n', 'venv', ' installer/uv', id='uv'),
+        pytest.param('pip\n', 'venv', ' installer/pip', id='pip'),
+        pytest.param('my own installer\n', 'venv', '', id='unknown-installer-is-private'),
+        pytest.param(None, 'venv', '', id='no-installer-file'),
+        pytest.param(_missing_distribution, 'venv', '', id='no-metadata'),
     ],
 )
-def test_installer(
-    installer: str | None, prefix: str, expected: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_user_agent_names_the_installer(
+    installer: str | None | Callable[[str], metadata.Distribution],
+    prefix: str,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ):
+    monkeypatch.setattr(_display, 'detect_coding_agent', lambda: None)
+    monkeypatch.setattr(_version_check.platform, 'python_implementation', lambda: 'CPython')
+    monkeypatch.setattr(_version_check.platform, 'python_version', lambda: '3.14.1')
+    monkeypatch.setattr(_version_check.platform, 'system', lambda: 'TestOS')
+    monkeypatch.setattr(_version_check.platform, 'machine', lambda: 'test-cpu')
+    monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
+    monkeypatch.setattr(_version_check, '_distribution_version', lambda _module, _distribution: None)
     (tmp_path / 'tool').mkdir()
     (tmp_path / 'tool' / 'uv-receipt.toml').touch()
     monkeypatch.setattr(_version_check.sys, 'prefix', str(tmp_path / prefix))
-    monkeypatch.setattr(_version_check.metadata, 'distribution', lambda _name: _Distribution(installer))
+    distribution = installer if callable(installer) else lambda _name: _Distribution(installer)
+    monkeypatch.setattr(_version_check.metadata, 'distribution', distribution)
 
-    assert _version_check._installer() == expected  # pyright: ignore[reportPrivateUsage]
-
-
-def test_installer_left_out_when_metadata_is_missing(monkeypatch: pytest.MonkeyPatch):
-    def missing(name: str) -> metadata.Distribution:
-        raise metadata.PackageNotFoundError(name)
-
-    monkeypatch.setattr(_version_check.metadata, 'distribution', missing)
-
-    assert _version_check._installer() is None  # pyright: ignore[reportPrivateUsage]
+    assert _version_check.user_agent() == f'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu){expected}'
 
 
 @pytest.mark.parametrize(
