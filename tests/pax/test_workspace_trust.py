@@ -370,6 +370,9 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     alias.symlink_to(tmp_path)
     assert not needs_folder_trust([LocalWorkspace(alias / 'launch' / 'docs')], launch)
     assert needs_folder_trust([LocalWorkspace(alias / 'launch')], launch)
+    # A link in the checkout that leads out of it and back in still gets the question.
+    (launch / 'up').symlink_to(tmp_path)
+    assert needs_folder_trust([LocalWorkspace(launch / 'up' / 'launch' / 'docs')], launch)
     assert not needs_folder_trust([LocalWorkspace(pinned)], launch)
     # A plain wrapper stands in for the workspace it wraps, so it is read through.
     assert not needs_folder_trust([WrapperCapability(LocalWorkspace(pinned))], launch)
@@ -381,6 +384,8 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert needs_folder_trust([LocalWorkspace(pinned, id='a'), LocalWorkspace('.', id='b')], launch)
     # Sharing an `id`, the last replaces the others, as core runs only it.
     assert not needs_folder_trust([LocalWorkspace('.'), LocalWorkspace(pinned)], launch)
+    # A wrapper's own `id` keeps its workspace apart from the others, as in core.
+    assert needs_folder_trust([WrapperCapability(LocalWorkspace('.'), id='mine'), LocalWorkspace(pinned)], launch)
     assert not needs_folder_trust(
         [LocalWorkspace(pinned, id='a'), LocalWorkspace(launch, authority='none', id='b')], launch
     )

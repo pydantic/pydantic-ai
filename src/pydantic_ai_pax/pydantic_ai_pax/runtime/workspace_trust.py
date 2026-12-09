@@ -67,11 +67,13 @@ def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[Lo
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
     found: dict[object, LocalWorkspace[DepsT]] = {}
-    for inner in registered:
+    for outer in registered:
+        inner = outer
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
         if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
-            found[inner if inner.id is None else inner.id] = inner
+            # Keyed by the registered capability's `id`, which a wrapper may set apart from its workspace's.
+            found[outer if outer.id is None else outer.id] = inner
     return list(found.values())
 
 
@@ -79,8 +81,8 @@ def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bo
     """Whether `workspace`, at the default `'operator'` authority, is the launch directory, or reached through a link into it.
 
     A root through a link into the checkout is looked at where it leads now, so retargeting the link to a folder in
-    the checkout doesn't skip the question. Links that lead elsewhere, such as a symlinked ancestor of the checkout,
-    don't count. A root named directly, other than the launch directory, is the agent code's choice.
+    the checkout doesn't skip the question, nor does a link in the checkout that leads out of it. Links wholly
+    outside it, such as a symlinked ancestor of the checkout, don't count. A root named directly, other than the launch directory, is the agent code's choice.
     """
     if workspace.authority != 'operator':
         return False
@@ -89,7 +91,9 @@ def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bo
     if target == launch:
         return True
     return target.is_relative_to(launch) and any(
-        folder.is_symlink() and folder.resolve().is_relative_to(launch) for folder in (root, *root.parents)
+        folder.is_symlink()
+        and (folder.resolve().is_relative_to(launch) or folder.parent.resolve().is_relative_to(launch))
+        for folder in (root, *root.parents)
     )
 
 
