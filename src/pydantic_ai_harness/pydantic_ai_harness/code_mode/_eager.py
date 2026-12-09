@@ -61,7 +61,8 @@ class EagerCoordinator(Generic[AgentDepsT]):
 
     calls: dict[str, StreamedCodeCall] = field(default_factory=dict[str, StreamedCodeCall], init=False)
     call_ids_by_part_index: dict[int, str] = field(default_factory=dict[int, str], init=False)
-    pump_abandoned: bool = field(default=False, init=False)
+    abandoned: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False)
+    """Pump tasks that outlived their cancel budget, held so they aren't garbage-collected while still running."""
     feed_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True), init=False)
     run_step: int | None = field(default=None, init=False)
     first_tool_part_index: int | None = field(default=None, init=False)
@@ -304,7 +305,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
 
         The registry waits for cancelled work without a deadline, and a nested tool that swallows the
         cancellation would then hang run teardown. The pump therefore runs as an inner task that is
-        abandoned, and remembered as such, once the budget is spent.
+        abandoned once the budget is spent, and kept in `abandoned` until it finishes.
         """
         pump = asyncio.create_task(self.run_pump(call, ctx, executor))
         try:
@@ -314,7 +315,8 @@ class EagerCoordinator(Generic[AgentDepsT]):
             pump.cancel()
             stopped, _ = await asyncio.wait({pump}, timeout=CANCEL_TIMEOUT_SECONDS)
             if not stopped:
-                self.pump_abandoned = True
+                self.abandoned.add(pump)
+                pump.add_done_callback(self.abandoned.discard)
             raise
 
     @staticmethod
@@ -331,13 +333,14 @@ class EagerCoordinator(Generic[AgentDepsT]):
     def close(self) -> bool:
         """Forget the run's streamed calls; report whether every pump stopped.
 
-        The registry has already cancelled the pumps by the time the run's toolset exits.
+        The registry has already cancelled the pumps by the time the run's toolset exits, and an
+        abandoned pump that has since finished no longer counts.
         """
         self.calls.clear()
         self.call_ids_by_part_index.clear()
         self.run_step = None
         self.first_tool_part_index = None
-        return not self.pump_abandoned
+        return not self.abandoned
 
 
 @dataclass

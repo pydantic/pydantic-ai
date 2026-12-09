@@ -16,7 +16,7 @@ from pydantic_monty import AsyncSnapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
-from pydantic_ai.in_flight import InFlightRegistry
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ImageUrl,
@@ -108,7 +108,8 @@ async def prepared_eager_toolset(
         try:
             yield capability, active, ctx, run_code
         finally:
-            # A run closes its registry before its toolsets exit, which is what cancels the eager pumps.
+            # A run closes its registry before its toolsets exit, which is what cancels the eager pumps. There is no
+            # run here, so close it the way the run does; `test_run_end_cancels_a_blocked_pump` covers a real run.
             await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -964,6 +965,43 @@ class TestEagerCodeMode:
 
         assert cancelled.is_set()
         assert pump.state == 'cancelled'
+
+    async def test_run_end_cancels_a_blocked_pump(self):
+        """A run that ends while a streamed statement is still running cancels its pump."""
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        pumps: list[InFlightWork[object]] = []
+
+        async def slow(ctx: RunContext[None]) -> None:
+            pumps.extend(ctx.in_flight.live())
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='run_code', json_args=json.dumps({'code': 'await slow()\nx = 1\nx'}))}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # The output tool ends the run without dispatching `run_code`, so only run end stops `slow`.
+            yield {1: DeltaToolCall(name='final_result', json_args='{"response": 1}')}
+
+        agent: Agent[None, int] = Agent(
+            FunctionModel(stream_function=stream_code),
+            deps_type=type(None),
+            output_type=int,
+            end_strategy='early',
+            capabilities=[CodeMode(eager=True)],
+        )
+        agent.tool(slow)
+
+        result = await agent.run('go')
+
+        assert result.output == 1
+        assert cancelled.is_set()
+        [pump] = pumps
+        assert (pump.name, pump.on_end, pump.state) == ('Code Mode eager execution', 'cancel', 'cancelled')
 
     async def test_a_later_pump_of_the_same_call_gets_its_own_id(self):
         """A pump started after an earlier one of the same call settled has a suffixed ID, so it can't collide."""
