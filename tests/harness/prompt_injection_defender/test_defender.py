@@ -261,6 +261,24 @@ async def test_supplied_defense_without_classifier_dependency_uses_patterns(
     assert 'withheld' in (await _run(cap, {'body': INJECTION})).return_value
 
 
+async def test_classifier_dependencies_are_probed_once_on_first_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    probed: list[str] = []
+    find_spec = importlib.util.find_spec
+
+    def recording(name: str) -> object:
+        probed.append(name)
+        return find_spec(name)
+
+    monkeypatch.setitem(sys.modules, 'tokenizers', None)
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    monkeypatch.setattr(importlib.util, 'find_spec', recording)
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(PromptDefense(block_high_risk=True))
+    assert probed.count('onnxruntime') == 0
+    assert await _run(cap, PLAIN) == PLAIN
+    assert await _run(cap, PLAIN) == PLAIN
+    assert probed.count('onnxruntime') == 1
+
+
 @requires_onnx
 @pytest.mark.parametrize('missing', ['tokenizers', 'numpy'])
 async def test_semantic_detection_without_classifier_dependency_is_a_user_error(

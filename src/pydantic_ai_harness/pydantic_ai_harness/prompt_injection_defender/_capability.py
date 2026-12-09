@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field
+from functools import cached_property
 from typing import Any
 
 import anyio.to_thread
@@ -50,11 +51,6 @@ return value and additional content. May be sync or async. Raising fails the run
 
 def _has_onnx_runtime() -> bool:
     return importlib.util.find_spec('onnxruntime') is not None
-
-
-def _has_classifier_runtime() -> bool:
-    """Whether the optional dependencies the semantic classifier loads with are installed."""
-    return _has_onnx_runtime() and all(importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy'))
 
 
 def _flagged(verdict: DefenseResult) -> bool:
@@ -285,6 +281,17 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 enable_tier2=self.semantic_detection,
             )
 
+    @cached_property
+    def _classifier_runtime_installed(self) -> bool:
+        """Whether the optional dependencies the semantic classifier loads with are installed.
+
+        Probed on first use rather than at construction, which can happen away from the worker that classifies,
+        and only once, since searching the import path is file I/O.
+        """
+        return _has_onnx_runtime() and all(
+            importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy')
+        )
+
     def get_ordering(self) -> CapabilityOrdering:
         """Classify closest to tool execution, before other capabilities reshape the result."""
         return CapabilityOrdering(position='innermost')
@@ -333,7 +340,9 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
         # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
         # durable histories gain no operation. A no-op once loaded or without Tier 2.
-        if self._defense.get_config().block_high_risk and (self.semantic_detection or _has_classifier_runtime()):
+        if self._defense.get_config().block_high_risk and (
+            self.semantic_detection or self._classifier_runtime_installed
+        ):
             try:
                 await anyio.to_thread.run_sync(self._defense.warmup_tier2)
             except Exception as error:
@@ -360,7 +369,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 continue
             parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
             # Probed last, so a clean verdict never searches the import path from workflow code.
-            if not nothing_to_classify.issuperset(parts) and _has_classifier_runtime():
+            if not nothing_to_classify.issuperset(parts) and self._classifier_runtime_installed:
                 if reason.startswith('multihead configured'):
                     # A config error, so durable engines shouldn't retry it.
                     raise UserError(f'PromptInjectionDefender cannot use this `multihead` config: {reason}')
