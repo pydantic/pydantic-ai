@@ -72,6 +72,7 @@ from pydantic_ai.durable_exec._utils import (
     streamed_before_failing,
 )
 from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
@@ -179,7 +180,10 @@ try:
     )
     from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext, deserialize_run_context
-    from pydantic_ai.durable_exec.temporal._toolset import with_non_retryable_errors
+    from pydantic_ai.durable_exec.temporal._toolset import (
+        non_retryable_subclasses_as_application_errors,
+        with_non_retryable_errors,
+    )
     from pydantic_ai.durable_exec.temporal._transports import (
         _CompactMessagesParams,  # pyright: ignore[reportPrivateUsage]
         _CompactMessagesTransport,
@@ -241,6 +245,7 @@ with workflow.unsafe.imports_passed_through():
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsStr, try_import
+    from ...unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
     from ..responses_websocket import responses_reply, websocket_model
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
@@ -1234,6 +1239,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live RealtimeSession, not serializable; realtime sessions don't run inside Temporal activities
         '_cancellation',  # runtime-only controller holding a live asyncio task reference; cannot cross the activity boundary
+        '_in_flight',  # runtime-only registry holding live tasks; `ctx.in_flight` raises inside an activity
         '_durable_operations',  # workflow-side callables cannot cross the activity boundary; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker agent instead
         '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
@@ -1485,6 +1491,53 @@ async def test_unknown_custom_event_recovers_across_workers() -> None:
         assert recovered.step == 'one'
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_cross_worker', None)
+
+
+unbuildable_event_agent = Agent(
+    TestModel(),
+    name='unbuildable_event_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@unbuildable_event_agent.tool_plain
+def charge() -> str:
+    return 'charged'
+
+
+@workflow.defn
+class UnbuildableEventWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await unbuildable_event_agent.run(prompt)
+        return result.output
+
+
+# The workflow builds its adapters in the worker, outside the test's `pytest.warns`.
+@pytest.mark.filterwarnings(f'ignore:{UNBUILDABLE_EVENT_WARNING}:UserWarning')
+async def test_unbuildable_event_class_does_not_fail_the_workflow(client: Client) -> None:
+    """A registered event class whose schema can't be built doesn't fail decoding activity results (#16264).
+
+    Every tool activity's result carries the event family union, and the workflow decodes it in the sandbox. Before
+    the class was left out of that union, the decode failed the workflow task, which Temporal retries until the
+    `execution_timeout` fails the test.
+    """
+    with unbuildable_event_registered():
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[UnbuildableEventWorkflow],
+            plugins=[AgentPlugin(unbuildable_event_agent)],
+        ):
+            output = await client.execute_workflow(
+                UnbuildableEventWorkflow.run,
+                args=['Charge it'],
+                id=UnbuildableEventWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert output == snapshot('{"charge":"charged"}')
 
 
 # Multi-Model Support Tests
@@ -4372,6 +4425,63 @@ def test_a_model_error_that_cannot_be_rebuilt_still_carries_its_retry_delay(
     with pytest.raises(ActivityError):
         with rebuilt_model_errors():
             raise _activity_error(raised.value)
+
+
+def _rate_limited(retry_after: float | None) -> ModelHTTPError:
+    return ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='m', retry_after=retry_after)
+
+
+@pytest.mark.parametrize(
+    ('retry_afters', 'next_retry_delay'),
+    [
+        pytest.param((7.0, 3.0), timedelta(seconds=3), id='shortest'),
+        # Outside an activity, the default retry policy's `maximum_interval` of 100 seconds caps the delay.
+        pytest.param((3600.0, 7200.0), timedelta(seconds=100), id='capped'),
+    ],
+)
+def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors(
+    retry_afters: tuple[float, float], next_retry_delay: timedelta
+):
+    """A chain whose retryable models all asked for a wait is retried once the soonest of them accepts a request.
+
+    The authentication error, which the model activity's `non_retryable_model_errors` lists, doesn't count, as no
+    retry is waiting on it.
+    """
+    first, second = retry_afters
+    group = FallbackExceptionGroup(
+        'All models from FallbackModel failed',
+        [
+            _rate_limited(first),
+            # Shorter than either retryable wait, so counting it would shorten the delay.
+            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m', retry_after=1.0),
+            _rate_limited(second),
+        ],
+    )
+    with pytest.raises(ApplicationError) as raised:
+        with non_retryable_subclasses_as_application_errors((ModelAuthenticationError,)):
+            raise group
+    assert (raised.value.type, raised.value.non_retryable, raised.value.next_retry_delay) == (
+        'FallbackExceptionGroup',
+        False,
+        next_retry_delay,
+    )
+    assert raised.value.__cause__ is group
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param(_rate_limited(None), id='model-error-without-retry-after'),
+        pytest.param(ValueError('boom'), id='not-a-model-error'),
+    ],
+)
+def test_a_fallback_group_with_a_retryable_error_without_retry_after_retries_on_the_policy_backoff(other: Exception):
+    """A retryable error that asked for no wait may not recur sooner, so the group is retried on the policy's backoff."""
+    group = FallbackExceptionGroup('All models from FallbackModel failed', [_rate_limited(7.0), other])
+    with pytest.raises(FallbackExceptionGroup) as raised:
+        with non_retryable_subclasses_as_application_errors():
+            raise group
+    assert raised.value is group
 
 
 def test_a_non_retryable_model_error_gets_no_retry_delay():

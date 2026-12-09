@@ -1431,6 +1431,51 @@ async def test_per_request_input_tokens_limit_streaming() -> None:
             pass  # pragma: no cover
 
 
+@pytest.mark.parametrize(
+    'limits',
+    [UsageLimits(output_tokens_limit=1000), UsageLimits(per_request_input_tokens_limit=1000)],
+    ids=['output_tokens', 'per_request_input_tokens'],
+)
+async def test_streamed_token_limit_check_does_not_build_the_response(
+    limits: UsageLimits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Building the response costs more the longer it gets, so the per-event limit check must not do it.
+
+    Not a VCR test: a cassette records requests and responses, and can't observe how often the response is built.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for _ in range(20):
+            yield 'word '
+
+    builds = 0
+    original_get = StreamedResponse.get
+
+    def counting_get(self: StreamedResponse) -> ModelResponse:
+        nonlocal builds
+        builds += 1
+        return original_get(self)
+
+    monkeypatch.setattr(StreamedResponse, 'get', counting_get)
+    agent = Agent(FunctionModel(stream_function=stream_function))
+
+    async def builds_while_streaming(usage_limits: UsageLimits | None) -> int:
+        nonlocal builds
+        counted: list[int] = []
+        async with agent.iter('Hello', usage_limits=usage_limits) as run:
+            async for node in run:
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        builds = 0
+                        async for _ in stream:
+                            pass
+                        counted.append(builds)
+        [count] = counted
+        return count
+
+    assert await builds_while_streaming(limits) == await builds_while_streaming(None)
+
+
 @dataclass
 class _UsageAfterLastEventStream(StreamedResponse):
     """Streams an image, then reports the request's usage, as a provider's trailing usage-only chunk does.

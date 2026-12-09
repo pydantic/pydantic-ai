@@ -10,7 +10,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import anyio
 import anyio.lowlevel
@@ -889,6 +889,12 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             assert [session.id for session in live.listing()] == [shells[0].live_session.id, here.id, there.id]
             there.send_input('hello')
             await until(live, lambda: not there.running and bool(there.conversation.messages))
+            # A browser session logs to /dev/null, so the input it drops is named on the launching console.
+            assert here.session_id is not None
+            hidden = cast(SessionRuntime[None, str], live.runtime(here.session_id))
+            hidden.session.unread_steering = ['left in the browser']
+            await live.close(here.id)
+            assert f'in session {here.session_id} is dropped:\n  left in the browser (steering)' in output.getvalue()
             found = re.search(r'Web UI running at (http://[^/\s]+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: 'secret'}) as client:
@@ -936,3 +942,22 @@ async def test_run_web_loads_launched_plugins_in_every_session(tmp_path: Path, m
             ] == [['probe'], ['probe']]
             group.cancel_scope.cancel()
     assert [plugin.enabled for plugin in store.plugins() if plugin.id == 'probe'] == [False]
+
+
+def test_session_listeners_follow_user_waits_and_a_failing_one_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A listener runs where a run, a sign-in, or a command changes the session, so its error must not end that."""
+    host = PluginHost[None](name='', console=Console(file=io.StringIO()), settings={})
+    session = LiveRuntime(live_id='x', host=host, running=lambda: False)
+    seen: list[str | None] = []
+
+    def fail() -> None:
+        raise RuntimeError('listener failed')
+
+    session.listen(fail)
+    unlisten = session.listen(lambda: seen.append(session.waiting_for))
+    finished = session.wait_for_user('a sign-in')
+    unlisten()
+    unlisten()
+    finished()
+    assert seen == ['a sign-in']
+    assert 'A live session listener failed' in caplog.text
