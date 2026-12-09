@@ -256,7 +256,8 @@ the run continues, so their results can inform the model's eventual output. Only
 Under every strategy, an output tool result doesn't end the run while `'drain'` work in
 [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] runs or content is queued for the model: it's refused,
 and the model gives its output again once it has that work's result or content. Under `'graceful'` and
-`'exhaustive'` that includes work a function tool in the same response started. See
+`'exhaustive'` that includes work a function tool in the same response started; under `'early'` those tools run
+only if the output is refused or fails, as with any failed output. See
 [Output while work or messages are pending](../output.md#output-while-work-is-pending).
 
 The default changed from `'early'` to `'graceful'` in v2. Set `end_strategy='early'` to keep the v1

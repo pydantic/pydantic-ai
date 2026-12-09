@@ -228,7 +228,14 @@ from .preamble_text import (
     preamble_text_before_output_tool,
     run_and_stream,
 )
-from .queued_output import output_outcomes, queued_output_agent, queued_submission_agent, submission_outcomes
+from .queued_output import (
+    output_outcomes,
+    queued_output_agent,
+    queued_submission_agent,
+    streamed_output,
+    streamed_queued_output_agent,
+    submission_outcomes,
+)
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
@@ -1213,6 +1220,59 @@ async def test_dbos_refuses_an_output_with_queued_content_behind_a_patch(
         assert steps == snapshot(['queued_output_agent__model.request', 'queued_output_agent__model.request'])
 
 
+_streamed_queued_output_agent = streamed_queued_output_agent('streamed_queued_output_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_run_stream_refuses_a_streamed_output_with_queued_content_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker has `run_stream()` refuse an output tool call streamed while content is queued.
+
+    A workflow recorded before the patch committed that output when it streamed in, so recovering it under this code
+    must too. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a
+    probe another step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def streamed_queued_output_workflow() -> str:
+        return await streamed_output(_streamed_queued_output_agent)
+
+    with SetWorkflowID(workflow_id):
+        output = await streamed_queued_output_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert output == 'second'
+        assert steps == snapshot(
+            [
+                'streamed_queued_output_agent__model.request_stream',
+                'streamed_queued_output_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:refuse_output_while_pending',
+                'streamed_queued_output_agent__model.request_stream',
+            ]
+        )
+    else:
+        assert output == 'first'
+        assert steps == snapshot(
+            ['streamed_queued_output_agent__model.request_stream', 'streamed_queued_output_agent__model.request_stream']
+        )
+
+
 _queued_submission_agent = queued_submission_agent('queued_submission_agent', DBOSDurability())
 
 
@@ -1223,6 +1283,8 @@ async def test_dbos_probes_the_refusal_patch_after_the_tool_steps_for_a_submissi
 
     Its sibling tool steps may be starting then, which would make the probe's result depend on timing. The check after
     the response's tool steps probes it and refuses the submission instead.
+
+    Not a VCR test: it pins the order of the patch probe and the steps DBOS records; the model is a `FunctionModel`.
     """
     workflow_id = str(uuid.uuid4())
     events: list[str] = []

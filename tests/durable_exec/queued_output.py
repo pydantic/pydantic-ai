@@ -7,6 +7,8 @@ the queued content in another model request, so it replays that way.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -18,7 +20,7 @@ from pydantic_ai import (
     ToolReturnPart,
 )
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 
 def _output_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
@@ -117,3 +119,36 @@ async def submission_outcomes(agent: Agent[None, str]) -> list[str]:
         for part in _tool_returns(result.all_messages())
         if part.tool_name == 'finish'
     ]
+
+
+async def note_then_stream_answer(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+    """Queue content that waits for the run to be idle, then stream an output tool call while it's still queued."""
+    if _output_returns(messages):
+        yield {0: DeltaToolCall(name='final_result', json_args='{"response": "second"}', tool_call_id='c3')}
+    elif any(part.tool_name == 'note_when_idle' for part in _tool_returns(messages)):
+        yield {0: DeltaToolCall(name='final_result', json_args='{"response": "first"}', tool_call_id='c2')}
+    else:
+        yield {0: DeltaToolCall(name='note_when_idle', json_args='{}', tool_call_id='c1')}
+
+
+async def note_when_idle(ctx: RunContext[None]) -> str:
+    ctx.enqueue('please also check x', priority='when_idle')
+    return 'noted'
+
+
+def streamed_queued_output_agent(name: str, durability: AbstractCapability[None]) -> Agent[None, str]:
+    """Like `queued_output_agent`, but for `run_stream()`: the output tool call streams in while content is queued."""
+    return Agent(
+        FunctionModel(stream_function=note_then_stream_answer),
+        name=name,
+        deps_type=type(None),
+        output_type=ToolOutput(str),
+        tools=[note_when_idle],
+        capabilities=[durability],
+    )
+
+
+async def streamed_output(agent: Agent[None, str]) -> str:
+    """What `run_stream()` ends on: `'second'` once the streamed output was refused, `'first'` if it was committed."""
+    async with agent.run_stream('go') as result:
+        return await result.get_output()

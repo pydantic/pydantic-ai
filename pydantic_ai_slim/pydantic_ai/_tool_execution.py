@@ -719,8 +719,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             async with aclosing(self._run_strategy()) as events:
                 async for event in events:
                     yield event
-            for part, refusal in self.refused_submissions:
-                self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
             self._raise_if_submission_exhausted()
 
             self._apply_retry_wins()
@@ -734,6 +732,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if self.final_result is not None and not isinstance(self.final_result.output, DeferredToolRequests):
                 self._apply_retry_wins()
             self._raise_if_submission_exhausted()
+            # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
+            for part, refusal in self.refused_submissions:
+                self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
             await self._refuse_output_while_pending()
             self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:

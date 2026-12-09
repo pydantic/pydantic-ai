@@ -47,4 +47,12 @@ def pending_output_refusal(work: int, *, queued: bool, tool_name: str | None) ->
     if queued:
         pending.append('new messages arrived for you')
     again = 'Give your final result again' if tool_name is None else f'Call `{tool_name}` again with your final result'
-    return f'Output not used as the final result - {" and ".join(pending)}. {again} once you have read what follows.'
+    if queued:
+        return (
+            f'Output not used as the final result - {" and ".join(pending)}. {again} once you have read what follows.'
+        )
+    # Nothing follows in this request: the work's result arrives later.
+    return (
+        f'Output not used as the final result - {pending[0]}. {again} once its result has arrived; '
+        'meanwhile you can work on something else.'
+    )

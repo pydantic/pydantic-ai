@@ -12,6 +12,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import Literal
 
 import anyio
@@ -329,7 +330,8 @@ async def test_an_output_while_work_runs_is_refused_and_waits_for_the_work(
     )
     assert refused.content == (
         'Output not used as the final result - work this run started is still running. '
-        'Call `final_result` again with your final result once you have read what follows.'
+        'Call `final_result` again with your final result once its result has arrived; '
+        'meanwhile you can work on something else.'
     )
     assert accepted.outcome == 'success'
     assert emitted.phases == ['started', 'draining', 'drained', 'settled']
@@ -505,7 +507,7 @@ async def test_a_submission_while_work_runs_isnt_processed(emitted: _Emitted):
     )
     assert refused.content == (
         'Output not used as the final result - work this run started is still running. '
-        'Give your final result again once you have read what follows.'
+        'Give your final result again once its result has arrived; meanwhile you can work on something else.'
     )
 
 
@@ -569,24 +571,54 @@ async def test_a_when_idle_result_arrives_with_the_request_after_the_hold(emitte
     assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
 
 
-def test_a_refusal_for_work_still_pending_from_the_last_one_holds_the_request():
-    """The hold applies while any work the previous refusal was for is pending, even if other work changed."""
-    registry = InFlightRegistry([])
-    record = registry._record_refusal  # pyright: ignore[reportPrivateUsage]
+async def test_a_refusal_holds_the_request_while_work_from_the_last_refusal_runs(emitted: _Emitted):
+    """The hold applies while any work the previous refusal was for still runs, even if other work came and went.
 
-    def held() -> bool:
-        return registry._hold_next_request  # pyright: ignore[reportPrivateUsage]
+    The first refusal is for `a` and `b`. `b` then finishes and `c` starts, so the second refusal is for `a` and `c`:
+    `a` is still pending from the first, so the request after it waits for `a`'s result.
+    """
+    seen: list[list[str]] = []
+    b_done = asyncio.Event()
 
-    record(frozenset({'a', 'b'}))
-    assert not held()
-    record(frozenset({'a', 'c'}))
-    assert held()
-    record(frozenset({'d'}))
-    assert not held()
-    record(None)
-    assert not held()
-    record(frozenset({'d'}))
-    assert not held()
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='start_a', args={}), ToolCallPart(tool_name='start_b', args={})]
+            )
+        if len(seen) == 2:
+            b_done.set()
+            return _answer(2)
+        if len(seen) == 3:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start_c', args={}), *_answer(3).parts])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start_a(ctx: RunContext) -> str:
+        async def a() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(a, kind='test', name='a', id='a')
+        return 'started'
+
+    @agent.tool
+    async def start_b(ctx: RunContext) -> str:
+        ctx.in_flight.start(b_done.wait, kind='test', name='b', id='b')
+        return 'started'
+
+    @agent.tool
+    async def start_c(ctx: RunContext) -> str:
+        ctx.in_flight.start(partial(emitted.until, 'draining'), kind='test', name='c', id='c')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    # The request after the second refusal waited for `a`'s result instead of going out at once.
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
 
 
 async def test_a_capability_that_recorded_the_run_before_the_refusal_keeps_the_output():
