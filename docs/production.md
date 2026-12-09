@@ -36,14 +36,14 @@ For systems already running Pydantic AI in production, with their code or case s
 
 ## What it looks like deployed {#architecture}
 
-Where each piece of a production deployment runs, and **who operates it**:
+Where each piece of a production deployment runs, and **who operates it**.
 
-**There is no single shape**, so this is not a list of blessed topologies. Runs begin in the ways described at the top of this page, and the pieces below combine differently for an agent inside a web request, a worker pulling a queue, an internal agent service that your other services call, or an agent with a sandboxed computer of its own. What holds across all of them is the boundaries: which process the agent loop runs in, which state is yours to keep, and which services you depend on.
+**There is no single shape**: runs begin in the ways described at the top of this page, and the pieces below combine differently for an agent inside a web request, a worker pulling a queue, an internal agent service that your other services call, or an agent with a sandboxed computer of its own. What holds across all of them is the boundaries: which process the agent loop runs in, which state is yours to keep, and which services you depend on.
 
 ```mermaid
 flowchart TB
     accTitle: What a Pydantic AI deployment is made of, and who operates each piece
-    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover. In your infrastructure: your database holds each run's Conversation, and a durable engine you operate replays steps after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
+    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover. In your infrastructure: your database holds each run's Conversation, and the durable engine's journal, which is a Temporal or Restate server you operate or just the Postgres or SQLite that DBOS writes to, holds the finished steps your process replays after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
     subgraph proc["Your process, whatever starts it"]
         entry["your web route,<br/>worker or job"]
         agent(["Agent.run()"])
@@ -66,7 +66,7 @@ flowchart TB
     agent -->|"traces"| obs
     entry -->|"stores each run's<br/>Conversation"| db
     caps -->|"shell and file calls"| box
-    engine -->|"replays finished steps<br/>after a crash"| agent
+    engine -->|"the finished steps your<br/>process replays after a crash"| agent
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
 ```
@@ -80,8 +80,8 @@ Everything in the first group is your own Python process, so it scales and fails
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
-| Surviving a crash mid-run | Nothing, a snapshot, or your process plus the engine's journal | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process: DBOS, Absurd and pgtask need only Postgres or SQLite, while a Temporal or Restate server is **yours** to run or to buy as that engine's own cloud | [when the process crashes](#crash) |
-| Cost and loop bounds | Your process | `UsageLimits` is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
+| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process: DBOS, Absurd and pgtask need only Postgres or SQLite, while a Temporal or Restate server is **yours** to run or to buy as that engine's own cloud | [when the process crashes](#crash) |
+| Cost and loop bounds | Your process | [`UsageLimits`][pydantic_ai.usage.UsageLimits] is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
 | Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
 | Evals | Your test runs, and your process for [online evaluation](evals/online-evaluation.md) | Built in (`pydantic-evals`, included in `pydantic-ai`); the datasets and evaluators are **yours** | [testing and evaluating](#quality) |
