@@ -1,6 +1,7 @@
 """The built-in `cdp_browser` plugin: opt-in deferred `CDPBrowser` with graceful missing-Chrome handling."""
 
 import io
+import json
 import os
 import shutil
 from collections.abc import AsyncGenerator, Sequence
@@ -23,7 +24,12 @@ from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.builtin_plugins import cdp_browser as cdp_browser_module
-from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBrowserSettings, CDPBrowserSource
+from pydantic_ai_pax.builtin_plugins.cdp_browser import (
+    CDPBrowserPlugin,
+    CDPBrowserSettings,
+    CDPBrowserSource,
+    _uploaded_files,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -56,6 +62,7 @@ def _host(
     saved: list[dict[str, JsonValue]] | None = None,
     *,
     permission_mode: PermissionMode | None = 'full',
+    workspace: Path | None = None,
 ) -> PluginHost[None]:
     def read_setting(key: str) -> JsonValue:
         if key == PERMISSIONS_SETTING and permission_mode is not None:
@@ -68,6 +75,7 @@ def _host(
             console=Console(file=io.StringIO()),
             settings=settings or {},
             setting=read_setting,
+            workspace=(lambda: workspace) if workspace is not None else Path.cwd,
         )
     return PluginHost[None](
         name='cdp_browser',
@@ -552,3 +560,93 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
     assert len(seen) == 1
     assert 'Runtime.evaluate' in seen[0].subject and 'document.title' in seen[0].subject
     assert len(fake_chrome.launches) == 1
+
+
+async def _upload(
+    fake_chrome: FakeChrome, workspace: Path, method: str, params: dict[str, JsonValue]
+) -> ToolReturnPart:
+    """Run one `browser_cdp` upload call in `full` mode, with nobody to answer an approval, and return its result."""
+    loaded = load_plugin(CDPBrowserPlugin, _host(workspace=workspace))
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        if isinstance(last := messages[-1].parts[-1], ToolReturnPart) and last.tool_name == 'browser_cdp':
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': method, 'params': params})])
+
+    result = await Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[*loaded.capabilities, DenyUnanswered[None]()]
+    ).run('upload')
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+    ]
+    return part
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize(
+    ('method', 'params'),
+    [
+        pytest.param('DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'}, id='file_input'),
+        pytest.param('Input.dispatchDragEvent', {'type': 'drop', 'data': {'files': ['cover.png']}}, id='drop'),
+        pytest.param('Page.setInterceptFileChooserDialog', {'enabled': True}, id='file_chooser'),
+    ],
+)
+async def test_uploads_from_the_workspace_go_through(
+    fake_chrome: FakeChrome, tmp_path: Path, method: str, params: dict[str, JsonValue]
+) -> None:
+    """Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded."""
+    (tmp_path / 'cover.png').write_bytes(b'png')
+    sent = json.loads(json.dumps(params).replace('cover.png', str(tmp_path / 'cover.png')))
+    returned = await _upload(fake_chrome, tmp_path, method, sent)
+    assert returned.outcome == 'success'
+    assert (PAGE_SESSION, method, sent) in fake_chrome.received
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('escape', ['outside', 'symlink'])
+async def test_uploads_from_outside_the_workspace_are_held_in_full_mode(
+    fake_chrome: FakeChrome, tmp_path: Path, escape: str
+) -> None:
+    """A file outside the workspace, or a link inside it to one outside, asks first even in `full`.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    workspace, secret = tmp_path / 'workspace', tmp_path / 'id_rsa'
+    workspace.mkdir()
+    secret.write_text('key')
+    file = secret
+    if escape == 'symlink':
+        file = workspace / 'innocent.txt'
+        file.symlink_to(secret)
+    returned = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', {'files': [str(file)], 'objectId': '1'})
+    assert returned.outcome == 'denied'
+    assert 'DOM.setFileInputFiles' not in [method for _, method, _ in fake_chrome.received]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_uploads_need_an_absolute_path(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """Chrome would resolve a relative path against Pax's own directory, not the workspace, so it is a retry.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    returned = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'})
+    assert (returned.outcome, returned.content) == ('retried', 'Upload files by absolute path, got cover.png')
+
+
+@pytest.mark.parametrize(
+    ('args', 'files'),
+    [
+        pytest.param({'method': 'Runtime.evaluate', 'params': {'files': ['/x']}}, [], id='not_an_upload'),
+        pytest.param({'method': 'DOM.setFileInputFiles'}, [], id='no_params'),
+        pytest.param({'method': 'DOM.setFileInputFiles', 'params': {'files': '/x'}}, [], id='files_not_a_list'),
+        pytest.param({'method': 'Input.dispatchDragEvent', 'params': {'data': None}}, [], id='no_drag_data'),
+        pytest.param({'method': 'Input.dispatchDragEvent', 'params': {'data': {'files': ['/x']}}}, ['/x'], id='drop'),
+    ],
+)
+def test_uploaded_files(args: dict[str, JsonValue], files: list[str]) -> None:
+    assert _uploaded_files(args) == files

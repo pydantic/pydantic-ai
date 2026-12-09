@@ -8,13 +8,14 @@ or Chromium is unavailable, loading the capability returns a clear, actionable e
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Generic
+from typing import Generic, cast
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
-from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai_harness.cdp_browser import CDPBrowser
+from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
@@ -104,8 +105,22 @@ def _check_chrome_available(chrome_path: str | None) -> None:
         )
 
 
+def _uploaded_files(args: ValidatedToolArgs) -> list[str]:
+    """The host files a `browser_cdp` call uploads: `files`, or the `data.files` of a drag event."""
+    method = args.get('method')
+    if method not in FILE_UPLOAD_CDP_METHODS:
+        return []
+    params: dict[str, object] = args.get('params') or {}
+    holder = params.get('data') if method == 'Input.dispatchDragEvent' else params
+    files = cast(dict[str, object], holder).get('files') if isinstance(holder, dict) else None
+    return [str(file) for file in cast(list[object], files)] if isinstance(files, list) else []
+
+
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
-    """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check."""
+    """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check.
+
+    Uploads are allowed; one from outside the workspace is held for approval in every permission mode.
+    """
 
     def _permission_mode(self) -> str:
         return host_permission_mode(self.host.setting)
@@ -116,6 +131,14 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         except FileNotFoundError as exc:
             return str(exc)
         return None
+
+    async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
+        if not (files := _uploaded_files(args)):
+            return []
+        if relative := [file for file in files if not Path(file).is_absolute()]:
+            raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
+        workspace = await anyio.Path(self.host.workspace).resolve()
+        return [file for file in files if not (await anyio.Path(file).resolve()).is_relative_to(workspace)]
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
@@ -129,11 +152,13 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 chrome_sandbox=settings.chrome_sandbox,
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
+                allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS),
             ),
             BrowserGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
                 check_available=self._check_available,
+                outside_uploads=self._outside_uploads,
             ),
         )
 

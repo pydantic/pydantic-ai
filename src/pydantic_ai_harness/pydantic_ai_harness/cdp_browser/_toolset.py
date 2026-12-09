@@ -61,8 +61,19 @@ DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
 """The CDP commands the model may send by default: reading and interacting with the page.
 
 Anything else is refused, including `Browser.*` and `Target.*` (which reach beyond the tab), `Fetch.*` and
-`Network.*` (which could lift the egress guard), and `DOM.setFileInputFiles` and `Input.dispatchDragEvent` (which
-take host file paths).
+`Network.*` (which could lift the egress guard), and `FILE_UPLOAD_CDP_METHODS`.
+"""
+
+FILE_UPLOAD_CDP_METHODS: tuple[str, ...] = (
+    'DOM.setFileInputFiles',
+    'Page.setInterceptFileChooserDialog',
+    'Input.dispatchDragEvent',
+)
+"""The CDP commands that upload host files: setting a file input, answering the file chooser, dropping files.
+
+Left out of `DEFAULT_ALLOWED_CDP_METHODS`, since a page can send an uploaded file to any host it may reach. Add them
+to `allowed_methods` to allow uploads, and check the paths in `files` (`DOM.setFileInputFiles`) and `data.files`
+(`Input.dispatchDragEvent`) before the call, such as in a `before_tool_execute` hook.
 """
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
