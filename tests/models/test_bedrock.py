@@ -2866,7 +2866,11 @@ async def test_bedrock_openai_converse_file_inputs(
         ]
     )
 
-    with pytest.raises(ModelHTTPError) if via_gateway else nullcontext():
+    with (
+        pytest.raises(ModelHTTPError, match=r"status_code: 400.*This model doesn't support documents")
+        if via_gateway
+        else nullcontext()
+    ):
         await agent.run(['Summarize this report.', document])
 
     assert sent[-1]['messages'] == snapshot(
