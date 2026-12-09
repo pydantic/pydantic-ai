@@ -195,7 +195,7 @@ class TestRootAboveTheWorkingDirectory:
         workspace = LocalWorkspaceBackend(project)
 
         discovered = await call_tool([capability], name, {'path': search_path, **arguments}, workspace=workspace)
-        path = discovered.partition(':')[0].partition('  (')[0]
+        path = discovered.removeprefix('[1 matching line in 1 file]\n').partition(':')[0].partition('  (')[0]
         assert path == os.path.relpath(target, project)
 
         decoy = project / target.relative_to(tmp_path)
@@ -239,7 +239,7 @@ class TestRootAboveTheWorkingDirectory:
         workspace = LocalWorkspaceBackend(project)
 
         result = await call_tool([capability], name, arguments, workspace=workspace)
-        path = result.partition(':')[0].partition('  (')[0]
+        path = result.removeprefix('[1 matching line in 1 file]\n').partition(':')[0].partition('  (')[0]
         assert path == 'allowed.txt'
         assert 'content' in await call_tool([capability], 'read_file', {'path': path}, workspace=workspace)
         assert 'protected' in await call_tool(
