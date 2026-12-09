@@ -55,7 +55,14 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
-from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, SubAgentToolset
+from pydantic_ai_harness.sub_agents import (
+    DelegationTasks,
+    ModelOption,
+    SubAgent,
+    SubAgents,
+    SubAgentToolset,
+    TaskControl,
+)
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
@@ -113,6 +120,55 @@ def test_toolset_without_call_counts_rejects_a_delegate_with_max_calls() -> None
             tool_retries=None,
             contain_errors=False,
         )
+
+
+def _standalone_toolset(*, max_calls: int | None, task_control: TaskControl | None = None) -> SubAgentToolset[object]:
+    return SubAgentToolset[object](
+        agents={
+            'worker': SubAgent(
+                Agent[object, str](TestModel(custom_output_text='worker'), name='worker'), max_calls=max_calls
+            )
+        },
+        forward_usage=False,
+        inherit_tools=False,
+        shared_capabilities=[],
+        event_stream_handler=None,
+        tool_name='delegate_task',
+        tool_retries=None,
+        contain_errors=False,
+        call_counts={},
+        task_control=task_control,
+    )
+
+
+def test_toolset_without_call_counts_accepts_a_delegate_without_max_calls() -> None:
+    SubAgentToolset[object](
+        agents={'worker': SubAgent(Agent[object, str](TestModel(), name='worker'))},
+        forward_usage=False,
+        inherit_tools=False,
+        shared_capabilities=[],
+        event_stream_handler=None,
+        tool_name='delegate_task',
+        tool_retries=None,
+        contain_errors=False,
+    )
+
+
+async def test_standalone_toolset_counts_max_calls_itself() -> None:
+    """Without `SubAgents`, the toolset charges `max_calls` in its own `call_counts`."""
+    toolset = _standalone_toolset(max_calls=1)
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), run_id='run')
+    assert await toolset.delegate_task(ctx, 'worker', 'hello') == 'worker'
+    assert 'Delegate budget for' in await toolset.delegate_task(ctx, 'worker', 'hello')
+
+
+async def test_standalone_controlled_toolset_counts_max_calls_itself() -> None:
+    toolset = _standalone_toolset(max_calls=1, task_control=TaskControl())
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), run_id='run')
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            assert await toolset.delegate_task(ctx, 'worker', 'hello') != ''
+            assert 'Delegate budget for' in await toolset.delegate_task(ctx, 'worker', 'hello')
 
 
 async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_model() -> None:
