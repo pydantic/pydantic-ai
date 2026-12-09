@@ -230,7 +230,7 @@ store takes the same connection arguments as the matching step store and can sha
 | Store | Connection |
 | --- | --- |
 | `SqliteConversationStore` | `database=` path or `connection=` |
-| `PostgresConversationStore` | asyncpg-compatible `pool` |
+| `PostgresConversationStore` | asyncpg-compatible `pool`, or `connection=` |
 | `MongoConversationStore` | `client=` or `db_url=`, plus `database=`; needs `[mongodb]` |
 
 - They implement core's `pydantic_ai.conversation_store.ConversationStore`. Use them to keep a conversation between runs:
@@ -240,6 +240,10 @@ store takes the same connection arguments as the matching step store and can sha
   (it checks `Conversation.revision`, which `load` sets and a run carries through). Load it again, and run the
   turn again only if repeating its tool calls is safe.
   `save` advances that revision on the conversation it's given, so keep that object to save again.
+- With `connection=` (a caller-owned `sqlite3.Connection` or asyncpg-compatible connection), every call joins the
+  transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a
+  savepoint: a `ConversationConflict` leaves the transaction usable. Postgres holds a history's lock until that
+  transaction ends, so keep it short, and after a rollback load the conversation again before saving it.
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.
@@ -267,8 +271,8 @@ whose code is in core until v3, but support is per capability:
   `YouResearch`, `Researcher`, `PydanticAIDocs`, `LocalStack`, `Macroscope`, and `BrowserUse` (either
   `session_scope`): their toolsets carry
   no stable id, and passing `id=` to the capability does not reach the toolset.
-- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability (a live
-  browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
+- `PlaywrightBrowser` and `CDPBrowser` raise `UserError` at `Agent(...)` with any durability capability, and when a
+  deprecated wrapper agent such as `TemporalAgent` wraps the agent (a live browser cannot survive replay); a `TrajectoryJudge` without an `id` raises at run start inside a durable
   workflow.
 - `CodeMode` runs but skips its `speculate=` early tool launches. `BackgroundTools`, guardrails,
   `SpendLimits`, `Memory`, `Planning`, `SubAgents`, the sandboxes, and the hosted integrations build
@@ -420,7 +424,8 @@ Gotchas:
   `NonDeterministicExecutionError`; SDK 1.x does not detect a mismatch. Deploy a new published
   version.
 - Checkpoints hold model responses, tool results, and step error messages for the retention period.
-- `ctx.enqueue()` is unavailable inside a durable step. Do not detach work with `asyncio.create_task()`.
+- `ctx.enqueue()` from a tool is carried by its step's checkpoint; inside other durable steps (such as an
+  `event_stream_handler`) it raises. Do not detach work with `asyncio.create_task()`.
 - Budget: 30,000 operations and 100 MB of checkpointed state. Return references, not blobs.
 
 ## AbsurdDurability
@@ -599,6 +604,43 @@ code before it runs, add `ToolGuardrail(guard=lambda call: GuardrailResult.appro
 tools=['author_capability'])` with `output_type=[str, DeferredToolRequests]`. `guidance=''` drops the
 built-in system-prompt guidance. `CapabilityCreation` is not spec-serializable.
 
+## DynamicOutput
+
+Requires the `dynamic-output` extra (`uv add "pydantic-ai-harness[dynamic-output]"`). Gives the model
+`author_output_schema(name, json_schema)`, `list_output_schemas()`, and `deactivate_output_schema(name)`.
+Drafts are lint-checked (valid JSON Schema, root `type: 'object'`, no external `$ref`/`$dynamicRef`
+or extension keywords), compiled into a Pydantic v2 `BaseModel`, verified against an AST allowlist,
+saved to `<directory>/<name>.v<version>.py`, indexed in `manifest.json`, and activated immediately in
+the same run when the agent carries `dynamic_output.placeholder_output_type()` (`ToolOutput[BaseModel]`):
+
+```python {test="skip"}
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import DynamicOutput
+
+dynamic_output = DynamicOutput(directory=Path('.output_models'))
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), dynamic_output],
+    output_type=[str, dynamic_output.placeholder_output_type()],
+)
+```
+
+Gotchas: layers on tool output mode only via `dynamic_output.placeholder_output_type()` (`NativeOutput` and
+`PromptedOutput` have no output tools). Only that instance's placeholder slot is hidden while inactive or
+rewritten to the active model's `snake_case` schema; other output types stay untouched, runs are isolated from
+each other so concurrent runs over one directory do not overwrite each other's in-flight output slot, validation
+errors surface as normal output retries, and other capabilities' output hooks still run. Re-authoring under the
+same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up on the next
+load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
+`await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
+each selected `.py` module (and its symlink target) `'operator'` authority (loading via
+`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
+
 ## Harness capabilities in agent specs
 
 Core resolves spec capability names from a closed built-in registry. A harness class loads only when
@@ -625,7 +667,7 @@ agent = Agent.from_spec(spec, custom_capability_types=[Planning, StepPersistence
 `pydantic-ai-slim[spec]` for YAML). Capability entries take the forms `Name`, `{Name: positional_arg}`,
 or `{Name: {kwargs}}`, and each class's `from_spec` builds the instance. Opted out (they hold callables
 or live agents, and raise `ValueError` if listed): `AWSLambdaDurability`, `AbsurdDurability`,
-`PGTaskDurability`, `CapabilityCreation`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
+`PGTaskDurability`, `CapabilityCreation`, `DynamicOutput`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
 `SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. A spec can set `AskUser`'s
 `answerer`, and with it `timeout`, only to `null`, which pauses the run for the host's answer; an
 `AskUser` with an answerer callable is passed in code. `CompactOnRequest`, `DeduplicateFileReads`,

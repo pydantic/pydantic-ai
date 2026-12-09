@@ -22,12 +22,21 @@ For OpenAI web search, use the Responses API model prefix (`openai-responses:`),
 Set `external_web_access=False` on `WebSearch` or `WebSearchTool` to restrict OpenAI Responses web search to cached
 or indexed content.
 
-For DeepSeek native web search and fetch, use `DeepSeekResponsesModel` with `deepseek-flash`, and pass the complete history back to it to reuse signed page context.
+For DeepSeek native web search and fetch, use `DeepSeekChatModel` or `DeepSeekResponsesModel` with `deepseek-flash`, not the `deepseek:` prefix, and pass the complete history back to reuse signed page context. Beside function tools, DeepSeek can skip the search or the read; use a local fallback with `native=False` there.
 
 Restricting settings (`allowed_domains`, `blocked_domains`, `max_uses`, and `external_web_access=False` on web search;
 the first three on web fetch) are not dropped silently. On a model whose native tool can't apply one that is set
 (Gemini and DeepSeek's `deepseek-flash` web tools apply none), the tool counts as unsupported: a local fallback runs in its place if one is configured, an
-`optional=True` tool is left out, and `UserError` is raised otherwise.
+`optional=True` tool is left out, and `UserError` is raised otherwise. Domain filters set on `WebFetch` itself leave only
+the bundled `local=True` tool as a fallback, because a `local` tool of your own doesn't receive them. With `native=False`, they
+raise `UserError` at construction beside your own tool. To fall back to your own tool, set the filters on the native tool
+only, `WebFetch(native=WebFetchTool(allowed_domains=[...]), local=my_fetch)`, and apply them in `my_fetch` yourself.
+
+When you set a restriction on the capability, set it to the same value on a tool you pass as `native=` or return from a `native=`
+function. Otherwise the capability raises `UserError`. This covers the settings above, `XSearch`'s `allowed_x_handles` and
+`excluded_x_handles`, and `MCP`'s `allowed_tools`. To set a restriction once, keep `native=True`: it builds the native tool from
+the capability's fields. See
+[Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native).
 
 ## Native Tool Defaults
 

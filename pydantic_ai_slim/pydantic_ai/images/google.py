@@ -15,7 +15,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import BinaryImage, ImageUrl, UploadedFile
-from pydantic_ai.models import check_allow_model_requests, download_item
+from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models._decode_errors import map_decode_errors
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
@@ -60,6 +60,8 @@ LatestGoogleImageGenerationModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini image generation models, served identically by the Gemini API and Google Cloud (Vertex AI).
 
@@ -103,7 +105,10 @@ class GoogleImageGenerationSettings(ImageGenerationSettings, total=False):
     # ALL FIELDS MUST BE `google_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
 
     google_image_config: ImageConfigDict
-    """Google image generation configuration, including aspect ratio and image size."""
+    """Google image generation configuration, including aspect ratio and image size.
+
+    `image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on a model known not to serve that size.
+    """
 
 
 # `eq=False`: a model bound to a live provider client compares by identity. `_settings` lives on the
@@ -315,7 +320,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
                     "`ImageUrl(url, media_type='image/png')`."
                 ) from e
             return PartDict(file_data=FileDataDict(file_uri=image.url, mime_type=media_type))
-        downloaded_image = await download_item(image, data_format='bytes')
+        downloaded_image = await _download_item(image, data_format='bytes')
         return PartDict(
             inline_data=BlobDict(
                 data=downloaded_image['data'],

@@ -1072,6 +1072,20 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'supports_json_mode'),
+    [('gemini-3.1-flash-image', True), ('gemini-nano-banana-2.1', False), ('gemini-nano-banana-3', False)],
+)
+def test_google_json_mode_support_by_image_model(model_name: str, supports_json_mode: bool):
+    """Nano Banana models don't honor JSON mode: 3 rejects it and 2.1 answers with an image.
+
+    A unit test, since with the flags off no JSON mode request is ever sent.
+    """
+    model = GoogleModel(model_name, provider=GoogleProvider(api_key='key'))
+    assert model.profile.get('supports_json_schema_output') is supports_json_mode
+    assert model.profile.get('supports_json_object_output') is supports_json_mode
+
+
+@pytest.mark.parametrize(
     'model_name,supports_penalties',
     [
         ('gemini-2.5-flash', True),
@@ -1085,6 +1099,8 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
         ('gemini-3.5-flash-lite', False),
         ('gemini-3.8-flash', False),
         ('gemini-4-argon', False),
+        ('gemini-nano-banana-2.1', False),
+        ('gemini-nano-banana-3', False),
         # An unrecognized name, like a tuned model's endpoint, keeps sending them.
         ('projects/p/locations/l/endpoints/123', True),
     ],
@@ -1150,10 +1166,13 @@ async def test_google_model_safety_settings(allow_model_requests: None, google_p
                 'model_name': 'gemini-1.5-flash',
                 'model_id': 'google:gemini-1.5-flash',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'google',
                 'provider_url': 'https://generativelanguage.googleapis.com/',
                 'canonical_system': 'google',
+                'pricing_provider': None,
                 'provider_details': {
                     'finish_reason': 'SAFETY',
                     'safety_ratings': [

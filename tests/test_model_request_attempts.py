@@ -37,6 +37,7 @@ from pydantic_ai.messages import AgentStreamEvent, ModelRequest, ModelRequestAtt
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
+from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
@@ -76,23 +77,46 @@ class RetrySameModelOnError(AbstractCapability[None]):
 
 
 async def test_prepare_model_request_runs_per_attempt_and_before_model_request_once():
+    """Also pins what `wrap_model_request` sees: `ctx.model_settings` keeps the initially resolved value after
+    the handler returns, and `request_context.model_settings` holds the settings the last attempt passed to the
+    model."""
     before: list[int] = []
     prepared: list[tuple[int, str]] = []
+    wrapped: list[
+        tuple[
+            ModelSettings | RealtimeModelSettings | None,
+            ModelSettings | RealtimeModelSettings | None,
+            ModelSettings | None,
+        ]
+    ] = []
 
     async def record_before(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
         before.append(request_context.attempt)
+        request_context.model_settings = {**(request_context.model_settings or {}), 'temperature': 0.5}
         return request_context
 
     async def record_prepare(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
         prepared.append((request_context.attempt, request_context.model.model_name))
+        request_context.model_settings = {**(request_context.model_settings or {}), 'seed': request_context.attempt}
         return request_context
+
+    async def record_wrap(
+        ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        initial = ctx.model_settings
+        response = await handler(request_context)
+        wrapped.append((initial, ctx.model_settings, request_context.model_settings))
+        return response
 
     calls: list[int] = []
     agent = Agent(
         fails_first(calls),
         deps_type=type(None),
+        model_settings={'max_tokens': 100},
         capabilities=[
-            Hooks[None](before_model_request=record_before, prepare_model_request=record_prepare),
+            Hooks[None](
+                before_model_request=record_before, prepare_model_request=record_prepare, model_request=record_wrap
+            ),
             RetrySameModelOnError(),
         ],
     )
@@ -100,6 +124,7 @@ async def test_prepare_model_request_runs_per_attempt_and_before_model_request_o
     assert result.output == 'hello'
     assert before == [1]
     assert prepared == [(1, 'flaky'), (2, 'flaky')]
+    assert wrapped == [({'max_tokens': 100}, {'max_tokens': 100}, {'max_tokens': 100, 'temperature': 0.5, 'seed': 2})]
     assert calls == [1, 2]
     assert result.usage.requests == 1
 
