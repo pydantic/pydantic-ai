@@ -1,13 +1,11 @@
 # Naming
 
 Check names are what humans and agents refer to when they talk about CI, so they are
-descriptive rather than generic. Two reviewers perform the same role — the
-maintainer-voice standards review, driven by the repo's `AGENTS.md` and
-`agent_docs/*.md` — on different engines and different cadences:
+descriptive rather than generic. `douwebot` performs the maintainer-voice standards review,
+driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 
 | Name | Where | Runs when |
 |------|-------|-----------|
-| `CI Review` | `pydantic-ai-pr-review.md` | when a user with write access or higher **approves** the PR's current head, on applying the **`final-review` label**, or on dispatch, once `CI` has passed on that head. Never in the merge queue. Z.AI Coding Plan engine, submits formal `REQUEST_CHANGES` for verified HIGH or CRITICAL findings, `COMMENT` for incomplete coverage without those findings, and `APPROVE` after complete coverage without them. Same-repo PRs only. |
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
@@ -27,86 +25,10 @@ Removing the approval label cancels in-flight work on a best-effort basis; a can
 
 Unrelated label additions and removals use unique concurrency groups so their no-op runs cannot replace queued review requests.
 
-**They are independent.** Neither reads the other's state, and the label suppresses
-nothing: `douwebot` is an on-demand deep pass on top of `CI Review`, requested when a
-PR warrants a second opinion. Do not reintroduce a gate from one onto the other — the
-previous label-as-switch design left a window in which a push got *neither* reviewer.
-
-`eligibility` skips a request made before `CI` has passed on the head. An approval is
-checked again when `CI` passes; a label or dispatch must be repeated. Nothing removes the
-`final-review` label: to retry a skipped request, remove and reapply it. A head that
-already has a `CI Review` is not reviewed again.
-An approval or `final-review` label requests a review only on a pull request into the default
-branch.
-
-`CI Review` starts on `workflow_run`, `pull_request_review`, `pull_request` (the
-`final-review` label) and `workflow_dispatch`. `workflow_run` and `workflow_dispatch`
-carry no `github.event.pull_request`, so its `eligibility` job resolves the PR, its
-current head and its refs, and every later step —
-including the agent's safe outputs — consumes those as explicit values. Anything you add
-that needs to know which PR this is must read them from `needs.eligibility.outputs`,
-never from `github.event`. For the safe outputs specifically that means frontmatter
-`target:` plus `safe-outputs.needs:` — an out-of-scope `needs.*` expression compiles
-without error and evaluates to the empty string, silently discarding the review.
-
-The `CI Review` agent job queues in the engine concurrency group that
-`shared/engine-zai.md` sets (`queue: max`), so one review runs at a time across all PRs.
-`eligibility` and `provider_health` can therefore decide hours before the model starts.
-Provider health is checked again at agent start; see [Z.AI provider health](#zai-provider-health). The pre-agent step
-`Skip a PR that closed or moved on while queued` writes a `noop` to safe outputs when the
-PR has closed or moved to a new head. The engine's gh-aw harness must exit on a pre-written
-`noop` before it starts the model. gh-aw's `claude_harness.cjs` does this
-(`hasNoopInSafeOutputs`). Any other engine harness, including
-`src/pydantic_ai_harness/gh-aw/pydantic.md`, must do the same, or every stale run
-spends a full review. The `noop` does not skip the `detection` job, which still runs
-one threat-detection pass outside the agent slot. The shim withholds `noop` from the
-`CI Review` model, so this step writes the run's only `noop`. Keep `safe-outputs.noop`
-enabled for it.
-
-`CI Review` requires a formal review from this run on the reviewed head.
-Its completion validator rejects placeholder noops and missing-data signals alone.
-After safe outputs, the [host verifier](shared/review-publication.md) checks GitHub for the exact workflow marker, run URL and head.
-A missing publication fails the workflow and marks the current PR head with its failure label.
-A host-verified closed PR or changed head needs no review and cannot alter the newer head's label.
-
-gh-aw drops its default agent group for a workflow with `pull_request*` triggers, so
 `shared/engine-zai.md` sets `engine.concurrency` for every importer: one agent run at a
 time per workflow. A workflow cannot override it. gh-aw allows one `engine` across a
 workflow and its imports, and strict mode rejects secrets in a workflow's own
 `engine.env`.
-
-## What confines `CI Review` to same-repo PRs
-
-Two different gates, guarding two different things. Neither is redundant, and the
-distinction is the whole point: **`roles:` gates the actor, `eligibility` gates the
-code.**
-
-**`eligibility` is what rejects forks.** It compares the event's head repository
-(`workflow_run.head_repository` or `pull_request.head.repo`) to `github.repository`, and
-then the resolved PR's `isCrossRepository` — and skips on either. That is the check to look
-at when you want to know whether fork code can reach this workflow.
-
-**`roles:` gates who may trigger it, and is not a fork filter.** It compiles to a
-`check_membership` step validating `github.actor`: the actor of the triggering CI run
-under `workflow_run`, and the reviewer or labeler under an approval or label. It does
-exclude external contributors, who have `read`.
-But a collaborator with write access can open a PR from their own fork, and that PR
-passes `roles:` — so `roles:` alone would leave fork code reaching the checkout. No
-workflow reviews a fork PR.
-
-**gh-aw's own `workflow_run` guard is not a fork filter either.** It is emitted whether
-or not `roles:` is set, and asserts the *triggering run* belongs to this repository —
-true of a fork PR, whose `pull_request` CI run is owned by the base repo. It inspects
-`workflow_run.repository`, not `head_repository`. It bounds which runs may start us,
-nothing more.
-
-All three matter because `workflow_run` puts the workflow in base-repository context
-with full access to repository secrets, and the agent job checks out contributor-authored
-code and runs default-branch scripts over it. Weaken any one of them and that checkout starts
-accepting code the remaining gates do not cover. gh-aw will not backstop you: the
-"Restore agent config folders from base branch" step is `CI Review`'s own. It runs after the
-PR-head checkout on every trigger, including `workflow_run`. Under an approval or
-label, GitHub runs the PR's own workflow file and withholds secrets from a fork PR.
 
 ## A custom job named in `if:` must also appear in the prompt
 
@@ -122,10 +44,10 @@ agent skip with it. A job skipped by `if:` reports as success, so the whole thin
 green while never having run.
 
 That is not hypothetical: the former `pydantic-ai-ui-security-review` shipped this way and its
-agent never fired once, reporting false-green on every PR (#6766). `pydantic-ai-pr-review`
-carries the prompt-body reference and a comment saying why. After changing it, check the
-recompiled lock: `activation.needs` must list the job,
-and the job itself must **not** have `needs: activation`.
+agent never fired once, reporting false-green on every PR (#6766). Every remaining Z.AI workflow
+carries the prompt-body reference for `provider_health` and a comment saying why. After changing
+it, check the recompiled lock: `activation.needs` must list the job, and the job itself must
+**not** have `needs: activation`.
 
 # Privileged pull request workflows run only on same-repository branches
 
@@ -392,11 +314,10 @@ with the new commits.
 
 Resolving a thread does not answer it, except that a thread started before 2026-11-27 02:00 UTC needs no reply
 once resolved. `REVIEWER_LOGINS` in `review_gates.py` names the review bots, and receipts tell douwebot,
-`PR Review Checks` and `CI Review` apart on `github-actions[bot]`. On a thread from an unregistered bot, or a
-`github-actions[bot]` thread without one of those receipts, only a reply from a user with write access counts, and the
-`PR Review Gates` run still lists the thread as unregistered. Threads a person starts and
-review-body findings are not checked. `CI Review` findings do not wake the gate yet (#13971), so the status
-reflects them only from the next wake-up.
+`PR Review Checks` and retired gh-aw reviewers (`GH_AW_REVIEWERS`, including `CI Review`) apart on
+`github-actions[bot]`. On a thread from an unregistered bot, or a `github-actions[bot]` thread without one
+of those receipts, only a reply from a user with write access counts, and the `PR Review Gates` run still
+lists the thread as unregistered. Threads a person starts and review-body findings are not checked.
 
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
@@ -556,10 +477,10 @@ the message sets. When the execution file is missing or unreadable, the error sa
 
 # OpenCode falls back from OpenCode Go to the GLM Coding Plan
 
-douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and OpenCode threat detection start every
-OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Console key for the Go workspace. A
-`PR Review Checks` review starts on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces its chain.
+douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
+OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Console key for the Go workspace.
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
 1. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
@@ -590,7 +511,7 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
 
-`PR Review Checks` hands a review on in two more cases, which no other caller does:
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection hand a run on in two more cases:
 
 - An OpenCode Go or Mistral link failed the run with `provider.transport`, `provider.internal`,
   `provider.invalid-output` or `provider.quota`, before or after the run took steps. OpenCode 2.2.5 retries a failed
@@ -657,7 +578,8 @@ report. A Z.AI run sends Z.AI the same content a Go run sends Go. Start any new 
 `run_with_fallback`.
 
 With `LOGFIRE_TOKEN` set, `run_with_fallback` makes each run export OpenCode's spans and logs to Logfire over OTLP.
-douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and `PR Review Checks` set the token. Each
+douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback, `PR Review Checks`, `Community Demand`,
+`Feature Digest`, and threat detection set the token. Each
 run's resource attributes name the repository, `github.run_id`, `github.run_attempt` and `github.job`, then the
 caller's attributes. They end with the run's plan as `opencode_fallback.plan`, and its place in the chain, counting
 from 1, as `opencode_fallback.attempt`. OpenCode's own spans carry no model or plan attribute, so only
@@ -670,20 +592,22 @@ As each run ends, `run_with_fallback` also exports an `OpenCode run` span for it
 `opencode_fallback.provider`, and the run's model as `opencode_fallback.model`. The model tells apart links on one
 provider that run different models, such as two OpenCode Go links of a configured chain. Each span also counts the
 `step_finish` events in the run's stream and the tokens they report,
-every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` and `opencode_fallback.tokens`, a failed
-or handed-over run's included. A run that did not serve has an error status. A run whose answer `PR Review Checks`
-rejected before it handed the review on adds `opencode_fallback.rejected`. A run that took a correction turn adds
+every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` and `opencode_fallback.tokens`,
+plus per-kind `opencode_fallback.input_tokens`, `output_tokens`, `cache_read_tokens` and `reasoning_tokens`, a failed
+or handed-over run's included. A run that did not serve has an error status. A run whose answer the caller
+rejected before it handed the run on adds `opencode_fallback.rejected`. A run that took a correction turn adds
 `opencode_fallback.correction_turn`. A served run with it served the turn's answer, unless the review span's outcome is
 `INCOMPLETE` because the turn reached the time or step budget. When the run's process failed, the span
 adds the error type, status, provider code, Go usage window and retry-after the job log names, as
 `opencode_fallback.error_type`, `opencode_fallback.error_status`, `opencode_fallback.error_code`,
 `opencode_fallback.limit_name` and `opencode_fallback.retry_after_ms`, and whether the stream holds a `step_finish`, as
 `opencode_fallback.step_finish`. Outside the job log, these spans are the only record of how a run the chain moved past
-failed. A `PR Review Checks` review's run spans are children of its review span; every other chain's runs share a trace
-of their own.
+failed. `PR Review Checks`, `Community Demand` and `Feature Digest` run spans are children of their parent span; every
+other chain's runs share a trace of their own.
 
-Threat detection does not set the token. Its `gh-aw.detector.result` span records each detection's usage and outcome,
-and the provider and plan of its last run, which the detector step writes as its `provider` and `plan` outputs.
+Threat detection's `gh-aw.detector.result` span also records each detection's aggregated usage (across OpenCode and
+Vibe attempts via `gh-aw-opencode-detector-usage.json`, falling back to OpenCode streams) and outcome, plus the
+provider and plan of its last run, which the detector step writes as its `provider` and `plan` outputs.
 
 The Coding Plan runs draw on the same account as the gh-aw agent workflows and Pydanty; see
 [Shared Z.AI account limits](#shared-zai-account-limits). `PR Review Checks` starts several reviews per pull request
@@ -691,10 +615,12 @@ in parallel, so one Go limit can move all of them onto the Coding Plan at once.
 
 ## `PR_REVIEW_MODEL_CHAIN` replaces the `PR Review Checks` chain
 
-`PR Review Checks` reads the repository Actions variable `PR_REVIEW_MODEL_CHAIN`. When the variable holds a valid
-chain, each review runs that chain instead of the chain above. No other caller reads the variable. When the variable
-is unset, empty or invalid, or names no secret that is set, the review runs the chain above. An invalid value, or one
-that names no secret that is set, adds a job-log warning that never repeats the value.
+`PR Review Checks`, `Community Demand` (`community-demand.yml`), `Feature Digest` (`feature-digest.yml`), and gh-aw
+threat detection (`gh_aw_opencode_detect.py`) read the repository Actions variable `PR_REVIEW_MODEL_CHAIN`. When the
+variable holds a valid chain, each runs that chain instead of the default chain above. douwebot and `Category Classify`
+still use the default chain. When the variable is unset, empty or invalid, or names no secret that is set, the caller
+runs the default chain above. An invalid value, or one that names no secret that is set, adds a job-log warning that
+never repeats the value.
 
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next review uses the new
 value without a pull request. A user with write access can edit it. Never put a key in the variable: the public job
@@ -946,10 +872,6 @@ The agent job runs every setup step before a step that checks out a PR:
 - `shared/checkout.md` and `pydantic-ai-stale-issues-finder.md` set `checkout.pull-request: false`,
   which drops gh-aw's `Checkout PR branch` step. A sweep stays on the branch it started on, even
   when a dispatch's `aw_context` names a PR.
-- `CI Review` starts on the default branch on every event, and runs that branch's
-  `.github/scripts`. Its pre-agent step `Check out the PR head` is its only checkout of the PR.
-  `Restore agent config folders from base branch` follows it and stands in for the gh-aw step of
-  that name, which compiles only with gh-aw's own PR checkout.
 - Put no setup action, package manager, version manager or workspace script after a step that
   checks out a PR. The `agent-setup-checkout` check of the [policy guard](#policy-guard) enforces it.
 
@@ -957,8 +879,8 @@ The agent job runs every setup step before a step that checks out a PR:
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-zai.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs OpenCode with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan).
-The post-steps check the script out from the default branch and install OpenCode with `setup-douwebot-tools`.
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or the default `opencode-go/deepseek-v4.1-flash` → Z.AI Coding Plan fallback when unset).
+The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
 - The detector sends the prompt gh-aw renders to `GH_AW_PROMPT`. It checks the agent's outputs, never the PR under review.
@@ -1071,8 +993,7 @@ first pre-agent step, before any workspace script runs:
 - A blocked decision fails the agent job before the engine step. Do not write a `noop`
   instead: `detection` runs on any agent output and would still spend a detection pass.
 
-A blocked recheck concludes the run as `failure`. For **CI Review**, `flag_failed_review`
-then labels the PR `ci-review-failed`. Keep `ZAI_API_KEY` in the
+A blocked recheck concludes the run as `failure`. Keep `ZAI_API_KEY` in the
 `provider_health` job, these host steps, the `record` step of the `provider_health_record` job
 below, and the OpenCode threat detection step. gh-aw allows no secret in the agent job's post-steps. The agent container gets no Z.AI
 credential beyond the engine's own.
@@ -1184,10 +1105,6 @@ manual run bypass that matching workflow blocker; it does not close the incident
 Task incidents block only the exact task key in their marker. Manual task keys include
 the run ID, so a fresh dispatch has a new identity and can run with healthy quota
 without `recovery_issue`. This input never closes an incident.
-
-For **CI Review**, provide `aw_context` as JSON with `item_type` set to
-`pull_request` and `item_number` set to the PR number. Verify the fresh run executed
-the agent and model.
 
 For workflow incidents, and task incidents the hourly run does not retire, inspect the
 affected host stage and output, link that evidence to the incident, and close it manually.

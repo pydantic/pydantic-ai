@@ -377,6 +377,8 @@ include = [
     ".github/scripts/test_triage_telemetry.py",
     ".github/scripts/feature_digest.py",
     ".github/scripts/test_feature_digest.py",
+    ".github/scripts/run_triage_chain.py",
+    ".github/scripts/test_triage_chain.py",
     ".github/scripts/agentic_workflow_guard.py",
     ".github/scripts/test_agentic_workflow_guard.py",
     ".github/scripts/weekly_ce_audit.py",
@@ -513,6 +515,7 @@ quote-style = "single"
 ".github/scripts/test_douwebot_usage_limit.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_run.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_result.py" = ["D"]
+".github/scripts/test_triage_chain.py" = ["D"]
 "scripts/test_typecheck_changed.py" = ["D"]
 "scripts/test_check_complexity.py" = ["D"]
 "scripts/test_check_test_waits.py" = ["D"]

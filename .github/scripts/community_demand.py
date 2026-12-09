@@ -29,6 +29,7 @@ from triage_models import AgentItem, agent_items, item_labels, parse_time, snaps
 _IGNORED_DAYS = 14
 _MIN_INTERACTIONS = 3
 _CANDIDATE_LIMIT = 8
+CANDIDATE_LIMIT = _CANDIDATE_LIMIT
 _COMMENT_LIMIT = 20
 _COMMENT_TEXT_LIMIT = 700
 _BODY_TEXT_LIMIT = 2_000

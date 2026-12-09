@@ -38,6 +38,7 @@ from douwebot_opencode_run import (
     AnswerRejected,
     Provider,
     run_with_fallback,
+    step_tokens,
 )
 from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
 from run_pr_review_check import (
@@ -47,7 +48,6 @@ from run_pr_review_check import (
     report_privately,
     run_opencode,
     run_vibe,
-    step_tokens,
     strip_instructions,
     write_context,
 )
@@ -318,7 +318,7 @@ def expire_budget(monkeypatch: pytest.MonkeyPatch) -> list[float]:
         def cancel(self) -> None:
             pass
 
-    monkeypatch.setattr(run_pr_review_check.threading, 'Timer', ImmediateTimer)
+    monkeypatch.setattr(douwebot_opencode_run.threading, 'Timer', ImmediateTimer)
     return budgets
 
 
@@ -541,9 +541,27 @@ def _runs_of(review: dict[str, object], runs: list[dict[str, object]]) -> list[d
 
 
 def _run(
-    provider: Provider, attempt: int, failure: Mapping[str, object], *, steps: int, tokens: int
+    provider: Provider,
+    attempt: int,
+    failure: Mapping[str, object],
+    *,
+    steps: int,
+    tokens: int,
+    input_tokens: int | None = None,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> dict[str, object]:
     """The attributes of a run's span; `failure` names how its process failed, without the attribute prefix."""
+    if input_tokens is None:
+        # `_step(10)` emits 10 input, 1 output and 10 cache-read (total 21); `vibe_export` emits 10/5/20 (total 35).
+        if tokens == 21:
+            input_tokens, output_tokens, cache_read_tokens = 10, 1, 10
+        elif provider.cli == 'vibe' and tokens in (35, 70):
+            factor = tokens // 35
+            input_tokens, output_tokens, cache_read_tokens = 10 * factor, 5 * factor, 20 * factor
+        else:
+            input_tokens = tokens
     return {
         **REVIEW_ATTRIBUTES,
         'github.job': 'review',
@@ -553,6 +571,10 @@ def _run(
         'opencode_fallback.model': provider.model,
         'opencode_fallback.steps': str(steps),
         'opencode_fallback.tokens': str(tokens),
+        'opencode_fallback.input_tokens': str(input_tokens),
+        'opencode_fallback.output_tokens': str(output_tokens),
+        'opencode_fallback.cache_read_tokens': str(cache_read_tokens),
+        'opencode_fallback.reasoning_tokens': str(reasoning_tokens),
         **{f'opencode_fallback.{key}': value for key, value in failure.items()},
     }
 

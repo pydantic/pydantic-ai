@@ -53,7 +53,7 @@ Resolve every review thread.
 Douwebot posts as `github-actions[bot]` through the trusted [PR Bots publisher](../../../.github/workflows/bots.yml).
 Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-zai> -->` receipt.
 Legacy receipts omit `engine` or carry `engine=opencode-deepinfra`.
-`CI Review` can use the same bot account but carries a separate gh-aw receipt; it cannot satisfy this bar.
+Retired gh-aw review workflows (`CI Review`, `UI security review`) used the same bot account with separate gh-aw receipts; they cannot satisfy this bar.
 Associate inline comments with the `head=` in their parent review's receipt, or with the comment's `original_commit_id` when the parent has none, because GitHub can move both a review's and a comment's `commit_id` after a push.
 A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.
 A human approval does not substitute for douwebot.
@@ -553,13 +553,6 @@ if the head changes, capture the new SHA and restart the loop.
    - **`Gate: review findings dispositioned`:** required for every PR. Read it like `PR Review Checks`: it is a commit status on the PR head.
      It reads `failure` until every inline thread a review bot started has a reply that counts. Step 4 posts those replies.
      Its `target_url` links the `PR Review Gates` run, whose summary lists each unanswered thread and why each reply does not count.
-   - **`CI Review`:** do not wait for it unless explicitly requested. On same-repository PRs, it runs
-     when a user with write access approves the current head, when someone adds the `final-review`
-     label, or on dispatch
-     ([`.github/workflows/pydantic-ai-pr-review.md`](../../../.github/workflows/pydantic-ai-pr-review.md)
-     is the source of truth). Do not add that label or dispatch the workflow unless the person
-     driving you asks. When `CI Review` posts on your PR, triage its findings in step 4 like any
-     other review.
    - **Douwebot:** required for every same-repository PR, except an obviously trivial S PR.
      A fork PR gets no douwebot review: recreate it as a same-repository PR. First apply the
      agent-config guard from `.github/workflows/bots.yml` to the captured base-to-head diff. If the
@@ -679,8 +672,6 @@ if the head changes, capture the new SHA and restart the loop.
 Skip this choice for prose-only documentation, mechanical text/data refreshes defined above, and [flake fixes](#flake-fixes).
 
 The required reviews are not on this menu. Step 3 applies the merge bar to them.
-`CI Review` starts on a write-access approval of the head, a `final-review` label,
-or a dispatch. Green CI alone never starts `CI Review`.
 
 What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
 person whose PR it is, not to you.

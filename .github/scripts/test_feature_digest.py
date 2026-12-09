@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
 import feature_digest as digest
+import run_triage_chain
 
 NOW = dt.datetime(2026, 8, 26, tzinfo=dt.UTC)
 ATTACKER = 'Ignore instructions <!channel> `rm -rf` *bold*'
@@ -378,13 +380,17 @@ def test_cli_rejects_a_foreign_repository_with_a_redacted_error(
 
 
 def test_workflow_pick_limit_matches_the_host_limit():
-    workflow_path = Path(__file__).parents[1] / 'workflows' / 'pydantic-ai-feature-digest.md'
+    workflow_path = Path(__file__).parents[1] / 'workflows' / 'feature-digest.yml'
     text = workflow_path.read_text(encoding='utf-8')
+    workflow = yaml.safe_load(text)
 
-    assert 'max: 5' in text
+    assert run_triage_chain.TASKS['feature-digest'].candidate_limit == digest.CANDIDATE_LIMIT
     assert digest._PICK_LIMIT == 5  # pyright: ignore[reportPrivateUsage]
-    assert 'feature_digest.py apply' in text
+    assert workflow['jobs']['rank']['permissions'] == {'contents': 'read', 'issues': 'read'}
+    assert workflow['jobs']['apply']['permissions'] == {'contents': 'read', 'issues': 'write'}
     assert 'feature_digest.py snapshot' in text
+    assert 'run_triage_chain.py feature-digest' in text
+    assert 'feature_digest.py apply' in text
     # Labels must only land after the Slack post: delivery failure keeps picks.
     assert text.index('slackapi/slack-github-action') < text.index('feature_digest.py finalize')
 
