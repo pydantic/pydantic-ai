@@ -604,7 +604,7 @@ report_evaluators:
 Native report evaluators (`ConfusionMatrixEvaluator`, `PrecisionRecallEvaluator`,
 `ROCAUCEvaluator`, `KolmogorovSmirnovEvaluator`) are recognized automatically. For custom report evaluators, pass them via `custom_report_evaluator_types`:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: MyCustomReportEvaluator is your own evaluator" lint="skip"}
 from pydantic_evals import Dataset
 
 dataset = Dataset[str, str, None].from_file(
@@ -616,7 +616,7 @@ dataset = Dataset[str, str, None].from_file(
 Similarly, when saving a dataset with custom report evaluators, pass them to `to_file` so the
 JSON schema includes them:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: dataset comes from your own code" lint="skip"}
 dataset.to_file(
     'test_cases.yaml',
     custom_report_evaluator_types=[MyCustomReportEvaluator],

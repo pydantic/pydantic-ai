@@ -45,7 +45,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
@@ -576,8 +576,13 @@ async def _cleanup_temporal_group(
         # interrupting the source's shielded cleanup. The drain discards the pull's outcome, so read it back to
         # keep propagating a source failure.
         await cancel_and_drain(task, msg='Cancelling group_by_temporal pending task')
-        with suppress(asyncio.CancelledError, StopAsyncIteration):
+        # Not `contextlib.suppress`: on Python 3.12+ it splits an exception group, turning a subclass such as
+        # `FallbackExceptionGroup` into a plain `ExceptionGroup`. This `except` never matches a group,
+        # so one propagates whole.
+        try:
             task.result()
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
     aclose = getattr(aiterator, 'aclose', None)
     if aclose is not None:  # pragma: no branch
         await aclose()
@@ -954,6 +959,17 @@ def dataclasses_no_defaults_repr(self: Any) -> str:
 
     kv_pairs = (f'{f.name}={getattr(self, f.name)!r}' for f in fields(self) if include_field(f))
     return f'{self.__class__.__qualname__}({", ".join(kv_pairs)})'
+
+
+def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
+    """Unpickle a dataclass, filling `default_factory` fields missing from `state`, as in a pickle from before they existed.
+
+    A field with a plain `default` needs nothing: the class attribute stands in for it.
+    """
+    self.__dict__.update(state)
+    for f in fields(self):
+        if f.name not in self.__dict__ and f.default_factory is not MISSING:
+            self.__dict__[f.name] = f.default_factory()
 
 
 def own_annotations(cls: type) -> dict[str, Any]:
@@ -1362,6 +1378,57 @@ def is_google_files_api_url(url: str) -> bool:
     suffixes without a path separator also match.
     """
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
+
+
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be; `is_provider_file_url` matches a URL whose host is longer."""
+
+_PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
+"""Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
+credentials: the Gemini Files API and Cloud Storage."""
+
+
+def is_provider_file_url(url: str) -> bool:
+    """Whether some model may send `url` for its provider to resolve with the application's credentials.
+
+    `sanitize_messages` doesn't know which model will see a client-submitted file URL, so this is the union of the file
+    references every model passes on for its provider to resolve rather than downloading or having fetched publicly.
+    Keep it in step with those models:
+
+    - `GoogleModel` on the Gemini API sends the Files API URLs `is_google_files_api_url` matches as `file_uri`.
+    - `GoogleModel` on Google Cloud, and `GoogleInteractionsModel` on either transport, send every file URL without
+      `force_download` as `file_uri` or `uri`, so Google resolves any reference it owns: a Files API URL in any API
+      version or letter case, a bare `files/<id>` name, and a Cloud Storage object as `gs://` or
+      `https://storage.googleapis.com/`.
+    - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
+
+    So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
+    form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
+        return True
+    # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
+    # rejected before decoding copies it.
+    if len(host) > 12 * _MAX_HOST_LENGTH:
+        return True
+    host = unquote(host)
+    if len(host) > _MAX_HOST_LENGTH:
+        # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
+        return True
+    try:
+        # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
+        # host it resolves to.
+        host = host.encode('idna').decode('ascii')
+    except UnicodeError:
+        return True
+    host = host.rstrip('.').lower()
+    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
 
 
 def host_derived_id(url: str) -> str | None:

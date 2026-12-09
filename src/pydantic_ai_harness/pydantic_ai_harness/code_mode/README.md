@@ -135,7 +135,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model
@@ -252,8 +252,10 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | Final assignment or `None` result with no print output | `{}` |
 | Print output with no final expression or a `None` result | `{"output": "<printed text>"}` |
 | Print output with a plain, non-`None` final expression | `{"output": "<printed text>", "result": <last expression>}` |
-| Multimodal final expression with no print output | Returned natively for model processing |
-| Print output with a multimodal final expression | List with printed text followed by native multimodal content |
+| A tool's file as the final expression, with no print output | Returned natively for model processing |
+| Print output with a tool's file as the final expression | List with printed text followed by the native file |
+
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
