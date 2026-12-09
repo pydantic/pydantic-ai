@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import types
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -24,19 +24,22 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
     ModelRetry,
+    TemplateStr,
     TextPart,
     ToolCallPart,
     __version__,
     _display,
     _version_check,
 )
-from pydantic_ai.agent import AbstractAgent, WrapperAgent
+from pydantic_ai.agent import AbstractAgent, EventStreamHandler, WrapperAgent
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -2076,7 +2079,7 @@ class _OpaqueAgent(AbstractAgent[None, str]):
     """An agent that is neither `Agent` nor `WrapperAgent`; `to_cli()` touches none of its members."""
 
     @property
-    def model(self) -> Any:
+    def model(self) -> Model | KnownModelName | str | None:
         raise NotImplementedError
 
     @property
@@ -2092,7 +2095,7 @@ class _OpaqueAgent(AbstractAgent[None, str]):
         raise NotImplementedError
 
     @description.setter
-    def description(self, value: Any) -> None:
+    def description(self, value: TemplateStr[None] | str | None) -> None:
         raise NotImplementedError
 
     @property
@@ -2100,15 +2103,15 @@ class _OpaqueAgent(AbstractAgent[None, str]):
         raise NotImplementedError
 
     @property
-    def output_type(self) -> Any:
+    def output_type(self) -> OutputSpec[str]:
         raise NotImplementedError
 
     @property
-    def event_stream_handler(self) -> Any:
+    def event_stream_handler(self) -> EventStreamHandler[None] | None:
         raise NotImplementedError
 
     @property
-    def toolsets(self) -> Any:
+    def toolsets(self) -> Sequence[AbstractToolset[None]]:
         raise NotImplementedError
 
     def iter(self, *args: Any, **kwargs: Any) -> Any:
