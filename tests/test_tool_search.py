@@ -165,7 +165,6 @@ with try_import() as anthropic_available:
 with try_import() as openai_available:
     from openai.types.responses import (
         FunctionTool,
-        Response,
         ResponseFunctionToolCall,
         ResponseFunctionToolCallParam,
         ResponseOutputMessage,
@@ -5121,20 +5120,6 @@ async def test_chained_client_tool_search_result_needs_active_tool_search(allow_
     assert [item['type'] for item in request_kwargs['input']] == ['function_call_output']
 
 
-def _text_response(text: str) -> Response:
-    return response_message(
-        [
-            ResponseOutputMessage(
-                id='msg_done',
-                content=[ResponseOutputText(text=text, type='output_text', annotations=[])],
-                role='assistant',
-                status='completed',
-                type='message',
-            )
-        ]
-    )
-
-
 def _withheld_capability_agent(model: OpenAIResponsesModel) -> Agent[None, str]:
     """An agent whose `get_weather` belongs to a `defer_loading` capability that is not loaded, so its schema is withheld."""
     toolset = FunctionToolset[None]()
@@ -5163,10 +5148,22 @@ def _withheld_capability_agent(model: OpenAIResponsesModel) -> Agent[None, str]:
 async def test_openai_client_tool_search_output_omits_withheld_tool(allow_model_requests: None) -> None:
     """A replayed client `tool_search_output` leaves out a tool whose schema this request withholds.
 
-    A unit test because the live API accepts the leaked definition, so a recording would pass either way:
-    only the exact `tool_search_output` item pins that it stays out.
+    A unit test because the exact outgoing `tool_search_output` item pins that the definition stays out
+    more tightly than a recording, which would only add provider acceptance of `tools: []`.
     """
-    mock_client = MockOpenAIResponses.create_mock(_text_response('done'))
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_done',
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
     agent = _withheld_capability_agent(
         OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
     )
@@ -5199,10 +5196,21 @@ async def test_openai_client_tool_search_output_omits_withheld_tool(allow_model_
 async def test_openai_server_tool_search_output_omits_withheld_tool(allow_model_requests: None) -> None:
     """A replayed server `tool_search_output` leaves out a tool whose schema this request withholds.
 
-    A unit test for the same reason as `test_openai_client_tool_search_output_omits_withheld_tool`: the
-    live API accepts the leaked definition, so only the exact item pins that it stays out.
+    A unit test for the same reason as `test_openai_client_tool_search_output_omits_withheld_tool`.
     """
-    mock_client = MockOpenAIResponses.create_mock(_text_response('done'))
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_done',
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
     agent = _withheld_capability_agent(
         OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
     )
