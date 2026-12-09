@@ -35,12 +35,14 @@ with try_import() as imports_successful:
 
     from .test_openai import PushWebSocket, QueuedWebSocket, drain, response_frames, settle
 
-    CONNECTION_TYPES = [
-        pytest.param(OpenAIRealtimeConnection, id='openai'),
-        pytest.param(AzureRealtimeConnection, id='azure'),
-        pytest.param(XaiRealtimeConnection, id='xai'),
-        pytest.param(ElevenLabsRealtimeConnection, id='eleven-realtime'),
-    ]
+    CONNECTION_TYPES.extend(
+        [
+            pytest.param(OpenAIRealtimeConnection, id='openai'),
+            pytest.param(AzureRealtimeConnection, id='azure'),
+            pytest.param(XaiRealtimeConnection, id='xai'),
+            pytest.param(ElevenLabsRealtimeConnection, id='eleven-realtime'),
+        ]
+    )
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai / websockets not installed')
 
