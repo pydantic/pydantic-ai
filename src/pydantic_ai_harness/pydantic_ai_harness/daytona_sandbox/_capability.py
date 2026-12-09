@@ -34,12 +34,12 @@ if TYPE_CHECKING:
 class _SuppliedBackend(DaytonaSandboxBackend):
     """The backend `DaytonaSandbox` built for one run; the capability closes its client when that run ends."""
 
-    def __init__(self, *, run_id: str | None, conversation_id: str | None, **kwargs: Any) -> None:
+    def __init__(self, *, run_id: str | None, create_name: str | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.run_id = run_id
         # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
         # earlier attempt created instead of creating a second one.
-        self._create_name = run_create_name(run_id, conversation_id)
+        self._create_name = create_name
         # Until a run claims it, nothing closes this backend: Temporal builds one per activity and
         # drops it, so its own client closes after each operation instead.
         self._close_after_operation = True
@@ -197,7 +197,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             return None
         return _SuppliedBackend(
             run_id=ctx.run_id,
-            conversation_id=ctx.conversation_id,
+            create_name=run_create_name('daytona', self.id, ctx),
             client=self.client,
             ref=ref,
             snapshot=self.snapshot,

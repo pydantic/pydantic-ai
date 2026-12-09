@@ -389,7 +389,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         )
         # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
         # earlier attempt created instead of creating a second one.
-        backend._create_name = run_create_name(ctx.run_id, ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
+        backend._create_name = run_create_name('modal', self.id, ctx)  # pyright: ignore[reportPrivateUsage]
         return backend
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:

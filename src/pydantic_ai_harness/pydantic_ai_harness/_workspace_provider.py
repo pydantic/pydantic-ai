@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import posixpath
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import anyio
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
+from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
@@ -82,18 +84,22 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
 
 
-def run_create_name(run_id: str | None, conversation_id: str | None) -> str | None:
-    """The name for the sandbox a run creates, or `None` when there is no run to derive it from.
+def run_create_name(provider: str, capability_id: str | None, ctx: RunContext[Any]) -> str | None:
+    """The name for the sandbox `ctx`'s run creates through a capability, or `None` outside a run.
 
     A durable `ensure` that fails after the provider created the sandbox, but before its ref was
     journaled, is retried with a new backend built from the same run context, possibly in another
     worker. A name derived from the run lets that retry find the sandbox by name instead of creating a
-    second one. The IDs are hashed so the name fits the providers' name rules whatever IDs the caller chose.
+    second one. The name is per run, not per conversation, because a sandbox is created per run: a later
+    run reaches it through the `WorkspaceRef` in its message history or `workspace=`, never by name.
+    The provider and the capability's `id` are part of it, so capabilities with different ids in one run
+    get their own sandboxes. Runs given the same `run_id` and `conversation_id` share the sandbox, as a
+    retry of the same run must. The IDs are hashed so the name fits the providers' name rules.
     """
-    if run_id is None:
+    if ctx.run_id is None:
         return None
-    digest = hashlib.sha256(f'{conversation_id or ""}\n{run_id}'.encode()).hexdigest()
-    return f'pydantic-ai-{digest[:32]}'
+    key = json.dumps([provider, capability_id, ctx.conversation_id, ctx.run_id])
+    return f'pydantic-ai-{hashlib.sha256(key.encode()).hexdigest()[:32]}'
 
 
 # asyncio holds only weak references to tasks, so a detached stop needs a strong one until it ends.
