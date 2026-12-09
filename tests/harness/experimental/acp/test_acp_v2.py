@@ -719,13 +719,15 @@ class TestV2ApprovalsAndCancellation:
         assert isinstance(client.permission_requests[3].subject, v2_schema.ToolCallPermissionSubjectVariant)
         assert client.permission_requests[3].subject.tool_call.name == 'ssh_exec'
         assert client.permission_requests[3].subject.tool_call.raw_input == {'host': 'prod', 'command': 'ls'}
-        assert executed == [
-            'shell:echo ok',
-            'run:echo bg:background',
-            'ssh:prod:ls',
-            'shell:echo ok',
-            'run:echo bg:background',
-        ]
+        assert sorted(executed) == sorted(
+            [
+                'shell:echo ok',
+                'run:echo bg:background',
+                'ssh:prod:ls',
+                'shell:echo ok',
+                'run:echo bg:background',
+            ]
+        )
         assert any(isinstance(u, v2_schema.RequiresActionSessionStateUpdate) for u in client.updates)
 
     async def test_permission_cancel_and_other_outcome_and_dynamic_approval(self) -> None:

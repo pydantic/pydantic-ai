@@ -1118,13 +1118,13 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
     ) -> schema.SetSessionModeResponse | None:
         raise acp.RequestError.method_not_found('session/set_mode')
 
-    async def fork_session(
+    async def fork_session(  # pyright: ignore[reportIncompatibleMethodOverride]
         self,
         session_id: str,
         cwd: str,
-        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        cursor_id: str | None = None,
         system_prompt: schema.SystemPrompt | None = None,
         config_options: list[schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2] | None = None,
         **kwargs: object,
