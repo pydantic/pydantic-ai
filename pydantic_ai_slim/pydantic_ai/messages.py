@@ -3814,7 +3814,7 @@ def _delta_source_for_authority(
     return CapabilitySource(capability_id=_lowered_capability_id(instruction_id), authority=authority)
 
 
-def _lowered_capability_id(instruction_id: InstructionId | str | None) -> str:
+def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] | None) -> str:
     """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none."""
     id_text = str(instruction_id) if instruction_id is not None else ''
     return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
@@ -3851,17 +3851,12 @@ def _init_instruction_delta(
 InstructionDeltaPart.__init__ = _init_instruction_delta
 
 
-def _translate_stored_instruction_delta(part: Any) -> Any:
-    """Load a history stored with `authority` in place of `source`, as the matching source.
+def _translate_stored_instruction_delta(stored: dict[str, Any]) -> dict[str, Any]:
+    """A stored part with `authority` in place of `source`, with the matching source instead.
 
     A lowered authority becomes a tagged `CapabilitySource` mapping, so validation checks the level against `Authority`
     as the old field did: a value that isn't one is an error, not a source that renders wrongly.
     """
-    if not isinstance(part, Mapping):
-        return part
-    stored = dict(cast(Mapping[str, Any], part))
-    if 'authority' not in stored or 'source' in stored:
-        return stored
     authority = stored.pop('authority')
     if authority != 'operator':
         stored['source'] = {
