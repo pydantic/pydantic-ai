@@ -68,7 +68,10 @@ _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bo
 
 @contextmanager
 def bind_tool_call_span(span: Span, *, run_id: str | None) -> Generator[None]:
-    """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call, for the span's lifetime."""
+    """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call.
+
+    The binding lasts for the span's lifetime.
+    """
     token = _bound_tool_call.set(_BoundToolCall(span, run_id))
     try:
         yield
@@ -207,11 +210,11 @@ class RunInstrumentation:
 
     These are for capabilities: from a capability hook or a tool a capability contributes. Avoid a capability's
     `for_run`: it runs before the run's tracing settings are final, so a span from there can use a tracer or content
-    setting the run then drops. Every span and decision carries `pydantic_ai.capability.id`, the run's id for the capability using the context, so a
-    trace says which capability did what. Application code, which isn't a capability, uses `logfire.span` or its own
-    tracer instead, and gets a `UserError` here. Without a capability to name, the spans are recorded without the
-    id: in a capability's `for_run` when it has no explicit `id`, as its run id comes later, and inside a durable
-    unit that carries no capability, such as a tool running in a Temporal activity.
+    setting the run then drops. Every span and decision carries `pydantic_ai.capability.id`, the run's id for the
+    capability using the context, so a trace says which capability did what. Application code, which isn't a capability,
+    uses `logfire.span` or its own tracer instead, and gets a `UserError` here. Without a capability to name, the spans
+    are recorded without the id: in a capability's `for_run` when it has no explicit `id`, as its run id comes later,
+    and inside a durable unit that carries no capability, such as a tool running in a Temporal activity.
 
     Attribute names are recorded as passed, not prefixed, so put your own in the capability's own namespace: declare
     [`telemetry_namespace`][pydantic_ai.capabilities.AbstractCapability.telemetry_namespace] on the class (such as
