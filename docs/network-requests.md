@@ -49,7 +49,7 @@ Set `PYDANTIC_AI_NO_VERSION_CHECK` to any value (for example, `PYDANTIC_AI_NO_VE
 
 ## Pydantic AI Harness and Pax
 
-Pydantic AI Harness makes no requests of its own beyond the version check, which reports its version: each capability contacts only the service it's for, once you add it to an agent. Two go a step further than their names might suggest. [`PydanticAIDocs`](harness/pydantic-ai-docs.md#resolution-order) fetches a page from the Pydantic AI repository on GitHub when no local docs checkout has it, and [`PlaywrightBrowser`](harness/playwright.md) downloads Chromium when the browser is missing only if you set `auto_install_chromium=True`.
+Pydantic AI Harness makes no requests of its own (the version check only reports its version): each capability contacts only the service it's for, once you add it to an agent. Two go a step further than their names might suggest. [`PydanticAIDocs`](harness/pydantic-ai-docs.md#resolution-order) fetches a page from the Pydantic AI repository on GitHub when no local docs checkout has it, and [`PlaywrightBrowser`](harness/playwright.md) downloads Chromium when the browser is missing only if you set `auto_install_chromium=True`.
 
 Pax makes the update lookups described [above](#when-it-runs), and otherwise contacts only the model providers, MCP servers, and plugins you set up in it.
 

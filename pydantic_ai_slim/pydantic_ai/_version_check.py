@@ -86,10 +86,9 @@ def start_version_check(cache: VersionCache | None) -> threading.Thread | None:
         # recorded here rather than in a thread: a script whose run finishes at once exits before a
         # daemon thread gets to write it, and would announce the check on every run without ever
         # making it. Without a cache file to remember the announcement in, the check is never made.
-        try:
+        # `RuntimeError` is a home directory `Path.home()` can't determine.
+        with suppress(OSError, RuntimeError):
             _write_cache({'checked_at': None, 'latest': {}})
-        except Exception:
-            pass
         return None
 
     now = time.time()
@@ -279,8 +278,9 @@ def _installer() -> str | None:
             if 'archive-v0' in prefix.parts:
                 return 'uvx'
         return installer if installer in _KNOWN_INSTALLERS else None
-    except Exception:
-        # Best-effort enrichment, like the package versions: left out when it can't be read.
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        # Best-effort enrichment, like the package versions: left out when it can't be read. A metadata
+        # file that isn't valid UTF-8 raises `UnicodeDecodeError`, a `ValueError`.
         return None
 
 
