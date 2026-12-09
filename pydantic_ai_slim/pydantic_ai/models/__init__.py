@@ -497,7 +497,8 @@ class ModelRequestParameters:
     `True` on every request of a run that has a [deferred capability](../../capabilities/on-demand.md) that may
     contribute tools, whether or not the conversation has loaded one: one with a toolset, including an MCP server
     whose tools aren't known until it connects, or a wrapper toolset. A deferred capability that only loads
-    instructions or settings doesn't count. A model that has to declare something up front to take deferred tools later
+    instructions or settings doesn't count. Decided once at the run's first request and kept for the run, so a tool added
+    to a capability mid-run doesn't change it. A model that has to declare something up front to take deferred tools later
     without moving the cached prefix reads it: Anthropic models that take standalone `defer_loading` send a
     placeholder deferred tool, which adds a one-time preamble to the prefix from the first request rather than
     on the request where the first real deferred tool appears. Depends only on the run's configuration, so every

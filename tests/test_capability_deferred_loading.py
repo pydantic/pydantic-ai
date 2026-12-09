@@ -4502,3 +4502,35 @@ async def test_a_callable_description_is_resolved_once_per_step():
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+async def test_may_add_deferred_tools_is_decided_once_per_run():
+    """A tool added mid-run to a deferred instructions-only capability doesn't flip `may_add_deferred_tools`."""
+    notes = Capability[None](id='notes', description='Notes.', instructions='Keep notes.', defer_loading=True)
+    seen: list[bool] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_request_parameters.may_add_deferred_tools)
+        if len(seen) == 1 and not added:
+            return ModelResponse(parts=[ToolCallPart(tool_name='add_tool', args={}, tool_call_id='add')])
+        return make_text_response('done')
+
+    added: list[str] = []
+    agent = Agent(FunctionModel(model_fn), capabilities=[notes])
+
+    @agent.tool_plain
+    def add_tool() -> str:
+        @notes.tool_plain
+        def late_note() -> str:  # pragma: no cover
+            return 'note'
+
+        added.append('late_note')
+        return 'Added.'
+
+    await agent.run('Add a tool.')
+    assert seen == [False, False]
+
+    # A later run decides afresh, now that the capability has a tool.
+    seen.clear()
+    await agent.run('Again.')
+    assert seen == [True]

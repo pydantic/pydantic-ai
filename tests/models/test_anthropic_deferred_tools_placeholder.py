@@ -2,8 +2,9 @@
 
 A run with a deferred capability that may add tools declares a placeholder deferred tool from its first request, so a
 deferred tool that first appears mid-run (a capability load, a tool added by a hook) lands behind it and leaves the
-cached prefix of the earlier requests intact. The placeholder never reaches `ctx.tools` or history, and is left out wherever another
-deferred entry already holds the position or the model can't take `defer_loading`.
+cached prefix of the earlier requests intact. The placeholder never reaches `ctx.tools` or history. It is sent next to
+any deferred tool already declared, and left out only with a native tool-search tool, on a model without standalone
+`defer_loading`, or when every other entry is deferred.
 """
 
 from __future__ import annotations as _annotations
@@ -371,8 +372,7 @@ async def test_anthropic_loading_a_deferred_capability_keeps_the_cached_prefix(
     Cache-behavior check across a capability load, kept for the load path itself (`load_capability` results and the
     `tool_addition` reveal). The capability's tool is already declared deferred from request 1 here, so this passes
     with or without the placeholder; the placeholder's cache benefit is recorded in
-    `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder` (in
-    `test_anthropic_deferred_tools_placeholder.py`), where no tool is deferred on the first request.
+    `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder`, where no tool is deferred on the first request.
     """
     model = anthropic_model('claude-sonnet-5-5', capture=True)
     refunds = Capability[None](

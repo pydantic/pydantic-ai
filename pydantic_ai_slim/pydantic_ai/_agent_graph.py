@@ -1548,6 +1548,13 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     durable replay re-executes the same steps against the same history.
     """
 
+    may_add_deferred_tools: bool | None = dataclasses.field(default=None, repr=False)
+    """Whether the run's deferred capabilities may reveal tools, decided at the run's first model request.
+
+    Kept for the rest of the run, so a tool added to an instructions-only capability mid-run can't change the request
+    prefix. Not persisted: a later run decides afresh from its configuration.
+    """
+
     # Resolved once before the graph starts; never changes during the run.
     workspace: Workspace
     carried_workspace_ref: WorkspaceRef | None = None
@@ -2389,8 +2396,23 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     return [] if loader is None else await loader.catalog(run_context)
 
 
+def _run_may_add_deferred_tools(
+    deps: GraphAgentDeps[Any, Any], run_context: RunContext[Any], deferred_capability_ids: set[str]
+) -> bool:
+    """Decide `may_add_deferred_tools` at the run's first request and reuse it for the rest of the run."""
+    if deps.may_add_deferred_tools is None:
+        deps.may_add_deferred_tools = any(
+            _may_add_deferred_tools(run_context.capabilities[capability_id])
+            for capability_id in deferred_capability_ids
+        )
+    return deps.may_add_deferred_tools
+
+
 def _may_add_deferred_tools(capability: AbstractCapability[Any]) -> bool:
     """Whether a deferred capability may reveal tools, judged from its configuration alone.
+
+    Called once per run, at its first model request (see `GraphAgentDeps.may_add_deferred_tools`), so a tool added to an
+    instructions-only capability mid-run doesn't change the answer.
 
     A capability that only loads instructions or settings contributes no toolset (a `Capability` without tools hands
     over only its own empty function toolset), so it can never reveal a deferred tool. Any toolset it was given may,
@@ -2404,8 +2426,8 @@ def _may_add_deferred_tools(capability: AbstractCapability[Any]) -> bool:
         nonlocal may_add
         if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
             may_add = True
-        if isinstance(leaf, Capability) and not leaf.toolsets and not leaf._function_toolset.tools:  # pyright: ignore[reportPrivateUsage]
-            empty_own_toolsets.append(leaf._function_toolset)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(leaf, Capability) and (own := leaf._empty_own_toolset()) is not None:  # pyright: ignore[reportPrivateUsage]
+            empty_own_toolsets.append(own)
 
     def visit_toolset(toolset: AbstractToolset[Any]) -> None:
         nonlocal may_add
@@ -2477,10 +2499,7 @@ async def _prepare_request_parameters(
         _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(ctx.deps.tool_manager.toolset),
         deferred_capability_ids=deferred_capability_ids,
         deferred_capabilities=await _deferred_capability_catalog(run_context),
-        may_add_deferred_tools=any(
-            _may_add_deferred_tools(run_context.capabilities[capability_id])
-            for capability_id in deferred_capability_ids
-        ),
+        may_add_deferred_tools=_run_may_add_deferred_tools(ctx.deps, run_context, deferred_capability_ids),
         revealed_tool_names=_revealed_tool_names(
             run_context.discovered_tool_names,
             function_tools,
