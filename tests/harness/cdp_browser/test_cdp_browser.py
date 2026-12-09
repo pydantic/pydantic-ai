@@ -1274,7 +1274,7 @@ class TestDeferredLoading:
         pytest.param('Input.dispatchDragEvent', {'data': None}, False, id='no_drag_data'),
         pytest.param('Input.dispatchDragEvent', None, False, id='no_drag_params'),
         pytest.param('Input.dispatchDragEvent', {'data': {'files': ['/x']}}, True, id='drop'),
-        pytest.param('Page.setInterceptFileChooserDialog', {'files': ['/x']}, True, id='chooser'),
+        pytest.param('Page.setInterceptFileChooserDialog', {'files': ['/x']}, False, id='chooser'),
     ],
 )
 async def test_uploads_outside_params(tmp_path: Path, method: str, params: JsonValue, outside: bool):

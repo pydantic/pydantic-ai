@@ -79,10 +79,13 @@ to `allowed_methods` to allow uploads, and check each call with `uploads_outside
 
 
 def _upload_paths(method: str, params: object) -> list[str]:
-    """The host files a `browser_cdp` call uploads: `files`, or the `data.files` of a drag event."""
-    if method not in FILE_UPLOAD_CDP_METHODS:
+    """The host files a `browser_cdp` call uploads: a file input's `files`, or the `data.files` of a drag event."""
+    if method == 'DOM.setFileInputFiles':
+        holder = params
+    elif method == 'Input.dispatchDragEvent':
+        holder = params.get('data') if is_str_keyed_dict(params) else None
+    else:
         return []
-    holder = params.get('data') if is_str_keyed_dict(params) and method == 'Input.dispatchDragEvent' else params
     files = holder.get('files') if is_str_keyed_dict(holder) else None
     return [str(file) for file in files] if is_object_list(files) else []
 
