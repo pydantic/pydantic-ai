@@ -2,7 +2,7 @@
 
 Nothing here starts a browser or Playwright's driver, or reaches the network: the load-time Chromium check gets a
 fake driver, and the browser calls the model makes are ones the egress policy refuses before Chromium would start.
-Tests that need the `playwright` extra import it in their body, so the one about a Pax without it runs everywhere.
+Tests that need the `playwright` extra skip without it, so the one about a Pax without it runs everywhere.
 """
 
 import io
@@ -10,9 +10,9 @@ import sys
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from importlib.util import find_spec
 from pathlib import Path
 
+import anyio
 import pytest
 from pydantic import JsonValue
 from rich.console import Console
@@ -34,10 +34,17 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
+from tests.conftest import try_import
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
+with try_import() as imports_successful:
+    import playwright.async_api
+
+    import pydantic_ai_harness.playwright._toolset as toolset
+    from pydantic_ai_harness.playwright import EgressRequest, PlaywrightBrowser
+
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'browser')
-needs_playwright = pytest.mark.skipif(find_spec('playwright') is None, reason='needs the `playwright` extra')
+needs_playwright = pytest.mark.skipif(not imports_successful(), reason='needs the `playwright` extra')
 
 
 @dataclass
@@ -66,10 +73,6 @@ def chromium(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     The browser tools' own driver fails the test if anything starts it.
     """
-    import playwright.async_api
-
-    import pydantic_ai_harness.playwright._toolset as toolset
-
     executable = tmp_path / 'chrome'
     executable.touch()
     monkeypatch.setattr(playwright.async_api, 'async_playwright', driver_reporting(executable))
@@ -116,8 +119,6 @@ def browse(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 async def test_enabling_gives_the_model_a_browser_that_refuses_private_and_off_list_addresses(
     tmp_path: Path, chromium: Path
 ) -> None:
-    from pydantic_ai_harness.playwright import PlaywrightBrowser
-
     output = io.StringIO()
     declared = BUILTIN.model_copy(update={'settings': {'allowed_domains': ['example.com']}})
     plugins = loader(tmp_path, output, builtin=declared)
@@ -190,8 +191,6 @@ async def test_without_the_extra_enabling_names_the_install_command_and_the_laun
 async def test_a_missing_chromium_is_reported_when_the_capability_loads(
     tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import playwright.async_api
-
     chromium.unlink()
     driver_calls = 0
     fake_driver = driver_reporting(chromium)
@@ -249,8 +248,6 @@ async def test_a_missing_chromium_is_reported_when_the_capability_loads(
 async def test_repeated_loads_check_chromium_once(
     tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import playwright.async_api
-
     driver_calls = 0
     fake_driver = driver_reporting(chromium)
 
@@ -283,9 +280,6 @@ async def test_repeated_loads_check_chromium_once(
 async def test_a_chromium_check_that_fails_stays_quiet_and_is_checked_again(
     tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    import anyio
-    import playwright.async_api
-
     @asynccontextmanager
     async def broken() -> AsyncGenerator[_Driver]:
         if failure == 'driver error':
@@ -452,8 +446,6 @@ async def test_approval_handler_prompts_with_browser_tool_arguments_in_auto(chro
 @needs_playwright
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_settings_forwarded_and_approval_guard_preserved(chromium: Path) -> None:
-    from pydantic_ai_harness.playwright import PlaywrightBrowser
-
     loaded = load_plugin(
         BrowserPlugin,
         _host(
@@ -492,8 +484,6 @@ async def test_settings_forwarded_and_approval_guard_preserved(chromium: Path) -
 @needs_playwright
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_file_and_non_http_urls_are_refused_even_with_block_private_addresses_false(chromium: Path) -> None:
-    from pydantic_ai_harness.playwright import EgressRequest, PlaywrightBrowser
-
     loaded = load_plugin(BrowserPlugin, _host({'block_private_addresses': False}, permission_mode='full'))
     browsers: list[PlaywrightBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, PlaywrightBrowser)]
     [browser] = browsers
