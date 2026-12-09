@@ -623,7 +623,8 @@ runs from the same install, updating would break it, so Pax asks you to quit it 
 
 When a newer build is out, the status row tells you, for example
 `update 0.76.0: /update`. Pax checks once at startup and again when you change channel.
-It shows nothing when you are offline.
+It shows nothing when you are offline, and never checks on its own with
+`PYDANTIC_AI_NO_VERSION_CHECK` or `DO_NOT_TRACK` set.
 
 There are two channels. Pick one with `/set updates.channel`:
 

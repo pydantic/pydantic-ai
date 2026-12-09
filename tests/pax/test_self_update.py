@@ -287,7 +287,7 @@ def _registry(request: httpx.Request) -> httpx.Response:
         200,
         json={
             'pypi': {
-                'pydantic-ai-pax': {'latest': '1.0.0b2'},
+                'pydantic-ai-pax': {'latest': '1.0.0'},
                 'pydantic-ai-slim': {'latest': '99.0.0'},
                 'pydantic-ai-harness': {'latest': '98.0.0'},
                 'other': {'x': 1},
@@ -306,7 +306,7 @@ def test_latest_stable_asks_the_version_check_once_a_day(announced: Path, monkey
         return _registry(request)
 
     transport = httpx.MockTransport(respond)
-    assert latest('stable', transport=transport) == '1.0.0b2'
+    assert latest('stable', transport=transport) == '1.0.0'
     [request] = seen
     assert str(request.url) == VERSION_CHECK_URL
     pax = f'pydantic-ai-pax/{metadata.version("pydantic-ai-pax")}'
@@ -347,6 +347,7 @@ def test_latest_stable_never_asks_the_version_check_before_it_is_announced(versi
         pytest.param(httpx.Response(503), id='unavailable'),
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-slim': {'latest': '2.70.0'}}}), id='no-pax'),
         pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0\x1b[31m'}}}), id='unsafe'),
+        pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0.0b2'}}}), id='pre-release'),
         pytest.param(httpx.Response(200, text='not json'), id='not-json'),
     ],
 )

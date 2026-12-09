@@ -96,8 +96,8 @@ class _PyPIProject(TypedDict):
     info: _ProjectInfo
 
 
-_Version = Annotated[str, StringConstraints(pattern=r'^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$')]
-"""A plain PEP 440 version, the only text from the endpoint the status row prints."""
+_Version = Annotated[str, StringConstraints(pattern=r'^\d+(\.\d+)*$')]
+"""A final release, the only text from the endpoint the status row prints; anything else falls back to PyPI."""
 
 
 class _Release(TypedDict):
