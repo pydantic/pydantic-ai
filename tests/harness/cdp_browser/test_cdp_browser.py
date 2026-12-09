@@ -1294,9 +1294,13 @@ async def test_uploads_outside(tmp_path: Path):
     files = [str(root / 'cover.png'), str(root / 'link'), str(secret), *network]
     outside = await uploads_outside('DOM.setFileInputFiles', {'files': files}, root=root)
     assert outside == [
+        *(OutsideUpload(file, None) for file in network),
         OutsideUpload(str(root / 'link'), secret.resolve()),
         OutsideUpload(str(secret), secret.resolve()),
-        *(OutsideUpload(file, None) for file in network),
+    ]
+    # Code Mode passes a tuple, which Chrome receives as a JSON array.
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': (str(secret),)}, root=root) == [
+        OutsideUpload(str(secret), secret.resolve())
     ]
     assert await uploads_outside('Runtime.evaluate', {'files': [str(secret)]}, root=root) == []
     with pytest.raises(ModelRetry, match='by absolute path'):

@@ -27,7 +27,7 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
-from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
+from pydantic_ai_harness._typeguards import is_object_list_or_tuple, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
@@ -87,7 +87,8 @@ def _upload_paths(method: str, params: object) -> list[str]:
     else:
         return []
     files = holder.get('files') if is_str_keyed_dict(holder) else None
-    return [str(file) for file in files] if is_object_list(files) else []
+    # A tuple, as Code Mode passes, reaches Chrome as a JSON array too.
+    return [str(file) for file in files] if is_object_list_or_tuple(files) else []
 
 
 @dataclass(frozen=True)
@@ -114,14 +115,15 @@ async def uploads_outside(method: str, params: object, *, root: Path) -> list[Ou
         return []
     if any('\x00' in file for file in files):
         raise ModelRetry('Upload paths must not contain NUL characters')
-    if relative := [file for file in files if not Path(file).is_absolute()]:
+    # Either separator, as Windows reads `/\server`, and on every OS, so no host resolves one.
+    network = [file for file in files if file[:2].replace('/', '\\') == '\\\\']
+    local = [file for file in files if file not in network]
+    if relative := [file for file in local if not Path(file).is_absolute()]:
         raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
     workspace = await anyio.Path(root).resolve()
-    outside: list[OutsideUpload] = []
-    for file in files:
-        if file[:2].replace('/', '\\') == '\\\\':  # Either separator, as Windows reads `/\server`.
-            outside.append(OutsideUpload(file, None))
-        elif not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
+    outside = [OutsideUpload(file, None) for file in network]
+    for file in local:
+        if not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
             outside.append(OutsideUpload(file, resolved))
     return outside
 
