@@ -23,7 +23,7 @@ import pytest
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
-from pydantic_ai.in_flight import InFlightRegistry
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
@@ -1297,7 +1297,7 @@ class TestSpeculationInFlight:
                 raise
             return query  # pragma: no cover - never reached, the launch only ends by cancellation
 
-        works: list[Any] = []
+        works: list[InFlightWork] = []
         with anyio.CancelScope() as scope:
             async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
                 run_capability,
