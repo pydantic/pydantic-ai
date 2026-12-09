@@ -103,7 +103,10 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
 
 
 async def test_a_turn_leaves_the_shared_codex_provider_open(tmp_path: Path) -> None:
-    """The process owns each Codex provider: `/accounts` usage still reaches it after a turn on its model ends."""
+    """The process owns each Codex provider: `/accounts` usage still reaches it after a turn on its model ends.
+
+    Not a VCR test: a cassette records the requests sent, not whether a provider client stayed open.
+    """
     process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'a')
     model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex:gpt-5')
