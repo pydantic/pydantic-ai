@@ -689,6 +689,17 @@ async def test_uploads_need_an_absolute_path(fake_chrome: FakeChrome, tmp_path: 
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_uploads_refuse_nul_characters(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """Windows path resolution and Chrome read a path with a NUL in it differently, so it is a retry.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    drop: dict[str, JsonValue] = {'type': 'drop', 'x': 1, 'y': 1, 'data': {'files': [f'/secret\x00/../{tmp_path}/a']}}
+    returned, _ = await _upload(fake_chrome, tmp_path, 'Input.dispatchDragEvent', drop)
+    assert (returned.outcome, returned.content) == ('retried', 'Upload paths must not contain NUL characters')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_network_paths_ask_before_being_resolved(
     fake_chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

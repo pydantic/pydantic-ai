@@ -129,6 +129,9 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
         if not (files := upload_paths(str(args.get('method')), args.get('params'))):
             return []
+        # Path resolution and Chrome would read a path with a NUL in it differently.
+        if any('\x00' in file for file in files):
+            raise ModelRetry('Upload paths must not contain NUL characters')
         if relative := [file for file in files if not Path(file).is_absolute()]:
             raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
         workspace = await anyio.Path(self.host.workspace).resolve()
