@@ -54,6 +54,7 @@ def limited_script(command: str, limit: int | None) -> str:
 _EXIT_CODE_PREFIX = '[exit code: '
 _FILE_LIMIT_EXCEEDED_PREFIX = '[File-size limit exceeded: '
 _FILE_LIMIT_FAILED_PREFIX = '[Command failed with '
+_TIMEOUT_PREFIX = '[Command timed out after '
 JOB_DIR_CLEANUP_DENIED = '[job directory not removed: permission denied]'
 
 
@@ -70,14 +71,27 @@ def format_exit_code(exit_code: int, limit: int | None) -> str:
     return f'{_EXIT_CODE_PREFIX}{exit_code}]{file_limit_status(exit_code, limit)}'
 
 
+def format_timeout(timeout: float) -> str:
+    """Format the timeout trailer appended by `run_command`."""
+    return f'{_TIMEOUT_PREFIX}{timeout}s]'
+
+
 _EXIT_CODE_RE = re.compile(
     rf'(?:^|\n){re.escape(_EXIT_CODE_PREFIX)}(-?\d+)\]'
     rf'(?:\n(?:{re.escape(_FILE_LIMIT_EXCEEDED_PREFIX)}|{re.escape(_FILE_LIMIT_FAILED_PREFIX)})[^\]\n]*\])?'
     rf'(?:\n{re.escape(JOB_DIR_CLEANUP_DENIED)})?\Z'
 )
+_TIMEOUT_RE = re.compile(rf'(?:^|\n){re.escape(_TIMEOUT_PREFIX)}[^\]\n]+\]\Z')
 
 
-def parse_exit_code(output: str) -> int | None:
-    """Extract the trailing exit code appended by `format_exit_code`, or `None` when none is present."""
-    match = _EXIT_CODE_RE.search(output)
-    return int(match.group(1)) if match is not None else None
+def parse_exit_code(output: str, *, default_zero: bool = False) -> int | None:
+    """Extract the trailing exit code appended by `format_exit_code`, or `None` when none is present.
+
+    When `default_zero` is `True` (for `run_command`, which omits the trailer on exit 0),
+    returns `0` unless a timeout trailer is present.
+    """
+    if (match := _EXIT_CODE_RE.search(output)) is not None:
+        return int(match.group(1))
+    if default_zero and _TIMEOUT_RE.search(output) is None:
+        return 0
+    return None

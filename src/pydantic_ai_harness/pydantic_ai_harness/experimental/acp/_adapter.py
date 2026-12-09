@@ -63,7 +63,6 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     ToolCallPresentation,
     ToolCallPresenter,
     absolutize,
-    bound_title,
     default_coding_presenter,
 )
 from pydantic_ai_harness.experimental.acp._serialize import (
@@ -89,6 +88,22 @@ DEFAULT_VERSION = '0.1.0'
 
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
+# Maximum JSON-escaped byte length for a tool-call title (keeps notifications well below the
+# client's stdio read buffer even for multi-line heredocs or large search patterns).
+_MAX_TITLE_BYTES = 200
+_TITLE_ELLIPSIS = '...'
+
+
+def _bound_title(text: str) -> str | None:
+    """Collapse a tool-call title to one line and cap its JSON-escaped byte length."""
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    first = lines[0]
+    chunk = next(chunk_text(first, budget=_MAX_TITLE_BYTES - len(_TITLE_ELLIPSIS)))
+    if len(chunk) < len(first) or len(lines) > 1:
+        return f'{chunk}{_TITLE_ELLIPSIS}'
+    return first
 
 
 def _raw_input(call: ToolCallPart) -> object:
@@ -138,6 +153,7 @@ def _output_text(raw_output: object) -> str | None:
 
 def _terminal_exit_code(
     tool_call_id: str,
+    tool_name: str,
     status: schema.ToolCallStatus,
     raw_output: object,
     recorded: dict[str, int | None],
@@ -146,7 +162,7 @@ def _terminal_exit_code(
     if tool_call_id in recorded:
         return recorded[tool_call_id]
     if status == 'completed' and isinstance(raw_output, str):
-        return parse_exit_code(raw_output)
+        return parse_exit_code(raw_output, default_zero=tool_name == 'run_command')
     return None
 
 
@@ -913,7 +929,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         """
         presentation = self._tool_presenter(call)
         presentation = absolutize(presentation, cwd) if presentation is not None else ToolCallPresentation()
-        title = bound_title(presentation.title) if presentation.title is not None else None
+        title = _bound_title(presentation.title) if presentation.title is not None else None
         return _ToolCallFields(
             title=title or call.tool_name,
             kind=presentation.kind or default_kind,
@@ -958,6 +974,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self,
         turn: _TurnState,
         tool_call_id: str,
+        tool_name: str,
         status: schema.ToolCallStatus,
         raw_output: object,
     ) -> dict[str, object]:
@@ -971,7 +988,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             and (text := _output_text(raw_output)) is not None
         ):
             meta['terminal_output'] = {'terminal_id': tool_call_id, 'data': text}
-        exit_code = _terminal_exit_code(tool_call_id, status, raw_output, turn.terminal_exit_codes)
+        exit_code = _terminal_exit_code(tool_call_id, tool_name, status, raw_output, turn.terminal_exit_codes)
         meta['terminal_exit'] = {'terminal_id': tool_call_id, 'exit_code': exit_code}
         return meta
 
@@ -1034,7 +1051,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         content: list[ToolCallContent] | None = None
         field_meta: dict[str, object] | None = None
         if part.tool_call_id in turn.terminal_calls:
-            field_meta = self._terminal_result_meta(turn, part.tool_call_id, status, raw_output)
+            field_meta = self._terminal_result_meta(turn, part.tool_call_id, part.tool_name, status, raw_output)
         elif part.tool_call_id not in turn.calls_with_content:
             if (text := _output_text(raw_output)) is not None:
                 content = [acp.tool_content(acp.text_block(text))]

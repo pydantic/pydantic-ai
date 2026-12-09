@@ -2413,9 +2413,10 @@ class TestDefaultCodingPresenter:
         assert [loc.path for loc in presentation.locations] == ['src']
 
     def test_search_without_path_has_no_location(self) -> None:
-        presentation = default_coding_presenter(_tool_call('search_files', {'pattern': 'TODO'}))
+        presentation = default_coding_presenter(_tool_call('search_files', {'pattern': r'foo\d+'}))
         assert presentation is not None
         assert presentation.kind == 'search'
+        assert presentation.title == r"Search 'foo\d+'"
         assert presentation.locations == ()
 
     def test_create_directory_yields_other_kind(self) -> None:
@@ -3129,7 +3130,7 @@ class TestDisplayTerminalOutput:
         assert done['c-ok'].content is None
         assert done['c-ok'].field_meta == {
             'terminal_output': {'terminal_id': 'c-ok', 'data': 'ok\n'},
-            'terminal_exit': {'terminal_id': 'c-ok', 'exit_code': None},
+            'terminal_exit': {'terminal_id': 'c-ok', 'exit_code': 0},
         }
         assert done['c-err'].field_meta == {
             'terminal_output': {'terminal_id': 'c-err', 'data': '[exit code: 0]\nboom\n[exit code: 2]'},
@@ -3151,13 +3152,13 @@ class TestDisplayTerminalOutput:
         }
         assert done['c-prose'].field_meta == {
             'terminal_output': {'terminal_id': 'c-prose', 'data': '[exit code: 2] details'},
-            'terminal_exit': {'terminal_id': 'c-prose', 'exit_code': None},
+            'terminal_exit': {'terminal_id': 'c-prose', 'exit_code': 0},
         }
         assert done['c-timeout'].field_meta == {
             'terminal_output': {'terminal_id': 'c-timeout', 'data': '[stdout]\npartial\n[Command timed out after 30s]'},
             'terminal_exit': {'terminal_id': 'c-timeout', 'exit_code': None},
         }
-        assert done['c-empty'].field_meta == {'terminal_exit': {'terminal_id': 'c-empty', 'exit_code': None}}
+        assert done['c-empty'].field_meta == {'terminal_exit': {'terminal_id': 'c-empty', 'exit_code': 0}}
         assert done['c-json'].field_meta == {
             'terminal_output': {'terminal_id': 'c-json', 'data': '{\n  "ok": true\n}'},
             'terminal_exit': {'terminal_id': 'c-json', 'exit_code': None},

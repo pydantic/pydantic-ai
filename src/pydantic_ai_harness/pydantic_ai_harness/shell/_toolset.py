@@ -30,6 +30,7 @@ from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, 
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
     format_exit_code,
+    format_timeout,
     limited_script,
     validate_byte_limit,
     validate_file_limit,
@@ -539,7 +540,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             )
             interrupted = False
         except WorkspaceTimeoutError as exc:
-            return _labelled(exc.stdout, exc.stderr, empty=None, trailer=f'[Command timed out after {timeout}s]')
+            return _labelled(exc.stdout, exc.stderr, empty=None, trailer=format_timeout(timeout))
         finally:
             if interrupted:
                 await self._remove_staged_cwd(ctx, marker)

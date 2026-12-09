@@ -23,12 +23,6 @@ from acp import schema
 
 from pydantic_ai._utils import is_list, is_str_dict
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai_harness.experimental.acp._serialize import chunk_text
-
-# Maximum JSON-escaped byte length for a tool-call title (keeps notifications well below the
-# client's stdio read buffer even for multi-line heredocs or large search patterns).
-_MAX_TITLE_BYTES = 200
-_TITLE_ELLIPSIS = '...'
 
 # The tool-call content variants ACP accepts on a `session/update` (inline content, a file
 # diff, or a reference to a live terminal).
@@ -101,18 +95,6 @@ def _present_file_info(args: Mapping[str, object]) -> ToolCallPresentation | Non
     if path is None:
         return None
     return ToolCallPresentation(kind='read', title=f'File info {path}', locations=(_location(path),))
-
-
-def bound_title(text: str) -> str | None:
-    """Collapse a tool-call title to one line and cap its JSON-escaped byte length."""
-    lines = text.strip().splitlines()
-    if not lines:
-        return None
-    first = lines[0]
-    chunk = next(chunk_text(first, budget=_MAX_TITLE_BYTES - len(_TITLE_ELLIPSIS)))
-    if len(chunk) < len(first) or len(lines) > 1:
-        return f'{chunk}{_TITLE_ELLIPSIS}'
-    return first
 
 
 def _edit_diffs(path: str, args: Mapping[str, object]) -> tuple[schema.FileEditToolCallContent, ...] | None:
@@ -192,8 +174,8 @@ def _present_search(args: Mapping[str, object], *, verb: str) -> ToolCallPresent
         return None
     path = _nonempty_str(args, 'path')
     locations = (_location(path),) if path is not None else ()
-    title = f'{verb} {pattern!r} in {path}' if path is not None else f'{verb} {pattern!r}'
-    return ToolCallPresentation(kind='search', title=bound_title(title), locations=locations)
+    title = f"{verb} '{pattern}' in {path}" if path is not None else f"{verb} '{pattern}'"
+    return ToolCallPresentation(kind='search', title=title, locations=locations)
 
 
 def _present_grep(args: Mapping[str, object]) -> ToolCallPresentation | None:
@@ -211,7 +193,7 @@ def _present_run(args: Mapping[str, object]) -> ToolCallPresentation | None:
     # ACP clients such as Zed render an `execute` call's `title` directly as the command preview
     # and hide `raw_input`, so putting the command text in `title` makes it visible at start and
     # during approval prompts.
-    return ToolCallPresentation(kind='execute', title=bound_title(command))
+    return ToolCallPresentation(kind='execute', title=command)
 
 
 def _present_command_ref(args: Mapping[str, object], *, verb: str) -> ToolCallPresentation | None:
