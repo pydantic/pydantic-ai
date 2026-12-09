@@ -1447,6 +1447,25 @@ class TestCDPBrowserProfile:
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='Chrome locks a profile with a file there, not a link')
+    async def test_a_profile_a_running_chrome_holds_is_left_unchanged(self, chrome: FakeChrome, tmp_path: Path):
+        """A Chrome that wrote no `DevToolsActivePort`, such as one a person started, keeps its files."""
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default' / 'Service Worker').mkdir(parents=True)
+        (profile / 'SingletonLock').symlink_to(f'{socket.gethostname()}-{os.getpid()}')
+        with pytest.raises(RuntimeError, match=rf'A Chrome \(PID {os.getpid()}\) is running on'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert (profile / 'Default' / 'Service Worker').is_dir() and chrome.launches == []
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='Chrome locks a profile with a file there, not a link')
+    # 4194305 is above Linux's and macOS's highest PID, so no process has it.
+    @pytest.mark.parametrize('target', ['elsewhere-1', 'not-a-pid', f'{socket.gethostname()}-4194305'])
+    async def test_a_stale_profile_lock_is_ignored(self, chrome: FakeChrome, tmp_path: Path, target: str):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'SingletonLock').symlink_to(target)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
     async def test_a_launch_resets_the_site_state_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
         profile = claimed_profile(tmp_path / 'profile')
         kept = {'browser': {'theme': 'dark'}}

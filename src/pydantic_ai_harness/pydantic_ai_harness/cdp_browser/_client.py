@@ -25,6 +25,7 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 
 A kept profile (`user_data_dir`) relies on more, checked on Chrome for Testing 159:
 
+- On Linux and macOS, a running Chrome keeps `SingletonLock` in its profile directory, a link to `<hostname>-<pid>`.
 - `SystemInfo.getProcessInfo` lists one `type: 'browser'` entry, whose `id` is the browser process's PID.
 - A sub-profile's `Preferences`, and on macOS and Windows its `Secure Preferences`, hold the `SITE_STATE` keys:
   site permissions in `profile.content_settings.exceptions`, their defaults in
@@ -175,6 +176,7 @@ async def launch_chrome(
         profile = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-')))
     else:
         profile = user_data_dir
+        await anyio.to_thread.run_sync(check_unlocked, profile)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
         await anyio.to_thread.run_sync(reset_site_state, profile)
@@ -374,6 +376,19 @@ def process_alive(pid: int) -> bool:
         # Another user's process holds a reused id: the launcher ran as us, since `check_private` passed.
         return False
     return True
+
+
+def check_unlocked(profile: Path) -> None:
+    """Refuse a profile a running Chrome holds, whose files a launch would otherwise reset under it.
+
+    Chrome's `SingletonLock` links to `<hostname>-<pid>`; one left by a Chrome that crashed is ignored, as Chrome does.
+    """
+    try:
+        host, _, pid = os.readlink(profile / 'SingletonLock').rpartition('-')
+    except OSError:
+        return
+    if host == socket.gethostname() and pid.isdigit() and process_alive(int(pid)):
+        raise RuntimeError(f'A Chrome (PID {pid}) is running on {profile}: close it, or use another `user_data_dir`.')
 
 
 def make_private_dirs(path: Path) -> None:
