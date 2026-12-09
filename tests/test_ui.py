@@ -2259,7 +2259,7 @@ async def test_reinject_system_prompt_replace_lowers_foreign_prompts_and_keeps_m
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Hi', 'Go', 'Mid-run steering'])
 
 
-async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agent_without_one():
+async def test_reinject_system_prompt_replace_lowers_history_prompts_for_an_agent_without_one():
     """An agent without a system prompt of its own still has the history's replaced, here by nothing of its own.
 
     The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
