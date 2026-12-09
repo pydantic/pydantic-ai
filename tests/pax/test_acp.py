@@ -840,6 +840,8 @@ async def test_pax_acp_speaks_v2_over_stdio(tmp_path: Path) -> None:
                 receipt_seen = True
         assert any(u.get('sessionUpdate') == 'state_update' and u.get('state') == 'running' for u in notifications)
         assert any(u.get('sessionUpdate') == 'agent_message_chunk' for u in notifications)
+        # Rejected execute calls must never open a phantom terminal or stream denial text as terminal output.
+        assert not any(u.get('sessionUpdate') in ('terminal_update', 'terminal_output_chunk') for u in notifications)
         assert notifications[-1].get('stopReason') == 'end_turn'
     finally:
         process.stdin.close()

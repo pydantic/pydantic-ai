@@ -29,6 +29,7 @@ from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from acp.experimental.v2.client import ClientSideConnection as V2ClientSideConnection
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 
 
@@ -118,15 +119,19 @@ class V2WireClient:
     def __init__(
         self,
         decider: Callable[[v2_schema.RequestPermissionRequest], v2_schema.RequestPermissionResponse] | None = None,
+        on_update: Callable[[v2_schema.SessionUpdate], None] | None = None,
     ) -> None:
         self.updates: list[v2_schema.SessionUpdate] = []
         self.permission_requests: list[v2_schema.RequestPermissionRequest] = []
         self._decider = decider
+        self._on_update = on_update
         self._idle_event = asyncio.Event()
         self._idle_count = 0
 
     async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
         self.updates.append(update)
+        if self._on_update is not None:
+            self._on_update(update)
         if isinstance(update, v2_schema.IdleSessionStateUpdate):
             self._idle_count += 1
             self._idle_event.set()
@@ -155,7 +160,9 @@ class V2WireClient:
             outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='allow_once')
         )
 
-    async def wait_for_idle(self, *, count: int = 1, timeout: float = 10.0) -> v2_schema.IdleSessionStateUpdate:
+    async def wait_for_idle(
+        self, *, count: int = 1, timeout: float = READINESS_WAIT_TIMEOUT
+    ) -> v2_schema.IdleSessionStateUpdate:
         async with asyncio.timeout(timeout):
             while self._idle_count < count:
                 self._idle_event.clear()

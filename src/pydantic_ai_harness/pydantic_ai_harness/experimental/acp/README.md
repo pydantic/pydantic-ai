@@ -168,7 +168,7 @@ def session_config(session: ACPSession) -> ACPSessionConfig[None]:
 
 Each helper returns a core `Toolset` capability wrapping the client-backed toolset. Pass it in `capabilities`, not `toolsets`. To use a bare toolset directly, construct `ACPFileSystemToolset` or `ACPTerminalToolset` instead. These wrappers add no telemetry spans; core already traces their tool calls.
 
-Each helper returns `None` when the client did not advertise the capability, so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering (next section) is identical. `acp_terminal` runs the command in the editor's environment and returns its captured output (see [Limitations](#cancellation-and-limitations)).
+Each helper returns `None` when the client did not advertise the capability (including on ACP v2, which removed client-side `fs/*` and `terminal/*` RPCs), so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering (next section) is identical. `acp_terminal` runs the command in the editor's environment and returns its captured output (see [Limitations](#cancellation-and-limitations)).
 
 If a client advertises filesystem reads but not writes, `acp_filesystem` keeps editor-native reads and sends writes through the session's workspace (`ACPSessionConfig.workspace`), bounded by `session.cwd`; without one, they go to this machine at `session.cwd`. Use this only when that workspace shares the editor's disk; for a remote editor, those writes land on the agent's side.
 
@@ -240,7 +240,7 @@ To advertise ids Pydantic AI's `infer_model` does not understand (for example OA
 
 ## Token usage
 
-Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. This is an UNSTABLE ACP field, so clients that don't support it simply ignore it.
+Each completed turn reports its token counts (input/output/total, plus cached tokens), summed across any approval pauses. On ACP v1 this is carried on `PromptResponse` (an UNSTABLE field that clients without support ignore); on ACP v2 `PromptResponse` returns the immediate receipt (`message_id`) and token usage is reported on the terminal `idle` `state_update`.
 
 ## Cancellation and limitations
 

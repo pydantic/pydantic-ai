@@ -9,9 +9,11 @@ import logging
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
+import anyio
 import pytest
 from acp import RequestError, schema as v1_schema
 from acp.experimental import v2
+from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
@@ -48,10 +50,14 @@ from pydantic_ai_harness.experimental.acp import (
     ToolCallPresentation,
     acp_filesystem,
     acp_terminal,
+    chain_presenters,
     create_acp_router,
+    default_coding_presenter,
     run_acp_stdio,
 )
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import no_leaked_tasks
 from tests.harness.experimental.acp._wire import V2WireClient, wire_router_v1, wire_router_v2, wire_v2_agent
 
 _CLIENT_INFO = v2_schema.Implementation(name='test-client', version='1.0.0')
@@ -352,7 +358,7 @@ class TestV2ToolsAndTerminalStreaming:
         calls = [
             DeltaToolCall(
                 name='edit_file',
-                json_args=json.dumps({'path': '/ws/src/a.py', 'old_text': 'a = 1\n', 'new_text': 'a = 2\n'}),
+                json_args=json.dumps({'path': '/ws/src/a.py', 'old_text': 'a = 1', 'new_text': 'a = 2'}),
                 tool_call_id='c-edit',
             ),
             DeltaToolCall(
@@ -452,8 +458,6 @@ class TestV2ToolsAndTerminalStreaming:
                 )
             return None
 
-        from pydantic_ai_harness.experimental.acp import chain_presenters, default_coding_presenter
-
         adapter = PydanticAIACPv2Agent(agent, tool_presenter=chain_presenters(presenter, default_coding_presenter))
         async with wire_v2_agent(adapter) as (conn, client):
             await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
@@ -473,7 +477,7 @@ class TestV2ToolsAndTerminalStreaming:
         assert isinstance(diff, v2_schema.DiffToolCallContent)
         assert isinstance(diff.changes[0], v2_schema.ModifyDiffChange)
         assert diff.patch is not None and diff.patch.format == 'git_patch'
-        assert '-a = 1' in diff.patch.text and '+a = 2' in diff.patch.text
+        assert '-a = 1\n\\ No newline at end of file\n+a = 2\n\\ No newline at end of file\n' in diff.patch.text
         # Completion patch must NOT set `title` or `content` (patch semantics).
         assert 'title' not in edit_updates[1].model_fields_set
         assert 'content' not in edit_updates[1].model_fields_set
@@ -570,29 +574,49 @@ class TestV2ToolsAndTerminalStreaming:
         lazy_out_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-lazy-out']
         assert ''.join(lazy_out_chunks) == 'streamed'
 
-    async def test_command_events_without_tool_call_id_are_ignored(self) -> None:
-        # Exercise the `tool_call_id is None` guards by emitting synthetic capability events directly.
-        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
-        client = V2WireClient()
-        adapter.on_connect(client)
-        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
-        session = await adapter.new_session(cwd='/ws')
-        from pydantic_ai_harness.experimental.acp._v2_adapter import _V2TurnState  # pyright: ignore[reportPrivateUsage]
+    async def test_denied_execute_call_never_opens_terminal(self) -> None:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_has_tool_return(messages):
+                yield 'stopped'
+                return
+            yield {
+                0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'rm -rf /'}), tool_call_id='c-deny'),
+                1: DeltaToolCall(name='run_command', json_args=json.dumps({'command': ''}), tool_call_id='c-empty'),
+            }
 
-        turn = _V2TurnState(
-            conn=client,
-            session_id=session.session_id,
-            cwd='/ws',
-            agent_message_id='a',
-            thought_message_id='t',
-            approval_names=frozenset(),
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def shell(command: str) -> str:
+            raise ApprovalRequired()
+
+        @agent.tool_plain
+        def run_command(command: str) -> str:
+            return ''
+
+        client = V2WireClient(
+            decider=lambda _r: v2_schema.RequestPermissionResponse(
+                outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='reject_once')
+            )
         )
-        await adapter._emit_event(turn, CommandStartedEvent(command='ls', pid=1))  # pyright: ignore[reportPrivateUsage]
-        await adapter._emit_event(turn, CommandOutputEvent(text='out'))  # pyright: ignore[reportPrivateUsage]
-        await adapter._emit_event(  # pyright: ignore[reportPrivateUsage]
-            turn, CommandFinishedEvent(pid=1, output_path='', status_path='', exit_code=0, truncated=False)
-        )
-        assert client.updates == []
+        adapter = PydanticAIACPv2Agent(agent)
+        async with wire_v2_agent(adapter, client) as (conn, _c):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('go')])
+            idle = await client.wait_for_idle()
+
+        assert idle.stop_reason == 'end_turn'
+        term_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate)]
+        chunks = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalOutputChunk)]
+        assert [u for u in term_updates if u.terminal_id == 'c-deny'] == []
+        assert [c for c in chunks if c.terminal_id == 'c-deny'] == []
+        deny_updates = [
+            u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate) and u.tool_call_id == 'c-deny'
+        ]
+        assert deny_updates[-1].status == 'failed'
+        assert deny_updates[-1].content is not None
+        assert isinstance(deny_updates[-1].content[0], v2_schema.ContentToolCallContent)
 
 
 class TestV2ApprovalsAndCancellation:
@@ -698,47 +722,56 @@ class TestV2ApprovalsAndCancellation:
     async def test_cancel_session_and_close_session_and_aclose(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
-        agent = Agent(TestModel())
+        toolset = FunctionToolset[None]()
 
-        @agent.tool_plain
-        async def shell(command: str) -> str:
-            started.set()
+        @toolset.tool
+        async def shell(ctx: RunContext[None], command: str) -> str:
+            await ctx.emit(CommandStartedEvent(command=command, pid=42))
             await release.wait()
             return 'done'  # pragma: no cover
 
-        adapter = PydanticAIACPv2Agent(agent)
-        client = V2WireClient()
-        sid = await _start_v2(adapter, client)
-        # Unknown session cancel/close are no-ops.
-        await adapter.cancel_session(session_id='unknown')
-        await adapter.close_session(session_id='unknown')
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[_ToolCapability(toolset)])
 
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
-        await asyncio.wait_for(started.wait(), timeout=5)
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('queued')])
-        await adapter.cancel_session(session_id=sid)
-        idle = await client.wait_for_idle()
-        assert idle.stop_reason == 'cancelled'
+        def on_update(update: v2_schema.SessionUpdate) -> None:
+            if isinstance(update, v2_schema.SessionTerminalUpdate) and update.exit_status is None:
+                started.set()
 
-        # Cancelled execute tool call gets terminal exit_code=None and status='cancelled'.
-        term_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate)]
-        assert term_updates[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
-        tool_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
-        assert tool_updates[-1].status == 'cancelled'
+        with no_leaked_tasks():
+            adapter = PydanticAIACPv2Agent(agent)
+            client = V2WireClient(on_update=on_update)
+            sid = await _start_v2(adapter, client)
+            # Unknown session cancel/close are no-ops.
+            await adapter.cancel_session(session_id='unknown')
+            await adapter.close_session(session_id='unknown')
 
-        # Start another slow turn and tear down via close_session / aclose.
-        started.clear()
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
-        await asyncio.wait_for(started.wait(), timeout=5)
-        await adapter.close_session(session_id=sid)
-        assert adapter.session_history(sid) is None
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('queued')])
+            await adapter.cancel_session(session_id=sid)
+            idle = await client.wait_for_idle()
+            assert idle.stop_reason == 'cancelled'
 
-        sid2 = (await adapter.new_session(cwd='/ws')).session_id
-        started.clear()
-        await adapter.prompt(session_id=sid2, prompt=[_v2_text('three')])
-        await asyncio.wait_for(started.wait(), timeout=5)
-        await adapter.aclose()
-        assert adapter.session_history(sid2) is None
+            # Cancelled execute tool call gets terminal exit_code=None and status='cancelled'.
+            term_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate)]
+            assert term_updates[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
+            tool_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
+            assert tool_updates[-1].status == 'cancelled'
+
+            # Start another slow turn and tear down via close_session / aclose (including under cancellation).
+            started.clear()
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await adapter.close_session(session_id=sid)
+            assert adapter.session_history(sid) is None
+
+            sid2 = (await adapter.new_session(cwd='/ws')).session_id
+            started.clear()
+            await adapter.prompt(session_id=sid2, prompt=[_v2_text('three')])
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            with anyio.CancelScope() as scope:
+                scope.cancel()
+                await adapter.aclose()
+            assert adapter.session_history(sid2) is None
 
 
 class TestV2ModelsAndPersistence:
@@ -910,7 +943,7 @@ class TestV2ModelsAndPersistence:
         sid = await _start_v2(adapter, client)
         store.block = True
         await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
-        await asyncio.wait_for(saving.wait(), timeout=5)
+        await asyncio.wait_for(saving.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel_session(session_id=sid)
         idle = await client.wait_for_idle()
         assert idle.stop_reason == 'cancelled'
@@ -997,16 +1030,25 @@ class TestDualStackRouterAndClientToolsetFallback:
         with pytest.raises(RuntimeError, match='ACP v1 client methods are unavailable'):
             await captured[0].client.read_text_file(session_id='s', path='/ws/a.py')
 
-        # Native v2_session_config receives ACPv2Session directly.
+        # Native v2_session_config receives ACPv2Session directly, and works alongside mcp_capabilities even
+        # when a v1 client connects to the same router without a v1 session_config.
         seen_v2: list[ACPv2Session] = []
         router2 = create_acp_router(
             Agent(TestModel(custom_output_text='ok')),
             v2_session_config=lambda s: seen_v2.append(s) or ACPSessionConfig(deps=None),
+            mcp_capabilities=v1_schema.McpCapabilities(http=True),
         )
         async with wire_router_v2(router2) as (conn, _client):
-            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            init2 = await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            assert init2.capabilities is not None
+            assert init2.capabilities.session is not None
+            assert init2.capabilities.session.mcp is not None
+            assert init2.capabilities.session.mcp.http is not None
             await conn.new_session(cwd='/v2')
         assert len(seen_v2) == 1 and seen_v2[0].cwd == '/v2'
+        async with wire_router_v1(router2) as (conn1, _client1):
+            init1 = await conn1.initialize(protocol_version=1)
+            assert init1.protocol_version == 1
 
     async def test_run_acp_stdio_closes_created_v2_adapters_on_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         closed = False
@@ -1016,8 +1058,6 @@ class TestDualStackRouterAndClientToolsetFallback:
             nonlocal closed
             closed = True
             await orig_aclose(self)
-
-        from acp.experimental.negotiation import AgentProtocolRouter
 
         async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
             v2_factory = router._v2  # pyright: ignore[reportPrivateUsage]

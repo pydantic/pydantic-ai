@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
+import anyio
 from acp import Client, RequestError, schema
 from acp.agent.connection import AgentSideConnection as V1AgentSideConnection
 from acp.experimental.negotiation import AgentProtocolRouter
@@ -145,6 +146,45 @@ def _bridge_v1_session_config(
     return bridged
 
 
+class _ManagedACPRouter(AgentProtocolRouter):
+    """`AgentProtocolRouter` that tracks and closes created v2 adapters when `run()` exits or `aclose()` is called."""
+
+    def __init__(
+        self,
+        *,
+        v1: Callable[[V1AgentSideConnection], PydanticAIACPAgent[AgentDepsT, OutputDataT]],
+        v2: Callable[[V2AgentSideConnection], PydanticAIACPv2Agent[AgentDepsT, OutputDataT]],
+        v2_adapters: list[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]],
+    ) -> None:
+        super().__init__(v1=v1, v2=v2)
+        self._v2_adapters = v2_adapters
+
+    async def aclose(self) -> None:
+        """Cancel and await background turns across all created ACP v2 adapters."""
+        with anyio.CancelScope(shield=True):
+            for adapter in list(self._v2_adapters):
+                await adapter.aclose()
+            self._v2_adapters.clear()
+
+    async def run(
+        self,
+        input_stream: object = None,
+        output_stream: object = None,
+        *,
+        stdio_buffer_limit_bytes: int = 50 * 1024 * 1024,
+        **connection_kwargs: object,
+    ) -> None:
+        try:
+            await super().run(
+                input_stream=input_stream,
+                output_stream=output_stream,
+                stdio_buffer_limit_bytes=stdio_buffer_limit_bytes,
+                **connection_kwargs,
+            )
+        finally:
+            await self.aclose()
+
+
 def create_acp_router(
     agent: AbstractAgent[AgentDepsT, OutputDataT],
     *,
@@ -161,7 +201,6 @@ def create_acp_router(
     models: Sequence[KnownModelName | str] | Literal['all'] | None = None,
     model_resolver: Callable[[str], Model | str] | None = None,
     usage_limits: UsageLimits | None = None,
-    _on_v2_created: Callable[[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]], None] | None = None,
 ) -> AgentProtocolRouter:
     """Build a dual-stack ACP v1/v2 `AgentProtocolRouter` for `agent`.
 
@@ -169,6 +208,7 @@ def create_acp_router(
     for `protocolVersion == 1`. Passing `session_config` works for both protocols (v2 sessions
     bridge `cwd`, `session_id`, and MCP servers into `ACPSession` with `client_capabilities=None`);
     pass `v2_session_config` to receive the native `ACPv2Session` directly on v2 connections.
+    Calling `await router.run()` automatically tears down created v2 background turn tasks on exit.
     """
     resolved_v2_config = (
         v2_session_config
@@ -177,6 +217,8 @@ def create_acp_router(
     )
     if mcp_capabilities is not None and session_config is None and v2_session_config is None:
         raise ValueError('mcp_capabilities requires a session_config that connects the MCP servers')
+
+    v2_adapters: list[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]] = []
 
     def build_v1(_conn: V1AgentSideConnection) -> PydanticAIACPAgent[AgentDepsT, OutputDataT]:
         return PydanticAIACPAgent(
@@ -187,7 +229,7 @@ def create_acp_router(
             session_config=session_config,
             permission_policy=permission_policy,
             prompt_capabilities=prompt_capabilities,
-            mcp_capabilities=mcp_capabilities,
+            mcp_capabilities=mcp_capabilities if session_config is not None else None,
             tool_presenter=tool_presenter,
             session_store=session_store,
             models=models,
@@ -211,11 +253,10 @@ def create_acp_router(
             model_resolver=model_resolver,
             usage_limits=usage_limits,
         )
-        if _on_v2_created is not None:
-            _on_v2_created(adapter)
+        v2_adapters.append(adapter)
         return adapter
 
-    return AgentProtocolRouter(v1=build_v1, v2=build_v2)
+    return _ManagedACPRouter(v1=build_v1, v2=build_v2, v2_adapters=v2_adapters)
 
 
 async def run_acp_stdio(
@@ -243,7 +284,6 @@ async def run_acp_stdio(
     [`PydanticAIACPAgent`][pydantic_ai_harness.experimental.acp.PydanticAIACPAgent] and
     [`PydanticAIACPv2Agent`][pydantic_ai_harness.experimental.acp.PydanticAIACPv2Agent].
     """
-    v2_adapters: list[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]] = []
     router = create_acp_router(
         agent,
         deps=deps,
@@ -259,13 +299,8 @@ async def run_acp_stdio(
         models=models,
         model_resolver=model_resolver,
         usage_limits=usage_limits,
-        _on_v2_created=v2_adapters.append,
     )
-    try:
-        await router.run()
-    finally:
-        for adapter in v2_adapters:
-            await adapter.aclose()
+    await router.run()
 
 
 def run_acp_stdio_sync(

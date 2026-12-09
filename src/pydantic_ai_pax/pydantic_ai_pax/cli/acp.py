@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from acp import schema
 from acp.agent.connection import AgentSideConnection as V1AgentSideConnection
 from acp.experimental.negotiation import AgentProtocolRouter
@@ -16,7 +17,7 @@ from acp.experimental.v2.agent import AgentSideConnection as V2AgentSideConnecti
 from anyio import to_thread
 from pydantic import JsonValue
 
-from pydantic_ai import RunContext
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
@@ -194,17 +195,10 @@ def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
 
 
 @asynccontextmanager
-async def open_acp_agent(
-    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
-) -> AsyncGenerator[PaxACPAgent]:
-    """The ACP adapter over the stock agent, open until the context exits.
-
-    `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
-
-    Every file write and shell command is held for approval, which the adapter asks the client for. `sub_agents`
-    is off: a delegated task cannot pass an approval up to the client yet
-    (https://github.com/pydantic/pydantic-ai/issues/4302).
-    """
+async def _open_acp_stock_context(
+    *, workspace: Path, model: Model | str | None, store: SettingsStore
+) -> AsyncGenerator[tuple[Agent[None, str], tuple[str, ...] | None, tuple[str, ...]]]:
+    """Open the configured stock agent alongside advertised models and user-global instruction paths."""
     models = await _advertised_models(model, store=store)
     global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
@@ -215,6 +209,26 @@ async def open_acp_agent(
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
+        yield agent, models, global_file_paths
+
+
+@asynccontextmanager
+async def open_acp_agent(
+    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
+) -> AsyncGenerator[PaxACPAgent]:
+    """The ACP v1 adapter over the stock agent, open until the context exits.
+
+    `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
+
+    Every file write and shell command is held for approval, which the adapter asks the client for. `sub_agents`
+    is off: a delegated task cannot pass an approval up to the client yet
+    (https://github.com/pydantic/pydantic-ai/issues/4302).
+    """
+    async with _open_acp_stock_context(workspace=workspace, model=model, store=store) as (
+        agent,
+        models,
+        global_file_paths,
+    ):
         yield PaxACPAgent(
             agent,
             # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
@@ -232,17 +246,12 @@ async def open_acp_router(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
 ) -> AsyncGenerator[AgentProtocolRouter]:
     """Dual-stack ACP v1/v2 router over the stock agent, open until the context exits."""
-    models = await _advertised_models(model, store=store)
-    global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
-    acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
     v2_adapters: list[PaxACPv2Agent] = []
-    async with open_configured_stock_agent(
-        workspace=workspace,
-        model=model,
-        capabilities=[Permissions[None]('read-only')],
-        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
-        setting=acp_settings.__getitem__,
-    ) as agent:
+    async with _open_acp_stock_context(workspace=workspace, model=model, store=store) as (
+        agent,
+        models,
+        global_file_paths,
+    ):
         agent_id = agent_name()
         agent_version = installed().version
 
@@ -277,8 +286,9 @@ async def open_acp_router(
         try:
             yield AgentProtocolRouter(v1=build_v1, v2=build_v2)
         finally:
-            for adapter in v2_adapters:
-                await adapter.aclose()
+            with anyio.CancelScope(shield=True):
+                for adapter in v2_adapters:
+                    await adapter.aclose()
 
 
 async def serve_acp(

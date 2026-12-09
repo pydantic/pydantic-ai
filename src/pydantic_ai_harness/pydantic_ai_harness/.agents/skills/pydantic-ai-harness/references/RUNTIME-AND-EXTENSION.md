@@ -686,8 +686,9 @@ agent is built. In tests, pass `defer_model_check=True` and run under `agent.ove
 
 ## ACP server (experimental)
 
-Serves any `Agent` over the Agent Client Protocol on stdio, so Zed and other ACP clients can drive it
-with streamed text, diffs, tool approval, and sessions. It lives under
+Serves any `Agent` over the Agent Client Protocol on stdio with dual-stack ACP v1/v2 negotiation
+(`AgentProtocolRouter` via `create_acp_router`), so Zed and other ACP clients can drive it with
+streamed text, diffs, live terminal streaming (on v2), tool approval, and sessions. It lives under
 `pydantic_ai_harness.experimental` and may change or be removed in any release, without deprecation.
 Importing it emits `HarnessExperimentalWarning`.
 
@@ -728,18 +729,22 @@ if __name__ == '__main__':
 `ACPSessionConfig` requires only `deps` (`None` for no deps); `capabilities`, `toolsets`, and
 `workspace` default to `None`, so an agent without file or shell tools needs no workspace.
 
-Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Tools marked
-`requires_approval=True` become client approval prompts. `acp_filesystem(session)` and
-`acp_terminal(session)` return editor-backed tools, or `None` when the client does not offer them, so use
-`acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
+Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Pass
+`v2_session_config` when you want the native `ACPv2Session` directly on ACP v2 connections (or build
+`PydanticAIACPv2Agent` / `create_acp_router` directly); otherwise `session_config` is bridged across
+both v1 and v2. Tools marked `requires_approval=True` become client approval prompts.
+`acp_filesystem(session)` and `acp_terminal(session)` return editor-backed tools on ACP v1, or `None`
+when unsupported (including on ACP v2, which removed client-side `fs/*` and `terminal/*` RPCs), so
+use `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
 `session_config` to connect them, the session is rejected. Prompt content is text-only unless you pass
-`prompt_capabilities`. `models=[...]` exposes a model picker. Use async `run_acp_stdio` inside a running
+`prompt_capabilities`. `models=[...]` exposes a model picker. `session_store` enables `session/load`
+on v1 and `session/resume` (with `replay_from`) on v2. Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
 For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent through this adapter, each session rooted at the folder the client opens and every file write and
-command sent to the client for approval.
+agent over dual-stack ACP v1/v2, each session rooted at the folder the client opens and every file
+write and command sent to the client for approval.
 
 ## GitHub Agentic Workflows
 

@@ -100,11 +100,16 @@ def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -
     new_lines = new_text.splitlines(keepends=True)
     fromfile = '/dev/null' if old_text is None else f'a/{rel}'
     tofile = f'b/{rel}'
-    diff_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile))
+    formatted_lines: list[str] = []
+    for line in difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile):
+        if line.endswith('\n'):
+            formatted_lines.append(line)
+        else:
+            formatted_lines.append(line + '\n\\ No newline at end of file\n')
     header = f'diff --git a/{rel} b/{rel}\n'
     if old_text is None:
         header += 'new file mode 100644\n'
-    return header + ''.join(diff_lines)
+    return header + ''.join(formatted_lines)
 
 
 def _v1_content_block_to_v2(

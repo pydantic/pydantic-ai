@@ -36,10 +36,12 @@ class ACPv2Client(Protocol):
     Structurally satisfied by `acp.experimental.v2.AgentSideConnection` and by in-memory test clients.
     """
 
+    # Structural protocol; implemented by concrete v2 connections and test clients.
     def session_update(
         self, session_id: str, update: v2_schema.SessionUpdate
-    ) -> Awaitable[None]: ...  # pragma: no cover - structural protocol
+    ) -> Awaitable[None]: ...  # pragma: no cover
 
+    # Structural protocol; implemented by concrete v2 connections and test clients.
     def request_permission(
         self,
         session_id: str,
@@ -47,7 +49,7 @@ class ACPv2Client(Protocol):
         options: list[v2_schema.PermissionOption],
         description: str | None = None,
         subject: V2PermissionSubject | None = None,
-    ) -> Awaitable[v2_schema.RequestPermissionResponse]: ...  # pragma: no cover - structural protocol
+    ) -> Awaitable[v2_schema.RequestPermissionResponse]: ...  # pragma: no cover
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -68,11 +70,10 @@ class ACPv2Session:
 class V2SessionConfigFunc(Protocol[AgentDepsT]):
     """Factory mapping an ACP v2 session's setup to its run configuration; may be sync or async."""
 
+    # Structural protocol; implemented by session_config callables.
     def __call__(
         self, session: ACPv2Session, /
-    ) -> (
-        ACPSessionConfig[AgentDepsT] | Awaitable[ACPSessionConfig[AgentDepsT]]
-    ): ...  # pragma: no cover - structural protocol
+    ) -> ACPSessionConfig[AgentDepsT] | Awaitable[ACPSessionConfig[AgentDepsT]]: ...  # pragma: no cover
 
 
 @dataclass(kw_only=True)

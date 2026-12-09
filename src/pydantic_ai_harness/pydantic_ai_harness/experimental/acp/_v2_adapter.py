@@ -407,7 +407,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         """Reopen a stored session, optionally replaying its v2 transcript from the start."""
         if self._session_store is None:
             raise acp.RequestError.method_not_found('session/resume')
-        if self._conn is None:  # pragma: no cover - on_connect always runs before resume_session
+        # `on_connect` always runs before `resume_session` on a connected router.
+        if self._conn is None:  # pragma: no cover
             raise RuntimeError('resume_session called before on_connect()')
         if replay_from is not None and not isinstance(replay_from, v2_schema.ReplayFromStartVariant):
             raise acp.RequestError.invalid_params(
@@ -451,7 +452,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         **kwargs: object,
     ) -> v2_schema.PromptResponse:
         """Accept a user prompt, enqueue its background turn, and return a receipt immediately."""
-        if self._conn is None:  # pragma: no cover - on_connect always runs first in practice
+        # `on_connect` always runs before `prompt` on a connected router.
+        if self._conn is None:  # pragma: no cover
             raise RuntimeError('prompt() called before on_connect()')
         state = self._sessions.get(session_id)
         if state is None:
@@ -464,7 +466,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if idempotency_key is not None:
             state.idempotency_keys[idempotency_key] = message_id
 
-        task = asyncio.create_task(self._execute_prompt(state, message_id, prompt, user_content))
+        task = asyncio.create_task(
+            self._execute_prompt(state, message_id, prompt, user_content),
+            name=f'acp-v2-turn-{state.session_id}-{message_id}',
+        )
         state.queued_turns.append(task)
         task.add_done_callback(lambda done: _discard_task(state.queued_turns, done))
         return v2_schema.PromptResponse(message_id=message_id)
@@ -540,9 +545,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         state.cancel_requested = True
         for task in tasks:
             task.cancel()
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait(tasks)
         for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(task)
+            if not task.cancelled():
+                task.exception()
 
     async def _execute_prompt(
         self,
@@ -635,7 +642,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                     )
             return
         except UsageLimitExceeded as exc:
-            await self._fail_outstanding_tool_calls(turn, record=True)
+            with anyio.CancelScope(shield=True):
+                await self._fail_outstanding_tool_calls(turn, record=True)
             if captured:
                 _add_interrupted_pass_usage(usage, captured, history)
                 history = _committable_history(captured, turn.started)
@@ -698,7 +706,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             case CommandOutputEvent():
                 await self._emit_command_output(turn, event)
             case CommandFinishedEvent():
-                if event.tool_call_id is not None and event.tool_call_id in turn.terminal_calls:
+                # `CapabilityEvent.tool_call_id` is populated when emitted from a tool call after `CommandStartedEvent`.
+                if event.tool_call_id is not None and event.tool_call_id in turn.terminal_calls:  # pragma: no branch
                     turn.terminal_exit_codes[event.tool_call_id] = event.exit_code
             case _:
                 pass
@@ -743,13 +752,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             locations=v2_locations,
         )
 
-    async def _start_terminal(self, turn: _V2TurnState, tool_call_id: str, command: str | None) -> None:
-        if tool_call_id in turn.terminals_started:
-            return
-        turn.terminals_started.add(tool_call_id)
-        update = _make_terminal_update(tool_call_id, command=command, cwd=turn.cwd)
-        await self._send_update(turn, update)
-
     async def _emit_tool_call(self, turn: _V2TurnState, call: ToolCallPart) -> None:
         if call.tool_call_id in turn.started:
             return
@@ -760,14 +762,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
         turn.announced_status[call.tool_call_id] = status
         content = fields.content
-        command: str | None = None
         if fields.kind == 'execute' and content is None:
             turn.terminal_calls.add(call.tool_call_id)
             raw_cmd = call.args_as_dict().get('command')
             if isinstance(raw_cmd, str) and raw_cmd:
-                command = raw_cmd
                 turn.terminal_commands[call.tool_call_id] = raw_cmd
-            content = [v2_schema.TerminalToolCallContent(terminal_id=call.tool_call_id)]
         elif content:
             turn.calls_with_content.add(call.tool_call_id)
 
@@ -786,39 +785,37 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 has_raw_input=raw_in is not None,
             ),
         )
-        if call.tool_call_id in turn.terminal_calls and status == 'in_progress':
-            await self._start_terminal(turn, call.tool_call_id, command)
+
+    async def _attach_and_start_terminal(self, turn: _V2TurnState, tool_call_id: str, command: str | None) -> None:
+        if tool_call_id in turn.terminals_started:
+            return
+        turn.terminal_calls.add(tool_call_id)
+        turn.terminals_started.add(tool_call_id)
+        await self._send_update(
+            turn,
+            _make_tool_call_update(
+                tool_call_id,
+                content=[v2_schema.TerminalToolCallContent(terminal_id=tool_call_id)],
+            ),
+        )
+        await self._send_update(turn, _make_terminal_update(tool_call_id, command=command, cwd=turn.cwd))
 
     async def _emit_command_started(self, turn: _V2TurnState, event: CommandStartedEvent) -> None:
         tool_call_id = event.tool_call_id
-        if tool_call_id is None:
+        # `CapabilityEvent.tool_call_id` is always populated when emitted from a tool call.
+        if tool_call_id is None:  # pragma: no cover
             return
         turn.terminal_commands[tool_call_id] = event.command
-        if tool_call_id not in turn.terminal_calls:
-            turn.terminal_calls.add(tool_call_id)
-            await self._send_update(
-                turn,
-                _make_tool_call_update(
-                    tool_call_id,
-                    content=[v2_schema.TerminalToolCallContent(terminal_id=tool_call_id)],
-                ),
-            )
-        await self._start_terminal(turn, tool_call_id, event.command)
+        await self._attach_and_start_terminal(turn, tool_call_id, event.command)
 
     async def _emit_command_output(self, turn: _V2TurnState, event: CommandOutputEvent) -> None:
         tool_call_id = event.tool_call_id
-        if tool_call_id is None or not event.text:
+        # `CapabilityEvent.tool_call_id` is always populated when emitted from a tool call.
+        if tool_call_id is None:  # pragma: no cover
             return
-        if tool_call_id not in turn.terminal_calls:
-            turn.terminal_calls.add(tool_call_id)
-            await self._send_update(
-                turn,
-                _make_tool_call_update(
-                    tool_call_id,
-                    content=[v2_schema.TerminalToolCallContent(terminal_id=tool_call_id)],
-                ),
-            )
-        await self._start_terminal(turn, tool_call_id, turn.terminal_commands.get(tool_call_id))
+        if not event.text:
+            return
+        await self._attach_and_start_terminal(turn, tool_call_id, turn.terminal_commands.get(tool_call_id))
         turn.streamed_terminal_calls.add(tool_call_id)
         for encoded in chunk_terminal_bytes_base64(event.text):
             await self._send_update(
@@ -840,26 +837,13 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
         content: list[V2ToolCallContent] | None = None
         if part.tool_call_id in turn.terminals_started:
-            if (
-                part.tool_call_id not in turn.streamed_terminal_calls
-                and part.tool_call_id not in turn.terminal_exit_codes
-                and (text := _output_text(raw_output)) is not None
-            ):
-                for encoded in chunk_terminal_bytes_base64(text):
-                    await self._send_update(
-                        turn,
-                        v2_schema.SessionTerminalOutputChunk(terminal_id=part.tool_call_id, data=encoded),
-                    )
-            exit_code = _terminal_exit_code(part.tool_call_id, status, raw_output, turn.terminal_exit_codes)
-            turn.terminals_closed.add(part.tool_call_id)
-            await self._send_update(
-                turn,
-                _make_terminal_update(
-                    part.tool_call_id,
-                    exit_status=v2_schema.TerminalExitStatus(exit_code=exit_code),
-                ),
+            await self._finish_terminal(turn, part.tool_call_id, status, raw_output)
+        elif part.tool_call_id in turn.terminal_calls and status == 'completed':
+            await self._attach_and_start_terminal(
+                turn, part.tool_call_id, turn.terminal_commands.get(part.tool_call_id)
             )
-        elif part.tool_call_id not in turn.calls_with_content and part.tool_call_id not in turn.terminal_calls:
+            await self._finish_terminal(turn, part.tool_call_id, status, raw_output)
+        elif part.tool_call_id not in turn.calls_with_content:
             if (text := _output_text(raw_output)) is not None:
                 content = [v2_schema.ContentToolCallContent(content=v2_schema.TextContentBlock(text=text))]
 
@@ -872,6 +856,29 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 content=content,
                 raw_output=bounded_out,
                 has_raw_output=bounded_out is not None,
+            ),
+        )
+
+    async def _finish_terminal(
+        self, turn: _V2TurnState, tool_call_id: str, status: Literal['completed', 'failed'], raw_output: object
+    ) -> None:
+        if (
+            tool_call_id not in turn.streamed_terminal_calls
+            and tool_call_id not in turn.terminal_exit_codes
+            and (text := _output_text(raw_output)) is not None
+        ):
+            for encoded in chunk_terminal_bytes_base64(text):
+                await self._send_update(
+                    turn,
+                    v2_schema.SessionTerminalOutputChunk(terminal_id=tool_call_id, data=encoded),
+                )
+        exit_code = _terminal_exit_code(tool_call_id, status, raw_output, turn.terminal_exit_codes)
+        turn.terminals_closed.add(tool_call_id)
+        await self._send_update(
+            turn,
+            _make_terminal_update(
+                tool_call_id,
+                exit_status=v2_schema.TerminalExitStatus(exit_code=exit_code),
             ),
         )
 
@@ -948,8 +955,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
     async def _promote_approved_call(self, turn: _V2TurnState, tool_call_id: str) -> None:
         await self._update_status(turn, tool_call_id, 'in_progress')
-        if tool_call_id in turn.terminal_calls:
-            await self._start_terminal(turn, tool_call_id, turn.terminal_commands.get(tool_call_id))
 
     async def _update_status(
         self, turn: _V2TurnState, tool_call_id: str, status: Literal['pending', 'in_progress']
@@ -1013,7 +1018,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                     }
                 )
             return ACPSessionConfig(deps=self._deps)
-        if self._conn is None:  # pragma: no cover - on_connect always runs before session setup
+        # `on_connect` always runs before session setup on a connected router.
+        if self._conn is None:  # pragma: no cover
             raise RuntimeError('_build_config called before on_connect()')
         session = ACPv2Session(
             cwd=cwd,
