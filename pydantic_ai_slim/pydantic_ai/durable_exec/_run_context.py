@@ -10,6 +10,7 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._enqueue import EnqueueGuard
+from pydantic_ai._mcp_apps import app_resource_uri, model_call_args
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
@@ -343,6 +344,15 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
+        # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
+        if (
+            (tool_manager := ctx.tool_manager) is not None
+            and (tool_name := ctx._dispatched_tool_name) is not None
+            and (tool_def := tool_manager.get_tool_def(tool_name)) is not None
+            and app_resource_uri(tool_def) is not None
+        ):
+            serialized['_model_call_args'] = model_call_args(ctx)
         return serialized
 
     @classmethod

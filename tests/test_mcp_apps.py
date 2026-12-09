@@ -306,6 +306,25 @@ async def test_app_tool_input_is_empty_without_history_in_a_temporal_activity(we
     assert await app_tool_input(weather, run_context) == {}
 
 
+async def test_app_tool_input_is_empty_for_a_call_that_is_not_in_history(weather: MCPToolset[Any]):
+    """A call a tool makes itself, as a code sandbox does, isn't the model's call."""
+    tool_inputs: list[Any] = []
+    agent = Agent(TestModel(call_tools=['relay']), deps_type=type(None), toolsets=[weather])
+
+    @agent.tool
+    async def relay(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        call = ToolCallPart('get_forecast', {'city': 'a'}, tool_call_id='nested-1')
+        returned = await ctx.tool_manager.handle_call(call)
+        assert isinstance(returned, ToolReturn)
+        tool_inputs.append(returned.metadata['mcp_app']['tool_input'])
+        return 'done'
+
+    await agent.run('Weather?')
+
+    assert tool_inputs == [{}]
+
+
 HookKind = Literal[
     'passthrough',
     'metadata',

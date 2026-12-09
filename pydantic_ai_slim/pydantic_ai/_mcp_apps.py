@@ -5,12 +5,17 @@ This module has no `mcp` dependency, so the UI adapters can read the record with
 
 from __future__ import annotations
 
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from ._utils import is_str_dict
+from .exceptions import UserError
+from .messages import ModelResponse, ToolCallPart
+
+if TYPE_CHECKING:
+    from .tools import RunContext, ToolDefinition
 
 MCP_APP_METADATA_KEY: Final = 'mcp_app'
 """Key under which the record sits in `ToolReturnPart.metadata`."""
@@ -76,3 +81,35 @@ def _redact_wire_block(block: Any) -> Any:
             return {**block, 'resource': {key: value for key, value in resource.items() if key != 'blob'}}
         case _:
             return block
+
+
+def app_resource_uri(tool_def: ToolDefinition) -> str | None:
+    """Return the MCP Apps UI resource a tool renders with, from `_meta.ui.resourceUri` or the deprecated flat key."""
+    match (tool_def.metadata or {}).get('meta'):
+        case {'ui': {'resourceUri': str(uri)}} | {'ui/resourceUri': str(uri)}:
+            return uri
+        case _:
+            return None
+
+
+def model_call_args(ctx: RunContext[Any]) -> dict[str, Any]:
+    """The arguments of the model's call being run, or `{}` when the message history doesn't identify that call."""
+    # A durable unit gets no history, so its context carries what this returned at dispatch.
+    if (carried := ctx.__dict__.get('_model_call_args')) is not None:
+        return carried
+    try:
+        history = ctx.messages
+    except UserError:  # A durable unit's context may carry no history.
+        history = []
+    # The call is in the latest response with its ID, as an ID may repeat across responses. If that response
+    # repeats it too, the call can't be told apart.
+    calls = next(
+        (
+            matches
+            for message in reversed(history)
+            if isinstance(message, ModelResponse)
+            and (matches := [part for part in message.tool_calls if part.tool_call_id == ctx.tool_call_id])
+        ),
+        list[ToolCallPart](),
+    )
+    return calls[0].args_as_dict() if len(calls) == 1 else {}
