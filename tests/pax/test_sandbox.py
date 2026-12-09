@@ -35,7 +35,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.computer_use import Click, Point, Region
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -1682,7 +1682,7 @@ async def test_the_sandbox_does_not_keep_your_home_files_yours(checkout: Path, p
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'done'
 
-    def session_in(checkout: Path, *plugins: AbstractCapability[None]) -> Session[None, str]:
+    def session_in(checkout: Path, *plugins: AgentCapability[None]) -> Session[None, str]:
         agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
         session = Session(agent, deps=None, plugins=[*plugins, Probe()], workspace=checkout)
         session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)

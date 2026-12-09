@@ -10,7 +10,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -20,7 +20,7 @@ from pydantic_ai_harness.repo_context import ContextFilePart
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
-from pydantic_ai_pax.cli.acp import _session_config, open_acp_agent
+from pydantic_ai_pax.cli.acp import _session_config, open_acp_agent  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -454,10 +454,12 @@ async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Pa
     )
     config = await _session_config(acp_session, store=store, global_file_paths=())
     probe = AuthorityProbe(home / 'AGENTS.md')
-    agent = Agent(TestModel())
+    assert config.capabilities is not None
+    capabilities: list[AgentCapability[None]] = [*config.capabilities, probe]
+    agent = Agent(TestModel(), deps_type=type(None))
 
-    await agent.run('one', capabilities=[*config.capabilities, probe])
+    await agent.run('one', capabilities=capabilities)
     assert probe.seen[home / 'AGENTS.md'] == 'operator'
     store.set('workspace.untrusted_paths', ['~/AGENTS.md'])
-    await agent.run('two', capabilities=[*config.capabilities, probe])
+    await agent.run('two', capabilities=capabilities)
     assert probe.seen[home / 'AGENTS.md'] == 'none'
