@@ -107,22 +107,12 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     network: SandboxNetworkOpts | None = field(default=None, repr=False)
     """Deprecated: renamed to `network_options`."""
 
-    def __getattribute__(self, name: str) -> Any:
-        return super().__getattribute__('network_options' if name == 'network' else name)
-
-    def __setattr__(self, name: str, value: object) -> None:
-        if name == 'network' and 'network' in self.__dict__:
-            name = 'network_options'  # a later write to the deprecated name, `None` included, lands on the new one
-        super().__setattr__(name, value)
-
     def __post_init__(self) -> None:
-        network = self.__dict__['network']  # reads of `network` return `network_options`
-        if network is not None and network is not self.network_options:  # `replace()` passes both as one value
+        if self.network is not None:
             if self.network_options is not None:
                 raise TypeError('Pass `network_options` only: `network` is its deprecated name.')
             warn_argument_renamed('E2BSandbox', 'network', 'network_options', stacklevel=4)
-            self.network_options = network
-        object.__setattr__(self, 'network', None)
+            self.network_options, self.network = self.network, None
         reject_defer_loading('E2BSandbox', self.defer_loading)
         check_integer('sandbox_timeout', self.sandbox_timeout)
         check_integer('idle_timeout', self.idle_timeout, optional=True)

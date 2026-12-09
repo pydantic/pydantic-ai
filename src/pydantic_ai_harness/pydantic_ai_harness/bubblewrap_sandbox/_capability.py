@@ -60,11 +60,6 @@ class BubblewrappedWorkspace(WrapperCapability[AgentDepsT]):
             warn_argument_renamed('BubblewrappedWorkspace', 'network', 'allow_internet_access', stacklevel=4)
             self.allow_internet_access, self.network = self.network, None
 
-    def __setattr__(self, name: str, value: object) -> None:
-        if name == 'network' and value is not None and 'network' in self.__dict__:
-            name = 'allow_internet_access'  # a later write to the deprecated name lands on the new one, so the last write wins
-        super().__setattr__(name, value)
-
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         backend = super().get_workspace(ctx, ref=ref)
         if backend is None:
