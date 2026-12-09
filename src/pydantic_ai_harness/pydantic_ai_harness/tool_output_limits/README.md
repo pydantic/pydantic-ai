@@ -129,7 +129,7 @@ the fallback runs.
 ### Per-tool overrides and filtering
 
 `per_tool` replaces the global band list for named tools (file reads to `head`, logs to
-`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all.
+`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all. `tool_filter` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent

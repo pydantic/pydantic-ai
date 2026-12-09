@@ -821,6 +821,11 @@ class TestAgentSpec:
         assert capability.client is None
         assert capability.id == 'exa_search'
 
+    def test_from_spec_maps_deprecated_include_deep_search(self) -> None:
+        with pytest.warns(HarnessDeprecationWarning):
+            capability = ExaSearch[None].from_spec(include_deep_search=True)
+        assert capability.tools == ('web_search', 'get_page', 'deep_search')
+
     def test_from_spec_sets_a_distinct_id(self) -> None:
         """A second instance next to `PrefixTools` needs its own `id`, so a spec has to be able to set one."""
         assert ExaSearch[None].from_spec(include_domains=['a.dev'], id='a_search').id == 'a_search'

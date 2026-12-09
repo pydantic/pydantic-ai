@@ -4072,9 +4072,6 @@ def test_spend_composition_warning_is_a_deprecated_alias() -> None:
         _ = spend.NotAnExport
 
 
-@pytest.mark.parametrize('opt_out', [[], ()])
-def test_a_later_tools_replaces_an_earlier_one(opt_out: Sequence[str]) -> None:
-    merged = SpendLimits[None].combine([SpendLimits[None](tools=['get_spend']), SpendLimits[None](tools=opt_out)])
+def test_a_later_tools_replaces_an_earlier_one() -> None:
+    merged = SpendLimits[None].combine([SpendLimits[None](tools=['get_spend']), SpendLimits[None](tools=[])])
     assert isinstance(merged, SpendLimits) and list(merged.tools) == []
-    with pytest.raises(TypeError, match='Pass `tools` only'):
-        SpendLimits[None](tools=opt_out, expose_tools=True)

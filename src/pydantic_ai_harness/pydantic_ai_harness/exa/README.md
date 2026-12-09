@@ -81,7 +81,7 @@ print(result.output)
 |---|---|
 | `web_search` | Search the web and return the top `max_results` pages, each with title, URL, and its most relevant excerpts. |
 | `get_page` | Retrieve the full text of one specific URL, such as a promising `web_search` hit or a URL the user provided. |
-| `deep_search` | Run Exa's multi-step deep search and return a synthesized, cited answer. Opt-in: name it in `tools`. |
+| `deep_search` | Run Exa's multi-step deep search and return a synthesized, cited answer. Opt-in: name it in `tools`. `include_deep_search=True` is its deprecated form and still works, with a warning. |
 | `exa_agent` | Delegate a research task to an asynchronous Exa agent run. Provided by the separate `ExaAgent` capability. |
 
 `web_search` returns short excerpts (Exa highlights) rather than full page

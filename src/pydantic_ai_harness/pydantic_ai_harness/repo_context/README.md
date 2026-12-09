@@ -132,7 +132,7 @@ Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, p
 
 ### 2. Asset inventory (off by default)
 
-Set `tools=['inventory_agent_context']` to expose `inventory_agent_context()`, which reports where the repo's
+Set `tools=['inventory_agent_context']` (the deprecated `expose_inventory_tool=True` still works, with a warning) to expose `inventory_agent_context()`, which reports where the repo's
 coding-assistant assets live: the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each,
 the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it
 contains, plus `loaded_files` listing the display paths of instruction files autoloaded at run start.
