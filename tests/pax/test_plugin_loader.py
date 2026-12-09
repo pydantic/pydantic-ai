@@ -9,8 +9,7 @@ import sys
 import weakref
 from collections.abc import Mapping
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from typing import cast
+from types import ModuleType
 
 import anyio
 import pytest
@@ -23,6 +22,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import AgentContextInventory
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SavedConversation
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
@@ -72,6 +72,31 @@ class Recorder(Plugin):
 """
 
 
+class Catalog(SessionCatalog):
+    """A session's own catalog, told apart by identity; these tests never read it."""
+
+    @property
+    def follows_workspace(self) -> bool:
+        raise NotImplementedError  # pragma: no cover
+
+    async def listing(self, **_: object) -> list[ConversationSummary]:
+        raise NotImplementedError  # pragma: no cover
+
+    async def saved(self, conversation_id: str) -> SavedConversation:
+        raise NotImplementedError  # pragma: no cover
+
+    async def rename(self, conversation_id: str, title: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def delete(self, conversation_id: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def fork(self, conversation_id: str) -> ConversationSummary:
+        raise NotImplementedError  # pragma: no cover
+
+    archive = unarchive = fork
+
+
 class Harness:
     def __init__(
         self,
@@ -90,7 +115,7 @@ class Harness:
         self.commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
         self.conversation = Transcript()
         self.name = name
-        self.sessions = cast(SessionCatalog, SimpleNamespace(name=name))
+        self.sessions = Catalog()
         self.loader: PluginLoader[None] = PluginLoader(
             store=None if process is not None else self.store,
             process=process,
