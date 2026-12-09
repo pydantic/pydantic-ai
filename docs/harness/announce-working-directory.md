@@ -49,7 +49,7 @@ The line asks the workspace for its directory with `working_dir()`. A sandbox th
 
 ## Composition
 
-`AnnounceWorkingDirectory` has a fixed `id`, so any number of them on one agent, including the ones `FileSystem` and `Shell` bring, merge into one line. A `FileSystem` or `Shell` with `defer_loading=True` doesn't bring it, so a sandbox isn't started for tools the model may never load; add `AnnounceWorkingDirectory()` yourself to name the directory anyway.
+`AnnounceWorkingDirectory` has a fixed `id`, so any number of them on one agent, including the ones `FileSystem` and `Shell` bring, merge into one line. A `FileSystem` or `Shell` with `defer_loading=True` doesn't bring it, so a sandbox isn't started for tools the model may never load. It names the directory in its own block of instructions instead, which the model receives when it loads the capability, so the workspace starts at the load and the model knows the directory before its first file call. If an `AnnounceWorkingDirectory` is active as well, whether yours or one an always-on `FileSystem` or `Shell` brought, the deferred block leaves the line out. Two deferred capabilities that are both loaded each state it in their own block.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/announce_working_directory/).
 

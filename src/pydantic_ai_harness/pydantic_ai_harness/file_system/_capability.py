@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 
@@ -17,6 +17,7 @@ from pydantic_ai_harness._warn import (
 )
 from pydantic_ai_harness._workspace import require_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
+from pydantic_ai_harness.announce_working_directory._capability import loaded_working_directory
 from pydantic_ai_harness.file_system._content import MAX_MEDIA_BYTES, require_pillow
 from pydantic_ai_harness.file_system._toolset import (
     DEFAULT_TOOL_NAMES,
@@ -228,10 +229,18 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         """Bring `AnnounceWorkingDirectory` along; copies from other capabilities merge into one line.
 
         A deferred one doesn't: naming the directory starts a sandbox the model may never load this capability for.
+        It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
             return self
         return CombinedCapability([self, AnnounceWorkingDirectory()])
+
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
+        """Name the working directory in the loaded block, unless an always-on announcer already does.
+
+        Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
+        """
+        return loaded_working_directory if self.defer_loading else None
 
     def get_toolset(self) -> FileSystemToolset[AgentDepsT] | FilteredToolset[AgentDepsT]:
         """The filesystem toolset, the same one for every run, so durable execution sees the leaf it registered."""

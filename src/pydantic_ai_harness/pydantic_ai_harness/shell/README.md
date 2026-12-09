@@ -348,7 +348,9 @@ to stdout) so command output can't change the tracked directory, and the paths i
 can still write the record itself, which only changes its own run's directory, as `cd` would.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
-many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
+working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
+at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
 
 The model sees a capped preview of command output. For large output, redirect it to a file in the workspace, then use `grep` or `tail` to inspect bounded portions rather than printing the whole file.
 
