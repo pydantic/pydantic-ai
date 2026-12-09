@@ -4495,24 +4495,35 @@ def test_approval_answered_by_on_execute_tool_span(
         )
 
 
-async def test_approval_answerer_is_not_inherited_by_calls_dispatched_inside_the_approved_call() -> None:
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_approval_answerer_is_not_inherited_by_calls_dispatched_inside_the_approved_call(
+    capfire: CaptureLogfire,
+) -> None:
     """A wrapper tool that dispatches other tools through a nested `ToolManager`, as `run_code` does, hands its context on.
 
     The answerer approved the wrapper call only, so the calls it dispatches don't carry it.
     """
-    seen: dict[str, str | None] = {}
 
     def inner(ctx: RunContext[None]) -> str:
-        seen['inner'] = ctx._answered_by  # pyright: ignore[reportPrivateUsage]
         return 'inner done'
 
-    agent = Agent(TestModel(call_tools=['outer']), deps_type=type(None), output_type=[str, DeferredToolRequests])
+    agent = Agent(
+        TestModel(call_tools=['outer']),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
 
     @agent.tool(requires_approval=True)
     async def outer(ctx: RunContext[None]) -> str:
-        seen['outer'] = ctx._answered_by  # pyright: ignore[reportPrivateUsage]
+        assert ctx.tool_manager is not None
         toolset = FunctionToolset[None]([inner])
-        nested = ToolManager[None](toolset=toolset, ctx=ctx, tools=await toolset.get_tools(ctx))
+        nested = ToolManager[None](
+            toolset=toolset,
+            root_capability=ctx.tool_manager.root_capability,
+            ctx=ctx,
+            tools=await toolset.get_tools(ctx),
+        )
         return str(await nested.handle_call(ToolCallPart('inner', {}, tool_call_id='inner-1')))
 
     first = await agent.run('Hello')
@@ -4523,18 +4534,21 @@ async def test_approval_answerer_is_not_inherited_by_calls_dispatched_inside_the
         deferred_tool_results=DeferredToolResults(approvals={tool_call_id: True}, answered_by={tool_call_id: 'alice'}),
     )
 
-    assert seen == {'outer': 'alice', 'inner': None}
+    tool_spans = {
+        s['attributes']['gen_ai.tool.name']: s['attributes'].get('pydantic_ai.approval.answered_by')
+        for s in _get_spans(capfire)
+        if s['attributes'].get('gen_ai.operation.name') == 'execute_tool'
+    }
+    assert tool_spans == {'outer': 'alice', 'inner': None}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_handler_answered_by_on_a_call_approved_inline(capfire: CaptureLogfire) -> None:
     """A handler approving a call that a wrapper tool dispatches (as `run_code` does) records who answered on its span."""
-    seen: dict[str, str | None] = {}
 
     def inner(ctx: RunContext[None]) -> str:
         if not ctx.tool_call_approved:
             raise ApprovalRequired
-        seen['inner'] = ctx._answered_by  # pyright: ignore[reportPrivateUsage]
         return 'inner done'
 
     def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
@@ -4563,7 +4577,6 @@ async def test_handler_answered_by_on_a_call_approved_inline(capfire: CaptureLog
 
     await agent.run('Hello')
 
-    assert seen == {'inner': 'policy'}
     tool_spans = {
         s['attributes']['gen_ai.tool.name']: s['attributes'].get('pydantic_ai.approval.answered_by')
         for s in _get_spans(capfire)
