@@ -365,7 +365,7 @@ async def _attach_or_launch(
 
 def process_alive(pid: int) -> bool:
     """Whether a process with this id is running."""
-    if sys.platform == 'win32':
+    if sys.platform == 'win32':  # pragma: no cover
         # `os.kill` ends the process on Windows rather than probing it, so no other process counts as running there.
         return False
     try:

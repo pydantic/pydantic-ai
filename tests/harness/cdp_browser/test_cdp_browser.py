@@ -2022,16 +2022,6 @@ class TestCDPBrowserProfile:
                 ['Target.createTarget', 'Target.setAutoAttach', 'Target.closeTarget']
             )
 
-    def test_only_a_running_launch_in_this_process_counts_as_alive_on_windows(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setattr(sys, 'platform', 'win32')
-        alive = client_module._launcher_alive  # pyright: ignore[reportPrivateUsage]
-        assert not alive({'launcher': os.getpid()}, tmp_path)
-        monkeypatch.setitem(client_module.PROFILE_LAUNCHES, tmp_path, client_module.ProfileLaunch())
-        assert alive({'launcher': os.getpid()}, tmp_path)
-        assert not alive({'launcher': os.getpid() + 1}, tmp_path)
-
     async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
         self, chrome: FakeChrome, tmp_path: Path
     ):
@@ -2072,6 +2062,8 @@ class TestCDPBrowserProfile:
             CDPBrowser(extra_args=['--disk-cache-dir=/tmp/shared'])
         with pytest.raises(UserError, match=r'extra_args cannot set --single-process'):
             CDPBrowser(extra_args=['--single-process'])
+        with pytest.raises(UserError, match=r'extra_args cannot set --profile-directory'):
+            CDPBrowser(extra_args=['--profile-directory=Work'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'shared'

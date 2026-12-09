@@ -207,6 +207,7 @@ RESERVED_FLAGS = frozenset(
         '--app',
         '--incognito',
         '--guest',
+        '--profile-directory',
         '--restore-last-session',
     }
 )
