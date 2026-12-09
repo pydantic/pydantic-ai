@@ -222,7 +222,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         check_spec_bools(**{name: kwargs[name] for name in ('capture_frontier', 'defer_loading') if name in kwargs})
         for option, value, owner in (('directory', directory, 'file'), ('database', database, 'sqlite')):
             if value is not None and backend != owner:
-                raise ValueError(f'`{option}` is only used by `backend: {owner}`, not `backend: {backend}`.')
+                raise ValueError(f'`{option}` is only used by `backend: {owner}`, not `backend: {backend!r}`.')
         store: StepStore
         if backend == 'memory':
             store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
