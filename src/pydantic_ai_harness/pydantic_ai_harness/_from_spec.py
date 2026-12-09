@@ -1,4 +1,4 @@
-"""Spec loading shared by capabilities whose `from_spec` restates `__init__` with narrower types."""
+"""Spec loading shared by capabilities whose `from_spec` differs from `__init__`."""
 
 from __future__ import annotations
 

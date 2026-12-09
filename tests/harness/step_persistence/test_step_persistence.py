@@ -1381,22 +1381,6 @@ class TestStepPersistenceCapability:
         assert isinstance(loaded, KwStore) and isinstance(loaded.store, InMemoryStepStore)
         assert loaded.label == 'x'
 
-    @pytest.mark.parametrize(
-        ('spec', 'message'),
-        [
-            ({'backend': 'file', 'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
-            ({'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
-            ({'backend': 'sqlite', 'directory': 'runs'}, '`directory` is only used by `backend: file`'),
-        ],
-    )
-    def test_from_spec_refuses_a_path_for_another_backend(self, spec: dict[str, str], message: str) -> None:
-        with pytest.raises(ValueError, match=message):
-            StepPersistence.from_spec(**spec)  # pyright: ignore[reportArgumentType]
-
-    def test_from_spec_keeps_an_empty_directory(self) -> None:
-        store = StepPersistence.from_spec(backend='file', directory='').store
-        assert isinstance(store, FileStepStore) and store._root == Path('')  # pyright: ignore[reportPrivateUsage]
-
     def test_a_subclass_keeps_its_own_from_spec(self) -> None:
         class Own(StepPersistence[None]):
             @classmethod
@@ -2257,6 +2241,22 @@ class TestFromSpecBackendValidation:
     def test_spec_refuses_a_non_bool_flag(self, flag: str) -> None:
         with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
             StepPersistence.from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
+
+    @pytest.mark.parametrize(
+        ('spec', 'message'),
+        [
+            ({'backend': 'file', 'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'backend': 'sqlite', 'directory': 'runs'}, '`directory` is only used by `backend: file`'),
+        ],
+    )
+    def test_from_spec_refuses_a_path_for_another_backend(self, spec: dict[str, str], message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            StepPersistence.from_spec(**spec)  # pyright: ignore[reportArgumentType]
+
+    def test_from_spec_keeps_an_empty_directory(self) -> None:
+        store = StepPersistence.from_spec(backend='file', directory='').store
+        assert isinstance(store, FileStepStore) and store._root == Path('')  # pyright: ignore[reportPrivateUsage]
 
 
 # ---------------------------------------------------------------------------
