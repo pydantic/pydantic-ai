@@ -38,6 +38,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
@@ -66,8 +67,10 @@ from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-DEFAULT_SKILL_FOLDERS = ('.agents/skills', '.claude/skills', '~/.agents/skills', '~/.claude/skills')
-"""Project skills before personal ones, `.agents` before `.claude`: the first skill with a name wins."""
+DEFAULT_SKILL_FOLDERS = ('~/.agents/skills', '~/.claude/skills', '.agents/skills', '.claude/skills')
+"""Personal skills before project ones, `.agents` before `.claude`: the first skill with a name wins.
+
+A repository, possibly untrusted, cannot shadow a skill of your own, as in Claude Code."""
 
 SKILL_FOLDERS_FEATURE = 'coder-skill-folders'
 """Builds without it would reject a saved `skill_folders`, so they drop the setting instead."""
@@ -92,6 +95,9 @@ SESSION_RECALL_FEATURE = 'coder-session-recall'
 
 CACHE_NOTICES_FEATURE = 'coder-cache-notices'
 """Builds without prompt-cache notices ignore its saved preference."""
+
+REPORT_STALE_FILES_FEATURE = 'coder-report-stale-files'
+"""Builds without stale-file notices ignore their saved opt-in."""
 
 CACHE_NOTICES_CAPABILITY_ID = 'pax_cache_notices'
 """Shared capability id so sub-agents inheriting `Coder` replace the parent monitor rather than running twice."""
@@ -206,6 +212,10 @@ class CoderSettings(BaseModel):
     cache_notices: bool = Field(
         default=True,
         description='Show a muted notice in the footer and transcript when a request misses the prompt cache.',
+    )
+    report_stale_files: bool = Field(
+        default=False,
+        description='Tell the model when a file it read or wrote has since changed or been deleted, as by your edits.',
     )
 
     @field_validator('agent_folders', 'skill_folders')
@@ -368,6 +378,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
+            FieldRow(
+                key='report_stale_files',
+                label='Stale file notices',
+                description=CoderSettings.model_fields['report_stale_files'].description or '',
+                default='false',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
         )
 
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
@@ -434,6 +452,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         'require_verification': [REQUIRE_VERIFICATION_FEATURE],
         'session_recall': [SESSION_RECALL_FEATURE],
         'cache_notices': [CACHE_NOTICES_FEATURE],
+        'report_stale_files': [REPORT_STALE_FILES_FEATURE],
     }
 
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
@@ -582,6 +601,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             capabilities.append(self._cache_monitor)
         if settings.require_verification:
             capabilities.append(RequireVerification[DepsT]())
+        if settings.report_stale_files:
+            # One instance for the plugin's life, so a conversation's records outlast each run.
+            capabilities.append(ReportStaleFiles[DepsT]())
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
@@ -639,8 +661,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def render_task(self, event: TaskProgress) -> RenderableType | None:
         if not self.settings.cache_notices or not isinstance(event.event, CacheBustDetectedEvent):
             return None
-        self._cache_notice = cache_footer_label(event.event, subagent=True)
-        return cache_notice_row(event.event, subagent=f'{event.task.agent} [{event.task.id[:8]}]')
+        self._cache_notice = cache_footer_label(event.event, sub_agent=True)
+        return cache_notice_row(event.event, sub_agent=f'{event.task.agent} [{event.task.id[:8]}]')
 
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
