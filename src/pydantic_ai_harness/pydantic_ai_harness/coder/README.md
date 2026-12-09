@@ -462,7 +462,7 @@ agent = Agent(
 ## Agent spec (YAML/JSON)
 
 `Coder` works with Pydantic AI's
-[agent spec](https://ai.pydantic.dev/agent-spec/). List a workspace capability next to it, as `Coder` needs one:
+[agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/). List a workspace capability next to it, as `Coder` needs one:
 
 ```yaml
 # agent.yaml
