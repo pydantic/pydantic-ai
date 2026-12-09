@@ -246,6 +246,39 @@ async def test_a_missing_chromium_is_reported_when_the_capability_loads(
 
 @needs_playwright
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_repeated_loads_check_chromium_once(
+    tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import playwright.async_api
+
+    driver_calls = 0
+    fake_driver = driver_reporting(chromium)
+
+    @asynccontextmanager
+    async def counting_driver() -> AsyncGenerator[_Driver]:
+        nonlocal driver_calls
+        driver_calls += 1
+        async with fake_driver() as drv:
+            yield drv
+
+    monkeypatch.setattr(playwright.async_api, 'async_playwright', counting_driver)
+    plugins = loader(tmp_path, io.StringIO())
+    await plugins.load_all()
+    await plugins.enable('browser')
+    load = ToolCallPart('load_capability', {'id': 'playwright_browser'})
+    responses = iter([[load, ToolCallPart('load_capability', {'id': 'playwright_browser'})], [load]])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=next(responses, [TextPart('done')]))
+
+    result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=plugins.capabilities()).run('open')
+    assert result.output == 'done'
+    assert driver_calls == 1
+    await plugins.close('exit')
+
+
+@needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('failure', ['driver error', 'no driver process', 'hangs'])
 async def test_a_chromium_check_that_fails_stays_quiet_and_the_capability_loads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str

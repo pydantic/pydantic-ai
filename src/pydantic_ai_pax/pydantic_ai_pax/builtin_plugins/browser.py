@@ -59,6 +59,22 @@ async def _check_chromium_available() -> str | None:
     return None if installed else f'The browser plugin needs Chromium. Run {install_chromium_command()}'
 
 
+class _ChromiumCheck:
+    """Run the Chromium check one load at a time and skip it once Chromium is found, so repeat loads start no driver."""
+
+    def __init__(self) -> None:
+        self._lock = anyio.Lock()
+        self._found = False
+
+    async def __call__(self) -> str | None:
+        async with self._lock:
+            if self._found:
+                return None
+            error = await _check_chromium_available()
+            self._found = error is None
+            return error
+
+
 class BrowserSettings(BaseModel):
     """The JSON a `browser` declaration may carry."""
 
@@ -147,6 +163,6 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
             BrowserGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
-                check_available=_check_chromium_available,
+                check_available=_ChromiumCheck(),
             ),
         )
