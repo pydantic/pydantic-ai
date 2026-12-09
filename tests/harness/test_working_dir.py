@@ -115,6 +115,13 @@ class TestWorkingDir:
             await agent.run('go')
         assert str(other_dir) in str(raised.value)
 
+    async def test_a_wrapper_around_it_is_not_another_workspace(
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
+    ) -> None:
+        (tmp_path / 'a.txt').write_text('wrapped\n')
+        wrapped = await Agent(_calls(f'x_{tool}', args), capabilities=[make(tmp_path).prefix_tools('x')]).run('go')
+        assert 'wrapped' in _tool_output(wrapped.all_messages())
+
     async def test_a_workspace_passed_to_the_run_fails_it(
         self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
     ) -> None:

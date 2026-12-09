@@ -14,7 +14,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Wra
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import (
-    SET_WORKING_DIR_ON_THE_WORKSPACE,
+    PASS_WORKING_DIR,
     positional_args_deprecated,
     warn_argument_ignored,
 )
@@ -93,7 +93,7 @@ class Shell(AbstractCapability[AgentDepsT]):
     cwd: str | Path | None = None
     """Deprecated and ignored: commands start in the workspace's working directory.
 
-    Set the working directory on the workspace instead, e.g. `LocalWorkspace('./repo')`.
+    Pass `working_dir='./repo'` instead, or set it on the workspace, e.g. `LocalWorkspace('./repo')`.
     """
 
     allowed_commands: Sequence[str] = field(default_factory=list[str])
@@ -185,7 +185,7 @@ class Shell(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         """Resolve the built-in denylist according to the selected policy."""
         if self.cwd is not None:
-            warn_argument_ignored('Shell', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE)
+            warn_argument_ignored('Shell', 'cwd', PASS_WORKING_DIR)
         self._workspace = working_dir_workspace('Shell', self.working_dir)
         if self.denied_commands is _DEFAULT_DENIED_COMMANDS:
             self.denied_commands = [] if self.allowed_commands else list(_DEFAULT_DENIED_COMMANDS)

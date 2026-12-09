@@ -10,7 +10,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WindowsWorkspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    LocalWorkspace,
+    WindowsWorkspace,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -207,13 +212,16 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
         leaves: list[AbstractCapability[AgentDepsT]] = []
         if ctx.root_capability is not None:  # pragma: no branch
             ctx.root_capability.apply(leaves.append)
+        own = self._workspace.get_workspace(ctx, ref=None)
         for leaf in leaves:
             if isinstance(leaf, WorkingDirWorkspace):
                 if leaf.working_dir != self.working_dir:
                     return f'`{leaf.owner}(working_dir={str(leaf.working_dir)!r})`'
-            elif leaf.get_workspace(ctx, ref=None) is not None:
+            elif (backend := leaf.get_workspace(ctx, ref=None)) is not None and not (
+                # A wrapper answers for what it wraps, which `apply` visits too.
+                isinstance(leaf, WrapperCapability) and own is not None and backend.ref == own.ref
+            ):
                 return f'`{type(leaf).__name__}`'
-        own = self._workspace.get_workspace(ctx, ref=None)
         if own is None or ctx.workspace.ref != own.ref:
             return f'the workspace passed with `workspace=` ({ctx.workspace.ref!r})'
         return None

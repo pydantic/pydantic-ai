@@ -12,7 +12,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
 from pydantic_ai_harness._warn import (
-    SET_WORKING_DIR_ON_THE_WORKSPACE,
+    PASS_WORKING_DIR,
     positional_args_deprecated,
     warn_argument_ignored,
     warn_argument_renamed,
@@ -96,7 +96,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     cwd: str | Path | None = None
     """Deprecated and ignored: relative paths resolve from the workspace's working directory.
 
-    Set the working directory on the workspace instead, e.g. `LocalWorkspace('./repo')`.
+    Pass `working_dir='./repo'` instead, or set it on the workspace, e.g. `LocalWorkspace('./repo')`.
     """
 
     allowed_patterns: Sequence[str] = field(default_factory=list[str])
@@ -201,7 +201,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         if self.cwd is not None:
-            warn_argument_ignored('FileSystem', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE)
+            warn_argument_ignored('FileSystem', 'cwd', PASS_WORKING_DIR)
         if self.protected_patterns is not None:
             if self.read_only_patterns is not _DEFAULT_READ_ONLY:
                 raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
