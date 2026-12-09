@@ -261,7 +261,9 @@ write field values. An uninstrumented run leaves them untraced regardless of `Ag
   one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits,
   such as a window someone closed, is relaunched by the next call, which asks the model to retry since its page is
   gone. (In `'run'` scope, calls after Chrome exits fail.) Closing is final, as for `BrowserUse`: a run started later
-  raises, even if none had started Chrome, and runs already in progress keep Chrome until the last of them ends.
+  raises, even if none had started Chrome, and runs already in progress keep Chrome until the last of them ends. As
+  every run shares the sign-ins, a page one run visits can act on accounts another signed in to, so use `'agent'` scope
+  on an agent that serves a single user.
 
 ```python {test="skip - drives a local Chrome browser"}
 from pydantic_ai import Agent
@@ -315,8 +317,9 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - On Windows, which has no process groups, teardown kills Chrome's own process only.
 - The capability does not bound Chrome's memory or CPU use. Where that matters, run it under container or cgroup
   limits.
-- Chrome's DevTools endpoint listens on a 127.0.0.1 port for the whole run and takes no authentication. Any local
-  process can drive the browser through it, outside `allowed_methods`, the egress policy and the download denial.
+- Chrome's DevTools endpoint listens on a 127.0.0.1 port for the whole run (in `'agent'` scope, until `aclose()`) and
+  takes no authentication. Any local process can drive the browser through it, outside `allowed_methods`, the egress
+  policy and the download denial.
   Don't run it on a host shared with untrusted users, and don't give the same agent a tool that reaches the host's
   loopback, such as `Shell` on `BubblewrapWorkspace(network=True)`. The pipe transport is tracked in
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
