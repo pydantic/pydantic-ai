@@ -1988,8 +1988,9 @@ def test_tool_argument_validation_failure_span_classifies_the_failure(
         capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
     )
 
+    # The model never sends valid arguments, so the tool body never runs.
     @agent.tool_plain
-    def double(x: int) -> int:  # pragma: no cover - never called with valid arguments
+    def double(x: int) -> int:  # pragma: no cover
         return x * 2
 
     agent.run_sync('Use the tool')
@@ -2019,8 +2020,9 @@ def test_tool_argument_validator_rejection_is_not_classified(capfire: CaptureLog
 
     agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation()])
 
+    # The validator rejects every call, so the tool body never runs.
     @agent.tool_plain(args_validator=reject)
-    def double(x: int) -> int:  # pragma: no cover - the validator rejects every call
+    def double(x: int) -> int:  # pragma: no cover
         return x * 2
 
     agent.run_sync('Use the tool')

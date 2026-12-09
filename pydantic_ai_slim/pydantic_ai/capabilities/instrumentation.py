@@ -651,7 +651,7 @@ class Instrumentation(AbstractCapability[Any]):
         `pydantic_ai.tool.failure_stage: 'validation'` to distinguish it from execution
         failures.
 
-        A schema `ValidationError` is also classified by its shape, as
+        A `ValidationError`, from the tool's schema or an args validator, is also classified by its shape, as
         `pydantic_ai.tool.validation_failure.kind`, so the rate of near-miss calls (for example a correct
         payload with invented extra keys) can be measured per model and tool. The unexpected key names are
         model output, so they are recorded only with content capture enabled.
@@ -683,7 +683,10 @@ class Instrumentation(AbstractCapability[Any]):
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
             if isinstance(error, ValidationError):
-                _record_validation_failure(span, names, error, include_content=self.settings.include_content)
+                failure = classify_tool_args_validation_failure(error)
+                span.set_attribute(names.tool_validation_failure_kind_attr, failure.kind)
+                if failure.unknown_keys and self.settings.include_content:
+                    span.set_attribute(names.tool_validation_failure_unknown_keys_attr, list(failure.unknown_keys))
             if self.settings.include_content and span.is_recording():
                 retry = build_retried_tool_return(
                     error, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
@@ -933,16 +936,6 @@ class Instrumentation(AbstractCapability[Any]):
             ).decode(),
             run_context=ctx,
         )
-
-
-def _record_validation_failure(
-    span: Span, names: InstrumentationNames, error: ValidationError, *, include_content: bool
-) -> None:
-    """Record the classified shape of a tool call's argument validation failure on its span."""
-    failure = classify_tool_args_validation_failure(error)
-    span.set_attribute(names.tool_validation_failure_kind_attr, failure.kind)
-    if failure.unknown_keys and include_content:
-        span.set_attribute(names.tool_validation_failure_unknown_keys_attr, list(failure.unknown_keys))
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:
