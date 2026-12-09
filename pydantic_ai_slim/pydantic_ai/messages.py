@@ -144,6 +144,9 @@ _mime_types.add_type('application/toml', '.toml')
 # XML is recognized as `text/xml` on some systems, but it needs to be `application/xml` per RFC 7303 (https://www.rfc-editor.org/rfc/rfc7303.html)
 _mime_types.add_type('application/xml', '.xml')
 
+# CSV is `application/vnd.ms-excel` in the Windows registry, but it is `text/csv` per RFC 4180 (https://www.rfc-editor.org/rfc/rfc4180.html)
+_mime_types.add_type('text/csv', '.csv')
+
 
 AudioMediaType: TypeAlias = Literal['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'audio/aiff', 'audio/aac']
 ImageMediaType: TypeAlias = Literal['image/jpeg', 'image/png', 'image/gif', 'image/webp']
