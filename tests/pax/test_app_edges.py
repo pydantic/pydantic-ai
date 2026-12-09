@@ -401,7 +401,7 @@ async def test_agent_to_cli_opens_pax_chat(monkeypatch: pytest.MonkeyPatch) -> N
             'agent': agent,
             'deps': None,
             'usage_limits': None,
-            'settings': Settings(model=None, code_mode=False),
+            'settings': Settings(model=None, code_mode=False, session_namer=False),
             'load_plugins': False,
         }
     ]

@@ -2510,10 +2510,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface.
 
-        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent, with no Pax
-        plugins and code mode off, as `pax --agent` opens it, and the session follows Pax's own behaviour: its workspace
-        trust prompt, saved sessions, `!` shell lines and session naming. `prog_name`, `message_history`, `model_settings`, `model` and an active `override()` have no Pax
-        equivalent: any of them, or not having Pax, opens the deprecated `clai` chat instead.
+        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent with
+        no Pax plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session
+        follows Pax's own behaviour: its workspace trust prompt, saved sessions and `!` shell lines. `prog_name`,
+        `message_history`, `model_settings`, `model` and an active `override()` have no Pax equivalent: any of them, or
+        not having Pax, opens the deprecated `clai` chat instead.
 
         Args:
             deps: The dependencies to pass to the agent.
@@ -2543,10 +2544,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             try:
                 from pydantic_ai_pax import chat
                 from pydantic_ai_pax.config import Settings
-            except ImportError:
-                pass
+            except ModuleNotFoundError as e:
+                if e.name != 'pydantic_ai_pax':
+                    raise
             else:
-                settings = Settings(model=None, code_mode=False)
+                settings = Settings(model=None, code_mode=False, session_namer=False)
                 return await chat(self, deps=deps, usage_limits=usage_limits, settings=settings, load_plugins=False)
 
         from rich.console import Console

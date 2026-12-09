@@ -2035,9 +2035,17 @@ async def test_agent_to_cli_opens_pax(
         agent,
         deps=None,
         usage_limits=UsageLimits(request_limit=3),
-        settings={'model': None, 'code_mode': False},
+        settings={'model': None, 'code_mode': False, 'session_namer': False},
         load_plugins=False,
     )
+
+
+async def test_agent_to_cli_raises_a_broken_pax(monkeypatch: pytest.MonkeyPatch):
+    """Only a missing Pax selects `clai`; a Pax that fails to import raises."""
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=None))
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax.config', None)
+    with pytest.raises(ModuleNotFoundError):
+        await Agent(TestModel()).to_cli()
 
 
 def _pax_unused(name: str) -> Never:

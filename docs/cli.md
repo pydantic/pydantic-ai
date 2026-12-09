@@ -150,10 +150,11 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-With [Pax](harness/pax.md) installed (`pydantic-ai-pax`), both open Pax's terminal on the agent, with no Pax plugins and code mode off,
-as `pax --agent` opens it; the session then follows Pax's own behaviour (workspace trust prompt, saved sessions, `!` shell lines, session naming).
-`prog_name`, `message_history`, `model`, `model_settings` and an active `agent.override()` have no Pax equivalent,
-so any of them, or not having Pax, runs the same chat interface as `clai`: an agent with tools shows each call as it runs and marks it done
+With [Pax](harness/pax.md) installed (`pydantic-ai-pax`), both open Pax's terminal on the agent with no Pax
+plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session follows Pax's own
+behaviour (workspace trust prompt, saved sessions, `!` shell lines). `prog_name`, `message_history`, `model`,
+`model_settings` and an active `agent.override()` have no Pax equivalent, so any of them, or not having Pax, runs the
+same chat interface as `clai`: an agent with tools shows each call as it runs and marks it done
 when the result arrives, exactly as described under [CLI Usage](#cli-usage).
 
 ### Message History
