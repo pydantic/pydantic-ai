@@ -1280,6 +1280,9 @@ class TestDeferredLoading:
 async def test_uploads_outside_params(tmp_path: Path, method: str, params: JsonValue, outside: bool):
     secret = str(tmp_path / 'x')
     params = json.loads(json.dumps(params).replace('"/x"', json.dumps(secret)))
+    if method == 'Input.dispatchDragEvent' and isinstance(params, dict) and isinstance(params['data'], dict):
+        # Code Mode can pass a non-string key, which `json.dumps` sends as a string.
+        params['data'] = {**params['data'], 0: None}  # pyright: ignore[reportArgumentType]
     result = await uploads_outside(method, params, root=tmp_path / 'root')
     assert [u.written for u in result] == ([secret] if outside else [])
 
@@ -1302,6 +1305,8 @@ async def test_uploads_outside(tmp_path: Path):
     assert await uploads_outside('DOM.setFileInputFiles', {'files': (str(secret),)}, root=root) == [
         OutsideUpload(str(secret), secret.resolve())
     ]
+    # Params `json.dumps` can't send never reach Chrome.
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [str(secret)], 'x': object()}, root=root) == []
     assert await uploads_outside('Runtime.evaluate', {'files': [str(secret)]}, root=root) == []
     with pytest.raises(ModelRetry, match='by absolute path'):
         await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)

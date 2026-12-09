@@ -126,7 +126,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         return None
 
     async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
-        outside = await uploads_outside(str(args.get('method')), args.get('params'), root=Path(self.host.workspace))
+        outside = await uploads_outside(str(args.get('method')), args.get('params'), root=self.host.workspace)
         # Name the file Chrome will read, which a symlink can hide.
         return [
             f'{u.written} -> {u.resolved}' if u.resolved is not None and str(u.resolved) != u.written else u.written

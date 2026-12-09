@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
-from pydantic_ai_harness._typeguards import is_object_list_or_tuple, is_str_keyed_dict
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
@@ -80,6 +81,10 @@ to `allowed_methods` to allow uploads, and check each call with `uploads_outside
 
 def _upload_paths(method: str, params: object) -> list[str]:
     """The host files a `browser_cdp` call uploads: a file input's `files`, or the `data.files` of a drag event."""
+    try:  # Check what Chrome receives: `CDPClient.send` sends `json.dumps` of the params, tuples and int keys included.
+        params = json.loads(json.dumps(params))
+    except (TypeError, ValueError):  # `send` can't send it either.
+        return []
     if method == 'DOM.setFileInputFiles':
         holder = params
     elif method == 'Input.dispatchDragEvent':
@@ -87,8 +92,7 @@ def _upload_paths(method: str, params: object) -> list[str]:
     else:
         return []
     files = holder.get('files') if is_str_keyed_dict(holder) else None
-    # A tuple, as Code Mode passes, reaches Chrome as a JSON array too.
-    return [str(file) for file in files] if is_object_list_or_tuple(files) else []
+    return [str(file) for file in files] if is_object_list(files) else []
 
 
 @dataclass(frozen=True)
