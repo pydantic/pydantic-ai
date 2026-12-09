@@ -191,11 +191,16 @@ class OpenAIChatModelSettings(ModelSettings, total=False):
 
     On the Responses API the top-level `instructions` field cannot carry a breakpoint, so the
     instructions are sent as leading input messages instead. That only happens on requests that
-    don't continue server-side state: when `openai_previous_response_id` or `openai_conversation_id`
-    is set, or the history has been compacted, this setting leaves the instructions where they would
-    otherwise go (normally the top-level field) and adds no breakpoint. That includes
+    don't use server-side state: when `openai_previous_response_id` (as `openai_transport='websocket'`
+    does by default) or `openai_conversation_id` is set, or the history has been compacted, this
+    setting leaves the instructions where they would otherwise go (normally the top-level field) and
+    adds no breakpoint. That includes
     `openai_previous_response_id='auto'` on the first request of a chain: a stored response keeps
     its input, so relocated instructions would be replayed alongside every later request's own.
+    On `gpt-6.2-sol` and `gpt-6.2-astra`, which put the top-level field after the input, the dynamic
+    instructions that rewrite the prefix stay there, and an `openai_previous_response_id='auto'` chain sends the
+    others as leading input, with this breakpoint after the static ones, when it starts or resends the history (see
+    [`openai_responses_stable_instructions_as_input`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_stable_instructions_as_input]).
 
     No breakpoint is added when a dynamic system prompt precedes the instructions either, since its
     per-request content would sit inside the cached prefix and miss the cache on every run, nor when
@@ -245,6 +250,9 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     """The provided OpenAI built-in tools to use.
 
     See [OpenAI's built-in tools](https://platform.openai.com/docs/guides/tools?api-mode=responses) for more details.
+
+    For the computer tool, use Pydantic AI Harness's `ComputerUse`, which sends it for you. Don't also pass a
+    `ComputerToolParam` here, or the request declares the tool twice.
     """
 
     openai_reasoning_mode: Literal['standard', 'pro']
@@ -305,9 +313,14 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     In that case, you'll want to disable this.
 
     Most server-side tool items (web search, code interpreter, image generation) are replayed *by* their ID,
-    so disabling this also stops them from being sent back entirely. Hosted tool-search items are the exception:
+    so disabling this also stops them from being sent back entirely. Hosted tool-search items are an exception:
     they carry their state (the query and discovered tools) inline, so they are still replayed with the IDs
-    omitted, and previously discovered tools stay callable.
+    omitted, and previously discovered tools stay callable. Web search calls with results from
+    [`openai_include_web_search_results`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_results]
+    are another: they are replayed without an ID.
+
+    A local `search_tools` call replayed as a `tool_search_call` item never carries a function call (`fc_*`) ID,
+    even with this enabled: the API rejects that ID on a tool-search item.
     """
 
     openai_truncation: Literal['disabled', 'auto']
@@ -377,6 +390,12 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     changes to those messages, by a history processor or compaction for instance, don't reach the
     model: it continues from the conversation as OpenAI stored it.
 
+    OpenAI adds a response to its conversation only once the response completes. When the response found was
+    streamed and its stream dropped or was cancelled before it finished, Pydantic AI first lists the conversation's
+    items to check whether OpenAI completed it anyway, if the response has output items to look for. If it didn't,
+    or the response has none, that response is sent again, with the messages since the last response the
+    conversation holds. Counting tokens for such a request makes the same check, so it counts the same input.
+
     `'auto'` trusts the message history for this ID, which
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] keeps as sent. With history from a client, pass a
     conversation ID you saved on your server instead; see
@@ -396,9 +415,27 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     """
 
     openai_include_web_search_sources: bool
-    """Whether to include the web search results in the response.
+    """Whether to include the sources of each web search in the response.
 
     Corresponds to the `web_search_call.action.sources` value of the `include` parameter in the Responses API.
+
+    For the text the model read, use
+    [`openai_include_web_search_results`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_results].
+    """
+
+    openai_include_web_search_results: bool
+    """Whether to include the text the model read from web searches and pages in the response, and send it back on later requests.
+
+    Corresponds to the `web_search_call.results` value of the `include` parameter in the Responses API.
+
+    The results are kept on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart], and a later request
+    with the part in its message history sends the call and its results as a function call and its output. Without them,
+    the call is sent by its ID and the model can't see what it found, as the API doesn't restore the results from the ID,
+    whether the response was stored or not.
+
+    This makes later requests larger: one search and one opened page add about 24,000 characters to the input. A request
+    that sends only what follows a response OpenAI holds, through `openai_previous_response_id` or
+    `openai_conversation_id`, doesn't send the call again.
     """
 
     openai_include_file_search_results: bool

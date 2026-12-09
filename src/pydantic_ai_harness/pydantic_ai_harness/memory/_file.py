@@ -205,7 +205,7 @@ class FileMemoryStore:
             return []
         try:
             return [_Receipt(**item) for item in json.loads(raw)]
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             # Invalid receipts cannot establish idempotency; start a fresh journal.
             logger.warning('Invalid FileMemoryStore operation receipts; starting with an empty journal')
             return []
@@ -358,6 +358,9 @@ class FileMemoryStore:
 
     async def list_paths(self, prefix: str = '', *, limit: int) -> list[str]:
         return await self._list_paths(prefix, limit=limit, nested=True)
+
+    async def list_child_paths(self, prefix: str, *, limit: int) -> list[str]:
+        return await self._list_paths(prefix, limit=limit, nested=False)
 
     async def _list_paths(self, prefix: str, *, limit: int, nested: bool) -> list[str]:
         """List paths below `prefix`; with `nested=False`, only those directly below it."""

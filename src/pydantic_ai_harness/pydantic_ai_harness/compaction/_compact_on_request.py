@@ -16,6 +16,7 @@ from pydantic_ai_harness.compaction._deduplicate_file_reads import DeduplicateFi
 from pydantic_ai_harness.compaction._fallback_compaction import FallbackCompaction
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._relevance_compaction import RelevanceCompaction
+from pydantic_ai_harness.compaction._reset_compaction import ResetCompaction
 from pydantic_ai_harness.compaction._shared import (
     CompactionStrategy,
     SupportsFocus,
@@ -25,6 +26,7 @@ from pydantic_ai_harness.compaction._shared import (
     estimate_token_count,
     get_compaction_reclaim,
     record_compaction_reclaim,
+    strategy_id,
 )
 from pydantic_ai_harness.compaction._sliding_window_compaction import SlidingWindowCompaction
 from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction
@@ -110,12 +112,14 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     """Refuse requests once this many have been accepted in the run. `None` disables the check."""
 
     tokenizer: Callable[[str], int] | None = field(default=None, kw_only=True)
-    """Optional token counter for `min_tokens` and the span; defaults to the characters-per-token heuristic."""
+    """Optional token counter for `min_tokens` and the span; defaults to the built-in text estimate."""
 
     id: str | None = field(default='compact_on_request', kw_only=True)
 
     _pending: _Request | None = field(default=None, init=False, repr=False, compare=False)
     _accepted: int = field(default=0, init=False, repr=False, compare=False)
+    _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The one `compact_context` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
     def __post_init__(self) -> None:
         if self.min_tokens is not None and self.min_tokens < 1:
@@ -136,17 +140,26 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
                 RelevanceCompaction,
                 TieredCompaction,
                 FallbackCompaction,
+                ResetCompaction,
             ]
         )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CompactOnRequest[AgentDepsT]:
         """Return a copy with no pending request and no accepted requests counted."""
-        return replace(self)
+        clone = replace(self)
+        clone._toolset = self._compact_toolset
+        return clone
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Register the `compact_context` tool."""
-        tool = Tool(_compact_context, name='compact_context', tool_kind=_COMPACT_CONTEXT_KIND)
-        return FunctionToolset([tool], id=self.id or 'compact_on_request')
+        """Register the `compact_context` tool, in the toolset shared with every per-run copy."""
+        return self._compact_toolset
+
+    @property
+    def _compact_toolset(self) -> FunctionToolset[AgentDepsT]:
+        if self._toolset is None:
+            tool = Tool(_compact_context, name='compact_context', tool_kind=_COMPACT_CONTEXT_KIND)
+            self._toolset = FunctionToolset([tool], id=self.id or 'compact_on_request')
+        return self._toolset
 
     async def after_tool_execute(
         self,
@@ -199,11 +212,14 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         request_ctx = context_for_request(ctx, request_context)
         compacted = await compact_with_span(
             request_ctx,
-            strategy=type(self.strategy).__name__,
+            strategy=strategy_id(self.strategy),
             messages=messages,
             compact=lambda: self._compact(request_ctx, messages, request.focus),
             tokenizer=self.tokenizer,
-            model_requested=True,
+            reason='model_requested',
+            focus=request.focus,
+            # Dropped like a request core's compaction step drops on a cancel: the model can ask again.
+            on_cancel=self._uncount,
         )
         ctx.messages[:] = compacted
         record_compaction_reclaim(
@@ -212,6 +228,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             estimate_token_count(compacted, self.tokenizer),
         )
         return replace(request_context, messages=compacted)
+
+    def _uncount(self) -> None:
+        """Take back a request a listener cancelled: it did not run, so it does not count against `max_per_run`."""
+        self._accepted -= 1
 
     @durable_operation('compact')
     async def _compact(

@@ -143,11 +143,11 @@ def render_plan(items: list[PlanItem]) -> str:
 
 
 PLAN_ORIGIN = 'pydantic-ai-harness.planning.plan_reminder.v1'
-"""The `origin` in the `metadata` of a plan the planning tools returned or `Planning` recorded.
+"""The `origin` in the `metadata` of a plan the planning tools returned.
 
-A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed plan>}`, and a plan `Planning`
-records on the user channel is a `TextContent` with `{'origin': PLAN_ORIGIN}`. `Planning` finds the latest plan in
-the conversation by this metadata, never by text.
+A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed plan>}`. A plan `Planning` records is a
+`PlanReminderPart`; an earlier version recorded a `TextContent` with `{'origin': PLAN_ORIGIN}` instead. `Planning`
+finds the latest plan in the conversation by this metadata and that type, never by text.
 """
 
 _PLAN_REMINDER_TAG = register_tag('plan_reminder')
@@ -155,12 +155,17 @@ _PLAN_REMINDER_TAG = register_tag('plan_reminder')
 
 
 def framed_plan(items: list[PlanItem]) -> str:
-    """The plan rendered in its `<plan_reminder>` frame.
+    """The plan rendered in its `<plan_reminder>` frame, as a plan tool returns it."""
+    return frame_plan_text(render_plan(items))
+
+
+def frame_plan_text(plan: str) -> str:
+    """A rendered plan in its `<plan_reminder>` frame, as a plan tool returns it.
 
     The steps are written by the model, so the `<` of every opening or closing `plan_reminder` tag and of every other
     framing tag is escaped as `&lt;`.
     """
-    return wrap(_PLAN_REMINDER_TAG, f'\n{render_plan(items)}\n')
+    return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
 
 
 class _PlanReply(str):
@@ -406,7 +411,7 @@ class PlanItemUpdate(BaseModel):
 
 @dataclass(frozen=True)
 class PlanStoreOperations(Generic[AgentDepsT]):
-    """The durable operations a `Planning` capability runs each plan store call through."""
+    """The durable operations a `Planning` capability runs each plan store call through, and its run's plan calls."""
 
     get_items: Callable[[RunContext[AgentDepsT]], Awaitable[list[PlanItem]]]
     set_items: Callable[[RunContext[AgentDepsT], list[PlanItem]], Awaitable[None]]
@@ -414,6 +419,8 @@ class PlanStoreOperations(Generic[AgentDepsT]):
     add_item: Callable[[RunContext[AgentDepsT], PlanItem], Awaitable[PlanItem]]
     update_item: Callable[[RunContext[AgentDepsT], str, PlanItemUpdate], Awaitable[PlanItem | None]]
     remove_item: Callable[[RunContext[AgentDepsT], str], Awaitable[bool]]
+    plan_calls: Callable[[RunContext[AgentDepsT]], set[str]]
+    """The ids of the run's plan tool calls that are running or replied with the plan."""
 
 
 @dataclass(frozen=True)
@@ -538,16 +545,26 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         store is resolved once for the call, so each durable operation it makes uses that store.
         """
         store = await resolve_run_store(ctx, self._capability, self)
-        # Always the run's turn first, so two calls can't each hold the lock the other waits for.
-        async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
-            if self._operations is None:
-                result = await super().call_tool(name, tool_args, ctx, tool)
-            else:
-                token = _TOOL_CALL_STORE.set(store)
-                try:
+        # Tracked from the start, as a background call can change the store before its reply arrives.
+        call_id = ctx.tool_call_id
+        calls = set[str]() if self._operations is None else self._operations.plan_calls(ctx)
+        if call_id is not None:
+            calls.add(call_id)
+        result: Any = None
+        try:
+            # Always the run's turn first, so two calls can't each hold the lock the other waits for.
+            async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
+                if self._operations is None:
                     result = await super().call_tool(name, tool_args, ctx, tool)
-                finally:
-                    _TOOL_CALL_STORE.reset(token)
+                else:
+                    token = _TOOL_CALL_STORE.set(store)
+                    try:
+                        result = await super().call_tool(name, tool_args, ctx, tool)
+                    finally:
+                        _TOOL_CALL_STORE.reset(token)
+        finally:
+            if call_id is not None and not isinstance(result, _PlanReply):
+                calls.discard(call_id)
         if isinstance(result, _PlanReply):
             return ToolReturn(str(result), metadata={'origin': PLAN_ORIGIN, 'plan': result.plan})
         return result

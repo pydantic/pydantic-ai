@@ -4,6 +4,8 @@ description: "Use Z.AI (Zhipu AI) GLM models with Pydantic AI: install the zai o
 
 # Z.AI
 
+To choose between Z.AI's GLM models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=zai). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use [`ZaiModel`][pydantic_ai.models.zai.ZaiModel], you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `zai` optional group:

@@ -90,9 +90,15 @@ def test_sandboxes_check_owns_every_sandbox_backend(backend: str) -> None:
 
 
 def test_ui_check_owns_the_clai2_live_session_socket() -> None:
-    """The same-UID control socket is a local input path, reviewed with CLAI 2's other local control surface."""
-    path = 'src/pydantic_clai2/pydantic_clai2/runtime/live_registry.py'
+    """The same-UID control socket is a local input path, reviewed with Pax's other local control surface."""
+    path = 'src/pydantic_ai_pax/pydantic_ai_pax/runtime/live_registry.py'
     assert select([_file(path)]) == {'ui': [path]}
+
+
+def test_telemetry_check_owns_the_version_check() -> None:
+    """The version check sends what Pydantic AI reports about its install to Pydantic, by default."""
+    path = 'pydantic_ai_slim/pydantic_ai/_version_check.py'
+    assert select([_file(path)]) == {'telemetry': [path]}
 
 
 @pytest.mark.parametrize(

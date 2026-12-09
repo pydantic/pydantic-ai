@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -31,6 +32,7 @@ from pydantic_ai_harness.compaction._shared import (
     record_failed_compaction,
     record_span_attributes,
     resolve_token_trigger,
+    strategy_id,
     validate_token_trigger,
 )
 
@@ -41,6 +43,7 @@ _logger = logging.getLogger(__name__)
 _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
 
 
+@positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
 class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
@@ -79,9 +82,12 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'tiered'
+
     tiers: Sequence[CompactionStrategy[AgentDepsT]]
     """Strategies to apply in order, cheap-to-expensive.  The last is typically a summarizer."""
 
+    _: KW_ONLY
     target_tokens: int | None = None
     """Stop escalating once the estimated token count is at or below this value.
 
@@ -113,7 +119,8 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Optional tokenizer for accurate token counting.
 
     A callable that returns the token count for a given string.
-    When `None`, uses a ~4 characters-per-token heuristic.
+    When `None`, uses the built-in text estimate, which counts dense text such as non-ASCII
+    scripts, base64 and compact JSON higher than prose.
     """
 
     skip_on: tuple[type[Exception], ...] = field(
@@ -122,9 +129,9 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Exceptions that skip a failing tier on this capability's own trigger, rather than failing the run.
 
     Defaults to model failures, so programming errors and usage limits propagate. Pass `()` to
-    propagate every exception. Unlike `FallbackCompaction.fallback_on`, this includes
-    `UnexpectedModelBehavior`, which a summary tier raises when it exhausts its retries: the next
-    tier can still shrink the history without that tier's model.
+    propagate every exception. Includes `UnexpectedModelBehavior`, which a summary tier raises when
+    it exhausts its retries, so the next tier can still shrink the history without that tier's
+    model; `FallbackCompaction.fallback_on` uses the same selection.
     """
 
     def __post_init__(self) -> None:
@@ -238,7 +245,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             compacted = await tier.compact(messages, ctx)
             receipts = drain_receipts()
         except skip_on as error:
-            strategy = type(tier).__name__
+            strategy = strategy_id(tier)
             record_failed_compaction(
                 ctx, strategy=strategy, skipped='tier_failed', error=error, messages=messages, tokenizer=self.tokenizer
             )
@@ -286,7 +293,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='TieredCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self._escalate(
                 messages, request_ctx, target, request_context.model_request_parameters, self.skip_on

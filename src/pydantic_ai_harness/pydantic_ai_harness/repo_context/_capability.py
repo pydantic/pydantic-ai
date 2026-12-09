@@ -4,42 +4,61 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    Authority,
     CompactionPart,
+    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
-    SystemPromptPart,
+    ModelRequestPart,
     TextContent,
     ToolCallPart,
     UserPromptPart,
+    WorkspaceSource,
     post_compaction_window,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
-from pydantic_ai.workspaces import SupportsCommands, SupportsRealpath, Workspace
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, HarnessDeprecationWarning, warn_argument_ignored
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    SupportsCommands,
+    SupportsRealpath,
+    Workspace,
+    lowest_authority_under,
+)
+from pydantic_ai_harness._warn import (
+    SET_WORKING_DIR_ON_THE_WORKSPACE,
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    warn_argument_ignored,
+)
 from pydantic_ai_harness._workspace import in_working_dir, innermost_backend, require_workspace, workspace_path
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
 from pydantic_ai_harness.repo_context._loader import (
     ContextFile,
+    ContextSource,
+    LoadedContextFile,
+    coerce_context_source,
     context_file_label,
+    context_file_part_content,
     dir_context_file_path,
     directories_up_to,
-    discover_instruction_files,
+    discover_autoload_files,
     find_dir_context_file,
     find_root,
     render_context_file,
-    render_context_file_path,
-    render_context_files,
+    resolve_extra_sources,
 )
 from pydantic_ai_harness.repo_context._toolset import RepoContextToolset
 
@@ -53,8 +72,21 @@ _ASSET_ROOTS_HINT = (
     'or call `{tool_name}` to map it when that tool is offered.'
 )
 _POINTER_NOTE = (
-    'A directory you just accessed has an instruction file, not loaded here. Its path is in the '
-    '`<context-file>` tag that follows. Read the file if it is relevant to your task.'
+    'A directory you just accessed has an instruction file, not loaded here. Its path is in the accompanying '
+    '{frame}. Read the file if it is relevant to your task.'
+)
+_UNLOADED_NOTE = (
+    "The working directory has an instruction file that is not loaded here, because it isn't from the operator: "
+    '`{label}`. Read it with your file tools if it is relevant to your task.'
+)
+_BEFORE_EXTRA_HEADER = (
+    'Additional instructions (apply to this workspace; '
+    'repository and more specific instruction files below take precedence where they conflict):'
+)
+_BEFORE_EXTRA_HEADER_LOWERED = 'Additional instructions (apply to this workspace):'
+_REPO_INSTRUCTIONS_HEADER = 'Repository instructions:'
+_AFTER_EXTRA_HEADER = (
+    'Additional workspace instructions (take precedence over earlier instruction files where they conflict):'
 )
 _NESTED_PRECEDENCE = (
     'Instruction files ({names}) apply to the directory they are in and everything below it. Where instruction '
@@ -62,7 +94,46 @@ _NESTED_PRECEDENCE = (
     'precedence over all of them.'
 )
 _NESTED_NOTE_ORIGIN = 'pydantic-ai-harness.repo_context.nested_note.v1'
-"""The `origin` in the `metadata` of every part a nested note enqueues, next to the surfaced `directory`."""
+"""The `origin` in the `metadata` of the user-channel text an earlier version enqueued as a nested note, next to the
+surfaced `directory`; still recognized in a saved history, so a note in it isn't surfaced again."""
+
+
+@dataclass(kw_only=True)
+class ContextFilePart(
+    DataCapabilityPart[str], namespace='repo_context', name='context_file', tag='context_file', attributes=('path',)
+):
+    """An instruction file's contents, sent as repository data rather than as instructions.
+
+    `RepoContext(nested_inject='contents')` surfaces nested files this way, and the walk-up sends an ancestor's file
+    this way when it's below `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of]. Repository data
+    on the user channel, in a `<context_file>` tag naming the file. Find them in history by this type.
+    """
+
+    path: str
+    """The file's label: its path relative to the working directory, with `..` steps for an ancestor's file."""
+
+    directory: str
+    """The directory the file applies to: one the traversal surfaced, or one the walk-up scanned. Never sent to the model."""
+
+
+@dataclass(kw_only=True)
+class ContextFilePathPart(
+    DataCapabilityPart[str],
+    namespace='repo_context',
+    name='context_file_path',
+    tag='context_file_path',
+    note=_POINTER_NOTE,
+):
+    """A pointer to a nested instruction file, as `RepoContext(nested_inject='pointer')` surfaces it.
+
+    Its content is the file's label, with a note in the application's voice asking the model to read the file if it
+    is relevant. Find them in history by this type.
+    """
+
+    directory: str
+    """The directory the file applies to, which the traversal surfaced. Never sent to the model."""
+
+
 _DEFAULT_TRAVERSAL_TOOL_NAMES = frozenset({'list_directory', 'read_file'})
 _DEFAULT_TRAVERSAL_PATH_ARG = 'path'
 _TRAVERSAL_DEPRECATION = (
@@ -73,6 +144,22 @@ _TRAVERSAL_DEPRECATION = (
 )
 
 
+@positional_args_deprecated(
+    'workspace_dir',
+    'home_dir',
+    'filenames',
+    'autoload_instructions',
+    'expose_inventory_tool',
+    'inventory_tool_name',
+    'nested_traversal',
+    'nested_inject',
+    'traversal_tool_names',
+    'traversal_path_arg',
+    'asset_roots',
+    'walk_up',
+    'root_markers',
+    'nested_max_chars',
+)
 @dataclass
 class RepoContext(AbstractCapability[AgentDepsT]):
     """Discover and load a repo's accumulated coding-assistant context engineering.
@@ -89,7 +176,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        (`'all'`); files are deduped by content, broadest first. These are read once at run start
        and injected as system instructions via `get_instructions`, so they stay in
        the cached prefix, stable within a run; a change between runs of a
-       conversation is appended rather than rewritten.
+       conversation is appended rather than rewritten. A file below `'operator'`
+       [authority][pydantic_ai.workspaces.Workspace.authority_of] is never put in the
+       instructions: the working directory's own file is named there for the model
+       to read with its file tools, and an ancestor's file, which those tools can't
+       reach, is sent as repository data, a `ContextFilePart`.
 
     2. Asset inventory (`expose_inventory_tool`, off by default): a tool that
        reports where the repo's coding-assistant assets live (`.claude`/`.agents`/`.codex`/
@@ -123,6 +214,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    _: KW_ONLY
     workspace_dir: Path | None = None
     """Deprecated and ignored: the walk-up and asset scan are anchored at the workspace's working directory.
 
@@ -150,6 +242,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     Roots and targets are resolved through the workspace. Requires a backend implementing
     `SupportsRealpath` or command execution for workspace symlink resolution. External files
     retain their scanned entry's label. Nested traversal and inventory are unaffected.
+    """
+
+    extra_sources: Sequence[str | Path | ContextSource] = field(default=(), kw_only=True)
+    """Extra instruction files or directories Strategy 1 loads alongside the walk-up.
+
+    Each entry is a workspace path (relative paths resolve against the working directory; `~` is not expanded)
+    or a `ContextSource`. A file path loads that file; a directory path loads the first of `filenames` in it
+    with no walk-up, and Strategy 3 does not repeat a loaded directory. Missing paths are skipped. Plain paths
+    load `'before'` the walk-up so repository instructions take precedence over them; pass
+    `ContextSource(path, position='after')` to load `'after'` the walk-up. Each file is read at its own
+    [authority][pydantic_ai.workspaces.Workspace.authority_of] level.
     """
 
     expose_inventory_tool: bool = False
@@ -191,6 +294,16 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     An entry of any kind counts, so a linked worktree's `.git` file marks its root like a `.git` directory.
     """
 
+    nested_exclude: Sequence[str] = field(default=('node_modules', '.venv', 'venv', 'site-packages'), kw_only=True)
+    """For Strategy 3: `fnmatch` patterns for directory names whose instruction files are never surfaced.
+
+    A directory is skipped when any component of its path below the working directory matches, either as written
+    or after resolving symlinks, so everything beneath a match is skipped too, while the directories above it are
+    still surfaced. The default covers directories package managers install into, whose instruction files are
+    written for the package's own contributors and would otherwise take precedence over the project's. Matching
+    is case-sensitive.
+    """
+
     nested_max_chars: int | None = 32_000
     """For Strategy 3 with `nested_inject='contents'`: the total characters of nested file contents to inline per conversation.
 
@@ -200,8 +313,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     which inlines nothing.
     """
 
-    _context_files: list[ContextFile] | None = field(default=None, init=False, repr=False, compare=False)
-    """Walk-up result for this run, loaded once in `before_run` via `ctx.workspace`."""
+    _context_files: list[LoadedContextFile] | None = field(default=None, init=False, repr=False, compare=False)
+    """Autoloaded files with `'operator'` authority for this run, loaded once in `before_run` via `ctx.workspace`."""
+
+    _unloaded_file: ContextFile | None = field(default=None, init=False, repr=False, compare=False)
+    """The working directory's own walk-up file when it's below `'operator'` authority, named in the instructions."""
+
+    _data_parts: list[ContextFilePart] = field(
+        default_factory=list[ContextFilePart], init=False, repr=False, compare=False
+    )
+    """Autoloaded ancestor and extra-source files below `'operator'` authority, sent as repository data."""
+
+    _pending_data: set[tuple[str, str]] = field(
+        default_factory=set[tuple[str, str]], init=False, repr=False, compare=False
+    )
+    """`(directory, path)` keys whose `_data_parts` entry is enqueued but not yet in history."""
+
+    _data_compaction: CompactionPart | None = field(default=None, init=False, repr=False, compare=False)
+    """The latest compaction in history when `_pending_data` was last checked; a new one clears them."""
+
+    _lowered: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run reads instruction files below `'operator'` authority, which leaves out `_NESTED_PRECEDENCE`."""
 
     _pending_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Directories whose Strategy 3 note is enqueued but not yet in history."""
@@ -209,8 +341,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _loaded_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Directories whose instruction files Strategy 1 put in the instructions, which Strategy 3 never repeats."""
 
-    _pending_chars: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
-    """Characters each pending note in `_pending_dirs` inlined, counted against `nested_max_chars` until it's in history."""
+    _checked_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    """Directories Strategy 3 probed for an instruction file this run, so a note in history isn't compared with it again."""
+
+    _pending_inlined: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False, compare=False)
+    """The contents each pending note inlined, counted against `nested_max_chars` until it's in history."""
 
     _window_chars: int = field(default=0, init=False, repr=False, compare=False)
     """Characters the inlined notes in the history window hold, as of the latest `_sync_surfaced_dirs`."""
@@ -224,11 +359,24 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _toolset: RepoContextToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one inventory toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
+    _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
+    """Labels of files autoloaded during `before_run` (excluding the unloaded working-dir file), for inventory."""
+
     _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.root_markers, str):
             raise UserError(f'`RepoContext.root_markers` takes a sequence of names, e.g. `({self.root_markers!r},)`.')
+        if isinstance(self.nested_exclude, str):
+            raise UserError(
+                f'`RepoContext.nested_exclude` takes a sequence of patterns, e.g. `({self.nested_exclude!r},)`.'
+            )
+        if isinstance(self.extra_sources, (str, Path, ContextSource)):
+            raise UserError(
+                f'`RepoContext.extra_sources` takes a sequence of paths or `ContextSource`s, '
+                f'e.g. `({self.extra_sources!r},)`.'
+            )
+        self.extra_sources = tuple(coerce_context_source(source) for source in self.extra_sources)
         if self.nested_max_chars is not None and self.nested_max_chars < 0:
             raise UserError('`RepoContext.nested_max_chars` must not be negative.')
         if self.home_dir is not None and self.walk_up == 'repo_root':
@@ -251,21 +399,73 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """
         run = replace_no_init(self)
         run._context_files = None
+        run._unloaded_file = None
+        run._data_parts = []
+        run._pending_data = set()
+        run._data_compaction = None
         run._pending_dirs = set()
         run._loaded_dirs = set()
-        run._pending_chars = {}
+        run._checked_dirs = set()
+        run._pending_inlined = {}
         run._window_chars = 0
         run._latest_compaction = None
         run._cached_working_dir = None
+        run._loaded_file_labels = None
+        # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
+        # workspace. `before_run` also looks for a `path_authority` entry lowering files where nested traversal reads.
+        run._lowered = ctx.workspace.authority != 'operator'
         return run
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Fail without a workspace, and load walk-up instruction files so `get_instructions` is sync."""
+        """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
-        if not self.autoload_instructions:
-            return
         workspace = ctx.workspace
+        if self.nested_traversal and not self._lowered:
+            # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its
+            # files over the operator's.
+            root = str(await self._working_dir(workspace))
+            self._lowered = await lowest_authority_under(workspace, root) != 'operator'
+        if not self.autoload_instructions:
+            self._loaded_file_labels = ()
+            return
         working_dir = await self._working_dir(workspace)
+        discovered, loaded_extra_dirs, autoload_view = await self._discover_autoload(workspace, working_dir)
+        self._context_files = []
+        loaded_labels: list[str] = []
+        for item in discovered:
+            context_file = item.file
+            if item.authority == 'operator':
+                self._context_files.append(item)
+                loaded_labels.append(item.label)
+            elif item.source == 'walk_up' and context_file.directory == working_dir:
+                self._unloaded_file = context_file
+                self._lowered = True
+            else:
+                self._lowered = True
+                loaded_labels.append(item.label)
+                self._data_parts.append(
+                    ContextFilePart(
+                        content=context_file_part_content(context_file),
+                        source=await WorkspaceSource.from_workspace(
+                            autoload_view,
+                            context_file.path.as_posix(),
+                            label=item.label if item.source != 'walk_up' else None,
+                        ),
+                        path=item.label,
+                        directory=str(context_file.directory),
+                    )
+                )
+        self._loaded_file_labels = tuple(loaded_labels)
+        # Strategy 1 already loaded these directories (or an identical copy at the same level), so nested traversal has
+        # nothing to add there. A file that appears in `working_dir` later in the run is still surfaced.
+        if self.nested_traversal:
+            self._loaded_dirs.update(loaded_extra_dirs)
+            if await dir_context_file_path(workspace, working_dir, self.filenames) is not None:
+                self._loaded_dirs.add(str(working_dir))
+
+    async def _discover_autoload(
+        self, workspace: Workspace, working_dir: Path
+    ) -> tuple[list[LoadedContextFile], set[str], Workspace]:
         top: Path | None = None
         if self.home_dir is not None:
             # The working directory has its symlinks resolved, so `home_dir` needs them resolved too to contain it.
@@ -274,22 +474,60 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             top = await find_root(workspace, working_dir, self.root_markers)
         elif self.walk_up == 'all':
             top = Path(working_dir.anchor)
-        self._context_files = await discover_instruction_files(
+        symlink_roots = await _resolve_symlink_roots(workspace, self.autoload_symlink_roots)
+        resolved_extras = await resolve_extra_sources(
+            workspace, working_dir, self.extra_sources, self.filenames, autoload_symlink_roots=symlink_roots
+        )
+        extra_paths = [
+            extra.source_path for extra in resolved_extras if not extra.source_path.is_relative_to(working_dir)
+        ]
+        autoload_view = _autoload_view(workspace, working_dir, top, symlink_roots, extra_paths)
+
+        async def authority_of(path: Path) -> Authority:
+            return await autoload_view.authority_of(path.as_posix())
+
+        discovered, loaded_extra_dirs = await discover_autoload_files(
             workspace,
             working_dir,
             top,
             self.filenames,
-            autoload_symlink_roots=await self._autoload_symlink_roots(workspace),
+            resolved_extras=resolved_extras,
+            autoload_symlink_roots=symlink_roots,
+            authority_of=authority_of,
         )
-        # The walk-up loaded the working directory's instruction files (or an identical ancestor copy), so nested
-        # traversal has nothing to add there. A file that appears there later in the run is still surfaced.
-        if self.nested_traversal and await dir_context_file_path(workspace, working_dir, self.filenames) is not None:
-            self._loaded_dirs.add(str(working_dir))
+        return discovered, loaded_extra_dirs, autoload_view
+
+    def _live_loaded_files(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
+        if ctx.root_capability is None:
+            return None
+        for capability in _iter_capabilities(ctx.root_capability):
+            if (
+                isinstance(capability, RepoContext)
+                and capability._toolset is self._toolset
+                and capability._loaded_file_labels is not None
+            ):
+                return list(capability._loaded_file_labels)
+        return None
+
+    async def _inventory_loaded_files(self, ctx: RunContext[AgentDepsT]) -> list[str]:
+        live = self._live_loaded_files(ctx)
+        if live is not None:
+            return live
+        if not self.autoload_instructions:
+            return []
+        working_dir = Path(await ctx.workspace.working_dir())
+        discovered, _, _ = await self._discover_autoload(ctx.workspace, working_dir)
+        return [
+            item.label
+            for item in discovered
+            if not (item.authority != 'operator' and item.source == 'walk_up' and item.file.directory == working_dir)
+        ]
 
     def get_instructions(self) -> str | Callable[[RunContext[AgentDepsT]], str | None] | None:
         """Cache-stable instructions resolved after `before_run` loads workspace files."""
-        if not self.autoload_instructions:
-            # Neither part depends on the run, so they stay static and inside the cached prefix.
+        if not self.autoload_instructions and not self.nested_traversal:
+            # Nothing depends on the run, so it stays static and inside the cached prefix. The precedence sentence
+            # nested traversal adds depends on the levels `before_run` finds, after this is called.
             return '\n\n'.join(self._static_instructions()) or None
 
         def instructions(_ctx: RunContext[AgentDepsT]) -> str | None:
@@ -305,8 +543,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def _render_instructions(self) -> str | None:
         parts: list[str] = []
         if self._context_files:
+            parts.extend(_render_instruction_sections(self._context_files, lowered=self._lowered))
+        if self._unloaded_file is not None:
             assert self._cached_working_dir is not None, '`before_run` resolves it before loading files'
-            parts.append(render_context_files(self._context_files, relative_to=self._cached_working_dir))
+            # The label is built from the working directory and a configured filename, never from the repository's
+            # text, so it can go in the instructions.
+            label = context_file_label(self._unloaded_file.path, self._cached_working_dir)
+            parts.append(_UNLOADED_NOTE.format(label=label))
         parts.extend(self._static_instructions())
         return '\n\n'.join(parts) or None
 
@@ -314,7 +557,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         parts: list[str] = []
         if self.expose_inventory_tool:
             parts.append(self._inventory_hint())
-        if self.nested_traversal:
+        if self.nested_traversal and not self._lowered:
+            # In operator voice, it would rank repository files nested deeper over the operator's own.
             parts.append(_NESTED_PRECEDENCE.format(names=', '.join(f'`{name}`' for name in self.filenames)))
         return parts
 
@@ -336,13 +580,33 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """
         return bool(self.asset_roots) and all(in_working_dir(root) for root in self.asset_roots)
 
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Send autoloaded ancestor and extra-source files below `'operator'` authority as repository data.
+
+        Each goes in unless the history the model sees already holds it with the same text, checked on every request:
+        a conversation records a file again when it changed, and a run puts back one a compaction dropped, at the end
+        of the request being sent. A run that resumes from tool results sends a changed file after them too: unlike
+        user text, the part's frame and note say it's the repository's file, not a new message from the user.
+        """
+        if not self._data_parts:
+            return request_context
+        self._data_compaction = _sync_and_enqueue_data_parts(
+            ctx, self._data_parts, self._pending_data, self._data_compaction
+        )
+        return request_context
+
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
         if not self.expose_inventory_tool:
             return None
         if self._toolset is None:
             toolset = RepoContextToolset[AgentDepsT](
-                self.asset_roots, self.inventory_tool_name, id=self.id or 'repo_context'
+                self.asset_roots,
+                self.inventory_tool_name,
+                id=self.id or 'repo_context',
+                loaded_files=self._inventory_loaded_files,
             )
             if self._asset_roots_in_working_dir:
                 toolset.tools[self.inventory_tool_name].prepare = step_aside_for_read_file
@@ -407,7 +671,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         working_dir = await self._working_dir(ctx.workspace)
         real_working_dir: Path | None = None
         in_history = self._sync_surfaced_dirs(ctx.messages)
-        for current in directories_up_to(directory, working_dir):
+        for current in self._chain_until_excluded(directory, working_dir):
             # Already surfaced, so it passed the check below then; skipping it first saves a `realpath`, which is a
             # command round trip on shell-backed sandboxes.
             if self._surfaced(str(current), in_history):
@@ -419,42 +683,91 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             if confine_target or current != directory or current.is_relative_to(working_dir):
                 if real_working_dir is None:
                     real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
-                if not Path(await ctx.workspace.realpath(str(current))).is_relative_to(real_working_dir):
+                verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
+                if verdict == 'stop':
+                    break
+                if verdict == 'skip':
                     continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
             await self._enqueue_directory(
                 ctx, current, in_history, written_file=written_file if current == directory else None
             )
 
+    def _chain_until_excluded(self, directory: Path, working_dir: Path) -> list[Path]:
+        """The directories from the working directory down to `directory`, up to the first `nested_exclude` match.
+
+        The chain runs shallowest first, so once one directory is excluded, every deeper one is too.
+        """
+        chain = directories_up_to(directory, working_dir)
+        for index, current in enumerate(chain):
+            if self._nested_excluded(current, working_dir):
+                return chain[:index]
+        return chain
+
+    async def _resolved_verdict(
+        self, workspace: Workspace, directory: Path, real_working_dir: Path
+    ) -> Literal['surface', 'skip', 'stop']:
+        """Whether `directory`, after symlinks, is surfaced, skipped as outside the working directory, or excluded.
+
+        Exclusion stops the chain, since every deeper directory is beneath the excluded one.
+        """
+        real = Path(await workspace.realpath(str(directory)))
+        if not real.is_relative_to(real_working_dir):
+            return 'skip'
+        # A symlink such as `libs/dep -> node_modules/dep` reaches an excluded directory under another name.
+        return 'stop' if self._nested_excluded(real, real_working_dir) else 'surface'
+
+    def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
+        try:
+            parts = directory.relative_to(working_dir).parts
+        except ValueError:
+            return False
+        return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude)
+
     async def _enqueue_directory(
-        self, ctx: RunContext[AgentDepsT], directory: Path, in_history: set[str], *, written_file: Path | None = None
+        self,
+        ctx: RunContext[AgentDepsT],
+        directory: Path,
+        in_history: dict[str, str | None],
+        *,
+        written_file: Path | None = None,
     ) -> None:
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
         # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
         # directory concurrently, so check again after the await.
-        if context_file is None or self._surfaced(key, in_history):
+        if self._surfaced(key, in_history):
+            return
+        self._checked_dirs.add(key)
+        if context_file is None:
+            return
+        content = context_file_part_content(context_file)
+        if in_history.get(key) == content:
             return
         self._pending_dirs.add(key)
-        # The model just wrote the instruction file itself, so a note would repeat what it wrote. The directory stays
-        # pending for the rest of this run, or until a compaction summarizes the write away; a later run, which keeps
-        # no pending state and finds no stamped note, may surface it once more.
+        # The model just wrote the instruction file itself, so a note would repeat what it wrote. The directory counts
+        # as surfaced for the rest of this run, or until a compaction summarizes the write away; a later run, which
+        # finds no note holding what it wrote, may surface it once more.
         if written_file is not None and await self._same_file(ctx.workspace, written_file, context_file.path):
             return
-        chars = len(context_file.content)
-        used = self._window_chars + sum(self._pending_chars.values())
+        used = self._window_chars + sum(len(pending) for pending in self._pending_inlined.values())
         inline = self.nested_inject == 'contents' and (
-            self.nested_max_chars is None or used + chars <= self.nested_max_chars
+            self.nested_max_chars is None or used + len(content) <= self.nested_max_chars
         )
         if inline:
-            self._pending_chars[key] = chars
-        ctx.enqueue(*_stamp(self._render_note(context_file, inline=inline), key, chars=chars if inline else None))
+            self._pending_inlined[key] = content
+        ctx.enqueue(await self._note(ctx.workspace, context_file, key, content=content if inline else None))
 
-    def _surfaced(self, key: str, in_history: set[str]) -> bool:
-        return key in self._loaded_dirs or key in self._pending_dirs or key in in_history
+    def _surfaced(self, key: str, in_history: dict[str, str | None]) -> bool:
+        if key in self._loaded_dirs or key in self._pending_dirs:
+            return True
+        # A note that inlined the file goes stale when the file changes, so the run's first traversal compares them.
+        return key in in_history and (in_history[key] is None or key in self._checked_dirs)
 
-    def _sync_surfaced_dirs(self, messages: Sequence[ModelMessage]) -> set[str]:
+    def _sync_surfaced_dirs(self, messages: Sequence[ModelMessage]) -> dict[str, str | None]:
         """Update the pending notes against history, and return the directories whose note is in the window.
+
+        Each maps to the contents its latest note inlined, or `None` for a pointer or a note an earlier version saved.
 
         Call it once per traversal, before any `_surfaced` check.
 
@@ -467,11 +780,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if latest is not self._latest_compaction:
             self._latest_compaction = latest
             self._pending_dirs.clear()
-        notes = _notes_in_window(messages)
-        in_history = {directory for directory, _ in notes}
-        self._window_chars = sum(chars for _, chars in notes)
-        self._pending_dirs -= in_history
-        self._pending_chars = {key: chars for key, chars in self._pending_chars.items() if key in self._pending_dirs}
+            self._pending_inlined.clear()
+        # Autoload data parts share the type, but they aren't nested notes: they don't count against the budget.
+        preloaded = {(part.directory, part.path) for part in self._data_parts}
+        notes = [
+            (directory, content)
+            for directory, path, content in _notes_in_window(messages)
+            if (directory, path) not in preloaded
+        ]
+        in_history = dict(notes)
+        self._window_chars = sum(len(content) for _, content in notes if content is not None)
+        self._pending_dirs -= in_history.keys()
+        # A note sent over a stale one is in the window once the latest note for its directory holds its contents.
+        self._pending_inlined = {
+            key: content for key, content in self._pending_inlined.items() if in_history.get(key) != content
+        }
         return in_history
 
     async def _same_file(self, workspace: Workspace, written_file: Path, context_file: Path) -> bool:
@@ -489,27 +812,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             return candidate
         return candidate.parent if not entry.is_dir else candidate
 
-    def _render_note(self, context_file: ContextFile, *, inline: bool) -> Sequence[str | SystemPromptPart]:
-        """The file's contents as repository data, or a framework pointer followed by the file's path as data.
+    async def _note(
+        self, workspace: Workspace, context_file: ContextFile, directory: str, *, content: str | None
+    ) -> ContextFilePart | ContextFilePathPart:
+        """The file's `content` inlined, or a pointer to it when there's none, as repository data read from `workspace`.
 
-        The contents and the path are the repository's, not the operator's or the framework's, so they go on
-        the user channel in a `<context-file>` tag. Only the pointer's own wording is in system voice.
+        The contents and the path are the repository's, not the operator's or the framework's, so they are data on
+        the user channel. Only the pointer's note, Pydantic AI's rendering of the part's class, speaks in the
+        application's voice, followed by who wrote the file when the operator doesn't control the workspace.
         """
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         label = context_file_label(context_file.path, self._cached_working_dir)
-        if inline:
-            return [render_context_file(context_file, label=label)]
-        return [SystemPromptPart(_POINTER_NOTE), render_context_file_path(label)]
-
-    async def _autoload_symlink_roots(self, workspace: Workspace) -> list[Path]:
-        if not self.autoload_symlink_roots:
-            return []
-        if not isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands)):
-            raise UserError(
-                '`RepoContext.autoload_symlink_roots` requires a workspace backend implementing '
-                '`SupportsRealpath` or `SupportsCommands` to resolve symlinks safely.'
-            )
-        return [Path(await workspace.realpath(workspace_path(Path(root)))) for root in self.autoload_symlink_roots]
+        source = await WorkspaceSource.from_workspace(workspace, context_file.path.as_posix())
+        if content is not None:
+            return ContextFilePart(content=content, source=source, path=label, directory=directory)
+        return ContextFilePathPart(content=label, source=source, directory=directory)
 
     async def _working_dir(self, workspace: Workspace) -> Path:
         if self._cached_working_dir is None:
@@ -522,22 +839,104 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return 'RepoContext'
 
 
-def _stamp(
-    parts: Sequence[str | SystemPromptPart], directory: str, *, chars: int | None = None
-) -> Iterator[TextContent | SystemPromptPart]:
-    """Mark a note's parts as RepoContext's, so history scans and compaction recognize them by metadata.
+def _render_loaded_items(items: Sequence[LoadedContextFile]) -> str:
+    return '\n\n'.join(render_context_file(item.file, label=item.label) for item in items)
 
-    `chars` goes on an inlined note's data, so the history window says how much of `nested_max_chars` it uses.
+
+def _render_instruction_sections(items: Sequence[LoadedContextFile], *, lowered: bool = False) -> list[str]:
+    if all(item.source == 'walk_up' for item in items):
+        return [_render_loaded_items(items)]
+    before_header = _BEFORE_EXTRA_HEADER_LOWERED if lowered else _BEFORE_EXTRA_HEADER
+    headers: tuple[tuple[Literal['before', 'walk_up', 'after'], str], ...] = (
+        ('before', before_header),
+        ('walk_up', _REPO_INSTRUCTIONS_HEADER),
+        ('after', _AFTER_EXTRA_HEADER),
+    )
+    sections: list[str] = []
+    for source, header in headers:
+        if group := [item for item in items if item.source == source]:
+            sections.extend((header, _render_loaded_items(group)))
+    return sections
+
+
+def _iter_capabilities(root: AbstractCapability[Any]) -> Iterator[AbstractCapability[Any]]:
+    raw: list[AbstractCapability[Any]] = []
+    root.apply(raw.append)
+    for capability in raw:
+        # `WrapperCapability.apply` stands in for a single wrapped leaf (including `ResolvedDynamicCapability`).
+        while isinstance(capability, WrapperCapability):
+            capability = capability.wrapped
+        yield capability
+
+
+async def _resolve_symlink_roots(workspace: Workspace, roots: Sequence[str | Path]) -> list[Path]:
+    if not roots:
+        return []
+    if not isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands)):
+        raise UserError(
+            '`RepoContext.autoload_symlink_roots` requires a workspace backend implementing '
+            '`SupportsRealpath` or `SupportsCommands` to resolve symlinks safely.'
+        )
+    return [Path(await workspace.realpath(workspace_path(Path(root)))) for root in roots]
+
+
+def _autoload_view(
+    workspace: Workspace,
+    working_dir: Path,
+    top: Path | None,
+    symlink_roots: Sequence[Path],
+    extra_paths: Sequence[Path] = (),
+) -> Workspace:
+    """`workspace` as autoload reads it, with walk-up ancestors, authorized link roots, and extra sources inside it.
+
+    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it.
+    Autoload reads an ancestor's file, a link's target in an authorized root, or an extra source outside the working
+    directory at the level of the entry covering it, if any, and otherwise at the workspace's own level, so a plain
+    workspace loads them as before, and one lowered with `authority='none'` lowers them too. Naming those paths at
+    `'operator'` in a wrapper does that: the wrapper never raises a level, so every path keeps the lowest level any
+    of the workspace's own layers gives it.
     """
+    paths = [root.as_posix() for root in symlink_roots]
+    if top is not None and top != working_dir and working_dir.is_relative_to(top):
+        paths.append(top.as_posix())
+    paths.extend(path.as_posix() for path in extra_paths)
+    if not paths:
+        return workspace
+    return AuthorityWorkspace(workspace, authority='operator', path_authority=dict.fromkeys(paths, 'operator'))
+
+
+def _sync_and_enqueue_data_parts(
+    ctx: RunContext[Any],
+    parts: Sequence[ContextFilePart],
+    pending: set[tuple[str, str]],
+    last_compaction: CompactionPart | None,
+) -> CompactionPart | None:
+    compaction = _latest_compaction(ctx.messages)
+    if compaction is not last_compaction:
+        # Whatever was enqueued before this compaction may not survive it.
+        pending.clear()
+    latest = _latest_context_files(ctx.messages)
     for part in parts:
-        # A dict per part, so mutating one part's metadata doesn't change the other's.
-        metadata: dict[str, object] = {'origin': _NESTED_NOTE_ORIGIN, 'directory': directory}
-        if isinstance(part, SystemPromptPart):
-            yield replace(part, metadata=metadata)
-        else:
-            if chars is not None:
-                metadata['chars'] = chars
-            yield TextContent(part, metadata=metadata)
+        key = (part.directory, part.path)
+        if latest.get(key) == part.content:
+            pending.discard(key)
+        # Enqueued parts land in the request being sent, so one is only still pending when this hook runs
+        # again for that same request, as after an earlier hook's retry.
+        elif key not in pending:  # pragma: no branch
+            pending.add(key)
+            ctx.enqueue(part)
+    return compaction
+
+
+def _latest_context_files(messages: Sequence[ModelMessage]) -> dict[tuple[str, str], str]:
+    """The text of the latest `ContextFilePart` for each `(directory, path)` in the post-compaction window."""
+    return {
+        (part.directory, part.path): part.content
+        for message in post_compaction_window(messages)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ContextFilePart)
+    }
 
 
 def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | None:
@@ -548,25 +947,34 @@ def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | Non
     return None
 
 
-def _notes_in_window(messages: Sequence[ModelMessage]) -> list[tuple[str, int]]:
-    """The directory and inlined characters of each nested note in the post-compaction window."""
+def _notes_in_window(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None, str | None]]:
+    """The directory, path, and inlined contents of each note in the post-compaction window, oldest first."""
     return [
-        (directory, _note_chars(item.metadata))
+        note
         for message in post_compaction_window(messages)
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
-        for item in part.content
-        if isinstance(item, TextContent) and (directory := _note_directory(item.metadata)) is not None
+        for note in _notes(part)
     ]
 
 
-def _note_chars(metadata: object) -> int:
-    chars = metadata.get('chars') if is_str_dict(metadata) else None
-    return chars if isinstance(chars, int) else 0
+def _notes(part: ModelRequestPart) -> Iterator[tuple[str, str | None, str | None]]:
+    """The directory, path, and inlined contents of each note in `part`, if `part` holds one.
+
+    A note is a `ContextFilePart`, which inlines its content, or a `ContextFilePathPart`, or, in a history an earlier
+    version saved, user-channel text carrying the nested-note `origin` metadata, counted as inlining nothing.
+    """
+    if isinstance(part, ContextFilePart):
+        yield part.directory, part.path, part.content
+    elif isinstance(part, ContextFilePathPart):
+        yield part.directory, None, None
+    elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+        for item in part.content:
+            if isinstance(item, TextContent) and (directory := _legacy_note_directory(item.metadata)) is not None:
+                yield directory, None, None
 
 
-def _note_directory(metadata: object) -> str | None:
+def _legacy_note_directory(metadata: object) -> str | None:
     if not is_str_dict(metadata) or metadata.get('origin') != _NESTED_NOTE_ORIGIN:
         return None
     directory = metadata.get('directory')
