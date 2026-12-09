@@ -4,23 +4,20 @@ The built-in `google_workspace` plugin: Google's hosted Workspace MCP servers, t
 """
 
 from collections.abc import Sequence
-from functools import partial
 from typing import Generic, get_args
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.google_workspace import GoogleWorkspace, GoogleWorkspaceService
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.ui.rendering import theme
 
 TOKEN_LABEL = 'GOOGLE_ACCESS_TOKEN'
 """The `/keys` name used until `/google_workspace` picks another; a label, not an environment variable."""
@@ -48,6 +45,11 @@ class GoogleWorkspaceSettings(BaseModel):
     )
 
 
+_KEY_SLOT = builtin_key_slot(
+    ACCOUNT, default_name=TOKEN_LABEL, service='Google Workspace', setup='Run /google_workspace again.'
+)
+
+
 class Connection(BaseModel):
     """Which saved `/keys` entry the plugin authenticates with."""
 
@@ -56,13 +58,7 @@ class Connection(BaseModel):
 
 def load_connection() -> Connection:
     """The chosen key reference, defaulting to the conventional label so an existing key needs no setup."""
-    raw = load_codex_credentials(account=ACCOUNT)
-    if raw is None:
-        return Connection(token=KeyReference(name=TOKEN_LABEL))
-    try:
-        return Connection.model_validate_json(raw)
-    except ValidationError:
-        raise UserError('The saved Google Workspace key choice is invalid. Run /google_workspace again.') from None
+    return Connection(token=_KEY_SLOT.load() or KeyReference(name=TOKEN_LABEL))
 
 
 def missing(name: str) -> str:
@@ -83,17 +79,12 @@ def access_token() -> str:
 
 async def pick_key(dialogs: Dialogs) -> list[str]:
     """Pick a saved key or enter one; only the key's name is remembered outside /keys."""
-    token = await choose_key(name=TOKEN_LABEL, label='Google OAuth access token', dialogs=dialogs)
-    if token is None:
-        return ['Google Workspace key unchanged.']
-    connection = Connection(token=token)
     try:
-        await to_thread.run_sync(
-            partial(save_key_connection, account=ACCOUNT, token=token, value=connection.model_dump_json()),
-            abandon_on_cancel=True,
-        )
+        token = await _KEY_SLOT.choose(dialogs, label='Google OAuth access token')
     except UserError as exc:  # Deleted from /keys since it was picked.
         return [str(exc)]
+    if token is None:
+        return ['Google Workspace key unchanged.']
     return [f'Google Workspace uses the saved key {token.name} from the next turn.']
 
 
@@ -173,7 +164,7 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
     def reset(self, row: FieldRow) -> str:
         """Return one option to its default; for the token row, forget the chosen key name."""
         if row.key == 'token':
-            delete_credentials(account=ACCOUNT)
+            _KEY_SLOT.clear()
             return f'Google Workspace uses the saved key {TOKEN_LABEL} again.'
         return super().reset(row)
 
@@ -253,7 +244,7 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
         try:
             access_token()
         except UserError as exc:
-            self.host.console.print(str(exc), style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(str(exc))
 
     async def _command(self, args: list[str]) -> str:
         if args:

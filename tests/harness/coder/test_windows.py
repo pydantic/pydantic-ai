@@ -68,6 +68,15 @@ class TestShellOnWindows:
         assert results[2] == 'app.py:1:def main():'
         assert results[3].startswith('[app.py | 2 lines]')
 
+    async def test_working_dir_brings_a_windows_workspace(self, project: Path) -> None:
+        (project / 'app.py').write_bytes(b'x = 1\n')
+        results = await call_tools(
+            [Coder[None](working_dir=project, repo_context=False, sub_agents=False)],
+            [('shell', {'command': 'Get-Content app.py'}), ('read_file', {'path': 'app.py'})],
+        )
+        assert 'x = 1' in results[0]
+        assert results[1].startswith('[app.py |') and 'x = 1' in results[1]
+
     async def test_file_limits_need_posix(self, project: Path) -> None:
         shell = Shell[None](tools=['start_command'], max_file_bytes=1000)
         result = await call_tool(

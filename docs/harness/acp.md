@@ -238,7 +238,7 @@ The adapter emits no spans of its own. It runs the agent through its normal run,
 
 ## API
 
-```python {test="skip"}
+```python {test="skip - signature listing, not a complete call"}
 run_acp_stdio(            # async; serve until the client disconnects
     agent,
     *,

@@ -33,7 +33,7 @@ The model gets four tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `write_memory` | Append to a file or replace one unique text fragment. In a file with `\r\n` line endings, an `old_text` with `\n` line endings, as the injected snapshot shows them, matches too. Writes use optimistic concurrency and an idempotency identifier derived from the run, its step, and the tool call. |
+| `write_memory` | Append to a file or replace one unique text fragment. When an exact match is not found, `old_text` is matched after normalizing `\r\n`/`\n` line endings and trailing spaces or tabs before line breaks (still requiring a unique match), keeping the file's line endings. Writes use optimistic concurrency and an idempotency identifier derived from the run, its step, and the tool call. |
 | `read_memory` | Read a bounded prefix of one memory file. Left out when `FileSystem` can read the files ([Reading memory with `FileSystem`](#reading-memory-with-filesystem)). |
 | `delete_memory` | Delete a file. The main notebook is protected. |
 | `search_memory` | Search across notebook files, subject to configured result, character, and file-scan limits. |
@@ -130,6 +130,27 @@ Errors in the tools are handled separately:
 - A workspace failure during `write_memory` or `delete_memory` returns a failed tool call, unless the workspace is unavailable. The error names only the memory file, keeping backend paths and the namespace out of the model's context.
 - A write or delete that keeps conflicting with concurrent changes asks the model to retry.
 - Any other store error ends the run.
+
+## Changing your instructions between runs
+
+`Memory`'s guidance is fixed text, sent after the agent's own `instructions` and before its instruction functions. On some models, a rule you change between runs of a conversation, such as a new language or a tightened policy, is weakened when it sits in `instructions` ahead of that guidance: the model keeps following the earlier version. Put such a rule in its own instruction function instead, so its current version comes after `Memory`'s guidance. In our measurements, a changed rule in its own instruction function was followed about as reliably as with `Memory` off, and moving `Memory`'s guidance instead did no better. Give it `on_change='append'` too, as [appending instruction changes](https://pydantic.dev/docs/ai/core-concepts/agent/#appending-instruction-changes) recommends for operator state that changes partway through a conversation: each change is added to the conversation where it happens, instead of rewriting the instructions the earlier replies were given under.
+
+For example:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import Memory
+from pydantic_ai_harness.memory import InMemoryMemoryStore
+
+settings = {'language': 'English'}
+
+agent = Agent('anthropic:claude-opus-5-5', capabilities=[Memory(InMemoryMemoryStore())], defer_model_check=True)
+
+
+@agent.instructions(name='language', on_change='append')
+def language() -> str:
+    return f'Reply only in {settings["language"]}.'
+```
 
 ## Persistence and concurrency
 

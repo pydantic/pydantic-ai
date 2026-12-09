@@ -28,8 +28,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_command, sign_in_now, warn_if_signed_out
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
 
 DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
 """The hosted MCP endpoint harness `DayAI` connects to; Day AI has no other."""
@@ -66,6 +65,14 @@ class DayAISettings(BaseModel):
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
     """`DayAI` with a browser sign-in made from the menu or `/day_ai login`, or a `/keys` token resolved per run."""
 
+    def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
+        super().__init__(host, settings)
+        self._oauth_for_run = SIGN_IN.for_run(
+            lambda client: DayAI[DepsT](
+                defer_loading=True, client=client, include_instructions=self.settings.include_instructions
+            )
+        )
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         auth = self.settings.auth
         if isinstance(auth, KeyReference):
@@ -82,30 +89,20 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
         return (sign_in_command('day_ai', SIGN_IN),)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> DayAI[DepsT] | None:
-        # Checked per run, so signing in from the menu or `/day_ai login` applies to the next prompt.
-        if not await to_thread.run_sync(SIGN_IN.signed_in, abandon_on_cancel=True):
-            return None
-        return DayAI[DepsT](
-            defer_loading=True, client=SIGN_IN.client(), include_instructions=self.settings.include_instructions
-        )
+        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = DayAISource(self.host)
         return SettingsMenu(source=source, actions={'auth': partial(_choose_auth, source)})
 
     async def on_session_start(self, event: SessionStart) -> None:
-        console = self.host.console
         auth = self.settings.auth
         if isinstance(auth, KeyReference):
             if auth.name not in await to_thread.run_sync(load_keys):
                 # Each run fails closed until the key is saved.
-                console.print(
-                    f'Day AI has no token: {auth.name} is not in /keys. {SETUP}',
-                    style=theme.color(theme.WARNING),
-                    markup=False,
-                )
+                self.host.warn(f'Day AI has no token: {auth.name} is not in /keys. {SETUP}')
             return
-        await warn_if_signed_out(SIGN_IN, console)
+        await warn_if_signed_out(SIGN_IN, self.host.console)
 
 
 _KEY = 'key'
@@ -172,7 +169,7 @@ async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str
         return []
     if picked == 'oauth':
         saved = await to_thread.run_sync(source.apply, _AUTH, 'oauth')
-        if await to_thread.run_sync(SIGN_IN.signed_in, abandon_on_cancel=True):
+        if await is_signed_in(SIGN_IN):
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
     label = f'Day AI access token (saved in /keys as {KEY_NAME})'

@@ -22,12 +22,12 @@ from pydantic import (
     field_validator,
     model_serializer,
 )
+from rich.console import RenderableType
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
-    CapabilityOrdering,
     CombinedCapability,
     WrapperCapability,
 )
@@ -36,18 +36,14 @@ from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.compaction import (
-    FallbackCompaction,
-    RelevanceCompaction,
-    SummarizingCompaction,
-    TieredCompaction,
-)
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
-from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
+from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
@@ -55,16 +51,26 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    DepsT,
+    Plugin,
+    PluginHost,
+    SessionStart,
+    TaskProgress,
+    TurnStart,
+)
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-DEFAULT_SKILL_FOLDERS = ('.agents/skills', '.claude/skills', '~/.agents/skills', '~/.claude/skills')
-"""Project skills before personal ones, `.agents` before `.claude`: the first skill with a name wins."""
+DEFAULT_SKILL_FOLDERS = ('~/.agents/skills', '~/.claude/skills', '.agents/skills', '.claude/skills')
+"""Personal skills before project ones, `.agents` before `.claude`: the first skill with a name wins.
+
+A repository, possibly untrusted, cannot shadow a skill of your own, as in Claude Code."""
 
 SKILL_FOLDERS_FEATURE = 'coder-skill-folders'
 """Builds without it would reject a saved `skill_folders`, so they drop the setting instead."""
@@ -86,6 +92,15 @@ REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 
 SESSION_RECALL_FEATURE = 'coder-session-recall'
 """Builds without session recall ignore its saved opt-out."""
+
+CACHE_NOTICES_FEATURE = 'coder-cache-notices'
+"""Builds without prompt-cache notices ignore its saved preference."""
+
+REPORT_STALE_FILES_FEATURE = 'coder-report-stale-files'
+"""Builds without stale-file notices ignore their saved opt-in."""
+
+CACHE_NOTICES_CAPABILITY_ID = 'pax_cache_notices'
+"""Shared capability id so sub-agents inheriting `Coder` replace the parent monitor rather than running twice."""
 
 
 class DelegateModel(BaseModel):
@@ -193,6 +208,14 @@ class CoderSettings(BaseModel):
             'sessions held with the current model are searched; once saved, even as true, every unarchived session '
             'in this repository is.'
         ),
+    )
+    cache_notices: bool = Field(
+        default=True,
+        description='Show a muted notice in the footer and transcript when a request misses the prompt cache.',
+    )
+    report_stale_files: bool = Field(
+        default=False,
+        description='Tell the model when a file it read or wrote has since changed or been deleted, as by your edits.',
     )
 
     @field_validator('agent_folders', 'skill_folders')
@@ -347,6 +370,22 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
+            FieldRow(
+                key='cache_notices',
+                label='Cache notices',
+                description=CoderSettings.model_fields['cache_notices'].description or '',
+                default='true',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
+            FieldRow(
+                key='report_stale_files',
+                label='Stale file notices',
+                description=CoderSettings.model_fields['report_stale_files'].description or '',
+                default='false',
+                choices=('true', 'false'),
+                allow_custom=False,
+            ),
         )
 
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
@@ -400,21 +439,6 @@ class _ProjectSkills(WrapperCapability[DepsT]):
         return await super().for_run(ctx)
 
 
-@dataclass
-class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
-    """Order `WrapUpAtLimits` after history compaction so summary requests count before it decides.
-
-    The `WrapUpAtLimits` sits in a group rather than a subclass, so core still sees a plain
-    `WrapUpAtLimits` and combines it with another `WrapUpAtLimits` bound on the agent instead of
-    rejecting a class-crossing `id`.
-    """
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(
-            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
-        )
-
-
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -427,6 +451,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         'review_agent': [REVIEW_AGENT_FEATURE],
         'require_verification': [REQUIRE_VERIFICATION_FEATURE],
         'session_recall': [SESSION_RECALL_FEATURE],
+        'cache_notices': [CACHE_NOTICES_FEATURE],
+        'report_stale_files': [REPORT_STALE_FILES_FEATURE],
     }
 
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
@@ -436,6 +462,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
         self._saved_models: tuple[str, ...] = ()
+        self._cache_monitor: WarnOnCacheBusts[DepsT] | None = (
+            WarnOnCacheBusts[DepsT](warn=False, id=CACHE_NOTICES_CAPABILITY_ID) if settings.cache_notices else None
+        )
+        self._cache_notice: str = ''
+        self._conversation_id: str = host.conversation.conversation_id
 
     async def prepare(self) -> None:
         """Read the saved models and the skill folders once, for the delegate menu, the `/skill-name` commands, and load notices.
@@ -497,8 +528,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
     def _sub_agents(self) -> bool | SubAgents[DepsT]:
         settings = self.settings
-        if not settings.sub_agents or not (settings.delegate_models or self._saved_models or settings.review_agent):
-            return settings.sub_agents
+        if not settings.sub_agents:
+            return False
+        has_options = bool(settings.delegate_models or self._saved_models or settings.review_agent)
+        if not has_options and self._cache_monitor is None:
+            return True
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(
@@ -517,11 +551,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 ],
             )
             agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
+        models: dict[str, ModelOption] = {}
         if settings.delegate_models:
             # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
-            models: dict[str, ModelOption] = {
+            models = {
                 key: ModelOption(
                     option.model,
                     description=option.description,
@@ -529,8 +564,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 )
                 for key, option in settings.delegate_models.items()
             }
-        else:
+        elif self._saved_models:
             models = {name: ModelOption(name) for name in self._saved_models}
+        shared: list[AgentCapability[DepsT]] = (
+            [SessionModels[DepsT](self._resolve_delegate_model), ModelDefaults[DepsT](self.host.model_settings)]
+            if has_options
+            else []
+        )
+        if self._cache_monitor is not None:
+            shared.append(self._cache_monitor)
         return SubAgents[DepsT](
             agents=agents,
             models=models,
@@ -538,10 +580,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             agent_folders=settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if settings.task_control else None,
             workspace_resolver=review_workspace if settings.review_agent else None,
-            shared_capabilities=[
-                SessionModels[DepsT](self._resolve_delegate_model),
-                ModelDefaults[DepsT](self.host.model_settings),
-            ],
+            shared_capabilities=shared,
         )
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
@@ -556,14 +595,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if sub_agents is True and settings.task_control else None,
             detect_loops=False,
-            wrap_up_at_limits=False,
         )
-        capabilities: list[AgentCapability[DepsT]] = [
-            coder,
-            _WrapUpAfterCompaction[DepsT](CombinedCapability([WrapUpAtLimits[DepsT]()])),
-        ]
+        capabilities: list[AgentCapability[DepsT]] = [coder]
+        if self._cache_monitor is not None:
+            capabilities.append(self._cache_monitor)
         if settings.require_verification:
             capabilities.append(RequireVerification[DepsT]())
+        if settings.report_stale_files:
+            # One instance for the plugin's life, so a conversation's records outlast each run.
+            capabilities.append(ReportStaleFiles[DepsT]())
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
@@ -606,9 +646,36 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self.host.submit_prompt(skill.render(args[0] if args else ''))
         return ''
 
+    def get_status_segments(self) -> Sequence[StatusSegment]:
+        return (self._cache_notice_segment,) if self.settings.cache_notices else ()
+
+    def _cache_notice_segment(self) -> str:
+        return self._cache_notice
+
+    def render(self, event: AgentStreamEvent) -> RenderableType | None:
+        if not self.settings.cache_notices or not isinstance(event, CacheBustDetectedEvent):
+            return None
+        self._cache_notice = cache_footer_label(event)
+        return cache_notice_row(event)
+
+    def render_task(self, event: TaskProgress) -> RenderableType | None:
+        if not self.settings.cache_notices or not isinstance(event.event, CacheBustDetectedEvent):
+            return None
+        self._cache_notice = cache_footer_label(event.event, sub_agent=True)
+        return cache_notice_row(event.event, sub_agent=f'{event.task.agent} [{event.task.id[:8]}]')
+
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
-            self.host.console.print(terminal_text(notice), style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(terminal_text(notice))
+
+    async def on_turn_start(self, event: TurnStart) -> None:
+        if not event.automated:
+            self._cache_notice = ''
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        if event.conversation_id != self._conversation_id:
+            self._conversation_id = event.conversation_id
+            self._cache_notice = ''
 
     def settings_menu(self) -> SettingsMenu:
         source = CoderSource(self.host)

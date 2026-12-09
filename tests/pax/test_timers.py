@@ -174,7 +174,7 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     assert unopened_model.last_model_request_parameters is not None
     assert unopened_model.last_model_request_parameters.function_tools == []
 
-    start_event = SessionStart(agent=Agent('test'), settings=Settings())
+    start_event = SessionStart(agent=Agent('test'))
     await plugin.on_session_start(start_event)
     await plugin.on_session_start(start_event)
     assert plugin.timers.is_open

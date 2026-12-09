@@ -39,13 +39,12 @@ and read-only glob patterns.
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import FileSystem
 
 Path('./workspace').mkdir(exist_ok=True)
 agent = Agent(
     'anthropic:claude-opus-5-5',
-    capabilities=[LocalWorkspace('./workspace'), FileSystem()],
+    capabilities=[FileSystem(working_dir='./workspace')],
 )
 
 result = agent.run_sync('Read config.toml and tell me the package name.')
@@ -57,6 +56,11 @@ print(result.output)
 `FileSystem` reads and writes files in the run's
 [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/): your machine with `LocalWorkspace`, or
 a sandbox. A run without a workspace fails at its start.
+
+`FileSystem(working_dir='./workspace')` is shorthand for adding `LocalWorkspace('./workspace')`
+(`WindowsWorkspace` on Windows) next to `FileSystem()`. Use the workspace capability instead to set its
+`env`, `read_only` or `authority`, or to use a sandbox: a run that has another workspace as well fails at its
+start rather than picking one.
 
 With a read-only workspace (`LocalWorkspace(..., read_only=True)`), only the
 read tools are offered. `list_files` and `grep` run `rg` inside the workspace;

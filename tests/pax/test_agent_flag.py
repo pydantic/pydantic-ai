@@ -270,6 +270,46 @@ def test_cli_prompt_passes_agent_to_headless(fixture_module: Path, monkeypatch: 
     assert seen == [sys.modules[_MODULE].agent]
 
 
+@pytest.mark.parametrize(
+    ('mode', 'target', 'flags'),
+    [
+        ('chat', 'pydantic_ai_pax.app.chat', []),
+        ('headless', 'pydantic_ai_pax.cli.headless.run_headless', ['-p', 'hi']),
+        ('web', 'pydantic_ai_pax.cli.web.run_web', ['--web']),
+    ],
+)
+def test_agent_folder_is_where_the_agent_was_imported_before_pax_moves(
+    fixture_module: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    target: str,
+    flags: list[str],
+) -> None:
+    """`--worktree` or `--resume` changes directory after `--agent` is imported; the folder Pax compares with is the import's."""
+    moved = tmp_path_factory.mktemp('moved')
+
+    def enter(*_: object, **__: object) -> None:
+        monkeypatch.chdir(moved)
+
+    monkeypatch.setattr(cli, '_enter_launch_directory', enter)
+    monkeypatch.setattr(
+        'sys.argv', ['pax', '--database', str(fixture_module / 'config.db'), '-a', f'{_MODULE}:agent', *flags]
+    )
+    seen: list[Path | None] = []
+
+    async def launch(*_: object, agent_folder: Path | None, **__: object) -> int:
+        seen.append(agent_folder)
+        return 0
+
+    monkeypatch.setattr(target, launch)
+    try:
+        cli.run()
+    except SystemExit as error:
+        assert error.code == 0, mode
+    assert seen == [fixture_module.resolve()]
+
+
 def _plugin_sources(tmp_path: Path) -> tuple[SettingsStore, ProjectSettings]:
     """A saved user plugin, a drop-in file, and a project plugin that all fail loudly if loaded."""
     store = SettingsStore(tmp_path / 'config.db')
@@ -406,7 +446,7 @@ def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypat
             'typed.json',
             '{"model": 3}',
             ValueError,
-            r'^--agent typed\.json: not a valid agent spec: 1 validation error for AgentSpec\nmodel',
+            r'^--agent typed\.json: not a valid agent spec: 2 validation errors for AgentSpec\nmodel\.str\n',
         ),
         (
             'unknown.yaml',
@@ -421,6 +461,13 @@ def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypat
             TypeError,
             r'^--agent needs_deps\.yml: the agent needs deps \(user_name\); '
             r'pass deps from Python with chat\(agent, deps=\.\.\.\) instead$',
+        ),
+        (
+            'model_spec.yml',
+            'model:\n  name: openai-chat:qwen/qwen3\n  provider:\n    OpenAICompatible:\n'
+            '      name: my-service\n      base_url: https://example.com/v1\n      api_key: {env: MY_UNSET_API_KEY}\n',
+            TypeError,
+            r'^--agent model_spec\.yml: a model with a configured provider is not supported yet; ',
         ),
     ],
 )

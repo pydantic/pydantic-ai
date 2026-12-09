@@ -31,6 +31,7 @@ from typing import Any, Literal, cast
 import httpx
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.context import Context
 from pydantic import BaseModel, TypeAdapter, ValidationInfo, field_validator
 
@@ -50,6 +51,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolCallPart,
     ToolDenied,
+    ToolReturn,
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import (
@@ -83,6 +85,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolResultSource,
+    ToolReturnPart,
     UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -151,6 +154,9 @@ SECRETS = {
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
     'compact': 'SENTINEL-compact-focus',
+    'tool_return_metadata': 'SENTINEL-metadata-note',
+    'nested_tool_return': 'SENTINEL-nested-tool-return',
+    'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
 }
 
 
@@ -1122,6 +1128,40 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
+    """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
+    settings, exporter = redacted_setup(include_content)
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_nested', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def run_nested() -> ToolReturn:
+        nested = ToolReturnPart(
+            'draw',
+            SECRETS['nested_tool_return'],
+            tool_call_id='nested',
+            metadata={'note': SECRETS['nested_tool_return_metadata']},
+        )
+        return ToolReturn(
+            return_value=SECRETS['tool_return'],
+            metadata={'tool_returns': {'nested': nested}, 'note': SECRETS['tool_return_metadata']},
+        )
+
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'tool_return', 'tool_return_metadata', 'nested_tool_return', 'nested_tool_return_metadata'},
+    )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_when_a_tool_retries_to_exhaustion(include_content: bool) -> None:
     """The retry prompt, and the error chained from it that ends the run."""
     settings, exporter = redacted_setup(include_content)
@@ -1201,6 +1241,34 @@ async def test_no_content_reaches_telemetry_when_the_provider_errors(include_con
         await agent.run(SECRETS['user_prompt'])
 
     check(exporter, include_content, {'user_prompt', 'provider_error_body'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('header', ['x-request-id', 'request-id'])
+async def test_a_failed_requests_provider_request_id_is_its_only_header_on_the_span(
+    include_content: bool, header: str
+) -> None:
+    """The provider's request ID is recorded whatever the content setting; no other response header is."""
+    settings, exporter = redacted_setup(include_content)
+
+    def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(
+            status_code=400,
+            model_name='fn',
+            body='bad request',
+            headers={header: 'req-123', 'x-other-header': 'SENTINEL-other-response-header'},
+        )
+
+    agent = Agent(FunctionModel(fail), capabilities=[Instrumentation(settings=settings)])
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run('go')
+
+    spans = exporter.get_finished_spans()
+    assert [
+        span.name for span in spans if (span.attributes or {}).get('pydantic_ai.provider.request_id') == 'req-123'
+    ] == snapshot(['chat function:fail:'])
+    assert not any('SENTINEL-other-response-header' in _span_text(span) for span in spans)
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -1595,6 +1663,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
+    ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
         channels=('capability_instruction', 'capability_data', 'capability_description'),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '

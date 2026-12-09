@@ -7,17 +7,24 @@ description: "Evaluate AI agent tool calls with Pydantic Evals: check the agent 
 Deterministic, span-based evaluators that grade an agent's *trajectory* — the sequence and arguments of tool calls — rather than just its final output.
 
 !!! note "Requires the logfire SDK"
-    These evaluators read the OpenTelemetry span tree captured during the run, so the
-    [`logfire`](../how-to/logfire-integration.md) SDK must be installed and configured. No Pydantic Logfire
-    account is needed: the SDK captures spans locally.
+    [`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
+    [`TrajectoryMatch`][pydantic_evals.evaluators.TrajectoryMatch],
+    [`ArgumentCorrectness`][pydantic_evals.evaluators.ArgumentCorrectness] and
+    [`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls] read the OpenTelemetry span tree
+    captured during the run, so the [`logfire`](../how-to/logfire-integration.md) SDK must be installed
+    and configured. No Pydantic Logfire account is needed: the SDK captures spans locally.
+    [`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests] needs the span tree only when the
+    task has no `requests` metric. To record that metric yourself, call
+    [`increment_eval_metric('requests', ...)`][pydantic_evals.dataset.increment_eval_metric] in the task.
 
     ```bash
     pip install 'pydantic-evals[logfire]'
     ```
 
-    If spans aren't available, each evaluator returns a failing result
-    (`False` for the boolean evaluators, `0.0` for `TrajectoryMatch`) with
-    a reason pointing at logfire configuration, rather than raising.
+    Without a span tree, those four evaluators return a failing result
+    (`False` for the boolean evaluators, `0.0` for `TrajectoryMatch`) with a
+    reason pointing at logfire configuration. `MaxModelRequests` returns this
+    failure only when it has neither a `requests` metric nor a span tree.
 
 !!! warning "Locally-executed tools only"
     These evaluators see tools whose execution produces a local OpenTelemetry
@@ -243,7 +250,7 @@ dataset = Dataset(
 **Parameters:**
 
 - `MaxToolCalls`: `max_calls` (`int`) — maximum allowed locally-executed tool calls. `include_failed` (`bool`, default `True`) controls whether attempts that ended in an error count against the budget (by default they do — they still consumed time and tokens).
-- `MaxModelRequests`: `max_requests` (`int`) — maximum allowed model (chat) requests. Prefers the `requests` value from `ctx.metrics` when available, otherwise counts LLM request spans directly (both use the same criteria).
+- `MaxModelRequests`: `max_requests` (`int`) — maximum allowed model (chat) requests. Prefers the `requests` value from `ctx.metrics` when available, otherwise counts LLM request spans directly (both use the same criteria), so it works without instrumentation when the task records a `requests` metric.
 - Both accept `evaluation_name` (`str | None`) to customize the name in reports — useful when the same budget check appears at both the dataset and case level.
 
 **Returns:** [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] with a `bool` value. The `reason` includes the observed count and the budget.

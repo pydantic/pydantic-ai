@@ -52,7 +52,7 @@ pip/uv-add "pydantic-ai-harness[pgtask]" "pydantic-ai-slim[openai]"
 
 pgtask keeps its state in tables in your database. Create them once per database:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for pgtask"}
 from pgtask import Client
 
 client = await Client.connect('postgresql://localhost/agents')
@@ -64,7 +64,7 @@ await client.migrate()
 Give the agent a `name` and write a pgtask task that runs it. Then add tasks to the queue, and run a
 worker to process them:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for pgtask"}
 from pgtask import Client, Task, TaskRegistry, Worker
 from pydantic_ai import Agent
 from pydantic_ai_harness.pgtask import PGTaskDurability
@@ -226,6 +226,12 @@ The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep doe
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
+
 ## Running tools at the same time
 
 By default the agent runs tool calls one at a time, inside a task or not. To run the tool calls from
@@ -236,6 +242,9 @@ events are sent in the order the model asked for the calls, once all of them fin
 Keep the default if another capability's `before_tool_execute` or `wrap_tool_execute` hook waits on
 something before the tool runs. With tools running at the same time, that wait can change which
 call of a tool gets which number, so after a crash a call could get another call's saved result.
+
+Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
+suspension ends the run, which would cancel background tasks and lose their results.
 
 ## Code Mode
 

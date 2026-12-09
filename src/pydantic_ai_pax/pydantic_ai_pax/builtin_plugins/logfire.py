@@ -17,6 +17,7 @@ loads the plugin again afterwards, so the next run uses it. Its first row runs t
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 import logfire
 from anyio import CancelScope, to_thread
 from opentelemetry.propagate import get_global_textmap, set_global_textmap
+from opentelemetry.sdk.environment_variables import OTEL_BSP_MAX_EXPORT_BATCH_SIZE, OTEL_BSP_MAX_QUEUE_SIZE
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from pydantic_ai.capabilities import AgentCapability, Instrumentation
@@ -37,6 +39,8 @@ from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup, run_setup
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    ConversationDeleted,
     PanelView,
     Plugin,
     PluginHost,
@@ -49,7 +53,6 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.rendering import theme
 
 if TYPE_CHECKING:
     from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor, HTTPXClientInstrumentor
@@ -113,6 +116,21 @@ class LogfireSettings(BaseModel):
     )
 
 
+SPAN_QUEUE_SIZE = 512
+"""Finished spans held while export lags: OTel's default of 2,048 let a stalled exporter hold ~1 GiB with content."""
+
+
+def _bound_span_queue() -> bool:
+    """Size the batch span queues `logfire.configure` builds, unless `OTEL_BSP_MAX_QUEUE_SIZE` is set; whether it did."""
+    if OTEL_BSP_MAX_QUEUE_SIZE in os.environ:
+        return False
+    batch = 0
+    with suppress(ValueError):
+        batch = int(os.environ.get(OTEL_BSP_MAX_EXPORT_BATCH_SIZE, ''))
+    os.environ[OTEL_BSP_MAX_QUEUE_SIZE] = str(max(SPAN_QUEUE_SIZE, batch))
+    return True
+
+
 class LogfirePlugin(Plugin[LogfireSettings]):
     """Core instrumentation for every agent, without changing the supplied agent or global OTel providers.
 
@@ -137,6 +155,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         api_key = _variables_key(settings, host)
         private_dir = logfire_dir()
         propagator = get_global_textmap()
+        # Logfire has no queue size option, so the OTel variable is set process-wide only while it configures.
+        bounded = _bound_span_queue()
         try:
             self.instance = logfire.configure(
                 local=True,
@@ -162,6 +182,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         finally:
             # Even local SDK configuration replaces the process-wide propagator.
             set_global_textmap(propagator)
+            if bounded:
+                del os.environ[OTEL_BSP_MAX_QUEUE_SIZE]
         try:
             self.instrumentation = Instrumentation(
                 settings=InstrumentationSettings(
@@ -169,6 +191,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                     meter_provider=self.instance.config.get_meter_provider(),
                     include_content=settings.include_content,
                     include_binary_content=settings.include_binary_content,
+                    # The run span keeps the whole history; repeating it on every model span grows the export queue.
+                    include_message_history=False,
                 )
             )
         except BaseException:
@@ -232,9 +256,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             ui_events=self.settings.ui_events,
         )
         if self.settings.ui_events:
-            model = event.settings.model or 'agent default'
+            model: JsonValue = None
+            with suppress(KeyError):
+                model = self.host.setting('model')
             with telemetry.parent_span(self._session_tracing.root()):
-                self._pax.log('info', 'session started', attributes={'model': model})
+                self._pax.log('info', 'session started', attributes={'model': model or 'agent default'})
 
     def _instrument_httpx(self) -> None:
         # Imported here: HTTPX instrumentation is off by default, and the instrumentors are slow to import.
@@ -268,6 +294,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             if self.settings.ui_events:
                 self._pax.log('info', 'turn {outcome}', attributes={'outcome': event.outcome})
 
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        live = self.host.live.listing() if self.host.live is not None else []
+        self._session_tracing.switch({session.session_id for session in live if session.session_id is not None})
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        self._session_tracing.forget(event.conversation_id)
+
     async def on_session_end(self, event: SessionEnd) -> None:
         # HTTPX instrumentors are global: if another plugin instance remains, point them at its live provider.
         if self in self._active_httpx:
@@ -287,10 +320,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         with CancelScope(shield=True):
             finished = await to_thread.run_sync(_shutdown, self.instance)
             if not finished:
-                self.host.console.print(
-                    'Logfire shutdown timed out; some telemetry may not have been sent.',
-                    style=theme.color(theme.WARNING),
-                )
+                self.host.warn('Logfire shutdown timed out; some telemetry may not have been sent.')
 
 
 async def _user_email(settings: LogfireSettings, *, workspace: Path) -> str | None:
@@ -508,11 +538,9 @@ def _destination(
         return None, config.send_to_logfire
     keys = load_keys()
     if config.token.name not in keys:
-        host.console.print(
+        host.warn(
             f'Logfire is not sending telemetry: {config.token.name} is not in /keys. Save it there, then run '
-            '/plugins reload observability.',
-            style=theme.color(theme.WARNING),
-            markup=False,
+            '/plugins reload observability.'
         )
         return None, False
     return keys[config.token.name].get_secret_value(), config.send_to_logfire
@@ -525,11 +553,9 @@ def _variables_key(config: LogfireSettings, host: PluginHost[None]) -> str | Non
     keys = load_keys()
     name = config.variables_key.name
     if name not in keys:
-        host.console.print(
+        host.warn(
             f'Logfire cannot read managed variables with {name}: it is not in /keys. Save it there, then run '
-            '/plugins reload observability.',
-            style=theme.color(theme.WARNING),
-            markup=False,
+            '/plugins reload observability.'
         )
         return None
     return keys[name].get_secret_value()
