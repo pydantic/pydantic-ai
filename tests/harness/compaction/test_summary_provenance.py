@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
@@ -35,7 +36,28 @@ class TestSummarizingCompaction:
         assert summary.parts == [
             CompactionPart(
                 content='summary of both prompts',
-                metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: summary.timestamp.isoformat()},
+                metadata={
+                    SUMMARY_METADATA_KEY: True,
+                    SUMMARY_TIME_METADATA_KEY: summary.timestamp.isoformat(),
+                    '__pydantic_ai__': snapshot(
+                        {
+                            'pydantic-ai-harness.compaction.summary.replay.v1': {
+                                'given': [
+                                    '7a8086b94895981714b761f6ac20e67a',
+                                    'da402a45071babc228a202cead757d26',
+                                    '110461d146501919816c34119088e8b4',
+                                    '3eacbe4085258fc5a045bf24abb9f8ec',
+                                ],
+                                'size': 4,
+                                'left': [
+                                    {'kind': 'given', 'index': 0, 'digest': '7a8086b94895981714b761f6ac20e67a'},
+                                    {'kind': 'summary'},
+                                    {'kind': 'given', 'index': 3, 'digest': '3eacbe4085258fc5a045bf24abb9f8ec'},
+                                ],
+                            }
+                        }
+                    ),
+                },
             )
         ]
         assert summary.timestamp > max(first_prompt.timestamp, later_prompt.timestamp)
@@ -101,4 +123,28 @@ async def test_a_summary_recorded_without_its_time_still_replays() -> None:
 
     summary = result[0]
     assert isinstance(summary, ModelRequest)
-    assert summary.parts == [CompactionPart(content='recorded summary', metadata={SUMMARY_METADATA_KEY: True})]
+    assert summary.parts == [
+        CompactionPart(
+            content='recorded summary',
+            metadata={
+                SUMMARY_METADATA_KEY: True,
+                '__pydantic_ai__': snapshot(
+                    {
+                        'pydantic-ai-harness.compaction.summary.replay.v1': {
+                            'given': [
+                                '7a8086b94895981714b761f6ac20e67a',
+                                'da402a45071babc228a202cead757d26',
+                                '14f925a7452abaf7d624bd48a74d6708',
+                                '077ff115195f8d81e8cf8d60f37b5282',
+                            ],
+                            'size': 4,
+                            'left': [
+                                {'kind': 'summary'},
+                                {'kind': 'given', 'index': 3, 'digest': '077ff115195f8d81e8cf8d60f37b5282'},
+                            ],
+                        }
+                    }
+                ),
+            },
+        )
+    ]

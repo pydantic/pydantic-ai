@@ -63,6 +63,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolUIVisibility,
     UserPromptPart,
+    _compaction_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
     _drop_compaction_parts,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
@@ -291,8 +292,10 @@ def compaction_payload(part: CompactionPart, *, canonical_system: str | None = N
     The payload is faithful — `provider_details` travels verbatim, provenance stamp included.
     Trust is enforced on the load side: client-submitted messages pass through
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which strips the stamp.
+    The reserved `__pydantic_ai__` key of `metadata` is server-only state, so it's left out.
     `canonical_system` is the response's, from `part_canonical_system`.
     """
+    part = _compaction_without_reserved_metadata(part)
     return {
         key: value
         for key, value in {

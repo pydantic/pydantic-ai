@@ -14777,17 +14777,19 @@ async def test_adapter_roundtrip_request_side_compaction_part_first():
 
 async def test_adapter_roundtrip_request_side_compaction_part():
     """A summary the application wrote rides the user message and loads back into the request, in place."""
-    summary = CompactionPart(content='the gist', metadata={'app': 'summary'})
+    summary = CompactionPart(content='the gist', metadata={'app': 'summary', '__pydantic_ai__': {'record': 1}})
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='first'), summary, UserPromptPart(content='next')])
     ]
 
-    loaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+    dumped = VercelAIAdapter.dump_messages(messages)
+    loaded = VercelAIAdapter.load_messages(dumped)
 
     [request] = loaded
     assert isinstance(request, ModelRequest)
     assert [type(part) for part in request.parts] == [UserPromptPart, CompactionPart, UserPromptPart]
-    assert request.parts[1] == summary
+    assert request.parts[1] == replace(summary, metadata={'app': 'summary'})
+    assert '__pydantic_ai__' not in str(dumped)
 
 
 @pytest.mark.parametrize('inline', [True, False], ids=['inline-system', 'system-wrapped'])

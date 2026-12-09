@@ -10,7 +10,7 @@ import json
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Callable, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -13231,14 +13231,16 @@ def test_allowed_content_types_visible_in_ag_ui_adapter_signatures():
 
 def test_dump_load_request_side_compaction_part():
     """A summary the application wrote round-trips into the request it was in."""
-    summary = CompactionPart(content='the gist', metadata={'app': 'summary'})
+    summary = CompactionPart(content='the gist', metadata={'app': 'summary', '__pydantic_ai__': {'record': 1}})
     messages: list[ModelMessage] = [ModelRequest(parts=[summary, UserPromptPart(content='next')])]
 
-    loaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+    dumped = AGUIAdapter.dump_messages(messages)
+    loaded = AGUIAdapter.load_messages(dumped)
 
     [request] = loaded
     assert isinstance(request, ModelRequest)
-    assert request.parts[0] == summary
+    assert request.parts[0] == replace(summary, metadata={'app': 'summary'})
+    assert '__pydantic_ai__' not in str(dumped)
     assert isinstance(request.parts[1], UserPromptPart) and request.parts[1].content == 'next'
 
 

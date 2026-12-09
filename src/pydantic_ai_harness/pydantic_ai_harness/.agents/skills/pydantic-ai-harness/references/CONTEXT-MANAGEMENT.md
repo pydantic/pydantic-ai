@@ -11,8 +11,10 @@ stores `StepPersistence` uses. None needs an extra, except `ConvertFiles`
 `PostgresMediaStore` takes your own `asyncpg` pool and needs no harness extra). All compaction strategies keep tool-call / tool-return pairs intact, and
 their edits persist into the run's message history.
 Across runs, `result.conversation` holds the uncompacted history (so a `ConversationStore` keeps every
-message) and is compacted again on the next run, an extra summarizer call for LLM-backed strategies;
-`result.all_messages()` holds the compacted one, to carry with `message_history=` when that isn't wanted.
+message) and is compacted again on the next run. `SummarizingCompaction` reads it from its newest summary
+on, when the messages before it are exactly what that summary recorded, so a store costs no more summary
+calls than passing `result.all_messages()` (the compacted history) back with `message_history=`; for
+`RelevanceCompaction` it is an extra judge and summarizer call over the whole history.
 
 ## Pick a capability
 
