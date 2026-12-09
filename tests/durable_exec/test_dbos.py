@@ -4209,7 +4209,7 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
 
     def seen(messages: list[ModelMessage]) -> tuple[list[str], list[Any]]:
         attachments = [
-            attachment
+            attachment.content
             for message in messages
             if isinstance(message, ModelRequest)
             for part in message.parts
