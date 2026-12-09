@@ -119,12 +119,12 @@ remote_orchestrator_agent = Agent(
 
 
 # A sub-agent call, then computation that outlasts the time limit.
-SLOW_SCRIPT = "result = await summarize(task='alpha')\nn = 0\nfor i in range(3_000_000):\n    n += i\nresult"
+SLOW_SCRIPT = "result = await summarize(task='alpha')\nn = 0\nfor i in range(300_000):\n    n += i\nresult"
 time_limited_orchestrator_agent = Agent(
     FunctionModel(partial(_orchestrator_model, script=SLOW_SCRIPT)),
     name='dynamic_workflow_temporal_time_limited_agent',
     capabilities=[
-        DynamicWorkflow(agents=[summarize_agent], resource_limits={'max_duration_seconds': 0.01}),
+        DynamicWorkflow(agents=[summarize_agent], resource_limits={'max_duration_seconds': 0.001}),
         TemporalDurability(activity_config=ACTIVITY_CONFIG),
     ],
 )

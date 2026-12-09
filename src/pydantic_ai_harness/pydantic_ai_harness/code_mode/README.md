@@ -851,11 +851,33 @@ that needs:
 Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the
 changes it needs, and so does a server that stores no sessions. Nested tool calls are activities,
 which `asyncio.gather` schedules concurrently, a sandbox sleep is a durable timer, and replay reads
-each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable Task only, until Monty has a
-deterministic step budget ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the `capability_options` retry policy you pass to
-`AzureDurableTaskDurability`. Durable Task doesn't stop a running activity, so `max_duration_seconds`
-is what bounds a turn; with `resource_limits='unlimited'`, only a pool factory's own
-`request_timeout` does.
+each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable
+Task only, until Monty has a deterministic step budget
+([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the
+`capability_options` retry policy you pass to `AzureDurableTaskDurability`. Durable Task doesn't
+stop a running activity, so `max_duration_seconds` is what bounds a turn; with
+`resource_limits='unlimited'`, only a pool factory's own `request_timeout` does.
+
+Three things to know about what Azure keeps and allows here:
+
+- **Orchestration history.** A host module's return value is an input to the next `monty_turn`
+  activity, so Azure stores it in the orchestration's history even when the snippet returns only an
+  aggregate. This is separate from the agent's message history, which holds only what the snippet
+  returns. Keep sensitive data out of host module results where you can, and restrict who can read
+  orchestration history.
+- **Writable mounts.** A `'read-write'` mount has no Monty byte quota on this path, since
+  `write_bytes_limit` isn't available. Prefer `'read-only'`, and for `'read-write'` use a dedicated,
+  quota-limited scratch directory that can tolerate repeated writes: an activity can retry after a
+  write succeeds but before its result is recorded. Put integrity-sensitive writes behind tools that
+  deduplicate retries.
+- **Turn count.** Each pause for the host, such as a tool call or a `time.sleep(0)`, ends a turn, so
+  a snippet that loops on one schedules a `monty_turn` activity per iteration, and each adds to the
+  orchestration's history and replay work. `max_suspensions` caps that per REPL session, but
+  `run_code(restart=True)` starts a new session with a fresh budget, and nothing caps turns across a
+  whole agent run. A run's turns are at most its `run_code` calls times `max_suspensions`, so keep
+  `max_suspensions` low enough for your history size and bound the `run_code` calls with
+  [usage limits](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits), such as
+  `tool_calls_limit`.
 
 ## Observability
 
@@ -1073,7 +1095,8 @@ Calls into a module behave like this:
 Under durable execution, module functions run in workflow code, as `os_access` does, so they run
 again when a [Temporal](#temporal-durability) workflow or an [Azure Durable
 Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow
-recovers. Keep them to reads that return the same result each time. Put side effects in a tool the
+recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task
+they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the
 engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`), and make
 it idempotent, since a recorded call can still run again if it fails before its result is saved.
 
