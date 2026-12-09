@@ -290,7 +290,7 @@ class TestSkills:
             part
             for message in result.all_messages()
             for part in message.parts
-            if isinstance(part, InstructionDeltaPart) and part.content.startswith('# Skill: beta')
+            if isinstance(part, InstructionDeltaPart) and (part.content or '').startswith('# Skill: beta')
         ]
         assert [part.authority for part in loaded] == ['none']
         # ...so they aren't stated as the application's, in a `<pyai:context>` statement.

@@ -2292,10 +2292,11 @@ def _no_more_trusted(
     combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
 ) -> AbstractCapability[AgentDepsT]:
     """`combined`, lowered to the least trusted of `merged`: combining never raises authority, whatever `combine` keeps."""
-    lowest = combined._effective_authority
+    current = combined._effective_authority  # pyright: ignore[reportPrivateUsage]
+    lowest = current
     for capability in merged:
-        lowest = _lower_authority(lowest, capability._effective_authority)
-    return combined if lowest == combined._effective_authority else combined.with_authority(lowest)
+        lowest = _lower_authority(lowest, capability._effective_authority)  # pyright: ignore[reportPrivateUsage]
+    return combined if lowest == current else combined.with_authority(lowest)
 
 
 def _repeated_id_message(capability_id: str, capabilities: Sequence[AbstractCapability[Any]]) -> str:
