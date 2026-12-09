@@ -11,12 +11,14 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic_ai import Agent
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, WrapperCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import infer_model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._warn import warn_argument_ignored
+from pydantic_ai_harness.compaction._shared import is_realtime_model
 
 if TYPE_CHECKING:
     from pydantic_ai.models import KnownModelName, Model
@@ -106,6 +108,10 @@ async def compact_now(
         tokenizer: Deprecated and ignored: the span measures with the strategy's own `tokenizer`, which every
             strategy now has.
 
+    Raises:
+        UserError: If `model` is a realtime model: a realtime session never compacts, so there is no request to
+            compact the history for.
+
     Example:
         ```python {test="skip"}
         from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
@@ -125,6 +131,11 @@ async def compact_now(
             "the span's token counts use the strategy's own `tokenizer`; set it there, as in "
             '`SummarizingCompaction(tokenizer=...)`.',
             stacklevel=2,
+        )
+    if is_realtime_model(model):
+        raise UserError(
+            f'`compact_now` compacts a history for a request-response model, and {model!r} is a realtime model: a '
+            'realtime session never compacts. Pass the request-response model the history is for.'
         )
     resolved = infer_model(model)
     # Not instrumented: its run span would export the history as its messages. Only the strategy's span, which records
