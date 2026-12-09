@@ -626,9 +626,11 @@ not reach it; set `block_private_addresses=False` for that.
 
 A launched browser gets no local proxy when a proxy is already set: the
 `http_proxy`, `https_proxy` or `all_proxy` environment variable, in either case,
-or on macOS and Windows the system proxy. Chromium keeps its own proxy settings,
-so only the route guard applies the block and DNS rebinding stays open there. A
-browser reached over `cdp_url` is already running with its own network settings
+or on macOS and Windows the system proxy. A proxy set any other way, such as a PAC
+script, a Linux desktop setting or `socks_proxy` alone, isn't detected: the browser
+still connects through the local proxy, so a host it can reach only through that
+proxy fails. Chromium keeps its own proxy settings, so only the route guard
+applies the block and DNS rebinding stays open there. A browser reached over `cdp_url` is already running with its own network settings
 and gets no local proxy either, so DNS rebinding stays open there too.
 
 Enforcement is at three layers: a network route guard aborts a refused request
