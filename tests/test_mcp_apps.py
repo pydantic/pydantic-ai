@@ -299,7 +299,9 @@ async def test_app_tool_input_is_empty_when_a_response_repeats_the_call_id(weath
 
 
 @pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
-async def test_app_tool_input_is_empty_without_history_in_a_temporal_activity(weather: MCPToolset[Any]):
+async def test_app_tool_input_is_empty_for_a_unit_context_with_no_carried_arguments_or_history(
+    weather: MCPToolset[Any],
+):
     run_context = TemporalRunContext(
         deps=None, tool_call_id='forecast-1', tool_name='get_forecast', run_step=1, retry=0, max_retries=1
     )
