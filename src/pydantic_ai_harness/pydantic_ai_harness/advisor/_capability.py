@@ -71,6 +71,9 @@ def _executor_service(model: AbstractModel) -> str:
 
 # TODO(harness 1.0, #12997): remove `_Mode` along with the deprecated `Advisor.mode`.
 _Mode = Literal['auto', 'native', 'local']
+"""The deprecated `Advisor.mode` values."""
+
+_RETENTIONS: tuple[CacheRetention, ...] = get_args(CacheRetention)
 
 
 def _cache_ttl(caching: CacheSetting | None) -> Literal['5m', '1h', False] | None:
@@ -93,11 +96,6 @@ def _cache_ttl(caching: CacheSetting | None) -> Literal['5m', '1h', False] | Non
         raise UserError(f'Unknown `caching` retention {retention!r}. Use `True`, `False`, or one of {_RETENTIONS}.')
     return '1h' if _RETENTIONS.index(retention) >= _RETENTIONS.index('1h') else '5m'
 
-
-_RETENTIONS: tuple[CacheRetention, ...] = get_args(CacheRetention)
-
-
-"""The deprecated `Advisor.mode` values."""
 
 _T = TypeVar('_T')
 
@@ -159,6 +157,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
 
     caching: Literal['5m', '1h', False] | None
     """Prompt-cache TTL for the advisor's transcript, or `False` for none. Native-only; ignored by local tools.
+
+    The constructor takes any `CacheSetting` and stores it snapped to `'5m'` or `'1h'`.
 
     Supported by: Anthropic.
     """

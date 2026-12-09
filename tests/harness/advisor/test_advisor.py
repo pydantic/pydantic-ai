@@ -5,7 +5,7 @@ import re
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -903,9 +903,9 @@ class TestAdvisor:
             ({'retention': '1h', 'messages': 'false'}, 'takes a bool for `messages`'),
         ],
     )
-    def test_caching_rejects_what_it_cannot_honor(self, caching: Any, match: str) -> None:
+    def test_caching_rejects_what_it_cannot_honor(self, caching: object, match: str) -> None:
         with pytest.raises(UserError, match=match):
-            Advisor[None]('test', caching=caching)
+            Advisor[None]('test', caching=caching)  # pyright: ignore[reportArgumentType]
 
     def test_caching_false_survives_a_merge(self) -> None:
         merged = Advisor[None].combine([Advisor[None]('test', caching='1h'), Advisor[None]('test', caching=False)])
