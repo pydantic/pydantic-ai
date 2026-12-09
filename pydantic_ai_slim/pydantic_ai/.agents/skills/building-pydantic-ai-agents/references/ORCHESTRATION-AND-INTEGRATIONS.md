@@ -349,6 +349,10 @@ Evaluating each agent on its own misses failures that only appear end to end, su
 
 Cases that a person corrected, rejected or dismissed are the best labeled data: they are real inputs where the agent was wrong, and the correction is the expected output. Capture them from production as they happen (store the input, the agent's output and the correction), and add them with `dataset.add_case(name=..., inputs=..., expected_output=...)` or by writing `Case`s, then save with `dataset.to_file(...)`. Production inputs often contain personal or confidential data: redact or anonymise them before saving, and only commit the file to version control once it's scrubbed (otherwise keep it in access-controlled storage). A dismissal with no correction can still be a case: set the expectation in a case-specific evaluator. Re-run the dataset on every change so a fixed mistake stays fixed.
 
+### Run a dataset as a pytest test
+
+To re-run a dataset in CI, mark a test with `pytest.mark.eval(dataset)`: the test function is the task, called with each case's inputs, and the test fails when an assertion fails or a case errors. Pass `task_factory=True` when the test needs fixtures and returns the task instead. The plugin loads with `pydantic-evals` and changes nothing for tests without the marker; it doesn't configure Logfire, so configure it in `conftest.py` to send the runs there. See [Pytest integration](https://pydantic.dev/docs/ai/evals/how-to/pytest/).
+
 ## Build Custom Toolsets, Models, or Agents
 
 Extensibility entry points:

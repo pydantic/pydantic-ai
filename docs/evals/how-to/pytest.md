@@ -8,6 +8,23 @@ Install the optional pytest integration:
 pip install 'pydantic-evals[pytest]'
 ```
 
+## Plugin Loading
+
+The plugin is registered with pytest as the `pydantic_evals` entry point, so pytest loads it automatically in any
+environment where `pydantic-evals` is installed, including one with `pydantic-ai`.
+
+It does nothing to a suite unless a test is marked with `pytest.mark.eval(dataset, ...)` whose first argument is a
+[`Dataset`][pydantic_evals.dataset.Dataset]. An `eval` marker without a dataset is left to your project.
+
+To turn the plugin off entirely, pass `-p no:pydantic_evals` on the command line or in `addopts`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "-p no:pydantic_evals"
+```
+
+Setting `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` also disables it, along with every other auto-loaded pytest plugin.
+
 ## Mark a Task Function
 
 The recommended pattern is to mark the task function directly. The marked function receives each
@@ -178,25 +195,21 @@ async def test_uppercase_eval():
 
 ## Logfire
 
-When a test uses `pytest.mark.eval`, the plugin automatically configures Logfire for the pytest run if the `logfire`
-package is installed:
+The plugin does not configure Logfire or OpenTelemetry. To send eval runs to Logfire, configure it yourself, for example
+in `conftest.py`:
 
 ```python
 import logfire
 
-logfire.configure(
-    send_to_logfire='if-token-present',
-    service_name='pydantic-evals-pytest',
-    environment='test',
-)
+logfire.configure(send_to_logfire='if-token-present')
 ```
 
 Evals appear in Logfire when a Logfire token is available, for example from a local `.logfire` project configuration or
 the `LOGFIRE_TOKEN` environment variable.
 
-If Logfire is not installed, the pytest integration configures an in-process OpenTelemetry tracer provider so
-span-based evaluators such as [`HasMatchingSpan`][pydantic_evals.evaluators.HasMatchingSpan] can still record spans
-locally.
+Span-based evaluators such as [`HasMatchingSpan`][pydantic_evals.evaluators.HasMatchingSpan] need an OpenTelemetry SDK
+tracer provider, which configuring Logfire installs. This is the same as with `Dataset.evaluate()` outside pytest; see
+[Span-Based Evaluation](../evaluators/span-based.md).
 
 When Logfire provides a URL for the generated evaluation report, the pytest terminal summary includes a visible,
 clickable terminal link for the dataset eval page:
@@ -205,19 +218,5 @@ clickable terminal link for the dataset eval page:
 Logfire dataset (uppercase): https://logfire-us.pydantic.dev/my-org/my-project/evals/uppercase
 ```
 
-To disable automatic Logfire configuration for eval-marked tests, use:
-
-```bash
-pytest --pydantic-evals-logfire=none
-```
-
-If your eval task runs Pydantic AI agents and you want agent/model/tool spans inside the eval trace, enable Pydantic AI
-instrumentation in your test setup:
-
-```python
-import logfire
-
-
-def pytest_configure() -> None:
-    logfire.instrument_pydantic_ai()
-```
+If your eval task runs Pydantic AI agents and you want agent/model/tool spans inside the eval trace, also call
+`logfire.instrument_pydantic_ai()` in your `conftest.py`.
