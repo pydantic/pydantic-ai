@@ -325,7 +325,8 @@ def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> 
             f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, so its members have to be whole numbers, '
             f'one per level, but its values are {list(levels)!r}.'
         )
-    require_rubric_scale(sorted(levels), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
+    # An alias member repeats its level in the schema's `enum`, so the scale is checked on the distinct levels.
+    require_rubric_scale(sorted(set(levels)), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
     json_schema['minimum'] = min(levels)
     json_schema['maximum'] = max(levels)
 

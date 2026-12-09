@@ -2464,12 +2464,13 @@ def _option_question(
     if (criteria := _rubric(name, prop, options, limits)) is not None:
         if not _marked_rubric(prop, options):
             warnings.warn(
-                f'Output field {name!r} is scored as a rubric only because its levels are the whole numbers '
-                f'0 to {len(options) - 1}, each described. Whole numbers are a pick-one in Pydantic AI v3, '
-                'unless the field says it is a rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the '
-                '`IntEnum`. Until then it is still scored.',
-                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote, and
-                # the message names the field.
+                'An output field is scored as a rubric only because its levels are the whole numbers from 0 up, '
+                'each described. Whole numbers are a pick-one in Pydantic AI v3, unless the field says it is a '
+                'rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the `IntEnum`. Until then it is '
+                'still scored.',
+                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote. The
+                # text is fixed, naming no field: a client can send the tool schema, as AG-UI does, and each distinct
+                # message would add an entry to the warning registry.
                 PydanticAIDeprecationWarning,
             )
         return ScoreQuestion(instructions=asked, criteria=cast('list[JsonValue]', criteria))
