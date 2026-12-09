@@ -1,4 +1,8 @@
-"""The dial logic of the loopback proxy the browser capabilities share: which checked addresses it tries, and how."""
+"""The dial logic of the loopback proxy the browser capabilities share: which checked addresses it tries, and how.
+
+None of these is a VCR test: the relay is exercised directly over a loopback socket, so there is no provider request
+to record.
+"""
 
 from __future__ import annotations
 
@@ -106,10 +110,10 @@ async def test_the_last_failure_is_reported_after_every_attempt_started(monkeypa
         second_failed.set()
         raise ConnectionRefusedError(host)
 
-    dial_with(monkeypatch, dial)
+    dialed = dial_with(monkeypatch, dial)
     async with socks_proxy(PRIVATE_ADDRESS_BLOCK) as port:
         reply = await ask_for(port, 'late.example', 80)
-    assert reply == b''
+    assert (reply, dialed) == (b'', [PUBLIC_ADDRESS, SECOND_ADDRESS])
 
 
 async def test_an_attempt_that_connects_as_another_wins_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:

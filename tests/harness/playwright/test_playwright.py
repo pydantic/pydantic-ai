@@ -4876,7 +4876,8 @@ def no_proxy_set(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
-    monkeypatch.setattr(sys, 'platform', 'linux')
+    for reader in ('getproxies_macosx_sysconf', 'getproxies_registry'):
+        monkeypatch.setattr(urllib.request, reader, dict, raising=False)
 
 
 class TestEnforcedPolicyPageApis:
