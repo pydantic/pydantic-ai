@@ -9,7 +9,8 @@ import sys
 import weakref
 from collections.abc import Mapping
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from typing import cast
 
 import anyio
 import pytest
@@ -32,6 +33,7 @@ from pydantic_ai_pax.plugins import (
     NoSettings,
     Plugin,
     PluginHost,
+    SessionCatalog,
     SessionEnd,
     SessionStart,
     Transcript,
@@ -87,12 +89,14 @@ class Harness:
         self.commands = Commands()
         self.commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
         self.conversation = Transcript()
+        self.sessions = cast(SessionCatalog, SimpleNamespace(name=name))
         self.loader: PluginLoader[None] = PluginLoader(
             store=None if process is not None else self.store,
             process=process,
             console=Console(file=self.output, width=200),
             conversation=self.conversation,
             commands=self.commands,
+            sessions=self.sessions,
             session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
             project=project,
@@ -1312,19 +1316,22 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     await d.loader.fire(TurnEnd(text='hi', outcome='completed'))
     assert (c.text, d.text, off.text) == ('turn in d for conversation-d\n', '', ''), 'older holder c, not d or off'
     assert host.status is c.loader.live_session.host.status, 'the status row follows the adopting session'
-    assert host.conversation is c.conversation
+    assert host.conversation is c.conversation and host.sessions is c.sessions
     await c.loader.close('exit')
     await d.loader.close('exit')
     host.console.print('fallback')
     assert (off.text, off2.text) == ('', ''), 'no holder left: a session not holding the plugin lends nothing'
     assert host.conversation is not off.conversation and host.status is not off.loader.live_session.host.status
-    assert (await host.complete('/'), host.command_menu('help')) == ([], None), 'nor its commands'
+    assert (await host.complete('/'), host.command_menu('help'), host.sessions) == ([], None, None), (
+        'nor commands or catalog'
+    )
     e = Harness(tmp_path, process=process, name='e')
     await e.loader.load_all()
     host.console.print('back')
     assert (e.text, off.text) == ('back\n', ''), 'a session that loads it takes the host back'
     assert host.conversation is e.conversation
     assert [completion.text for completion in await host.complete('/he')] == ['help']
+    assert host.sessions is e.sessions
     closed = tuple(weakref.ref(s.loader) for s in (c, d, off2, off, e))
     for s in (off2, off, e):
         await s.loader.close('eof')
