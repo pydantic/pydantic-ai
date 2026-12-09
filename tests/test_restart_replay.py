@@ -201,7 +201,7 @@ def _tool_compaction_agent(model: FunctionModel) -> Agent[Any, Any]:
     agent = Agent(model, instructions='Answer briefly.', capabilities=[_Summarize()])
 
     @agent.tool
-    def compact_now(ctx: RunContext[None]) -> str:
+    def compact_now(ctx: RunContext[Any]) -> str:
         """Compact the conversation."""
         ctx.request_compaction(focus='the decisions')
         return 'compacting'
