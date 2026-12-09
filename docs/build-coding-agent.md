@@ -115,14 +115,14 @@ agent = Agent(
         Coder(),
         Planning(),  # a task plan the model keeps current
         Skills('.agents/skills'),  # SKILL.md procedures, loaded when relevant
-        Permissions('auto'),  # ask before risky commands like `git push` or `rm -rf`
+        Permissions('auto'),  # ask when the command text matches a risky pattern
     ],
 )
 ```
 
 - [Planning](harness/planning.md) gives the model a plan it writes and updates as it works, and reminds it of the plan as the conversation grows.
 - [Skills](harness/skills.md) reads [Agent Skills](https://agentskills.io/specification) (`SKILL.md` files) from a directory in the workspace, here `.agents/skills`, and loads each one only when the model asks for it. A missing directory is skipped by default, so the agent starts before you have written any skills. Install the `skills` extra.
-- [Permissions](harness/permissions.md) holds risky commands for a person to approve; `'read-only'` asks before every file write and shell command. It doesn't see what your own tools do, so give one like `run_tests` below `requires_approval=True` to have it ask too. Pax and ACP editors show the approval prompts; from your own code, the run ends with [deferred tool requests](deferred-tools.md#human-in-the-loop-tool-approval) you answer, or add `approval_ask` to ask inside the run. For checks of your own, use a [ToolGuardrail](harness/guardrails.md) that returns `GuardrailResult.approve()`; to let a second model approve the harmless calls first, add [Approval Reviewer](harness/approval-reviewer.md).
+- [Permissions](harness/permissions.md) holds risky commands for a person to approve. `'auto'` matches the command text, so it's a best-effort filter (`git -C . push` slips past a `git push` pattern); `'read-only'` asks before every file write and shell command. It doesn't see what your own tools do, so give one like `run_tests` below `requires_approval=True` to have it ask too. Pax and ACP editors show the approval prompts; from your own code, the run ends with [deferred tool requests](deferred-tools.md#human-in-the-loop-tool-approval) you answer, or add `HandleDeferredToolCalls(approval_ask(approver))` to ask inside the run (see [Permissions](harness/permissions.md)). For checks of your own, use a [ToolGuardrail](harness/guardrails.md) that returns `GuardrailResult.approve()`; to let a second model approve the harmless calls first, add [Approval Reviewer](harness/approval-reviewer.md).
 
 Other capabilities slot in the same way: [Memory](harness/memory.md) across sessions, [Web Search](capabilities/web-search.md) and [Web Fetch](capabilities/web-fetch.md) for documentation, [summarizing compaction](harness/compaction.md) for very long conversations (`Coder` alone only clears old tool results), and [Spend Limits](harness/spend.md). The [capability index](harness/index.md#capabilities) lists all of them.
 
@@ -275,7 +275,7 @@ from coding_agent import agent
 app = agent.to_web()
 ```
 
-Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. It has no authentication, so keep it on your own machine. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser.
+Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. It has no authentication, so keep it on your own machine. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser. By default the client sends the history back, so a caller could submit a `shell` call already marked approved: in a shared app, keep pending calls on the server and resume only once an authorized person approves that exact call.
 
 ### In CI
 
