@@ -1152,7 +1152,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.leaving(self)
         try:
             try:
-                await self.session.save_unsaved_turn()
+                try:
+                    await self.session.save_unsaved_turn()
+                finally:
+                    await self.session.close_models()
             finally:
                 await self.loader.close(reason)
         finally:

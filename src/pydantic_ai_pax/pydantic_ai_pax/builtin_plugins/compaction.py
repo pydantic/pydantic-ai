@@ -11,6 +11,7 @@ which raises a summary the model got wrong instead, so the user sees the summari
 
 import re
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
@@ -548,32 +549,34 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         model = await conversation.resolved_model()
         if model is None:
             raise ValueError('Choose a model first: /set model <Tab>')
-        # Counted as the provider reported them, so thinking returned without text is not missed.
-        tokens = sum(estimate_message_tokens(before))
-        focus = ' '.join(args) or None
-        tracer = agent_instrumentation.tracer()
-        conversation_id = conversation.conversation_id
-        after: list[ModelMessage] | None = None
-        if focus is None:
-            after = await self.chain.take_background_compaction(
-                before, model=model, conversation_id=conversation_id, tracer=tracer
-            )
-        else:
-            # A summary written in the background has no focus, and the history is about to change.
-            await self.chain.discard_background_compaction(conversation_id)
-        if after is None:
-            # Cap the protected target at half the history: a conversation just over the protected tail
-            # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
-            # The kept messages can still exceed it by the whole message that crosses it.
-            tail = min(self.settings.protected_tokens, tokens // 2)
-            chain = build_chain(
-                self.settings.model_copy(update={'protected_tokens': tail}),
-                explicit=True,
-                summarization_capabilities=self._recorder,
-            )
-            after = await compact_now(
-                chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
-            )
+        # The agent's own model (no model chosen) isn't ours to close: a run or task may be using it.
+        async with model if conversation.model is not None and isinstance(model, Model) else nullcontext(model):
+            # Counted as the provider reported them, so thinking returned without text is not missed.
+            tokens = sum(estimate_message_tokens(before))
+            focus = ' '.join(args) or None
+            tracer = agent_instrumentation.tracer()
+            conversation_id = conversation.conversation_id
+            after: list[ModelMessage] | None = None
+            if focus is None:
+                after = await self.chain.take_background_compaction(
+                    before, model=model, conversation_id=conversation_id, tracer=tracer
+                )
+            else:
+                # A summary written in the background has no focus, and the history is about to change.
+                await self.chain.discard_background_compaction(conversation_id)
+            if after is None:
+                # Cap the protected target at half the history: a conversation just over the protected tail
+                # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
+                # The kept messages can still exceed it by the whole message that crosses it.
+                tail = min(self.settings.protected_tokens, tokens // 2)
+                chain = build_chain(
+                    self.settings.model_copy(update={'protected_tokens': tail}),
+                    explicit=True,
+                    summarization_capabilities=self._recorder,
+                )
+                after = await compact_now(
+                    chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
+                )
         remaining = sum(estimate_message_tokens(after))
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
