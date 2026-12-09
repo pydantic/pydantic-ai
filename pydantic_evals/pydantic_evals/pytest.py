@@ -406,21 +406,7 @@ def _collect_report_problems(report: EvaluationReport[Any, Any, Any], config: _E
     if config.fail_on_task_failures and report.failures:
         problems.append(_pluralize(len(report.failures), 'task failure'))
 
-    n_assertions, n_failed_assertions = _count_assertions(report)
-    averages = report.averages()
-    assertion_pass_rate = averages.assertions if averages is not None else None
-    if config.require_assertions and n_assertions == 0:
-        problems.append('no assertions were produced')
-    if config.min_assertion_pass_rate is not None:
-        if assertion_pass_rate is None:
-            if not config.require_assertions:
-                problems.append('assertion pass rate is unavailable')
-        elif assertion_pass_rate < config.min_assertion_pass_rate:
-            problems.append(
-                f'assertion pass rate {assertion_pass_rate:.2f} is below required {config.min_assertion_pass_rate:.2f}'
-            )
-            if n_failed_assertions:  # pragma: no branch
-                problems.append(_pluralize(n_failed_assertions, 'failed assertion'))
+    problems.extend(_assertion_problems(report, config))
 
     n_evaluator_failures = sum(len(case.evaluator_failures) for case in report.cases)
     if config.fail_on_evaluator_failures and n_evaluator_failures:
@@ -429,6 +415,28 @@ def _collect_report_problems(report: EvaluationReport[Any, Any, Any], config: _E
     if config.fail_on_report_evaluator_failures and report.report_evaluator_failures:
         problems.append(_pluralize(len(report.report_evaluator_failures), 'report evaluator failure'))
 
+    return problems
+
+
+def _assertion_problems(report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig) -> list[str]:
+    problems: list[str] = []
+    n_assertions, n_failed_assertions = _count_assertions(report)
+    if config.require_assertions and n_assertions == 0:
+        problems.append('no assertions were produced')
+    if config.min_assertion_pass_rate is None:
+        return problems
+
+    averages = report.averages()
+    assertion_pass_rate = averages.assertions if averages is not None else None
+    if assertion_pass_rate is None:
+        if not config.require_assertions:
+            problems.append('assertion pass rate is unavailable')
+    elif assertion_pass_rate < config.min_assertion_pass_rate:
+        # A pass rate below the minimum means at least one assertion failed.
+        problems.append(
+            f'assertion pass rate {assertion_pass_rate:.2f} is below required {config.min_assertion_pass_rate:.2f}'
+        )
+        problems.append(_pluralize(n_failed_assertions, 'failed assertion'))
     return problems
 
 
