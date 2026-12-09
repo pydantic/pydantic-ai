@@ -5243,3 +5243,31 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
     result = await agent.run('go')
 
     assert result.output == f'raw {type(error).__name__}: {error}'
+
+
+async def test_for_run_sees_the_capabilities_next_to_it_without_a_workspace():
+    """`ctx.root_capability` holds the run's composed capabilities in `for_run`, a run's extra ones included."""
+    seen: list[list[AbstractCapability]] = []
+
+    @dataclass
+    class LooksAround(AbstractCapability):
+        async def for_run(self, ctx: RunContext) -> AbstractCapability:
+            assert ctx.root_capability is not None
+            found: list[AbstractCapability] = []
+            ctx.root_capability.apply(found.append)
+            seen.append(found)
+            return self
+
+    @dataclass
+    class Neighbor(AbstractCapability):
+        pass
+
+    looks_around, neighbor, extra = LooksAround(), Neighbor(), Neighbor()
+    agent = Agent(TestModel(), capabilities=[looks_around, neighbor])
+
+    await agent.run('Hi', capabilities=[extra])
+
+    assert len(seen) == 1
+    assert any(cap is looks_around for cap in seen[0])
+    assert any(cap is neighbor for cap in seen[0])
+    assert any(cap is extra for cap in seen[0])
