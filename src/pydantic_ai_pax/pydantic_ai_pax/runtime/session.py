@@ -64,6 +64,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -123,6 +124,15 @@ async def folder_authority(directory: str | Path) -> Authority:
     return authority if str(resolved) == session_folder else 'operator'
 
 
+def run_folder_authority() -> Authority:
+    """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
+
+    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    """
+    folder = _FOLDER_AUTHORITY.get()
+    return 'operator' if folder is None else folder[1]
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 
@@ -174,6 +184,29 @@ def supports_local_workspace() -> bool:
 def local_workspace_provider() -> str:
     """The `WorkspaceRef.provider` of the folder workspace Pax gives runs on this platform."""
     return 'local' if supports_local_workspace() else 'windows'
+
+
+@dataclass
+class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
+    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
+
+    # No `id`, so core never lets this replace an agent-level or late-bound capability under `wrap_up_at_limits`.
+    id: str | None = field(default=None, kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if 'wrap_up_at_limits' in ctx.active_capability_ids:
+            return request_context
+        return await super().before_model_request(ctx, request_context)
+
+
+def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
+    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
+    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
+        return False
+    sole = cast('AbstractCapability[DepsT]', capabilities[0])
+    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
 def _supplies_workspace(
@@ -697,6 +730,13 @@ def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[in
             return
 
 
+def _steering_text(part: UserPromptPart) -> str:
+    """Steering's text, with `[image]` for each image."""
+    if isinstance(part.content, str):
+        return part.content
+    return ' '.join(item if isinstance(item, str) else '[image]' for item in part.content)
+
+
 def _first_title(text: str | None) -> str:
     """A new conversation's title: its first prompt's printable text on one line, cut to 64 characters."""
     printable = ''.join(c for c in (text or '') if c.isprintable() or c.isspace())
@@ -837,7 +877,11 @@ class Session(Generic[DepsT, OutputT]):
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
         self._run_context: RunContext[DepsT] | None = None
+        self._last_context: RunContext[DepsT] | None = None
+        """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self.unread_steering: list[str] = []
+        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, str]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
@@ -960,6 +1004,7 @@ class Session(Generic[DepsT, OutputT]):
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -1019,6 +1064,7 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = saved
             self._messages = copied
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1195,6 +1241,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
+            self.unread_steering = []
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1394,6 +1441,7 @@ class Session(Generic[DepsT, OutputT]):
                     event_stream_handler=self._stream,
                 )
         finally:
+            self._run_context = self._last_context = None
             self._running = False
         self._monty_notes.append((self.summary.id, cell.note()))
         return cell
@@ -1436,14 +1484,26 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @contextmanager
+    def shell_line_scope(self) -> Generator[None]:
+        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        with self._folder_authority():
+            self._set_folder_authority()
+            yield
+
+    def _set_folder_authority(self) -> Authority:
+        """Set the folder and level `folder_authority` reports for the run, and return the level."""
+        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        return authority
+
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        authority = self._set_folder_authority()
         path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
         if (
             local := local_workspace(
@@ -1473,7 +1533,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory.
+        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
+        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
+        would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -1488,6 +1551,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
+        if self.usage_limits is not None and not _would_flatten_group(capabilities):
+            capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
@@ -1567,11 +1632,23 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._accepting_steering = False
-                self._run_context = None
+                self.unread_steering = self._unread_steering()
+                self._run_context = self._last_context = None
                 self._pending_steering.clear()
                 self._running = False
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    def _unread_steering(self) -> list[str]:
+        pending = self._last_context.pending_messages if self._last_context is not None else None
+        queued = [message for entry in pending or () for message in entry.messages]
+        return [
+            _steering_text(part)
+            for request in (*self._pending_steering, *queued)
+            if isinstance(request, ModelRequest) and (request.metadata or {}).get(STEERING)
+            for part in request.parts
+            if isinstance(part, UserPromptPart)
+        ]
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
@@ -1591,7 +1668,7 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _stream(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
         self._accepting_steering = True
-        self._run_context = ctx
+        self._run_context = self._last_context = ctx
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()

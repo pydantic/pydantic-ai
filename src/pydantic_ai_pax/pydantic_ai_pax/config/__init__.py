@@ -190,7 +190,12 @@ class Settings(BaseModel):
         ),
     )
     request_limit: int = Field(
-        default=10000, gt=0, description='Most model requests one prompt may make before the turn stops.'
+        default=10000,
+        gt=0,
+        description=(
+            'Most model requests one prompt may make. The last one answers with what the model has '
+            'instead of failing the turn.'
+        ),
     )
     tool_retries: int = Field(
         default=3, ge=0, description='Default retries per tool call. Explicit tool retry limits take precedence.'
@@ -309,7 +314,7 @@ class Settings(BaseModel):
     task_models: bool = Field(
         default=True,
         description=(
-            'Name the model each subagent runs on in its start row, which waits for the child to report it. '
+            'Name the model each sub-agent runs on in its start row, which waits for the child to report it. '
             'Off, the row prints at once without it.'
         ),
     )

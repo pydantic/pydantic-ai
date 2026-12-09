@@ -71,7 +71,8 @@ dependencies = [
     "typing-inspection>=0.4.0",
     # `genai-prices>=0.2.3` has Anthropic's fast mode price variants, which `provider_details['speed'] == 'fast'` selects.
     # `genai-prices>=0.2.4` prices Gemini 4 Hydrogen and Carbon, so their runs report a cost.
-    "genai-prices>=0.2.4",
+    # `genai-prices>=0.3.0` prices `gemini-2.5-pro` at the Gemini 3.8 Flash rates Google bills it at from 2026-12-01.
+    "genai-prices>=0.3.0",
 ]
 
 [tool.hatch.metadata.hooks.uv-dynamic-versioning.optional-dependencies]

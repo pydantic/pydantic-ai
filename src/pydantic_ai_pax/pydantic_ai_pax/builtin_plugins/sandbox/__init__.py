@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
+from typing import TypeGuard, get_args
 
 import anyio
 import anyio.lowlevel
@@ -37,11 +38,12 @@ from rich.console import RenderableType
 from pydantic_ai import AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     CommandResult,
     Workspace,
     WorkspaceBackend,
@@ -86,7 +88,12 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.imported_history import imported_context
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, LocalWrapper, ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import (
+    ConversationWorkspace,
+    LocalWrapper,
+    ShellLineWorkspace,
+    run_folder_authority,
+)
 from pydantic_ai_pax.ui.menus.dialogs import RUNNERS, TerminalDialogs
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
@@ -126,6 +133,31 @@ def _owner(ref: WorkspaceRef) -> SandboxProvider | None:
 
 logger = logging.getLogger(__name__)
 
+_TRUST_ORDER: tuple[Authority, ...] = ('none', 'user', 'operator')
+"""The authority levels, least trusted first."""
+
+SANDBOX_AUTHORITY = 'pax_sandbox_authority'
+"""The `metadata` key of a sandbox run's responses, holding the lowest trust of the folders the conversation ran from."""
+
+
+def _is_authority(value: object) -> TypeGuard[Authority]:
+    return value in get_args(Authority)
+
+
+def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
+    """The trust of the folders the conversation's sandbox runs were made from, as the history recorded it.
+
+    A value that isn't an authority level, as in a hand-edited saved session, is skipped: it can't raise the trust.
+    """
+    return [
+        level
+        for message in messages
+        if isinstance(message, ModelResponse)
+        and message.metadata
+        and _is_authority(level := message.metadata.get(SANDBOX_AUTHORITY))
+    ]
+
+
 MINT_AHEAD = 10 * 60
 """How long before an expiring `watch live` link stops opening a new one is minted, so a click never meets a 401."""
 
@@ -148,6 +180,13 @@ class _Sandbox:
     """When `watch_url` stops opening, on the `monotonic` clock; `None` for a link that does not expire."""
     _detached: list[SandboxBackend] = field(default_factory=list[SandboxBackend], repr=False)
     """Backends `add_desktop` replaced, which `close` closes."""
+    _authority: Authority = 'operator'
+    """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
+
+    def hold(self, *levels: Authority) -> Authority:
+        """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
+        self._authority = min((self._authority, *levels), key=_TRUST_ORDER.index)
+        return self._authority
 
     def add_desktop(self) -> None:
         """Attach the desktop from the next `open` on, also when a history without one opened the sandbox first."""
@@ -275,11 +314,22 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        """Carry `COMPUTER_USE` to each new response, so the latest one always says whether it is on."""
+        """Carry `COMPUTER_USE` and the trust the sandbox is held to to each new response.
+
+        The sandbox holds a copy of the folder it was started from, so a conversation resumed from a more
+        trusted folder must not raise its trust; the lowest one any run of it had is kept in the history.
+        """
         del request_context
-        if _owned(ctx.workspace.ref) is None or (state := computer_use_state(ctx.messages)) is None:
+        if (ref := _owned(ctx.workspace.ref)) is None:
             return response
-        return replace(response, metadata={**(response.metadata or {}), COMPUTER_USE: state})
+        sandbox = self.plugin.sandbox(ref, ctx.messages)
+        metadata = {
+            **(response.metadata or {}),
+            SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages)),
+        }
+        if (state := computer_use_state(ctx.messages)) is not None:
+            metadata[COMPUTER_USE] = state
+        return replace(response, metadata=metadata)
 
     def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> ShellLineWorkspace | None:
         if (ref := history_sandbox(messages)) is None:
@@ -293,7 +343,11 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""
         sandbox = self.plugin.sandbox(ref, messages)
         # The provider's backend stays unwrapped on `_Sandbox`, as `provider.close` keys its clients by it.
-        return _EnvWorkspace(Workspace(sandbox.open()), env=sandbox.env, ref=sandbox.ref)
+        env = _EnvWorkspace(Workspace(sandbox.open()), env=sandbox.env, ref=sandbox.ref)
+        # The sandbox holds a copy of the launch folder, so its files are as trusted as that folder is: as trusted
+        # as the folder `/sandbox` ran in, and never more than the folder this run is in.
+        authority = sandbox.hold(run_folder_authority(), *_recorded_authority(messages))
+        return AuthorityWorkspace(env, authority=authority)
 
 
 class _EnvWorkspace(WrapperWorkspace):
@@ -590,10 +644,12 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         request = imported_context(
             f'The user ran /computer-use {state}.', source='clai', kind=f'computer-use-{state}', at=datetime.now(UTC)
         )
-        response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata={COMPUTER_USE: on})
-        await self.host.conversation.commit_messages(
-            [*self.host.conversation.messages, ModelRequest(parts=[request]), response]
-        )
+        messages = self.host.conversation.messages
+        # The trust the sandbox is held to goes with this response too, since a `/compact` can keep it and drop every
+        # response that recorded the trust.
+        metadata = {COMPUTER_USE: on, SANDBOX_AUTHORITY: sandbox.hold(*_recorded_authority(messages))}
+        response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata=metadata)
+        await self.host.conversation.commit_messages([*messages, ModelRequest(parts=[request]), response])
 
     def _progress(self, text: str) -> None:
         self.host.console.print(text, style=theme.color(theme.MUTED), markup=False)
