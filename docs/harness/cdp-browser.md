@@ -427,7 +427,8 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   process is still running, so a run in another process on a profile in use fails instead. A `user_data_dir` there
   must be under the home folder, since Windows has no owner and mode bits to check that it is private.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
-  on the same idle profile at once can both launch one, and the second Chrome hands over to the first.
+  on the same idle profile at once can both launch one: the second Chrome hands over to the first, so the second run
+  fails with `RuntimeError`, and rarely the first run times out too. Retry a run that fails this way.
 
 ## API reference
 
