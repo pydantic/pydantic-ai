@@ -244,6 +244,21 @@ class TestOutcomes:
         assert end.outcome == 'timeout'
         assert "Sub-agent 'worker' exceeded its 0.01s time budget" in end.output
 
+    async def test_timeout_seconds_applies_when_a_subclass_skips_the_base_post_init(self) -> None:
+        @dataclass(frozen=True)
+        class OwnPostInit(SubAgent[object]):
+            def __post_init__(self) -> None:
+                pass
+
+        async def stuck(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: lax no cover
+            await asyncio.Event().wait()
+            raise AssertionError
+
+        worker = Agent(FunctionModel(stuck), name='worker')
+        listener, _ = await _run(_delegate_once(), SubAgents(agents=[OwnPostInit(worker, timeout_seconds=0.01)]))
+
+        assert _pair(listener)[1].outcome == 'timeout'
+
     async def test_child_hook_timeout_is_not_the_delegation_timeout(self) -> None:
         def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             # A hook inside the child overran its own budget; the delegation budget
