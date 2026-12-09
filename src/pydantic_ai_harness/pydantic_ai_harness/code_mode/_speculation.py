@@ -27,12 +27,11 @@ import asyncio
 import re
 import time
 from collections import deque
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Coroutine, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Generic, Literal
 
-import anyio
 from pydantic import Strict, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
@@ -109,13 +108,17 @@ class SpeculativeCall:
     """The coordinator's `unsafe_epoch` at launch; the launch is claimable only while it is unchanged."""
     settled_at: float | None = None
     settle_emitted: bool = False
-    work: InFlightWork[NestedCallOutcome] = field(init=False)
+    work: InFlightWork[None] = field(init=False)
     """The run's registry handle on the launch, set right after `start()`; the registry owns the task."""
     outcome: NestedCallOutcome | None = field(default=None, init=False)
     """How the launch settled, kept here because the handle only exposes it by awaiting.
 
-    Stays `None` while running and when cancelled, so a cancelled launch still reads as pending.
+    Stays `None` while running, when cancelled and when the call raised `panic`, so a cancelled launch
+    still reads as pending.
     """
+    panic: BaseException | None = field(default=None, init=False)
+    """A failure that isn't an `Exception`, such as a native panic, which the claiming dispatch raises as a
+    cold call would. `NestedCallOutcome.error` only holds what the sandbox sees at the call site."""
 
     def done(self) -> bool:
         """Whether the launch has settled, however it ended."""
@@ -124,6 +127,8 @@ class SpeculativeCall:
 
     def settled_state(self) -> Literal['pending', 'ready', 'failed']:
         """Where this launch currently stands, for settled and eviction events."""
+        if self.panic is not None:
+            return 'failed'
         if self.outcome is None:
             return 'pending'
         return 'failed' if self.outcome.error is not None else 'ready'
@@ -468,6 +473,8 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
     _run_step: int | None = field(default=None, init=False)
     _tool_part_indexes: set[int] = field(default_factory=set[int], init=False)
     _unsafe_epoch: int = field(default=0, init=False)
+    _abandoned: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False)
+    """Launches that outlived their cancel budget, held so they aren't garbage-collected while still running."""
 
     @contextmanager
     def unsafe_call(self) -> Generator[None]:
@@ -717,12 +724,6 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
     ) -> None:
         sandbox_name = extracted.sandbox_name
         original_name = step.sanitized_to_original.get(sandbox_name, sandbox_name)
-        # Durable engines that can't track work alongside the run raise here, and the launch is skipped:
-        # speculation is an optimization, so the snippet's own dispatch simply runs cold.
-        try:
-            registry = ctx.in_flight
-        except UserError:
-            return
         launch_id = f'{watch.tool_call_id}__spec_{watch.launched + 1}'
         parent_manager = ctx.tool_manager
         tool_manager = ToolManager(
@@ -742,28 +743,32 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             unsafe_epoch=self._unsafe_epoch,
         )
 
-        async def run() -> NestedCallOutcome:
-            # An error settles as an outcome, as for a cold call: the registry would otherwise end the
+        async def settle() -> None:
+            # An error settles on the call, as for a cold call: the registry would otherwise end the
             # run over a launch nobody may claim. A cancellation still propagates, so the handle settles
             # as cancelled.
             try:
-                outcome = await run_nested_call(tool_manager, call_part)
+                call.outcome = await run_nested_call(tool_manager, call_part)
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
             except BaseException as exc:
                 # Native panics are `BaseException`s; the claiming dispatch raises them as a cold call would. Process
                 # signals and cancellation are not failures of the call, so they propagate instead of waiting for a claim.
-                outcome = NestedCallOutcome(error=exc)  # pyright: ignore[reportArgumentType]
+                call.panic = exc
             finally:
                 call.settled_at = time.perf_counter()
-            call.outcome = outcome
-            return outcome
 
         try:
             # `cancel`: a launch nobody claimed is worthless once the run is over, and the registry
-            # cancels it then, including when the run itself is cancelled.
-            call.work = registry.start(
-                run, kind='speculative_tool_call', name=original_name, id=launch_id, on_end='cancel'
+            # cancels it then, including when the run itself is cancelled. Durable engines that can't
+            # track work alongside the run raise here, as does a registry whose run has ended, and the
+            # launch is skipped: speculation is an optimization, so the snippet's own dispatch runs cold.
+            call.work = ctx.in_flight.start(
+                lambda: self._run_bounded(settle),
+                kind='speculative_tool_call',
+                name=original_name,
+                id=launch_id,
+                on_end='cancel',
             )
         except UserError:
             return
@@ -781,6 +786,27 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 phase=phase,
             )
         )
+
+    async def _run_bounded(self, settle: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Run a launch so that cancelling it waits for it to stop only within `CANCEL_TIMEOUT_SECONDS`.
+
+        The registry waits for cancelled work without a deadline, and a tool that swallows the
+        cancellation, or a plain `def` tool whose worker thread can't be interrupted, would then hold
+        run teardown until it returns. The launch therefore runs as an inner task that is abandoned
+        once the budget is spent, and kept in `_abandoned` until it finishes.
+        """
+        launch = asyncio.create_task(settle())
+        try:
+            # Not `await launch`: that would forward our cancellation and then wait for it without a deadline.
+            await asyncio.wait({launch})
+        except asyncio.CancelledError:
+            launch.cancel()
+            stopped, _ = await asyncio.wait({launch}, timeout=CANCEL_TIMEOUT_SECONDS)
+            if not stopped:
+                self._abandoned.add(launch)
+                launch.add_done_callback(self._abandoned.discard)
+            raise
+        launch.result()
 
     async def _emit_settles(self, ctx: RunContext[AgentDepsT]) -> None:
         """Report launches that finished since the watcher last saw stream traffic."""
@@ -898,7 +924,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         """
         execution.nested_calls[call_part.tool_call_id] = call_part
         ready_at_claim = claimed.done()
-        outcome = await claimed.work.result()
+        await claimed.work.result()
         self.stats.adopted += 1
         watch = self._watch_for(ctx, execution)
         watch.hits += 1
@@ -912,7 +938,10 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 elapsed_ms=claimed.elapsed_ms(),
             )
         )
-        return execution.finish(call_part, outcome)
+        if claimed.panic is not None:
+            raise claimed.panic
+        assert claimed.outcome is not None, 'a launch that finished without a panic has its outcome'
+        return execution.finish(call_part, claimed.outcome)
 
     async def report_miss(
         self,
@@ -956,7 +985,9 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
 
         The launches themselves are cancelled by the run's in-flight registry (`on_end='cancel'`),
         which does it inside a shielded scope, so a run cancelled through an anyio scope still
-        stops them. This only drops the bookkeeping and counts them as evicted.
+        stops them. Each launch waits at most `CANCEL_TIMEOUT_SECONDS` for its tool to stop, so a
+        tool that ignores the cancellation can't hold the run's end. This only drops the bookkeeping
+        and counts them as evicted.
         """
         parts, self._parts = self._parts, {}
         self._index_to_part.clear()
@@ -994,12 +1025,9 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 call.work.cancel()
                 self.stats.evicted += 1
         watch.calls.clear()
-        if evicted:
-            # Wait for the cancellations to unwind before the run moves on, but not forever: a
-            # tool that swallows the cancellation would otherwise hold the `run_code` result
-            # hostage. Abandoning such a launch is safe, it starts no further tool calls, and the
-            # registry still waits for it when the run ends.
-            with anyio.move_on_after(CANCEL_TIMEOUT_SECONDS):
-                for call, _ in evicted:
-                    await call.work.wait()
+        # Wait for the cancellations to unwind before the run moves on. Each launch waits for its tool
+        # only within `CANCEL_TIMEOUT_SECONDS`, so a tool that swallows the cancellation can't hold the
+        # `run_code` result hostage. Abandoning such a tool is safe, it starts no further tool calls.
+        for call, _ in evicted:
+            await call.work.wait()
         return evicted

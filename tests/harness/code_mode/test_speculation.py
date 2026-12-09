@@ -378,7 +378,9 @@ async def prepared_toolset(
     """
     buffer: list[AgentStreamEvent] = []
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=buffer)
-    # The run owns the registry and closes it as it ends, which is what cancels unclaimed launches.
+    # The run owns the registry and closes it as it ends, which is what cancels unclaimed launches. `RunContext`
+    # has no public way to install or close one outside a run, and these tests drive the stream hook and
+    # `run_code` dispatch directly, so the fixture sets the private field and closes the registry as a run does.
     registry = InFlightRegistry(buffer)
     ctx._in_flight = registry  # pyright: ignore[reportPrivateUsage]
     run_capability = await capability.for_run(ctx)
@@ -1312,7 +1314,7 @@ class TestSpeculationInFlight:
                 await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
                 works.extend(ctx.in_flight.live())
                 scope.cancel()
-                await anyio.sleep(0)  # pragma: no cover - cancelled at this checkpoint
+                await anyio.sleep(0)
 
         assert scope.cancelled_caught
         assert cancelled.is_set()
@@ -1329,30 +1331,97 @@ class TestSpeculationInFlight:
             ctx,
             _run_code,
         ):
-            ctx.__dict__.pop('_in_flight')  # a context without a registry, as in an unsupported durable engine
+            # A context without a registry, as in an unsupported durable engine. Speculation is off under
+            # every durable engine `Agent` runs with, so no real run reaches this; the private field is the
+            # only way to build that context.
+            ctx.__dict__.pop('_in_flight')
             part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
             await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
             assert run_capability.speculation_stats.launched == 0
             assert toolset.speculation is not None
             assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallLaunchedEvent)]
 
-    async def test_launch_is_skipped_once_the_run_has_ended(self) -> None:
-        async def search(query: str) -> str:
-            """Return a canned result."""
-            return f'result:{query}'  # pragma: no cover - never launched
+    async def test_run_end_cancels_a_launch_no_snippet_claimed(self) -> None:
+        """A launch kept for a retry the model never makes is cancelled by the run's registry as the run ends."""
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        works: list[InFlightWork] = []
 
-        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
-            run_capability,
-            _toolset,
-            ctx,
-            _run_code,
-        ):
-            # The run's registry has closed, as when a stream event arrives after the run ended: it takes no work.
-            await ctx.in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
-            part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
-            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
-            assert run_capability.speculation_stats.launched == 0
-            assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallLaunchedEvent)]
+        async def search(ctx: RunContext[None], query: str) -> str:
+            """Hang until cancelled."""
+            works.extend(work for work in ctx.in_flight.live() if work.name == 'search')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+
+        capability = CodeMode[None](speculate=['search'])
+        agent = failed_attempt_agent(Tool(search), capability, started)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert cancelled.is_set()
+        [work] = works
+        assert (work.on_end, work.state) == ('cancel', 'cancelled')
+        stats = capability.speculation_stats
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 0, 1)
+
+    async def test_run_end_abandons_a_launch_held_by_a_non_cooperative_tool(self, monkeypatch: pytest.MonkeyPatch):
+        """The run's end waits for a cancelled launch only within the budget.
+
+        A tool that swallows the cancellation is abandoned, and allowed to finish in the background.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._speculation.CANCEL_TIMEOUT_SECONDS', 0.25)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        done = asyncio.Event()
+        calls: list[str] = []
+
+        async def search(query: str) -> str:
+            """Swallow the cancellation and keep working until the test releases the tool."""
+            calls.append('search')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            calls.append('done')
+            done.set()
+            return query
+
+        agent = failed_attempt_agent(Tool(search), CodeMode[None](speculate=['search']), started)
+
+        # The tool holds its launch until it is released, so the run can only end by abandoning the launch after the
+        # budget. Checking that, rather than a wall-clock bound on a tool that lingers for a fixed time, keeps a slow
+        # event loop from failing the test.
+        result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        assert calls == ['search']
+        release.set()
+        await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert calls == ['search', 'done']
+
+
+def failed_attempt_agent(tool: Tool[None], capability: CodeMode[None], started: asyncio.Event) -> Agent[None, str]:
+    """Agent whose `run_code` call launches `search` and then fails to parse, and that answers instead of retrying.
+
+    A failed snippet keeps its launches for the retry, so the launch is still unclaimed when the run ends.
+    """
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) > 1:
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield 'done'
+            return
+        code = 'a = await search(query="x")\nb = ('
+        yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
+
+    return Agent(FunctionModel(stream_function=stream), tools=[tool], capabilities=[capability])
 
 
 def event_collector(events: list[CapabilityEvent]):
