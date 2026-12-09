@@ -15,12 +15,17 @@ from dataclasses import dataclass
 
 LABEL_PREFIX = 'area-review:'
 _SLIM = r'pydantic_ai_slim/pydantic_ai/'
+_HARNESS = r'src/pydantic_ai_harness/pydantic_ai_harness/'
+
+
+def label_for(area_id: str) -> str:
+    """The label that puts a pull request in an area."""
+    return f'{LABEL_PREFIX}{area_id}'
 
 
 def _floor(pattern: str) -> re.Pattern[str]:
     """A path floor; `.` also matches a line feed, so a filename containing one can't step out of its area."""
     return re.compile(pattern, re.DOTALL)
-_HARNESS = r'src/pydantic_ai_harness/pydantic_ai_harness/'
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,10 +39,6 @@ class Area:
     """The area's agent doc, or a note when it has none yet."""
     floor: re.Pattern[str]
     """A changed file whose path or previous path fully matches this puts the pull request in the area."""
-
-    @property
-    def label(self) -> str:
-        return f'{LABEL_PREFIX}{self.id}'
 
 
 AREAS: tuple[Area, ...] = (

@@ -16,7 +16,7 @@ from typing import Literal, Protocol
 
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
-from review_areas import LABEL_PREFIX, floor_areas, valid_claims
+from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
 
 CONTEXT = 'PR Review Checks'
 RUN_LABEL = 'trusted:ci-run'
@@ -331,9 +331,9 @@ def area_labels(
         accepted = valid_claims(claims)
         if len(claims) != len(accepted):
             print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
-        wanted = {f'{LABEL_PREFIX}{area}': ('claim', evidence) for area, evidence in accepted.items()}
+        wanted = {label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
     floor = floor_areas(path for file in files for path in (file.filename, file.previous_filename))
-    wanted |= {f'{LABEL_PREFIX}{area}': ('floor', path) for area, path in floor.items()}
+    wanted |= {label_for(area): ('floor', path) for area, path in floor.items()}
     wanted = {label: evidence for label, evidence in wanted.items() if label not in existing}
     if not wanted:
         return {}
