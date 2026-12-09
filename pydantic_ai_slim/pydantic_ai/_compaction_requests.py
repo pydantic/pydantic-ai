@@ -63,6 +63,7 @@ class _StoredRequests(TypedDict, total=False):
 
     requested: _StoredRequest | None
     warned_unserved: bool
+    warned_unserved_handlers: bool
 
 
 _COMPACTION_REASON_PRIORITY: tuple[str, ...] = (
@@ -90,6 +91,11 @@ class CompactionRequests:
     requested: RequestedCompaction | None = None
     warned_unserved: bool = False
     """Whether the run already warned that a request was dropped because no capability compacts."""
+    warned_unserved_handlers: bool = False
+    """Whether the run already warned that a request for handlers was dropped because none of them is the run's.
+
+    A flag of its own, so that warning doesn't silence the one above, about a run where nothing can compact.
+    """
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:
@@ -111,13 +117,15 @@ class CompactionRequests:
             if requested is None
             else RequestedCompaction(reason=requested['reason'], focus=requested.get('focus')),
             warned_unserved=stored.get('warned_unserved', False),
+            warned_unserved_handlers=stored.get('warned_unserved_handlers', False),
         )
 
     def _to_stored(self) -> _StoredRequests:
         """The state to store, without a pending request for a handler.
 
-        A request for a handler is left out: its handlers are live capabilities, and stored for any capability, a capability it was kept from could serve it. The trigger that made it, like a threshold,
-        asks again before the restored run's next model request.
+        A request for a handler is left out: its handlers are live capabilities, and stored for any capability, a
+        capability it was kept from could serve it. The trigger that made it, like a threshold, asks again before
+        the restored run's next model request.
         """
         requested = self.requested
         stored_request = (
@@ -125,7 +133,11 @@ class CompactionRequests:
             if requested is None or requested.handlers is not None
             else _StoredRequest(reason=requested.reason, focus=requested.focus)
         )
-        return _StoredRequests(requested=stored_request, warned_unserved=self.warned_unserved)
+        return _StoredRequests(
+            requested=stored_request,
+            warned_unserved=self.warned_unserved,
+            warned_unserved_handlers=self.warned_unserved_handlers,
+        )
 
     def request(self, requested: RequestedCompaction) -> None:
         """Make `requested` pending, merged into the request already pending, if any.
@@ -160,10 +172,10 @@ class CompactionRequests:
     def drop_unserved(self, requested: RequestedCompaction) -> None:
         """Drop `requested`, which no capability of the run can serve, warning the first time in the run."""
         self.settle(requested)
-        if self.warned_unserved:
-            return
-        self.warned_unserved = True
         if requested.handlers is not None:
+            if self.warned_unserved_handlers:
+                return
+            self.warned_unserved_handlers = True
             names = ', '.join(dict.fromkeys(type(handler).__name__ for handler in requested.handlers))
             warnings.warn(
                 f'Compaction was requested (reason {requested.reason!r}) for {names} only, but no capability of '
@@ -173,6 +185,9 @@ class CompactionRequests:
                 UserWarning,
             )
             return
+        if self.warned_unserved:
+            return
+        self.warned_unserved = True
         warnings.warn(
             f'Compaction was requested (reason {requested.reason!r}), but no capability of this run can compact '
             "right now: none has a `compact_history` hook, or the one that does isn't loaded yet. The request was "

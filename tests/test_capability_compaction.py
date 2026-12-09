@@ -3232,8 +3232,9 @@ def test_stored_run_state_keeps_a_pending_request_for_any_capability_but_not_one
         state = _agent_graph.GraphAgentState()
         state.compaction_requests.request(requested)
         state.compaction_requests.warned_unserved = True
+        state.compaction_requests.warned_unserved_handlers = True
         loaded = adapter.validate_json(adapter.dump_json(state)).compaction_requests
-        assert loaded.warned_unserved
+        assert loaded.warned_unserved and loaded.warned_unserved_handlers
         return loaded.requested
 
     assert restored(RequestedCompaction(reason='manual', focus='the decisions')) == RequestedCompaction(
@@ -3244,3 +3245,35 @@ def test_stored_run_state_keeps_a_pending_request_for_any_capability_but_not_one
     old = adapter.dump_python(_agent_graph.GraphAgentState(), mode='json')
     old['compaction_requests'] = {'requested': {'reason': 'manual'}}
     assert adapter.validate_python(old).compaction_requests.requested == RequestedCompaction(reason='manual')
+
+
+async def test_a_dropped_request_for_a_handler_does_not_silence_the_warning_that_nothing_compacts():
+    """Each warning is given once per run, apart: one about a missing handler, one about a run that can't compact."""
+
+    @dataclass
+    class RequestTwice(AbstractCapability[Any]):
+        stranger: AbstractCapability[Any]
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.request_compaction(reason='threshold', handler=self.stranger if ctx.run_step == 1 else None)
+            return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[RequestTwice(Ordered('stranger', []))])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    with pytest.warns(UserWarning) as warned:
+        await agent.run('hi')
+    assert [str(warning.message).split(',')[0] for warning in warned] == [
+        "Compaction was requested (reason 'threshold') for Ordered only",
+        "Compaction was requested (reason 'threshold')",
+    ]
