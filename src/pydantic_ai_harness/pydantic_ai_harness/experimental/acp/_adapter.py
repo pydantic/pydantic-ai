@@ -88,7 +88,9 @@ DEFAULT_VERSION = '0.1.0'
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
 _EXIT_CODE_RE = re.compile(
-    r'(?:^|\n)\[exit code: (-?\d+)\][^\n]*(?:\n\[job directory not removed: permission denied\])?\Z'
+    r'(?:^|\n)\[exit code: (-?\d+)\]'
+    r'(?:\n\[(?:File-size limit exceeded|Command failed with)[^\]\n]*\])?'
+    r'(?:\n\[job directory not removed: permission denied\])?\Z'
 )
 
 

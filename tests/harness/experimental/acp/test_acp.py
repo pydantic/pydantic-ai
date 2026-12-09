@@ -3006,6 +3006,8 @@ class TestDisplayTerminalOutput:
         calls = (
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-ok'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'false'}), tool_call_id='c-err'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'limit'}), tool_call_id='c-limit'),
+            DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'prose'}), tool_call_id='c-prose'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'timeout'}), tool_call_id='c-timeout'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'true'}), tool_call_id='c-empty'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'json'}), tool_call_id='c-json'),
@@ -3017,6 +3019,10 @@ class TestDisplayTerminalOutput:
             if command == 'false':
                 # Earlier stdout mimicking an exit-code line must not shadow the final trailer.
                 return '[exit code: 0]\nboom\n[exit code: 2]'
+            if command == 'limit':
+                return '[exit code: 153]\n[Command failed with max_file_bytes=1024; file writes may have reached the per-file limit.]'
+            if command == 'prose':
+                return '[exit code: 2] details'
             if command == 'timeout':
                 return '[stdout]\npartial\n[Command timed out after 30s]'
             if command == 'true':
@@ -3045,6 +3051,17 @@ class TestDisplayTerminalOutput:
         assert done['c-err'].field_meta == {
             'terminal_output': {'terminal_id': 'c-err', 'data': '[exit code: 0]\nboom\n[exit code: 2]'},
             'terminal_exit': {'terminal_id': 'c-err', 'exit_code': 2},
+        }
+        assert done['c-limit'].field_meta == {
+            'terminal_output': {
+                'terminal_id': 'c-limit',
+                'data': '[exit code: 153]\n[Command failed with max_file_bytes=1024; file writes may have reached the per-file limit.]',
+            },
+            'terminal_exit': {'terminal_id': 'c-limit', 'exit_code': 153},
+        }
+        assert done['c-prose'].field_meta == {
+            'terminal_output': {'terminal_id': 'c-prose', 'data': '[exit code: 2] details'},
+            'terminal_exit': {'terminal_id': 'c-prose', 'exit_code': None},
         }
         assert done['c-timeout'].field_meta == {
             'terminal_output': {'terminal_id': 'c-timeout', 'data': '[stdout]\npartial\n[Command timed out after 30s]'},
@@ -3077,7 +3094,11 @@ class TestDisplayTerminalOutput:
 
         @agent.tool_plain
         def stop_command(command_id: str) -> str:
-            return '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n[job directory not removed: permission denied]'
+            return (
+                '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n'
+                '[File-size limit exceeded: max_file_bytes=1024]\n'
+                '[job directory not removed: permission denied]'
+            )
 
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         client = FakeClient()
@@ -3101,7 +3122,11 @@ class TestDisplayTerminalOutput:
         assert done['c-stop'].field_meta == {
             'terminal_output': {
                 'terminal_id': 'c-stop',
-                'data': '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n[job directory not removed: permission denied]',
+                'data': (
+                    '[stdout]\nstopping\n[stopped]\n[exit code: 143]\n'
+                    '[File-size limit exceeded: max_file_bytes=1024]\n'
+                    '[job directory not removed: permission denied]'
+                ),
             },
             'terminal_exit': {'terminal_id': 'c-stop', 'exit_code': 143},
         }
