@@ -2862,6 +2862,56 @@ class TestToolInputAndOutputContent:
         assert request.title == 'echo hi'
         assert request.raw_input == {'command': 'echo hi'}
 
+    async def test_oversized_and_multiline_titles_are_bounded_in_start_and_permission(self) -> None:
+        heredoc = 'cat <<EOF > out.txt\n' + 'x' * 50_000 + '\nEOF'
+        long_cmd = 'echo ' + 'a' * 50_000
+        long_pattern = 'p' * 500
+        astral_cmd = '😀' * 100
+        calls = (
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': heredoc}), tool_call_id='c-heredoc'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': long_cmd}), tool_call_id='c-long'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': '   \n  '}), tool_call_id='c-blank'),
+            DeltaToolCall(name='shell', json_args=json.dumps({'command': astral_cmd}), tool_call_id='c-astral'),
+            DeltaToolCall(name='grep', json_args=json.dumps({'pattern': long_pattern}), tool_call_id='c-grep'),
+        )
+        agent = Agent(_calls_tool_each_turn(*calls))
+
+        @agent.tool_plain(requires_approval=True)
+        def shell(command: str) -> str:
+            return 'ok'
+
+        @agent.tool_plain
+        def grep(pattern: str) -> str:
+            return 'no match'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient(decider=lambda _call: 'allow_once')
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('run')], session_id=session_id)
+
+        starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
+        perms = {r.tool_call_id: r for r in client.permission_requests}
+
+        assert starts['c-heredoc'].title == 'cat <<EOF > out.txt...'
+        assert perms['c-heredoc'].title == 'cat <<EOF > out.txt...'
+
+        assert starts['c-long'].title is not None
+        assert starts['c-long'].title.endswith('...')
+        assert len(json.dumps(starts['c-long'].title)) - 2 <= 200
+        assert perms['c-long'].title == starts['c-long'].title
+
+        # Whitespace-only commands fall back to the tool name rather than sending an empty title.
+        assert starts['c-blank'].title == 'shell'
+
+        assert starts['c-astral'].title is not None
+        assert starts['c-astral'].title.endswith('...')
+        assert len(json.dumps(starts['c-astral'].title, ensure_ascii=True)) - 2 <= 200
+
+        assert starts['c-grep'].title is not None
+        assert starts['c-grep'].title.endswith('...')
+        assert len(json.dumps(starts['c-grep'].title)) - 2 <= 200
+
     async def test_raw_input_preserves_none_dict_and_non_object_string(self) -> None:
         calls = (
             DeltaToolCall(name='ping', json_args=None, tool_call_id='c-none'),

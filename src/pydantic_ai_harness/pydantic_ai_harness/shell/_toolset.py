@@ -28,7 +28,8 @@ from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_arg
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
 from pydantic_ai_harness.shell._limits import (
-    file_limit_status,
+    JOB_DIR_CLEANUP_DENIED,
+    format_exit_code,
     limited_script,
     validate_byte_limit,
     validate_file_limit,
@@ -547,8 +548,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         await self._apply_persist_cwd_result(ctx, result, marker)
         output = _labelled(result.stdout, result.stderr, empty='(no output)')
         if exit_code != 0:
-            output = f'{output}\n[exit code: {exit_code}]'
-            output += file_limit_status(exit_code, self._max_file_bytes)
+            output = f'{output}\n{format_exit_code(exit_code, self._max_file_bytes)}'
         return output
 
     @recoverable
@@ -654,7 +654,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             f'[status: {"running" if running else "finished"}]',
         ]
         if exit_code is not None:
-            parts.append(f'[exit code: {exit_code}]' + file_limit_status(exit_code, self._max_file_bytes))
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
         return '\n'.join(parts)
 
     @recoverable
@@ -684,7 +684,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         stdout, stderr = await self._read_bg_output(job)
         parts = [_labelled(stdout, stderr, empty='(no output)'), '[stopped]']
         if exit_code is not None:
-            parts.append(f'[exit code: {exit_code}]' + file_limit_status(exit_code, self._max_file_bytes))
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
         try:
             await job.cleanup()
         # Before `PermissionError`: a read-only workspace's `WorkspaceReadOnlyError` is one too.
@@ -692,7 +692,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             raise
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
-            parts.append('[job directory not removed: permission denied]')
+            parts.append(JOB_DIR_CLEANUP_DENIED)
         return '\n'.join(parts)
 
 

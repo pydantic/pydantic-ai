@@ -17,12 +17,18 @@ from __future__ import annotations
 import os.path
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import TypeGuard
 
 import acp
 from acp import schema
 
+from pydantic_ai._utils import is_list, is_str_dict
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness.experimental.acp._serialize import chunk_text
+
+# Maximum JSON-escaped byte length for a tool-call title (keeps notifications well below the
+# client's stdio read buffer even for multi-line heredocs or large search patterns).
+_MAX_TITLE_BYTES = 200
+_TITLE_ELLIPSIS = '...'
 
 # The tool-call content variants ACP accepts on a `session/update` (inline content, a file
 # diff, or a reference to a live terminal).
@@ -97,15 +103,16 @@ def _present_file_info(args: Mapping[str, object]) -> ToolCallPresentation | Non
     return ToolCallPresentation(kind='read', title=f'File info {path}', locations=(_location(path),))
 
 
-def _is_object_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
-def _is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
-    if not isinstance(value, Mapping):
-        return False
-    raw: Mapping[object, object] = value  # pyright: ignore[reportUnknownVariableType]
-    return all(isinstance(k, str) for k in raw)
+def bound_title(text: str) -> str | None:
+    """Collapse a tool-call title to one line and cap its JSON-escaped byte length."""
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    first = lines[0]
+    chunk = next(chunk_text(first, budget=_MAX_TITLE_BYTES - len(_TITLE_ELLIPSIS)))
+    if len(chunk) < len(first) or len(lines) > 1:
+        return f'{chunk}{_TITLE_ELLIPSIS}'
+    return first
 
 
 def _edit_diffs(path: str, args: Mapping[str, object]) -> tuple[schema.FileEditToolCallContent, ...] | None:
@@ -118,11 +125,11 @@ def _edit_diffs(path: str, args: Mapping[str, object]) -> tuple[schema.FileEditT
         return (acp.tool_diff_content(path=path, new_text=new_text, old_text=old_text),)
     if args.get('old_text') is not None or args.get('new_text') is not None:
         return None
-    if not _is_object_list(replacements) or not replacements:
+    if not is_list(replacements) or not replacements:
         return None
     diffs: list[schema.FileEditToolCallContent] = []
     for entry in replacements:
-        if not _is_str_mapping(entry):
+        if not is_str_dict(entry):
             return None
         old_text = _nonempty_str(entry, 'old_text')
         new_text = _any_str(entry, 'new_text')
@@ -186,7 +193,7 @@ def _present_search(args: Mapping[str, object], *, verb: str) -> ToolCallPresent
     path = _nonempty_str(args, 'path')
     locations = (_location(path),) if path is not None else ()
     title = f'{verb} {pattern!r} in {path}' if path is not None else f'{verb} {pattern!r}'
-    return ToolCallPresentation(kind='search', title=title, locations=locations)
+    return ToolCallPresentation(kind='search', title=bound_title(title), locations=locations)
 
 
 def _present_grep(args: Mapping[str, object]) -> ToolCallPresentation | None:
@@ -204,7 +211,7 @@ def _present_run(args: Mapping[str, object]) -> ToolCallPresentation | None:
     # ACP clients such as Zed render an `execute` call's `title` directly as the command preview
     # and hide `raw_input`, so putting the command text in `title` makes it visible at start and
     # during approval prompts.
-    return ToolCallPresentation(kind='execute', title=command)
+    return ToolCallPresentation(kind='execute', title=bound_title(command))
 
 
 def _present_command_ref(args: Mapping[str, object], *, verb: str) -> ToolCallPresentation | None:

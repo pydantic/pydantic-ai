@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.shell._limits import JOB_DIR_CLEANUP_DENIED, format_exit_code, parse_exit_code
 
 from ._context import run_context
 
@@ -109,3 +110,14 @@ class TestShellFileLimits:
         result = await agent.run('Write a file')
         assert result.output == 'done'
         assert (tmp_path / 'output').stat().st_size == 1024
+
+    def test_parse_exit_code_roundtrips_formatted_trailers(self) -> None:
+        assert parse_exit_code(f'[stdout]\nfail\n{format_exit_code(2, None)}') == 2
+        assert parse_exit_code(f'[stdout]\n[exit code: 0]\nboom\n{format_exit_code(7, None)}') == 7
+        assert parse_exit_code(f'[stdout]\n{format_exit_code(153, 1024)}') == 153
+        assert parse_exit_code(f'[stdout]\n{format_exit_code(1, 1024)}') == 1
+        assert parse_exit_code(f'[stdout]\n{format_exit_code(-15, None)}\n{JOB_DIR_CLEANUP_DENIED}') == -15
+        assert parse_exit_code(f'[stdout]\n{format_exit_code(153, 1024)}\n{JOB_DIR_CLEANUP_DENIED}') == 153
+        assert parse_exit_code('[stdout]\nok\n') is None
+        assert parse_exit_code('[exit code: 2] details') is None
+        assert parse_exit_code('[stdout]\npartial\n[Command timed out after 30s]') is None

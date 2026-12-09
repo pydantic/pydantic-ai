@@ -63,6 +63,7 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     ToolCallPresentation,
     ToolCallPresenter,
     absolutize,
+    bound_title,
     default_coding_presenter,
 )
 from pydantic_ai_harness.experimental.acp._serialize import (
@@ -81,17 +82,13 @@ from pydantic_ai_harness.experimental.acp._session import (
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
+from pydantic_ai_harness.shell._limits import parse_exit_code
 
 # Version advertised to the client when the caller does not supply one.
 DEFAULT_VERSION = '0.1.0'
 
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
-_EXIT_CODE_RE = re.compile(
-    r'(?:^|\n)\[exit code: (-?\d+)\]'
-    r'(?:\n\[(?:File-size limit exceeded|Command failed with)[^\]\n]*\])?'
-    r'(?:\n\[job directory not removed: permission denied\])?\Z'
-)
 
 
 def _raw_input(call: ToolCallPart) -> object:
@@ -148,8 +145,8 @@ def _terminal_exit_code(
     """Return a known exit code for a display terminal, or `None` when none was reported."""
     if tool_call_id in recorded:
         return recorded[tool_call_id]
-    if status == 'completed' and isinstance(raw_output, str) and (match := _EXIT_CODE_RE.search(raw_output)):
-        return int(match.group(1))
+    if status == 'completed' and isinstance(raw_output, str):
+        return parse_exit_code(raw_output)
     return None
 
 
@@ -916,8 +913,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         """
         presentation = self._tool_presenter(call)
         presentation = absolutize(presentation, cwd) if presentation is not None else ToolCallPresentation()
+        title = bound_title(presentation.title) if presentation.title is not None else None
         return _ToolCallFields(
-            title=presentation.title or call.tool_name,
+            title=title or call.tool_name,
             kind=presentation.kind or default_kind,
             content=list(presentation.content) or None,
             locations=list(presentation.locations) or None,
