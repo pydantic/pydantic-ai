@@ -45,6 +45,7 @@ async def run_web(
     restart: WebHandoff | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
+    agent_folder: Path | None = None,
 ) -> None:
     """Load the stock plugins and `web`, start the web UI, and run turns the browser enters until Ctrl+C.
 
@@ -85,6 +86,7 @@ async def run_web(
         store=store,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        agent_folder=agent_folder,
     )
     if (notice := undecided_notice(shell.session.trust)) is not None:
         console.print(notice, markup=False)
@@ -101,6 +103,7 @@ async def run_web(
             workspace=directory or launched_in,
             agent=agent,
             process=shell.process,
+            agent_folder=agent_folder,
         )
         await _serve_web(
             shell,
@@ -127,6 +130,7 @@ def _web_session(
     process: ClaiProcess[None] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
+    agent_folder: Path | None = None,
 ) -> SessionRuntime[None, object]:
     """A session of `pax --web` in `workspace`: over a new process with `store`, or joining `process`.
 
@@ -150,6 +154,7 @@ def _web_session(
         headless=True,
         load_plugins=load_plugins,
         workspace=workspace,
+        agent_folder=agent_folder,
         process=process,
         # Ctrl+C reaches the session Pax started with, which ends Pax; the others are interrupted from the browser.
         signals=process is None,

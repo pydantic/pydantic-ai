@@ -4,6 +4,7 @@ import os
 import sys
 from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from anyio import CancelScope
 from pydantic_core import to_json
@@ -65,6 +66,7 @@ async def run_headless(
     only_plugins: Collection[str] | None = None,
     output_format: OutputFormat = 'text',
     launch_plugins: Sequence[str] = (),
+    agent_folder: Path | None = None,
 ) -> int:
     """Print only the final answer; preserve sessions and report failures on stderr.
 
@@ -104,6 +106,7 @@ async def run_headless(
             headless=True,
             load_plugins=load_plugins,
             only_plugins=only_plugins,
+            agent_folder=agent_folder,
             launch_plugins=launch_plugins,
         )
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
