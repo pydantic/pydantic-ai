@@ -20,7 +20,7 @@ import pytest
 from opentelemetry.trace import StatusCode
 from pydantic import JsonValue, TypeAdapter
 
-from pydantic_ai import Agent, EndStrategy, RunCancelled, RunContext, ToolOutput
+from pydantic_ai import Agent, EndStrategy, ModelRetry, RunCancelled, RunContext, ToolOutput
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
@@ -509,6 +509,82 @@ async def test_a_submission_while_work_runs_isnt_processed(emitted: _Emitted):
         'Output not used as the final result - work this run started is still running. '
         'Give your final result again once its result has arrived; meanwhile you can work on something else.'
     )
+
+
+async def test_a_submission_with_queued_content_isnt_processed():
+    """A tool's `submit_output` after a sibling queued content is refused before processing, and the content follows."""
+    saved: list[str] = []
+    seen: list[list[str]] = []
+
+    def save(response: str) -> str:
+        saved.append(response)
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='note', args={}), ToolCallPart(tool_name='finish', args={})]
+            )
+        return ModelResponse(parts=[ToolCallPart(tool_name='finish', args={})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(save))
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x', priority='when_idle')
+        return 'noted'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        await ctx.submit_output('final_result', {'response': f'answer {len(seen)}'})
+        return 'submitted'
+
+    result = await agent.run('go')
+
+    assert (result.output, saved) == ('answer 2', ['answer 2'])
+    assert seen == [['go'], ['go', 'please also check x']]
+
+
+async def test_a_refused_submission_from_a_tool_that_then_fails_is_dropped(emitted: _Emitted):
+    """A tool whose refused submission is followed by a retry gets that retry, not the refusal."""
+    attempts = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='finish', args={})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        nonlocal attempts
+        attempts += 1
+        await ctx.submit_output('final_result', {'response': f'answer {attempts}'})
+        if attempts == 1:
+            raise ModelRetry('try again')
+        return 'submitted'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    first = next(
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'finish'
+    )
+    assert (first.outcome, first.content) == ('retried', 'try again')
 
 
 async def test_a_refused_output_leaves_a_call_needing_approval_pending(emitted: _Emitted):
