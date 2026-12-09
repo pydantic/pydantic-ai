@@ -137,7 +137,10 @@ def test_is_provider_file_url(url: str, expected: bool):
     ],
 )
 def test_is_youtube_url(url: str, expected: bool):
-    """Hosts are compared like `is_provider_file_url`'s; a URL whose host can't be compared is left to that check."""
+    """Pin classification directly: the host forms here (IDNA hosts, encoded dots, lookalikes, URLs that fail to parse) reach no recorded request.
+
+    Hosts are compared like `is_provider_file_url`'s; a URL whose host can't be compared is left to that check.
+    """
     assert is_youtube_url(url) is expected
 
 
