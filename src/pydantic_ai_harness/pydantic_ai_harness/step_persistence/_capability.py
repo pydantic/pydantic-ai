@@ -169,8 +169,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         cls,
         *,
         backend: Literal['memory', 'file', 'sqlite'] = 'memory',
-        directory: str | Path = '.step-persistence',
-        database: str = '.step-persistence.db',
+        directory: str | Path | None = None,
+        database: str | None = None,
         max_snapshots_per_run: int | None = None,
         agent_name: str | None = None,
         run_id: str | None = None,
@@ -184,10 +184,11 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         """Construct from a serialised spec.
 
         Supports `backend='memory'` (default), `backend='file'` (with
-        `directory`), or `backend='sqlite'` (with `database`). Raises
-        `ValueError` for any other `backend` value -- silently falling
-        back to in-memory storage would turn a typo into accidental
-        non-durability.
+        `directory`, default `.step-persistence`), or `backend='sqlite'` (with
+        `database`, default `.step-persistence.db`). Raises `ValueError` for any
+        other `backend` value, or a `directory`/`database` the backend doesn't
+        use -- silently falling back would turn a typo into accidental
+        non-durability or data written somewhere unexpected.
 
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
@@ -212,24 +213,29 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         cls,
         *,
         backend: str = 'memory',
-        directory: str | Path = '.step-persistence',
-        database: str = '.step-persistence.db',
+        directory: str | Path | None = None,
+        database: str | None = None,
         max_snapshots_per_run: int | None = None,
         **kwargs: Any,
     ) -> StepPersistence[Any]:
         """Build the store a spec names, and pass the other arguments on, so a subclass keeps its fields and defaults."""
         check_spec_bools(**{name: kwargs[name] for name in ('capture_frontier', 'defer_loading') if name in kwargs})
+        for option, value, owner in (('directory', directory, 'file'), ('database', database, 'sqlite')):
+            if value is not None and backend != owner:
+                raise ValueError(f'`{option}` is only used by `backend: {owner}`, not `backend: {backend}`.')
         store: StepStore
         if backend == 'memory':
             store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
         elif backend == 'file':
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
-            store = FileStepStore(directory, max_snapshots_per_run=max_snapshots_per_run)
+            store = FileStepStore(directory or '.step-persistence', max_snapshots_per_run=max_snapshots_per_run)
         elif backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
-            store = SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run)
+            store = SqliteStepStore(
+                database=database or '.step-persistence.db', max_snapshots_per_run=max_snapshots_per_run
+            )
         else:
             raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
         return cls(store=store, **kwargs)
