@@ -2907,9 +2907,14 @@ async def ambient_run_id() -> str:
     return ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
 
 
+def _record_ambient_validation(ctx: RunContext[None]) -> None:
+    _record_ambient('dynamic tool validation')
+
+
 def ambient_dynamic_toolset(ctx: RunContext[None]) -> AbstractToolset[None]:
+    _record_ambient('dynamic toolset')
     toolset = FunctionToolset[None](id='ambient_dynamic_tools')
-    toolset.tool_plain(name='ambient_run_id_dynamic')(ambient_run_id)
+    toolset.tool_plain(name='ambient_run_id_dynamic', args_validator=_record_ambient_validation)(ambient_run_id)
     return toolset
 
 
@@ -2959,6 +2964,8 @@ async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client
     run_id, *tool_returns = returned
     assert tool_returns == [run_id, run_id]
     assert set(ambient_sites['model request']) == {run_id}
+    assert set(ambient_sites['dynamic toolset']) == {run_id}
+    assert set(ambient_sites['dynamic tool validation']) == {run_id}
 
 
 ambient_mcp_server = FastMCP('ambient', instructions='Ambient instructions.')
