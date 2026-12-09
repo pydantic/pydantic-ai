@@ -98,7 +98,7 @@ with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
 
 with try_import() as ui_imports_successful:
-    from ag_ui.core import RunAgentInput
+    from ag_ui.core import RunAgentInput, StateSnapshotEvent
 
     from pydantic_ai.ui.ag_ui import AGUIAdapter
     from pydantic_ai.ui.vercel_ai._utils import iter_metadata_chunks
@@ -5417,4 +5417,4 @@ class TestMCPToolResultMetadata:
         )
         stream = adapter.build_event_stream()
         events = [event async for event in stream.handle_function_tool_result(FunctionToolResultEvent(agui_part))]
-        assert not any(getattr(event, 'type', None) == 'STATE_SNAPSHOT' for event in events)
+        assert not any(isinstance(event, StateSnapshotEvent) for event in events)
