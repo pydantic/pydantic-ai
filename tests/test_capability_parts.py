@@ -2522,6 +2522,12 @@ class _RetriesAfterTheStream(_RetriesOnce):
         self._retry_once()
         return response
 
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        # Runs inside the handler on a streamed request, so retrying here would come before the stream was handed over.
+        return response
+
 
 @pytest.mark.parametrize('level', ['user', 'none'])
 @pytest.mark.parametrize('late', [False, True], ids=['during_stream', 'after_stream'])
