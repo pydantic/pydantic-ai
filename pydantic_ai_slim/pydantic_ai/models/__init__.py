@@ -5994,21 +5994,24 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
     ):
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
-
-    def kept(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
-        result: list[ModelRequestPart] = []
-        for part in parts:
-            if isinstance(part, CapabilityLoadDeltaPart):
-                if notes := capability_unload_notes(part):
-                    result.append(SystemPromptPart(content='\n'.join(notes)))
-            elif id(part) not in ended:
-                result.append(part)
-        return result
-
     return [
-        replace(message, parts=kept(message.parts)) if isinstance(message, ModelRequest) else message
+        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended))
+        if isinstance(message, ModelRequest)
+        else message
         for message in messages
     ]
+
+
+def _request_parts_without_load_deltas(parts: Sequence[ModelRequestPart], ended: set[int]) -> list[ModelRequestPart]:
+    """`parts` without their `CapabilityLoadDeltaPart`s, each unload note in its place, and the reveals in `ended`."""
+    result: list[ModelRequestPart] = []
+    for part in parts:
+        if isinstance(part, CapabilityLoadDeltaPart):
+            if notes := capability_unload_notes(part):
+                result.append(SystemPromptPart(content='\n'.join(notes)))
+        elif id(part) not in ended:
+            result.append(part)
+    return result
 
 
 def _project_model_settings_deltas(messages: list[ModelMessage], *, keep: bool) -> list[ModelMessage]:

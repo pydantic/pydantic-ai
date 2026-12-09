@@ -4,7 +4,7 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import TypeAdapter
 
@@ -321,8 +321,14 @@ def unload_capability(
     )
 
 
+_ChangeMethod = Literal['load_capability', 'unload_capability']
+"""The `RunContext` method that changes which capabilities are loaded."""
+
+_CHANGE_VERBS: dict[_ChangeMethod, str] = {'load_capability': 'Load', 'unload_capability': 'Unload'}
+
+
 def _place_for_change(
-    capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], method: str
+    capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], method: _ChangeMethod
 ) -> tuple[_LoadWindow | None, bool, PendingMessageQueue, str]:
     """Where `ctx.<method>()` records its change: the hook window it's in, whether a tool call, the queue, the id.
 
@@ -354,7 +360,7 @@ def _model_loads(
 
 
 def _queue_for_load(
-    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, *, in_tool_call: bool, method: str = 'load_capability'
+    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, *, in_tool_call: bool, method: _ChangeMethod
 ) -> PendingMessageQueue:
     """The run's queue a change from here is recorded on, or a `UserError` where `ctx.<method>()` can't change one."""
     if window is None and not in_tool_call:
@@ -371,7 +377,7 @@ def _queue_for_load(
         raise UserError(
             f'`ctx.{method}()` is not supported inside a durable execution activity, step, or task, '
             'whose recorded result is replayed without re-running your code. '
-            f'{method.split("_")[0].capitalize()} the capability from a tool hook such as `after_tool_execute` instead.'
+            f'{_CHANGE_VERBS[method]} the capability from a tool hook such as `after_tool_execute` instead.'
         )
     if ctx.realtime:
         raise UserError(f'`ctx.{method}()` is not supported in a realtime session.')

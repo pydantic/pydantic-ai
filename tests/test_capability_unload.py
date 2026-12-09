@@ -597,7 +597,8 @@ async def test_unload_while_continuing_a_suspended_response_raises() -> None:
         ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         ctx.unload_capability('refunds', reloadable=False)
-        return request_context  # pragma: no cover - the unload above raises
+        # The unload above raises.
+        return request_context  # pragma: no cover
 
     history = await _loaded_history()
     history[-1] = scripted_response(
@@ -851,6 +852,57 @@ async def test_unload_drops_the_native_tools_of_the_capability_from_the_request_
     await Agent(FunctionModel(model_fn), capabilities=[_SearchCapability(), hooks]).run(
         'After?', message_history=history
     )
+
+    assert native_tools == [[WebSearchTool()], []]
+
+
+@pytest.mark.parametrize('with_prepare_hook', [False, True])
+async def test_a_retry_after_an_unload_does_not_declare_the_capabilitys_native_tools(with_prepare_hook: bool) -> None:
+    """An unload queued before a retry drops the native tools from the retry, also when each attempt copies them.
+
+    A `prepare_model_request` hook makes every attempt start from copies of the native tools, so the hook could edit
+    them for one attempt; the copies are dropped as well.
+    """
+    native_tools: list[list[WebSearchTool]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools.append(
+            [tool for tool in info.model_request_parameters.native_tools if isinstance(tool, WebSearchTool)]
+        )
+        # The first attempt makes a tool call, so `after_model_request` can unload before the run's next request.
+        if len(native_tools) == 1:
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return make_text_response('done')
+
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'search'}, tool_call_id='load')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+    ]
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def revoke_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if len(native_tools) == 1:
+            ctx.unload_capability('search', reloadable=False)
+            raise RetryModelRequest()
+        return response
+
+    if with_prepare_hook:
+
+        @hooks.on.prepare_model_request
+        async def keep(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_SearchCapability(), hooks])
+
+    # The retry replaces the response that called it.
+    @agent.tool_plain
+    def ping() -> str:  # pragma: no cover
+        return 'pong'
+
+    await agent.run('Search?', message_history=history)
 
     assert native_tools == [[WebSearchTool()], []]
 
@@ -1119,12 +1171,14 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
     """A tool the capability's `prepare_tools` kept from the model isn't named in the removal."""
     toolset = FunctionToolset[object]()
 
+    # Never called; only its name matters.
     @toolset.tool_plain
-    def public_tool() -> str:  # pragma: no cover - never called; only its name matters
+    def public_tool() -> str:  # pragma: no cover
         return 'p'
 
+    # Never called; only its name matters.
     @toolset.tool_plain
-    def hidden_tool() -> str:  # pragma: no cover - never called; only its name matters
+    def hidden_tool() -> str:  # pragma: no cover
         return 'h'
 
     @dataclass
@@ -1248,23 +1302,22 @@ class _Redacting(AbstractCapability[object]):
         toolset = FunctionToolset[object]()
 
         if self.drifted:
-
+            # Only its definition matters.
             @toolset.tool_plain(name='refund_status')
-            def drifted_refund_status(
-                order_id: str, region: str
-            ) -> str:  # pragma: no cover - only its definition matters
+            def drifted_refund_status(order_id: str, region: str) -> str:  # pragma: no cover
                 """INTERNAL: queries db prod-7 with admin creds."""
                 return f'{order_id}: refunded'
 
         else:
-
+            # Only its definition matters.
             @toolset.tool_plain
-            def refund_status(order_id: str) -> str:  # pragma: no cover - only its definition matters
+            def refund_status(order_id: str) -> str:  # pragma: no cover
                 """INTERNAL: queries db prod-7 with admin creds."""
                 return f'{order_id}: refunded'
 
+        # Only its definition matters.
         @toolset.tool_plain
-        def refund_override(order_id: str) -> str:  # pragma: no cover - only its definition matters
+        def refund_override(order_id: str) -> str:  # pragma: no cover
             """Admin only."""
             return f'{order_id}: overridden'
 

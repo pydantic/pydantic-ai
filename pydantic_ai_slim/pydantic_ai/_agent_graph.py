@@ -4114,17 +4114,24 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if not unloads:
             return baseline
         await _record_prepared_tools_of_unloads(ctx, run_context, unloads)
-        # Applied to the request as the before-chain left it, which every attempt starts from.
+        # Applied to the request as the before-chain left it, which every attempt starts from. The native tools are
+        # dropped from it before it's restored: an attempt gets copies of them when a `prepare_model_request` hook
+        # could edit them, and the tools to drop are found by identity.
         attempt_model = request_context.model
         request_context.model = baseline.model
+        baseline.model_request_parameters = self._without_unloaded_native_tools(
+            baseline.model_request_parameters, unloads
+        )
         baseline.restore(request_context)
         parts = _with_unload_withdrawals(request_context.messages, unloads)
         for target in _history_recording_targets(ctx, request_context.messages):
             target.parts = [*target.parts, *parts]
         self._capability_load_records.extend(unloads)
         self._emit_capability_load_records(ctx)
-        self._drop_unloaded_native_tools(request_context, unloads)
         self._resolve_settings_without_unloaded(ctx, run_context, request_context, unloads)
+        # Captured from the before-chain's own parameters rather than an attempt's copies of them, like the step's
+        # first baseline, so each native tool factory still finds the tool it resolved to.
+        request_context.model_request_parameters = baseline.model_request_parameters
         retry_baseline = _AttemptBaseline.capture(
             request_context,
             self._step_model_settings,
@@ -4632,10 +4639,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         return request_context
 
-    def _drop_unloaded_native_tools(
-        self, request_context: ModelRequestContext, records: Sequence[_enqueue.CapabilityLoadRecord]
-    ) -> None:
-        """Drop the native tools of the capabilities `records` unload from this request, and from its other attempts.
+    def _without_unloaded_native_tools(
+        self, parameters: models.ModelRequestParameters, records: Sequence[_enqueue.CapabilityLoadRecord]
+    ) -> models.ModelRequestParameters:
+        """`parameters` without the native tools of the capabilities `records` unload, which other attempts also drop.
 
         The step resolved them while the capability was still loaded, ahead of the hook that unloaded it. A native tool
         runs on the provider's side, where no call can be refused, so the request that unloads its capability is the
@@ -4653,11 +4660,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if isinstance(factory, _DeferredNativeTool) and factory.capability.id in unloaded
         ]
         if not owned:
-            return
+            return parameters
         self._native_tool_factories[:] = [pair for pair in self._native_tool_factories if pair not in owned]
         dropped = [tool for _, tool in owned if tool is not None]
-        parameters = request_context.model_request_parameters
-        request_context.model_request_parameters = replace(
+        return replace(
             parameters, native_tools=[tool for tool in parameters.native_tools if not any(tool is d for d in dropped)]
         )
 
@@ -4721,7 +4727,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             for target in _history_recording_targets(ctx, messages):
                 target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
-            self._drop_unloaded_native_tools(request_context, loads)
+            request_context.model_request_parameters = self._without_unloaded_native_tools(
+                request_context.model_request_parameters, loads
+            )
             self._resolve_settings_without_unloaded(ctx, run_context, request_context, loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —

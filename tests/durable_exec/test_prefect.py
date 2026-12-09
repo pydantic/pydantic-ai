@@ -2931,7 +2931,7 @@ def test_cache_policy_keys_keep_a_set_tools_removed():
     mock_task_ctx = MagicMock()
     reveal = ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='load')
 
-    def key_for(value: Any) -> str | None:
+    def key_for(value: ToolAvailabilityDeltaPart) -> str | None:
         return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
 
     assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
