@@ -227,8 +227,9 @@ With `defer_loading=False` (default), Chrome launches at run start before the fi
 it cannot start; unlike Playwright Browser, runs that never call the tool still launch Chrome. With
 `defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
 capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
-both modes, when the run ends, Chrome is asked to close, its process group is killed, and its profile directory is
-removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+`'run'` scope (the default), in both modes, when the run ends, Chrome is asked to close, its process group is killed,
+and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome; for
+`'agent'` scope see [Session reuse](#session-reuse).
 
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.
