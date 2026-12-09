@@ -4584,7 +4584,11 @@ async def test_deferred_capability_prepare_tools_shapes_its_tools_before_the_loa
         [(False, ['refund_admin', 'refund_status']), (True, ['order_lookup', 'refund_admin', 'refund_status'])]
     )
     assert [
-        part.tools_added for part in iter_message_parts(result.all_messages(), ModelRequest, ToolAvailabilityDeltaPart)
+        part.tools_added
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
     ] == snapshot([['refund_status']])
 
     first, second = render_anthropic_bodies(recorded)
