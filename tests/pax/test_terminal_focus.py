@@ -342,6 +342,47 @@ async def test_ctrl_c_follows_the_terminal_between_running_operations() -> None:
     assert signal.getsignal(signal.SIGINT) is original
 
 
+async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_path: Path) -> None:
+    """A session the terminal isn't showing prints nowhere, so it names what it drops on the terminal shown."""
+    started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
+    desk = Desk(tmp_path)
+    desk.agents = {'b': blocked('b', started, release, calls)}
+    await desk.process.conversations.listing()
+    async with desk.live.serving():
+        b = await desk.live.new(workspace=desk.folder('b'))
+        b.send_input('go')
+        await started['b'].wait()
+        b.send_input('queued in b')
+        b.send_input('x' * 5000)
+        for n in range(25):
+            b.send_input(f'more {n}')
+        conversation = b.conversation.conversation_id
+    shown = desk.shown()
+    assert f'Input that never ran in session {conversation} is dropped:\n  queued in b\n' in shown
+    assert f'  {"x" * 197}...  more 0' in shown.replace('\n', '')
+    assert 'more 17\n  ... and 7 more' in shown
+    assert 'queued in b' not in desk.outputs['b'].getvalue()
+    await desk.home.close('exit')
+
+
+async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk = Desk(tmp_path)
+    async with desk.live.serving():
+        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b.session.unread_steering = ['caf\u00e9']
+        shown = desk.live.shown_console = Console(file=io.StringIO())
+
+        def unencodable(*args: object, **kwargs: object) -> None:
+            raise UnicodeEncodeError('ascii', 'caf\u00e9', 3, 4, 'ordinal not in range')
+
+        monkeypatch.setattr(shown, 'print', unencodable)
+        await desk.live.close(b.live_session.id)
+        assert b.live_session not in desk.live.listing()
+    await desk.home.close('exit')
+
+
 async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> None:
     """Without a terminal console, the line prompt completes the commands of the session shown."""
     desk = Desk(tmp_path)

@@ -27,7 +27,7 @@ from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBro
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import PluginHost, SessionEnd, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -552,3 +552,55 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
     assert len(seen) == 1
     assert 'Runtime.evaluate' in seen[0].subject and 'document.title' in seen[0].subject
     assert len(fake_chrome.launches) == 1
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_one_browser_for_the_session(fake_chrome: FakeChrome) -> None:
+    """Every prompt of a session drives the same Chrome, which closes when the session ends.
+
+    Not a VCR test: `FunctionModel` drives the runs and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    loaded = load_plugin(CDPBrowserPlugin, _host())
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        if isinstance(messages[-1].parts[-1], ToolReturnPart) and messages[-1].parts[-1].tool_name == 'browser_cdp':
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': 'Page.reload'})])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities)
+    first = await agent.run('open the page')
+    await agent.run('look again', message_history=first.all_messages())
+    assert len(fake_chrome.launches) == 1
+    assert fake_chrome.process.returncode is None
+
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert fake_chrome.process.returncode is not None
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_unloading_mid_run_keeps_the_browser_until_the_run_ends(fake_chrome: FakeChrome) -> None:
+    """A settings edit unloads the plugin, but a run that started with it keeps its Chrome until it ends.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    loaded = load_plugin(CDPBrowserPlugin, _host())
+    returns: list[ToolReturnPart] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        last = messages[-1].parts[-1]
+        if isinstance(last, ToolReturnPart) and last.tool_name == 'browser_cdp':
+            returns.append(last)
+            if len(returns) == 2:
+                return ModelResponse(parts=[TextPart('done')])
+            await loaded.dispatch(SessionEnd(reason='exit'))
+            assert fake_chrome.process.returncode is None
+        return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': 'Page.reload'})])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities)
+    assert (await agent.run('reload twice')).output == 'done'
+    assert [part.outcome for part in returns] == ['success', 'success']
+    assert len(fake_chrome.launches) == 1 and fake_chrome.process.returncode is not None
