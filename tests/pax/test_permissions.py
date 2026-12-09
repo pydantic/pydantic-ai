@@ -617,6 +617,8 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
     'command',
     [
         'pax config set model openai:gpt-5.5',
+        'pax --login vllm',
+        'pax --login=vllm',
         'pax config set run.permissions auto',
         'python -m pydantic_ai_pax config set run.permissions full',
         'uv run pax plugins enable hooks',

@@ -76,6 +76,7 @@ PROTECTED_COMMANDS = (
         f'{program} {change}'
         for program in _PROGRAMS
         for change in (
+            '--login',
             'config set',
             'config reset',
             'plugins add',

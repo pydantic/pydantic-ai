@@ -325,8 +325,11 @@ def _unsplittable_rule(
     restrictive = [(rule, _loose(_words(fold(rule.command or '')))) for rule in rules if rule.verdict != 'allow']
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
-        words = _assigned(_loose([fold(_REDIRECTION.sub(' ', text))]))
-        return _strictest(rule for rule, rule_words in restrictive if _contains(words, rule_words))
+        words = _loose([fold(_REDIRECTION.sub(' ', text))])
+        readings = (words, _assigned(words))
+        return _strictest(
+            rule for rule, rule_words in restrictive if any(_contains(reading, rule_words) for reading in readings)
+        )
 
     everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)))
     found = _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)

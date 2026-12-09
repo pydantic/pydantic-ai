@@ -635,6 +635,11 @@ class TestPermissionRules:
             ('git commit -m "push the fix"', [PermissionRule('ask', command='git push')], 'allow'),
             ('git commit -m "stop using rm -rf in CI"', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('grep -rn "rm -rf" .', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            (
+                'kubectl delete --namespace=production pod x\n',
+                [PermissionRule('deny', command='kubectl delete --namespace=production')],
+                'deny',
+            ),
         ],
     )
     async def test_unsplittable_commands_ask_when_command_rules_apply(
