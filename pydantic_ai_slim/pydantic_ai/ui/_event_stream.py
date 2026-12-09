@@ -69,7 +69,9 @@ from ..tools import AgentDepsT
 from ._utils import (
     TOOL_INTERRUPTED_BY_ERROR,
     client_response_part,
+    client_tool_availability_delta,
     client_tool_return,
+    record_tool_ui_visibility,
     return_ui_visibility,
     ui_visibility_of,
     warn_client_held_history_with_hidden_tools,
@@ -187,6 +189,11 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     _call_ui_visibilities: dict[str, ToolUIVisibility] = field(default_factory=dict[str, ToolUIVisibility], init=False)
     """What the client is sent for each tool call seen so far, by `tool_call_id`, for a return without a stamp of its own."""
+    _tool_ui_visibilities: dict[str, ToolUIVisibility] = field(default_factory=dict[str, ToolUIVisibility], init=False)
+    """The `ui_visibility` stamps seen so far for each function tool, by name, for the names in tool availability records.
+
+    A [`UIAdapter`][pydantic_ai.ui.UIAdapter] run seeds it with the stamps in the run's message history.
+    """
     _hidden_part_indices: set[int] = field(default_factory=set[int], init=False)
     """Indices of the streamed parts of the current response the client is sent nothing for."""
     _hidden_calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart], init=False)
@@ -697,7 +704,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             async for e in self._show_deferred_hidden_calls(event):
                 yield e
         client_event = self._client_event(event)
-        if client_event is not event:
+        if client_event is not event and not isinstance(event, ToolAvailabilityDeltaEvent):
             # The event changed, so a non-public tool part was hidden or redacted.
             self._warn_once_on_hidden_tools()
         if client_event is None:
@@ -721,17 +728,31 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             case PartDeltaEvent() | PartEndEvent():
                 return None if event.index in self._hidden_part_indices else event
             case FunctionToolCallEvent() | OutputToolCallEvent():
+                record_tool_ui_visibility(self._tool_ui_visibilities, event.part.tool_name, event.part.ui_visibility)
                 if client_response_part(event.part, self._call_ui_visibilities, self.default_ui_visibility) is None:
                     self._hidden_calls[event.part.tool_call_id] = event.part
                     return None
                 return event
             case FunctionToolResultEvent() | OutputToolResultEvent():
+                record_tool_ui_visibility(self._tool_ui_visibilities, event.part.tool_name, event.part.ui_visibility)
                 part = client_tool_return(
                     event.part, return_ui_visibility(event.part, self._call_ui_visibilities, self.default_ui_visibility)
                 )
                 if part is None:
                     return None
                 return event if part is event.part else replace(event, part=part)
+            case CapabilityLoadDeltaEvent():
+                for tool_def in event.part.tool_defs:
+                    record_tool_ui_visibility(self._tool_ui_visibilities, tool_def.name, tool_def.ui_visibility)
+                return event
+            case ToolAvailabilityDeltaEvent():
+                # A `'private'` tool's name is no more the client's than its calls: neither its reveal nor its removal.
+                delta = client_tool_availability_delta(
+                    event.part, self._tool_ui_visibilities, self.default_ui_visibility
+                )
+                if delta is None:
+                    return None
+                return event if delta is event.part else replace(event, part=delta)
             case _:
                 return event
 

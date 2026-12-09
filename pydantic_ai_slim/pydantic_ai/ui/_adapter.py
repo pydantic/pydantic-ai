@@ -91,7 +91,9 @@ from ._event_stream import NativeEvent, OnCancelFunc, OnCompleteFunc, UIEventStr
 from ._messages_builder import MessagesBuilder
 from ._utils import (
     get_ui_message_id,
+    record_tool_ui_visibility,
     set_ui_message_id,
+    tool_ui_visibilities,
     warn_client_held_history_with_hidden_tools,
     without_ui_message_id,
 )
@@ -990,6 +992,24 @@ class _DefaultUIVisibility(AbstractCapability[AgentDepsT]):
         return replace(response, parts=parts)
 
 
+@dataclass
+class _RecordToolUIVisibility(AbstractCapability[AgentDepsT]):
+    """Records each tool's `ui_visibility` as the run offers it, so the stream knows a `'private'` tool by name.
+
+    A tool availability record can name a tool before any call to it is stamped, as a reveal does.
+    """
+
+    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
+    _safe_at_runtime: ClassVar[bool] = True
+
+    visibilities: dict[str, ToolUIVisibility]
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        for tool_def in tool_defs:
+            record_tool_ui_visibility(self.visibilities, tool_def.name, tool_def.ui_visibility)
+        return tool_defs
+
+
 @runtime_checkable
 class StateHandler(Protocol):
     """Protocol for state handlers in agent runs. Requires the class to be a dataclass with a `state` field."""
@@ -1254,6 +1274,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     only affects `sanitize_messages` and custom adapters; it does not round-trip a reference through
     those protocols. Persist the ref server-side and pass an authorized `workspace=` instead.
     """
+
+    _tool_ui_visibilities: dict[str, ToolUIVisibility] = field(
+        default_factory=dict[str, ToolUIVisibility], init=False, repr=False
+    )
+    """The `ui_visibility` stamps the run's message history holds for each tool, by name, which the event stream starts from."""
 
     _resubmitted_turn: _ServerHeldTurn | None = field(default=None, init=False, repr=False)
     """The turn the run's result replaces a stored one with, when the client resubmitted a message."""
@@ -1699,6 +1724,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             on_complete = self._announce_saved_entries(on_complete)
         event_stream = self.build_event_stream()
         event_stream.default_ui_visibility = self.default_ui_visibility
+        # Shared, as the run fills it in from its history once the stream starts: see `_seed_tool_ui_visibilities`.
+        event_stream._tool_ui_visibilities = self._tool_ui_visibilities  # pyright: ignore[reportPrivateUsage]
         # A run with a non-public default warns when it starts. Events this adapter didn't run, such as those of a
         # durable run in another process, are encoded like a stream used on its own: they don't warn.
         event_stream._warns_on_hidden_tools = (  # pyright: ignore[reportPrivateUsage]
@@ -1867,6 +1894,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         async def stream_events() -> AsyncIterator[NativeEvent]:
             conversation = await self._load_conversation(conversation_id, deferred_tool_results)
+            self._seed_tool_ui_visibilities(conversation, message_history)
             async with self.agent.run_stream_events(
                 output_type=output_type,
                 conversation=conversation,
@@ -1893,16 +1921,26 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         return stream_events()
 
-    def _ui_visibility_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
-        """The run capability that writes a non-public `default_ui_visibility` onto the tools without a setting.
+    def _seed_tool_ui_visibilities(
+        self, conversation: Conversation | None, message_history: Sequence[ModelMessage] | None
+    ) -> None:
+        """Record the `ui_visibility` stamps in the run's history, so a `'private'` tool an earlier run had stays out of the tool availability records the stream sends."""
+        messages = conversation.messages if conversation is not None else message_history or []
+        for name, visibility in tool_ui_visibilities(messages).items():
+            record_tool_ui_visibility(self._tool_ui_visibilities, name, visibility)
 
-        Warns when the client holds the history.
+    def _ui_visibility_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
+        """The run capabilities that record each tool's `ui_visibility` for the stream, and write a non-public `default_ui_visibility` onto the tools without a setting.
+
+        Warns when the client holds the history and the default isn't `'public'`.
         """
+        recorder = _RecordToolUIVisibility[AgentDepsT](self._tool_ui_visibilities)
         if self.default_ui_visibility == 'public':
-            return []
+            return [recorder]
         if self._client_holds_history:
             warn_client_held_history_with_hidden_tools(stacklevel=4)
-        return [_DefaultUIVisibility(self.default_ui_visibility)]
+        # The default goes on first, so the recorder records it.
+        return [_DefaultUIVisibility(self.default_ui_visibility), recorder]
 
     def run_stream(
         self,

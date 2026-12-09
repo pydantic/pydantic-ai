@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -147,6 +148,8 @@ async def run_adapter(
     manage_message_history: Literal['client', 'server'] = 'server',
     ag_ui_version: str | None = None,
     approving: Sequence[ModelMessage] | None = None,
+    message_history: Sequence[ModelMessage] | None = None,
+    prompt: tuple[str, str] = ('msg_1', 'Where is my order?'),
     **adapter_kwargs: Any,
 ) -> Run:
     """Run `agent` through the protocol's adapter for one user message, decoding the SSE wire it writes.
@@ -163,7 +166,7 @@ async def run_adapter(
 
     if protocol == 'ag_ui':
         ag_ui_version = ag_ui_version or DEFAULT_AG_UI_VERSION
-        client_messages: list[Message] = [UserMessage(id='msg_1', content='Where is my order?')]
+        client_messages: list[Message] = [UserMessage(id=prompt[0], content=prompt[1])]
         resume: dict[str, Any] = {}
         if approving is not None:
             client_messages = AGUIAdapter.dump_messages(approving, ag_ui_version=ag_ui_version)
@@ -182,13 +185,16 @@ async def run_adapter(
         )
         ag_ui_adapter = AGUIAdapter(agent, run_input=run_input, ag_ui_version=ag_ui_version, **adapter_kwargs)
         wire = [
-            chunk async for chunk in ag_ui_adapter.encode_stream(ag_ui_adapter.run_stream(on_complete=keep_history))
+            chunk
+            async for chunk in ag_ui_adapter.encode_stream(
+                ag_ui_adapter.run_stream(message_history=message_history, on_complete=keep_history)
+            )
         ]
     else:
         request = SubmitMessage(
             trigger='submit-message',
             id='chat_1',
-            messages=[UIMessage(id='msg_1', role='user', parts=[TextUIPart(text='Where is my order?')])],
+            messages=[UIMessage(id=prompt[0], role='user', parts=[TextUIPart(text=prompt[1])])],
         )
         if approving is not None:
             client_history = [
@@ -204,7 +210,10 @@ async def run_adapter(
             )
         vercel_adapter = VercelAIAdapter(agent, run_input=request, sdk_version=6, **adapter_kwargs)
         wire = [
-            chunk async for chunk in vercel_adapter.encode_stream(vercel_adapter.run_stream(on_complete=keep_history))
+            chunk
+            async for chunk in vercel_adapter.encode_stream(
+                vercel_adapter.run_stream(message_history=message_history, on_complete=keep_history)
+            )
         ]
 
     return Run(protocol, sse_data(wire), messages)
@@ -400,9 +409,20 @@ async def test_dump_reads_the_stamp_not_the_tool_definitions(protocol: ProtocolN
 async def test_history_is_sent_as_streamed_after_its_tool_changes(
     protocol: ProtocolName, change: Literal['renamed', 'removed']
 ):
-    """A history continued after its tool was renamed or removed is still sent by its stamps, as it was streamed."""
+    """A history continued after its tool was renamed or removed is still sent by its stamps, as it was streamed.
+
+    The continued run records the tool's removal, which the server-held history keeps; the client isn't sent its name.
+    """
     run = await run_adapter(protocol, secret_agent('private'))
-    later = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Anything else?')])))
+
+    async def stream_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Anything else?'
+
+    later = Agent(
+        FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart('Anything else?')]), stream_function=stream_answer
+        )
+    )
     if change == 'renamed':
 
         @later.tool_plain(ui_visibility='public')
@@ -411,10 +431,27 @@ async def test_history_is_sent_as_streamed_after_its_tool_changes(
 
     result = await later.run('Thanks.', message_history=run.messages)
 
+    assert availability_records(result.all_messages()) == [([], ['lookup_order'])]
     dumped = dump(protocol, result.all_messages())
     assert SECRET not in dumped
     assert 'lookup_order' not in dumped
     assert 'Anything else?' in dumped
+
+    # Streamed by an adapter, the removal is left out by the stamps in the history the run continues.
+    streamed = await run_adapter(protocol, later, message_history=run.messages, prompt=('msg_2', 'Thanks.'))
+    assert availability_records(streamed.messages) == [([], ['lookup_order'])]
+    assert 'lookup_order' not in streamed.wire
+    assert 'Anything else?' in streamed.wire
+
+
+def availability_records(messages: Sequence[ModelMessage]) -> list[tuple[list[str], list[str]]]:
+    """Each `ToolAvailabilityDeltaPart` in `messages`, as `(tools_added, tools_removed)`."""
+    return [
+        (part.tools_added, part.tools_removed)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
 
 
 class OrderArgs(TypedDict):
@@ -1262,6 +1299,9 @@ async def test_enqueued_tool_exchange_follows_the_stream_default(protocol: Proto
     assert 'Escalated.' not in run.wire
     assert 'lookup_notes' not in run.wire
     assert SECRET not in run.wire
+    # The enqueued exchange is the server's, so it records the tool's removal; the client isn't sent its name.
+    assert availability_records(run.messages) == [([], ['lookup_notes'])]
+    assert 'lookup_notes' not in dump(protocol, run.messages, default_ui_visibility='private')
 
 
 async def test_standalone_stream_closes_no_output_call_it_hid():
@@ -1802,3 +1842,204 @@ def test_dump_drops_a_response_left_empty_by_private_parts(protocol: ProtocolNam
     assert [message['role'] for message in dumped] == ['user', 'assistant']
     assert 'Done.' in json.dumps(dumped[-1])
     assert 'lookup_order' not in json.dumps(dumped)
+
+
+def revealing_agent(seen: list[tuple[list[str], list[ModelMessage]]], *, call_secret: bool = True) -> Agent[None, Any]:
+    """An agent that opens `secret` (private) and `gadget` (public) to the model, calls `secret`, then closes both.
+
+    `ping('open')` offers them from the next step and `ping('close')` withdraws them, so the run records their reveal
+    and then their removal. Without `call_secret`, the model never calls `secret`, so no call is stamped with its
+    visibility. A later turn records the tools and messages the model is given into `seen`.
+    """
+
+    def last_ping(messages: Sequence[ModelMessage]) -> str | None:
+        pings = [
+            part.args_as_dict()['state']
+            for message in messages
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+            if isinstance(part, ToolCallPart) and part.tool_name == 'ping'
+        ]
+        return pings[-1] if pings else None
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if any(isinstance(part, UserPromptPart) and part.content == 'Again?' for part in last.parts):
+            seen.append(([tool.name for tool in info.function_tools], messages))
+            return ModelResponse(parts=[TextPart('Done again.')])
+        returned = [part.tool_name for part in last.parts if isinstance(part, ToolReturnPart)]
+        match last_ping(messages), returned:
+            case None, _:
+                return ModelResponse(parts=[ToolCallPart('ping', {'state': 'open'}, tool_call_id='ping_open')])
+            case 'open', ['ping'] if call_secret:
+                return ModelResponse(parts=[ToolCallPart('secret', {}, tool_call_id='secret_0')])
+            case 'open', _:
+                return ModelResponse(parts=[ToolCallPart('ping', {'state': 'close'}, tool_call_id='ping_close')])
+            case _:
+                return ModelResponse(parts=[TextPart('Done.')])
+
+    async def offered(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        names = {'ping', 'secret', 'gadget'} if last_ping(ctx.messages) == 'open' else {'ping'}
+        return [tool_def for tool_def in tool_defs if tool_def.name in names]
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        response = await respond(messages, info)
+        for part in response.parts:
+            if isinstance(part, ToolCallPart):
+                yield {0: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
+            else:
+                assert isinstance(part, TextPart)
+                yield part.content
+
+    agent = Agent(FunctionModel(respond, stream_function=stream), capabilities=[PrepareTools(offered)])
+
+    @agent.tool_plain
+    def ping(state: str) -> str:
+        return state
+
+    @agent.tool_plain(ui_visibility='private')
+    def secret() -> str:
+        return SECRET
+
+    @agent.tool_plain
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    return agent
+
+
+async def continue_client_held(protocol: ProtocolName, agent: Agent[None, Any], history: list[ModelMessage]) -> Run:
+    """Send `agent` `history` as a client holding it was sent it, dumped, back with a new user message: `'Again?'`."""
+    messages: list[ModelMessage] = []
+
+    async def keep_history(result: AgentRunResult[Any]) -> None:
+        messages.extend(result.all_messages())
+
+    if protocol == 'ag_ui':
+        client_messages: list[Message] = [
+            *AGUIAdapter.dump_messages(history),
+            UserMessage(id='msg_2', content='Again?'),
+        ]
+        run_input = RunAgentInput(
+            thread_id='thread_1',
+            run_id='run_2',
+            messages=client_messages,
+            state={},
+            tools=[],
+            context=[],
+            forwarded_props={},
+        )
+        ag_ui_adapter = AGUIAdapter(agent, run_input=run_input, manage_message_history='client')
+        wire = [
+            chunk async for chunk in ag_ui_adapter.encode_stream(ag_ui_adapter.run_stream(on_complete=keep_history))
+        ]
+    else:
+        request = SubmitMessage(
+            trigger='submit-message',
+            id='chat_1',
+            messages=[
+                *VercelAIAdapter.dump_messages(history, sdk_version=6),
+                UIMessage(id='msg_2', role='user', parts=[TextUIPart(text='Again?')]),
+            ],
+        )
+        vercel_adapter = VercelAIAdapter(agent, run_input=request, sdk_version=6, manage_message_history='client')
+        wire = [
+            chunk async for chunk in vercel_adapter.encode_stream(vercel_adapter.run_stream(on_complete=keep_history))
+        ]
+    return Run(protocol, sse_data(wire), messages)
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals tools mid-run and then withdraws them')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_private_tool_availability_round_trips_through_a_client_held_history(protocol: ProtocolName):
+    """A `'private'` tool's reveal and removal stay out of everything the client is sent; a public tool's go out.
+
+    The server-held history keeps both records. A client holding the history sends back neither for the private tool,
+    so the model, continuing from it, never sees that tool arrive, and has the same tools it has from the server's copy.
+    """
+    seen: list[tuple[list[str], list[ModelMessage]]] = []
+    agent = revealing_agent(seen)
+    run = await run_adapter(protocol, agent)
+
+    assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
+    assert 'secret' not in run.wire
+    assert SECRET not in run.wire
+    streamed = [event for event in run.tool_events() if 'gadget' in json.dumps(event)]
+    assert len(streamed) == 2
+    dumped = dump(protocol, run.messages)
+    assert 'secret' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 2
+
+    from_client = await continue_client_held(protocol, agent, run.messages)
+    assert 'secret' not in from_client.wire
+    # The client sent back the public tool's records by name; its removal isn't taken from a client, as only the
+    # server records one.
+    assert availability_records(from_client.messages) == [(['gadget'], []), ([], [])]
+    assert not any('secret' in (added + removed) for added, removed in availability_records(from_client.messages))
+    await agent.run('Again?', message_history=run.messages)
+
+    # What the model is given on the next turn: the same tools either way. From the server's copy it's told both
+    # tools left; from the client's it's told of neither, and nothing names the private tool.
+    (client_tools, from_client_view), (server_tools, from_server_view) = seen
+    assert client_tools == server_tools == ['ping']
+    assert 'secret' not in repr(from_client_view)
+    assert 'gadget' not in repr(from_client_view)
+    notes = [
+        part.content
+        for message in from_server_view
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and 'no longer available' in part.content
+    ]
+    assert notes == snapshot(['<system>The following tool(s) are no longer available: `gadget`, `secret`</system>'])
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals tools mid-run and then withdraws them')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: ProtocolName):
+    """The stream knows a `'private'` tool by its definition, so its reveal is left out before any call to it."""
+    run = await run_adapter(protocol, revealing_agent([], call_secret=False))
+
+    assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
+    assert 'secret' not in run.wire
+    assert len([event for event in run.tool_events() if 'gadget' in json.dumps(event)]) == 2
+
+
+@pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_payloads(protocol: ProtocolName):
+    """An unloaded capability's record keeps its tools' definitions, so a dump knows a `'private'` one never called."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        match sum(isinstance(message, ModelResponse) for message in messages):
+            case 0:
+                yield {0: DeltaToolCall('load_capability', '{"id": "refunds"}', tool_call_id='call_0')}
+            case 1:
+                yield {0: DeltaToolCall('close_case', '{}', tool_call_id='call_1')}
+            case _:
+                yield 'Done.'
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def refund_status(order_id: str) -> str:
+        return SECRET  # pragma: no cover
+
+    refunds = Capability[None](
+        id='refunds',
+        description='Refund tools.',
+        instructions='Quote the policy.',
+        toolsets=[toolset],
+        defer_loading=True,
+    )
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=[refunds])
+
+    @agent.tool
+    def close_case(ctx: RunContext[None]) -> str:
+        return f'unloaded: {ctx.unload_capability("refunds")}'
+
+    run = await run_adapter(protocol, agent)
+
+    assert availability_records(run.messages) == [(['refund_status'], []), ([], ['refund_status'])]
+    assert 'refund_status' not in run.wire
+    assert 'refund_status' not in dump(protocol, run.messages)
