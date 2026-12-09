@@ -5,8 +5,6 @@ https://github.com/pydantic/pydantic-ai/issues/16368
 
 from __future__ import annotations as _annotations
 
-from typing import Any
-
 import pytest
 from inline_snapshot import snapshot
 
@@ -36,10 +34,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
-    pytest.mark.anyio,
-]
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
 
 def _thinking(content: str) -> ThinkingPart:
@@ -63,7 +58,7 @@ def _return() -> NativeToolReturnPart:
     )
 
 
-async def _sent_block_types(allow_advisor: bool, parts: list[ModelResponsePart]) -> list[Any]:
+async def _sent_block_types(allow_advisor: bool, parts: list[ModelResponsePart]) -> list[str]:
     client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
     )
@@ -129,10 +124,12 @@ async def _sent_block_types(allow_advisor: bool, parts: list[ModelResponsePart])
 async def test_replay_without_advisor_tool(
     allow_model_requests: None, parts: list[ModelResponsePart], expected: list[str]
 ):
+    """Not a VCR test: these histories are built by hand, as a live model doesn't reliably produce each shape."""
     assert await _sent_block_types(False, parts) == expected
 
 
 async def test_replay_with_advisor_tool_keeps_all_blocks(allow_model_requests: None):
+    """Not a VCR test: the history carries made-up signatures, which the API would reject with the tool active."""
     parts: list[ModelResponsePart] = [_thinking('a'), _call(), _return(), _thinking('b'), TextPart('x')]
     assert await _sent_block_types(True, parts) == snapshot(
         ['thinking', 'server_tool_use', 'advisor_tool_result', 'thinking', 'text']
