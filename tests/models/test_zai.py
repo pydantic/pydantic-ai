@@ -728,7 +728,9 @@ async def test_zai_tool_stream_extra_body(
 
     Function tools and output tools both count. Each case pins the whole `extra_body` handed to the SDK, so it
     also shows `tool_stream` sitting next to the `thinking` payload rather than replacing it. Unit test because
-    the default cassette matchers ignore the request body, so a recording could not catch a drifted `extra_body`.
+    the cases differ only in what is sent (non-streamed, no tools, unflagged `glm-4.5`, explicit or `None`
+    `extra_body`), so a live recording per case would add nothing; the wire itself is covered by
+    `test_zai_tool_stream_streams_tool_call_arguments`.
     """
     if isinstance(output, Forecast):
         tool_call = ChoiceDeltaToolCallFunction(name='final_result', arguments=output.model_dump_json())

@@ -27,7 +27,7 @@ else:
     )
 
 
-_TOOL_STREAM_MODELS = frozenset({'glm-5.3', 'glm-5.2', 'glm-5.1', 'glm-5', 'glm-4.7', 'glm-4.6'})
+_TOOL_STREAM_MODELS = frozenset({'glm-5.4', 'glm-5.3', 'glm-5.2', 'glm-5.1', 'glm-5', 'glm-4.7', 'glm-4.6'})
 """Z.AI models that accept the `tool_stream` request parameter.
 
 These are exactly the ids Z.AI's [chat completion reference](https://docs.z.ai/api-reference/llm/chat-completion)

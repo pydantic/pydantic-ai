@@ -157,6 +157,7 @@ def test_zai_provider_model_profile(mocker: MockerFixture):
 @pytest.mark.parametrize(
     'model_name,expected',
     [
+        pytest.param('glm-5.4', True, id='glm-5.4'),
         pytest.param('glm-5.3', True, id='glm-5.3'),
         pytest.param('glm-5.2', True, id='glm-5.2'),
         pytest.param('glm-5.1', True, id='glm-5.1'),
