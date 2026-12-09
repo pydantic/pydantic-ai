@@ -4993,12 +4993,36 @@ async def test_openai_execution_client_chained_round_trip(
         for part in message.parts
         if isinstance(part, ToolCallPart)
     ]
-    assert 'get_exchange_rate' in called_tools
+    assert called_tools == snapshot(['search_tools', 'get_exchange_rate'])
     second_request = request_capture.body('/responses', 1)
-    assert second_request.get('previous_response_id')
-    sent_items = second_request['input']
-    assert isinstance(sent_items, list)
-    assert [item.get('type') for item in sent_items if isinstance(item, dict)] == ['tool_search_output']
+    assert second_request.get('previous_response_id') == snapshot(
+        'resp_0b189caaaeb39efd006b1913439e7887d2953bb84f1b0abe4c'
+    )
+    assert second_request['input'] == snapshot(
+        [
+            {
+                'type': 'tool_search_output',
+                'execution': 'client',
+                'tools': [
+                    {
+                        'name': 'get_exchange_rate',
+                        'parameters': {
+                            'additionalProperties': False,
+                            'properties': {'from_currency': {'type': 'string'}, 'to_currency': {'type': 'string'}},
+                            'required': ['from_currency', 'to_currency'],
+                            'type': 'object',
+                        },
+                        'type': 'function',
+                        'description': 'Look up the current exchange rate between two currencies.',
+                        'strict': True,
+                        'defer_loading': True,
+                    }
+                ],
+                'call_id': 'call_e8273eea6d0345d0b3598517119c5b8c',
+                'status': 'completed',
+            }
+        ]
+    )
 
 
 @pytest.mark.vcr
