@@ -23,7 +23,7 @@ from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.runtime.session import local_workspace, workspace_path_authority
+from pydantic_ai_pax.runtime.session import local_workspace, set_folder_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -97,6 +97,7 @@ async def _session_config(
     """
     folder = Path(session.cwd)
     trust = await to_thread.run_sync(lambda: WorkspaceTrust.saved(store, folder))
+    resolved = str(await to_thread.run_sync(folder.resolve))
     if (notice := undecided_notice(trust)) is not None:
         print(notice, file=sys.stderr)
     if session.mcp_servers:
@@ -110,6 +111,8 @@ async def _session_config(
                 global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
             )
         )
+        # For `folder_authority` and Review, as `Session` sets it in the terminal.
+        set_folder_authority(resolved, trust.authority, path_authority)
         # With nothing configured beside it, this is the folder's `LocalWorkspace` (a `WindowsWorkspace` on Windows),
         # which replaces the launch directory's; the assert only narrows the declared return type.
         local: AgentCapability[None] | None = local_workspace(

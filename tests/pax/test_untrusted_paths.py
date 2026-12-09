@@ -100,13 +100,16 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
 
 async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
     folder, store = _folder(tmp_path, trusted=True)
+    (folder / 'src').mkdir()
     store.set('workspace.untrusted_paths', ['extra'])
     session = ACPSession(
         cwd=str(folder), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='s'
     )
     config = await _session_config(session, store=store, global_file_paths=())
-    probe = AuthorityProbe()
-    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[*(config.capabilities or ()), probe])
+    probe, review = AuthorityProbe(), ReviewProbe()
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), capabilities=[*(config.capabilities or ()), probe, review]
+    )
     await agent.run('one')
     assert probe.seen == {
         'AGENTS.md': 'operator',
@@ -121,6 +124,11 @@ async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
     store.set('workspace.untrusted_paths', ['missing'])
     await agent.run('two')
     assert (probe.seen['extra/AGENTS.md'], probe.seen['missing/AGENTS.md']) == ('operator', 'none')
+    # Review, rooted at a subfolder, keeps a root `AGENTS.md` the folder lowers lowered, as in the terminal.
+    assert review.seen == 'operator'
+    store.set('workspace.untrusted_paths', ['AGENTS.md'])
+    await agent.run('three')
+    assert review.seen == 'none'
 
 
 class ReviewProbe(AbstractCapability[None]):

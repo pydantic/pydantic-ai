@@ -130,6 +130,15 @@ async def folder_authority(directory: str | Path) -> Authority:
     return authority if str(resolved) == session_folder else 'operator'
 
 
+def set_folder_authority(folder: str, authority: Authority, path_authority: Mapping[str, Authority] | None) -> None:
+    """Make `folder`, its `authority` and the paths its `path_authority` lowers the running session's folder."""
+    root = Path(folder)
+    lowered: dict[str, Authority] = {
+        str(root / path): level for path, level in (path_authority or {}).items() if level == 'none'
+    }
+    _FOLDER_AUTHORITY.set((folder, authority, lowered))
+
+
 def folder_lowered_paths() -> dict[str, Authority]:
     """The absolute paths the running session's folder lowers, such as `workspace.untrusted_paths`; empty outside a run."""
     folder = _FOLDER_AUTHORITY.get()
@@ -592,7 +601,7 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
 def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
-    None when there is no `.gitmodules`, git can't read it, or git isn't installed.
+    Empty when there is no `.gitmodules`, git can't read it, or git isn't installed.
     """
     if not (gitmodules := working_dir / '.gitmodules').is_file():
         return []
@@ -1570,11 +1579,7 @@ class Session(Generic[DepsT, OutputT]):
                 authority=authority,
             )
         )
-        root = Path(self.workspace)
-        lowered: dict[str, Authority] = {
-            str(root / path): level for path, level in (path_authority or {}).items() if level == 'none'
-        }
-        _FOLDER_AUTHORITY.set((self.workspace, authority, lowered))
+        set_folder_authority(self.workspace, authority, path_authority)
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
