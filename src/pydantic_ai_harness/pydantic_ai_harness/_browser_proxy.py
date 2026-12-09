@@ -1,42 +1,51 @@
-"""A loopback SOCKS5 proxy that applies the egress policy to every WebSocket Chrome opens.
+"""A loopback SOCKS5 proxy the browser capabilities send Chromium's connections through.
 
-CDP `Fetch` does not pause a WebSocket handshake, and Chrome has no command that does, so the guard sits on the
-connection. Chrome's proxy rules send `ws` and `wss` to their `socks` entry while `http` and `https` stay direct, and
-`<-loopback>` removes its implicit exemption for loopback and link-local hosts. Chrome has no fallback to a direct
-connection, so a socket the proxy does not relay fails. `scripts/cdp_browser_smoke.py` checks this on a real Chrome.
+A request guard resolves a name to classify it, but Chromium resolves the name again before it connects, so a
+record that changes between the two lookups would reach an address the guard never saw. Through a SOCKS5 proxy,
+Chromium sends the name instead of resolving it. The proxy resolves it through the cache the guard's lookup filled,
+and connects only to the addresses the policy checked.
+
+A listener applying `PRIVATE_ADDRESS_BLOCK` carries the traffic the request guards also see. A connection names
+only its host and port, and Chromium shares one across requests of different kinds to the same host, so the domain
+rules, which depend on the kind, stay with the guards. `CDPBrowser` also sends its WebSockets, which CDP `Fetch`
+never pauses, through a listener applying the run's whole policy.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address
+from itertools import zip_longest
 
 import anyio
 
 from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, resolve_host, url_host
 
+Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
+
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long a connection gets to name its destination and reach it."""
+STAGGER_SECONDS = 0.25
+"""How long a connection attempt runs alone before the next address is tried alongside it (RFC 8305)."""
+# A page picks the name it asks for, so the resolver's answer can hold thousands of addresses. These two bound the
+# sockets one connection holds open while its attempts stall.
+_MAX_ADDRESSES = 8
+_MAX_OPEN_ATTEMPTS = 4
 CLOSE_GRACE_SECONDS = 1.0
 """How long a closed connection's unsent data gets to reach its peer before it is dropped."""
 READ_SIZE = 65_536
 REPLY_CONNECTED = b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00'
 REPLY_NOT_ALLOWED = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
 
-
-def proxy_args(port: int) -> list[str]:
-    """The Chrome flags that send every WebSocket, and nothing else, through the proxy on `port`."""
-    return [
-        f'--proxy-server=http=direct://;https=direct://;socks=socks5://127.0.0.1:{port}',
-        '--proxy-bypass-list=<-loopback>',
-    ]
+PRIVATE_ADDRESS_BLOCK = EgressPolicy()
+"""The policy a listener for traffic the request guards see applies: the private-address block alone, on every name."""
 
 
 @asynccontextmanager
-async def websocket_proxy(policy: EgressPolicy) -> AsyncGenerator[int]:
+async def socks_proxy(policy: EgressPolicy) -> AsyncGenerator[int]:
     """Serve the proxy on a loopback port for the lifetime of the block, and yield the port."""
     connections: set[asyncio.Task[None]] = set()
     stopping = False
@@ -45,7 +54,7 @@ async def websocket_proxy(policy: EgressPolicy) -> AsyncGenerator[int]:
         if stopping:
             writer.close()
             return
-        task = asyncio.create_task(relay(policy, reader, writer), name='cdp-websocket-relay')
+        task = asyncio.create_task(relay(policy, reader, writer), name='browser-proxy-relay')
         connections.add(task)
         task.add_done_callback(connections.discard)
         task.add_done_callback(lambda _: writer.is_closing() or writer.transport.abort())
@@ -135,9 +144,10 @@ async def open_destination(
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
     """Connect to `host` if the policy allows it, or return `None`.
 
-    A socket is asked about as `data`, the kind `fetch` is. The lookup is made here rather than in `refusal_reason` so
-    the connection goes to the addresses the policy checked. A host that holds a NUL or does not parse back to itself
-    cannot be classified, so it is refused.
+    A connection is asked about as a WebSocket, `data` to `ws://host:port/`, the one kind of connection whose whole
+    policy a listener applies; `PRIVATE_ADDRESS_BLOCK` reads the kind only to resolve every one and ignores the
+    scheme. The lookup is made here rather than in `refusal_reason` so the connection goes to the addresses the
+    policy checked. A host that holds a NUL or does not parse back to itself cannot be classified, so it is refused.
     """
     if '\0' in host:
         return None
@@ -151,8 +161,58 @@ async def open_destination(
     checked = replace(request, resolved_addresses=addresses or (), resolution_failed=needs_lookup and addresses is None)
     if policy.refuse(checked) is not None or (needs_lookup and not addresses):
         return None
-    targets = addresses or (parsed,)
-    for address in targets[:-1]:
-        with suppress(OSError):
-            return await asyncio.open_connection(address, port)
-    return await asyncio.open_connection(targets[-1], port)
+    return await dial_first(addresses or (parsed,), port)
+
+
+async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Connect to the first of `addresses` that answers, and raise the last error when none does.
+
+    The addresses are the IP literals the policy checked, so no attempt looks the name up again. They are tried in
+    the resolver's order, alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for
+    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at once
+    and `_MAX_ADDRESSES` tried in all. The first to connect wins and the rest are
+    cancelled, so an address that drops packets does not hold up the ones behind it.
+    """
+    remaining = interleave_families(addresses)[:_MAX_ADDRESSES]
+    attempts: list[asyncio.Task[Connection]] = []
+    pending: set[asyncio.Task[Connection]] = set()
+    winner: Connection | None = None
+    error: BaseException = OSError('no address to connect to')
+    try:
+        while remaining or pending:
+            if remaining and len(pending) < _MAX_OPEN_ATTEMPTS:
+                attempt = asyncio.ensure_future(asyncio.open_connection(remaining.pop(0), port))
+                attempts.append(attempt)
+                pending.add(attempt)
+            starts_next = bool(remaining) and len(pending) < _MAX_OPEN_ATTEMPTS
+            done, pending = await asyncio.wait(
+                pending, timeout=STAGGER_SECONDS if starts_next else None, return_when=asyncio.FIRST_COMPLETED
+            )
+            for attempt in done:
+                failure = attempt.exception()
+                if failure is None:
+                    winner = attempt.result()
+                    return winner
+                error = failure
+        raise error
+    finally:
+        await cancel_attempts(attempts, winner)
+
+
+def interleave_families(addresses: Sequence[str]) -> list[str]:
+    """Alternate between IPv6 and IPv4 addresses, starting with the family of the first and keeping each one's order."""
+    first_is_ipv6 = ':' in addresses[0]
+    same_family = [a for a in addresses if (':' in a) == first_is_ipv6]
+    other_family = [a for a in addresses if (':' in a) != first_is_ipv6]
+    return [a for pair in zip_longest(same_family, other_family) for a in pair if a is not None]
+
+
+async def cancel_attempts(attempts: Sequence[asyncio.Task[Connection]], winner: Connection | None) -> None:
+    """Cancel the attempts still running, and close the connection of any that finished without being chosen."""
+    for attempt in attempts:
+        attempt.cancel()
+    outcomes: Sequence[object] = ()
+    with anyio.CancelScope(shield=True):
+        outcomes = await asyncio.gather(*attempts, return_exceptions=True)
+    for _, connected in (o for o in outcomes if isinstance(o, tuple) and o is not winner):
+        connected.close()

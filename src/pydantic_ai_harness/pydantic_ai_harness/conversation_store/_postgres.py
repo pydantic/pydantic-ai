@@ -57,7 +57,7 @@ class PostgresConversationStore(ConversationStore):
 
     A save writes its new entries and the record in one transaction. Deleting a conversation also
     deletes the entries and messages no other conversation's history or branch uses; externalized
-    media stays. A save that continues from an entry a concurrent delete
+    media stays. A save, branch or fork that continues from an entry a concurrent delete
     is removing raises `ConversationConflict`; a message the delete is removing is written again.
 
     On a pool, each write sets `READ COMMITTED` itself: its revision checks re-read a row a concurrent
