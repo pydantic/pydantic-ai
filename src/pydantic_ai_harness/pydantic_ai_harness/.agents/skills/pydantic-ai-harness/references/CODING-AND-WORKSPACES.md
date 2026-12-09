@@ -376,6 +376,9 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 | `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
 | New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
 
+`idle_timeout=None` means no idle limit on Modal and E2B (both reject `0`), but the provider default on Daytona
+(15 minutes) and boxd (the organization's), where `0` turns the limit off.
+
 All take `working_dir` (absolute; created on a new sandbox, must exist on an attached one) and `env`
 (nothing from your machine is passed through). All reject `defer_loading=True`, and all but `BedrockAgentCoreSandbox`
 (which runs boto3 in worker threads, so Trio works too) are asyncio-only.
