@@ -295,6 +295,26 @@ that default for subsequent turns; `N` must be a non-negative integer, with `0`
 disabling retries. Explicit retry limits on a tool or toolset take precedence.
 Output-validation and HTTP transport retry budgets are unchanged.
 
+## Tool errors
+
+An exception that a plugin's tool or an MCP tool raises does not end the turn. Pax's
+agent sends the model a failed tool result that names the tool and the exception type,
+such as "`crash` raised RuntimeError", and the model decides whether to call it again
+or try another way. The exception's message is left out, since it can carry file paths,
+hostnames, or connection strings, and the terminal shows the same failed result, so the
+message is hidden from you too: to debug a tool, log the exception from inside it or call it
+outside Pax. To tell the model something, raise `ModelRetry` (try
+again, within the tool's retries) or `ToolFailed` (this call failed for good) with the
+message. `CallDeferred`, `ApprovalRequired`, `SkipToolExecution`, `UsageLimitExceeded`,
+`UserError`, `WorkspaceUnavailableError` (the turn stops, since a lost sandbox may already
+have run the command), and cancelling the turn keep their usual meaning. The message of a
+`ModelRetry` or `ToolFailed` reaches the model unchanged, including the error text an MCP
+server returns, so keep secrets out of MCP error responses. A `tool_execute_error` hook
+no longer sees the exceptions reported this way. This is harness
+[Report Tool Errors](../../docs/harness/report-tool-errors.md), bound to the agent `pax`
+builds. An agent you bring with `--agent` or `chat(agent)`, and `open_stock_agent`, leave
+it out, so an exception ends the run there.
+
 ## Credentials
 
 Pax's `/login openai-codex`, `/login github-copilot`, and the vllm and openrouter connections store tokens
@@ -472,6 +492,24 @@ failed turn until the next prompt's agent run starts, and `idle` otherwise. Back
 `error`; a fork starting or completing does not clear it.
 Other approval prompts are not tracked. The file is removed when
 Pax exits; AoE removes the directory when it stops the session.
+
+**Idle check.** `idle` beside the status file holds `true` only while restarting the
+pane loses nothing: no session of this Pax, browser-opened ones included, has a turn,
+command, queued prompt or command, background `/fork`, or delegated task
+(`host.process_idle`). It is `false` otherwise, rechecked every second, and removed when
+Pax exits. Unlike the `idle` *status*, which ignores queued input and background work, it
+is safe to restart on. It is a sample: input typed after it was written is not counted,
+so read it just before restarting. It is also advisory: commands the agent runs as your
+user can write it too, so isolate them, as in a sandbox, if that matters. Check the
+directories as Pax does before trusting it (GNU `stat`):
+
+```sh
+base=/tmp/aoe-hooks-$(id -u); dir=$base/<id>
+for d in "$base" "$dir"; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u:%a "$d")" = "$(id -u):700" ] || exit 1
+done
+[ -f "$dir/idle" ] && [ ! -L "$dir/idle" ] && [ "$(cat "$dir/idle")" = true ] && echo safe to restart
+```
 
 **Conversation.** The current conversation ID goes to `session_id` beside the status
 file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
@@ -783,6 +821,11 @@ from that key's project; write tokens cannot read variables. The key is used onl
 when something reads a variable. If it is missing, the plugin warns and the SDK
 reads `LOGFIRE_API_KEY` as if no key were chosen. The **Variables API key** row
 sets it. The stock agent is named `pax`, the name its run spans carry.
+Each model request span records only the messages of its own request; the run
+span keeps the stored history, not what compaction or history processors sent.
+At most 512 finished spans wait for export, so a stalled exporter drops the
+oldest spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` sets another
+size, and a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` raises it to that.
 Content flags do not suppress all metadata: tool names and definitions may still
 be recorded. Logfire's usual scrubbing is enabled. Set `httpx` to `true` to
 instrument `httpx` and `httpx2` requests process-wide while this plugin is loaded.
@@ -813,10 +856,11 @@ port today, so the panel opens the live view in a window beside the web UI. The 
 `pydantic_ai_pax.builtin_plugins.logfire_live`.
 
 Agent runs and UI records nest under a `Pax session` root whose
-`agent_session_id` is the saved conversation ID. `/clear` selects a new root;
-`/resume` reuses that conversation's root if this plugin instance already opened
-it. Unloading the plugin ends its roots; reloading starts new traces with the
-same saved conversation IDs. A root is exported only when it ends, at exit, so a
+`agent_session_id` is the saved conversation ID. Leaving a conversation, with
+`/clear`, `/new` or `/resume`, ends its root unless another live session holds it;
+resuming it later opens a new root under the ended one, in the same trace, until
+`ROOT_LIFETIME`. Unloading the plugin ends its roots; reloading starts new traces
+with the same saved conversation IDs. A root is exported only when it ends, so a
 `Pax session opened` log under it carries its `agent_session_id` and email
 from the start. With `--resume`, the root opens before the conversation is
 chosen, so it is logged again with the saved ID once startup selects it.
@@ -1298,6 +1342,7 @@ settings using the former import paths are redirected to the new modules.
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
+| `plugin_loading` | `pydantic_ai_pax.builtin_plugins.plugin_loading` | `{}` | `load_plugin(name)`: loads a drop-in plugin the model wrote, through the `/plugins reload` path, with its tools callable from the next step and its instructions from the next prompt (appended, for a capability with only tools and instructions); asks first unless `/permissions full` with plan mode off, and a headless run denies a call that needs approval; see [Loading a plugin the model wrote](docs/reference.md#loading-a-plugin-the-model-wrote) |
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
@@ -1469,8 +1514,8 @@ folders row's **Change…** button asks the folder list, its edits, and the
 directory browser as dialogs in the page.
 
 `skill_folders` is a JSON list of [Agent Skills](docs/reference.md#agent-skills) folders,
-in precedence order. It defaults to `[".agents/skills", ".claude/skills",
-"~/.agents/skills", "~/.claude/skills"]`, including for saved `coder`
+in precedence order. It defaults to `["~/.agents/skills", "~/.claude/skills",
+".agents/skills", ".claude/skills"]`, including for saved `coder`
 declarations that omit it; `~/` means your home directory, a relative path is in
 the project, and `[]` turns skills off. Relative folders are searched in the
 launch directory and then in each directory above it, up to the git root,
@@ -1612,16 +1657,21 @@ the summariser's prompt. Only `ModelAPIError`, `FallbackExceptionGroup`, and
 propagate. With the experimental `background_compaction` on, the chain also gets harness's
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
-unloading the plugin cancels one still running. `/plugins disable compaction` turns automatic compaction,
-`/compact`, and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
+`ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
+can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
+(on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
+yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
+those provides it. `/plugins disable compaction` turns automatic compaction, `/compact`, and its context
+warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
-`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`, so the
-plugin reloads for the next turn. `/plugins configure compaction` edits its
-settings (`threshold` and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, and the experimental `background_compaction` and `background_start`; see the
-[reference](docs/reference.md#compacting-the-conversation)) and reloads it for the next turn. A
-declaration under the same name changes them too:
+`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
+so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
+and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
+`summarization_model`, `search_history`, and the experimental `background_compaction` and
+`background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
+for the next turn. A declaration under the same name changes them too:
 
 ```text
 /plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{"threshold": 0.7, "context_window": 200000}'
@@ -3123,7 +3173,7 @@ The ones people reach for:
 | `before_model_request` | just before the model is called; you can edit the request |
 | `before_tool_execute` | a tool is about to run; raise to stop it |
 | `after_tool_execute` | a tool has returned |
-| `tool_execute_error` | a tool raised |
+| `tool_execute_error` | a tool raised something Pax does not [report to the model](#tool-errors) |
 | `event` | every stream event, or only the classes you name |
 
 The full list and every signature are in the
@@ -3266,7 +3316,7 @@ in a test, unless you pass `submit_prompt=` to `PluginHost`.
 `host.append_to_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
 `False` when no editor holds a draft, as in a headless run, or when the draft is a `!` or `/` line.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.idle`, `host.process_idle`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3295,6 +3345,11 @@ prompt the keyboard does:
   a wake was signalled, and `False` when the host cannot wake an idle prompt: a headless `-p` run,
   a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
   before exposing tools or instructions that depend on waking an idle prompt.
+- `self.host.idle` is `True` only while nothing runs or waits in the session: no turn, command,
+  queued input, background `/fork`, or delegated task, so restarting it loses nothing.
+  `self.host.process_idle` is `True` only while every live session of the process is idle, as
+  restarting Pax needs. Nothing notifies a change; read them when needed. A `PluginHost` built
+  without `idle=` is always idle.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without
@@ -4091,14 +4146,14 @@ outside the shell gets an in-memory `Transcript` and a detached `Status`, so
 tests need no special case. The status row itself is Pax's; a plugin adds to it
 with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
 or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
-row prefixes the value with `>=`. While the main run waits on a subagent, the row
-shows that subagent's figures instead. These fields keep the main conversation's
+row prefixes the value with `>=`. While the main run waits on a sub-agent, the row
+shows that sub-agent's figures instead. These fields keep the main conversation's
 values meanwhile and show again when it settles. Plugin fragments stay with the
 main footer's `plugins` field, subject to its visibility and position.
 
 The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
-a subagent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
+a sub-agent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
 persists the locally observed live text time in `ModelResponse.metadata` under
 `clai2_last_text_at` only while `assistant_age` is enabled, without changing the
 response timestamp or provider payload. Disabling the field stops those writes
@@ -4571,13 +4626,17 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`,
-  `interrupt`, `full_screen`, and `ask_in_composer` act on
+  `idle`, `interrupt`, `full_screen`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
-  that session. Outside one, they act on the session that loaded the plugin, or the
-  oldest live session once that one has closed; a status segment, painted outside
-  any moment, sees that session too. Its other attributes, such as
-  `conversation`, `status`, and `console`, always belong to the session that loaded it
+  that session. Outside one, they act on the session that loaded the plugin; a status
+  segment, painted outside any moment, sees that session too. Its other attributes, such as
+  `conversation`, `status`, and `console`, belong to the session that loaded it. Once that one
+  closes, both move to the oldest live session holding the plugin, so a closed session is not kept.
+  While no live session holds it, `console`, `conversation`, `status`, `sessions`, and command
+  completion are detached: output to `console` is dropped, `conversation` is an empty `Transcript`,
+  and `sessions` is `None`. The routed attributes above and `default_model` then act on the oldest
+  live session outside a handled one. The next session to load the plugin takes them all back.
   (`TerminalAnswerer` follows the asking session's console automatically when given
   `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.
@@ -4611,6 +4670,7 @@ A `LiveSession` is one live session:
 | `forks` | its background `/fork` runs, oldest first, each a `ForkInfo` as `/forks` lists it |
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
+| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |

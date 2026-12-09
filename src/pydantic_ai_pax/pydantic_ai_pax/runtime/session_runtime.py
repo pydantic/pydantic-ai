@@ -12,9 +12,10 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
     nullcontext,
+    suppress,
 )
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Generic, TypeVar, cast
 
@@ -94,7 +95,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     bare_screen,
 )
-from pydantic_ai_pax.plugins.compatibility import agent_included
+from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
@@ -135,7 +136,13 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    folder_pax_picked,
+    needs_folder_trust,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -167,6 +174,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -285,10 +293,14 @@ def _attach_trust(
     status: Status,
     commands: Commands,
 ) -> None:
-    """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`."""
-    session.trust = process.trust_for(Path(session.workspace), initial=trust)
+    """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`.
+
+    A session whose agent, or a caller's plugins, chose its own workspace folder (see `needs_folder_trust`) gets
+    none: its workspace keeps the authority the agent declared, nobody is asked, and nothing says the folder is
+    untrusted. What Pax derives from the session's folder still gets the folder's saved decision, which `/trust`
+    shows and changes.
+    """
     session.resolve_trust = process.resolve_trust
-    status.trust = lambda: None if session.trust is None else session.trust.level
     commands.register(
         Command(
             name='trust',
@@ -297,12 +309,42 @@ def _attach_trust(
             complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
         )
     )
+    if not needs_folder_trust(
+        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
+    ):
+        session.folder_trust = process.trust_for(Path(session.workspace))
+        return
+    session.trust = process.trust_for(
+        trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder),
+        initial=trust,
+    )
+
+    # Shown only beside a folder the decision covers, as a resumed session can work outside the agent's workspace.
+    @cache
+    def scope_key(workspace: str) -> Path:
+        return trust_scope(Path(workspace)).key
+
+    status.trust = lambda: (
+        None
+        if session.trust is None or scope_key(session.workspace) != session.trust.scope.key
+        else session.trust.level
+    )
+
+
+PINNED_TRUST_NOTE = (
+    "Your agent's own workspace keeps the authority it declares; "
+    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+)
 
 
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
-    """`/trust` for `session`, whose folder `create_shell` always gave a trust decision; it reads the folder's names."""
-    assert session.trust is not None, 'create_shell sets the trust of every session it builds'
-    return await process.run_trust_command(session.trust, Path(session.workspace), args)
+    """`/trust` for `session`: its folder's decision, or for a pinned-root session, the one its derived workspaces get."""
+    if session.trust is None:
+        assert session.folder_trust is not None, '`_attach_trust` gives every session one or the other'
+        reply = await process.run_trust_command(session.folder_trust, Path(session.workspace), args)
+        return f'{reply}\n{PINNED_TRUST_NOTE}'
+    folder = trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder)
+    return await process.run_trust_command(session.trust, folder, args)
 
 
 def create_shell(
@@ -329,6 +371,7 @@ def create_shell(
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     trust: WorkspaceTrust | None = None,
+    agent_folder: Path | None = None,
 ) -> 'SessionRuntime[DepsT, OutputT]':
     """Build one session's runtime, without attaching terminal input in headless mode.
 
@@ -366,6 +409,7 @@ def create_shell(
         summary=summary,
         workspace=workspace,
     )
+    session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
@@ -652,10 +696,12 @@ def create_shell(
         status=status,
         enabled=load_plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
+        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
         wake=None if headless else (lambda: shell.wake()),
         can_wake=None if headless else (lambda: shell.can_wake),
+        idle=lambda: shell.idle,
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
         setting=context.setting,
@@ -689,6 +735,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -865,6 +912,16 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
     total = session_usage(messages, auxiliary=session.auxiliary_usage).total
     status.cost = total.cost
     status.cost_is_lower_bound = bool(total.unmeasured_requests)
+
+
+_DROPPED_SHOWN = 20
+_PREVIEW_CHARS = 200
+
+
+def _preview(text: str) -> str:
+    """One line of dropped input, cut to `_PREVIEW_CHARS`."""
+    line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
+    return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
 @dataclass(kw_only=True)
@@ -1074,7 +1131,24 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
-        """End this session's plugins and leave the process's live sessions."""
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        dropped = [
+            *((text, ' (steering)') for text in self.session.unread_steering),
+            *((entry.text, '') for entry in self._queued_prompts()),
+        ]
+        shown = self.process.live.shown_console
+        out = self.console if self.terminal is not None or shown is None else shown
+        where = '' if out is self.console else f' in session {self.session.conversation_id}'
+        if dropped:
+            lines = [
+                f'Input that never ran{where} is dropped:',
+                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
+            ]
+            if len(dropped) > _DROPPED_SHOWN:
+                lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
+            # Best-effort: a console that can't encode the preview must not keep the session from closing.
+            with suppress(UnicodeError, OSError):
+                out.print('\n'.join(lines), style=theme.color(theme.WARNING), markup=False, highlight=False)
         self.process.live.leaving(self)
         try:
             try:
@@ -1272,6 +1346,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.folder_trust = self.session.folder_trust
+        child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window
@@ -1547,6 +1623,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if terminal is not None:
             self.process.live.focused = self.live_session.id
             self.process.live.composer = not terminal.lines
+            self.process.live.shown_console = self.console
         self.bind(terminal.editor if terminal is not None else None)
         # Both now hold every image; each keeps those its own texts use, so none counts twice against the limit.
         self._retain_images()
@@ -1834,7 +1911,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
         configured = self._workspace_capabilities()
         try:
-            place = shell_line_workspace(configured, self.session.messages)
+            with self.session.shell_line_scope():
+                place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None

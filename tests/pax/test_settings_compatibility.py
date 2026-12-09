@@ -312,6 +312,8 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
     assert store.load().repo_context_global_file_paths == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
+    # Databases from before `workspace.untrusted_paths` lower only the defaults and submodules.
+    assert store.load().workspace_untrusted_paths == []
     assert store.overrides() == {'model': 'test', 'display.thinking': False}
     assert store.plugins() == [PluginSettings(id='notify', factory='notify', enabled=False, settings={'sound': False})]
     assert store.models() == []
@@ -696,6 +698,8 @@ def test_unknown_saved_settings_survive_edits(tmp_path: Path, key: str, value_js
         ('accounts.pool', '"off"'),
         ('repo_context.walk_up_roots', '["relative"]'),
         ('repo_context.autoload_symlink_roots', '["~other-user/shared"]'),
+        ('workspace.untrusted_paths', '[""]'),
+        ('workspace.untrusted_paths', '["bad\\u0000path"]'),
     ],
 )
 def test_invalid_known_settings_fail_without_data_loss(tmp_path: Path, key: str, value_json: str) -> None:
@@ -1436,6 +1440,59 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
 
 @pytest.mark.parametrize(
+    ('stored', 'supported', 'expected'),
+    [
+        ('{"threshold": 0.7}', True, False),
+        ('{"threshold": 0.7, "search_history": true}', True, True),
+        ('{"threshold": 0.7, "search_history": true}', False, False),
+    ],
+    ids=['saved-before-search-history', 'this-build', 'build-without-search-history'],
+)
+async def test_saved_search_history_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str,
+    supported: bool,
+    expected: bool,
+) -> None:
+    """A build lacking the feature drops a saved `search_history` and keeps the saved row intact."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
+                f'"settings": {stored}}}',
+            ),
+        )
+    if 'search_history' in stored:
+        store.save_plugin(store.plugins()[0], requires={'search_history': frozenset({'compaction-search-history'})})
+    saved = store.plugins()
+    if not supported:
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO(), width=200),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+    )
+
+    await loader.load_all()
+
+    [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert entry.loaded.plugin.settings.search_history is expected
+    assert entry.ignored == (
+        None
+        if supported
+        else 'compaction: ignored saved search_history (needs compaction-search-history); using defaults.'
+    )
+    assert store.plugins() == saved
+    await loader.close('exit')
+
+
+@pytest.mark.parametrize(
     ('stored', 'supported', 'titles'),
     [('{}', True, False), ('{"titles": true}', True, True), ('{"titles": true}', False, False)],
     ids=['saved-before-titles', 'this-build', 'build-without-titles'],
@@ -1961,6 +2018,7 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
         'repo_context.walk_up_roots': ['~', '/offline mount/projects'],
         'repo_context.autoload_symlink_roots': ['~/shared tooling', '/offline mount/instructions'],
         'repo_context.global_file_paths': ['~/.claude/CLAUDE.md', '/offline mount/global.md'],
+        'workspace.untrusted_paths': ['vendor-local', '~/code/shared'],
     }
     for key, value in saved.items():
         store.set(key, value)
@@ -2018,6 +2076,8 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
         ('repo_context.global_file_paths', ['relative/CLAUDE.md']),
         ('repo_context.global_file_paths', ['~another-user/CLAUDE.md']),
         ('repo_context.global_file_paths', ['/bad\x00path']),
+        ('workspace.untrusted_paths', ['   ']),
+        ('workspace.untrusted_paths', ['bad\x00path']),
     ],
 )
 def test_invalid_repo_context_boundary_writes_preserve_data(tmp_path: Path, key: str, value: JsonValue) -> None:

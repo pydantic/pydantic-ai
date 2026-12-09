@@ -114,6 +114,8 @@ def _compaction(
     instructions: str = SummarizingCompaction.instructions,
     tokenizer: Callable[[str], int] | None = None,
     summary_prompt: str = SummarizingCompaction.summary_prompt,
+    incremental: bool = True,
+    incremental_instruction: str | None = None,
     max_summary_tokens: int | None = None,
 ) -> SummarizingCompaction[None]:
     """A compaction that summarizes all of a history with *summarizer* when the next prompt is added."""
@@ -127,6 +129,8 @@ def _compaction(
         instructions=instructions,
         tokenizer=tokenizer,
         summary_prompt=summary_prompt,
+        incremental=incremental,
+        incremental_instruction=incremental_instruction,
         max_summary_tokens=max_summary_tokens,
     )
 
@@ -219,6 +223,17 @@ class TestSummarizingCompaction:
         # Every turn is summarized exactly once, oldest first.
         questions = [re.findall(r'question (\d+)', prompt) for prompt in summarizer.prompts]
         assert [int(index) for chunk in questions for index in chunk] == list(range(12))
+
+    async def test_the_incremental_instruction_applies_between_chunks_without_incremental(self) -> None:
+        summarizer = _Summarizer()
+        notes = 'Keep the list of open PRs current.'
+        agent = _agent(_compaction(summarizer, incremental=False, incremental_instruction=notes))
+
+        await agent.run('next', message_history=_turns(12))
+
+        assert len(summarizer.prompts) > 1
+        assert notes not in summarizer.prompts[0]
+        assert all(f'{notes}\n\n<previous-summary>' in prompt for prompt in summarizer.prompts[1:])
 
     async def test_the_caller_anchor_starts_the_chain(self) -> None:
         """An earlier compaction's summary is what the first chunk updates."""
