@@ -816,7 +816,7 @@ class TestAgentSpec:
         assert capability.native is True
         assert capability.max_results == 3
         assert capability.text_summary is True
-        assert capability.tools == ['web_search', 'get_page', 'deep_search']
+        assert capability.tools == ('web_search', 'get_page', 'deep_search')
         assert capability.include_domains == ['a.dev']
         assert capability.client is None
         assert capability.id == 'exa_search'

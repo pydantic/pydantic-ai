@@ -66,8 +66,11 @@ _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
 
 
-_NO_TOOLS: tuple[str, ...] = ()
-"""`SpendLimits.tools` when not passed."""
+class _NoTools(tuple[str, ...]):
+    """`SpendLimits.tools` when not passed: its own object, as every plain `()` is one."""
+
+
+_NO_TOOLS = _NoTools()
 
 
 @positional_args_deprecated('budgets', 'store', 'price', 'on_spend', 'on_unpriced', 'expose_tools', 'clock')

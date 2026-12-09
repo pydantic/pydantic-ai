@@ -272,7 +272,8 @@ EXA_DEFAULT_TOOLS: tuple[str, ...] = ('web_search', 'get_page')
 
 
 def exa_tools(owner: str, include_deep_search: bool | None, tools: Sequence[str], *, stacklevel: int) -> Sequence[str]:
-    """`tools`, checked, with the deprecated `include_deep_search` folded in: only `'deep_search'` is optional."""
+    """`tools`, checked and in canonical order, with the deprecated `include_deep_search` folded in: only `'deep_search'` is optional."""
+    available = (*EXA_DEFAULT_TOOLS, 'deep_search')
     tools = tools_from_flag(
         owner,
         'include_deep_search',
@@ -280,12 +281,12 @@ def exa_tools(owner: str, include_deep_search: bool | None, tools: Sequence[str]
         tools,
         default=EXA_DEFAULT_TOOLS,
         tool='deep_search',
-        available=(*EXA_DEFAULT_TOOLS, 'deep_search'),
+        available=available,
         stacklevel=stacklevel + 1,
     )
     if missing := [name for name in EXA_DEFAULT_TOOLS if name not in tools]:
         raise ValueError(f'{owner} always registers `web_search` and `get_page`; `tools` leaves out {missing}.')
-    return tools
+    return tuple(name for name in available if name in tools)
 
 
 class ExaSearchToolset(FunctionToolset[AgentDepsT]):

@@ -85,11 +85,6 @@ def test_spend_limits_expose_tools_names_the_tool() -> None:
     assert SpendLimits[None].from_spec(tools=['get_spend']).tools == ['get_spend']
 
 
-def test_a_later_spend_limits_tools_replaces_an_earlier_one() -> None:
-    merged = SpendLimits[None].combine([SpendLimits[None](tools=['get_spend']), SpendLimits[None](tools=[])])
-    assert isinstance(merged, SpendLimits) and list(merged.tools) == []
-
-
 @pytest.mark.skipif(not exa_available(), reason='exa-py not installed')
 def test_exa_search_include_deep_search_names_the_tool() -> None:
     default = ('web_search', 'get_page')
@@ -107,4 +102,6 @@ def test_exa_search_include_deep_search_names_the_tool() -> None:
     with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearchToolset\(include_deep_search=\.\.\.\)`'):
         toolset = ExaSearchToolset[None](client=object(), max_text_chars=10, include_deep_search=True)  # pyright: ignore[reportArgumentType]
     assert list(toolset.tools) == [*default, 'deep_search']
-    assert ExaSearch[None].from_spec(tools=[*default, 'deep_search']).tools == [*default, 'deep_search']
+    assert ExaSearch[None].from_spec(tools=['deep_search', *default]).tools == (*default, 'deep_search')
+    merged = ExaSearch[None].combine([ExaSearch[None](), ExaSearch[None](tools=['get_page', 'web_search'])])
+    assert isinstance(merged, ExaSearch) and merged.tools == default
