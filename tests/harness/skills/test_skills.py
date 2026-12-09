@@ -252,6 +252,21 @@ class TestSkills:
 
         assert run.instructions == _catalog('- alpha: Help with the task.', '- beta: Help with the task.')
 
+    async def test_run_level_skills_offering_the_same_skill_combine(self, tmp_path: Path) -> None:
+        """Two `Skills` a run is given that both offer a skill offer it once, as two on the agent do.
+
+        Before, each built its own capability for the skill in `for_run`, and the two collided on its id.
+        """
+        _write_skill(tmp_path / 'skills', 'alpha')
+        run = _Run()
+        agent: Agent[None, str] = Agent(_model(run, None))
+
+        await agent.run(
+            'go', capabilities=[Skills('skills'), Skills('skills')], workspace=LocalWorkspaceBackend(tmp_path)
+        )
+
+        assert run.instructions == _catalog('- alpha: Help with the task.')
+
     async def test_two_libraries_sharing_a_skill_name_collide(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'first', 'shared', description='First.')
         _write_skill(tmp_path / 'second', 'shared', description='Second.')
