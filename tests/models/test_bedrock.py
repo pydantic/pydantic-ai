@@ -10293,7 +10293,7 @@ async def test_bedrock_streamed_retry_with_drop_block_records_the_drop(
             raise ModelRetry('Check again.')
         return output
 
-    async def handle_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async def handle_events(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for _ in events:
             pass
 
