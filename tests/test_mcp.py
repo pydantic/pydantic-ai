@@ -127,6 +127,12 @@ with try_import() as imports_successful:
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai._mcp_compat import wire_name
+
+    # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
+    if _mcp_compat.MCP_SDK_V2:
+        from mcp.server.mcpserver import MCPServer
+    else:  # pragma: lax no cover
+        from mcp.server.fastmcp import FastMCP as MCPServer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
     from pydantic_ai.mcp import (
         _ENV_VAR_PATTERN,  # pyright: ignore[reportPrivateUsage]
         MCPError,
@@ -2746,14 +2752,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_log_level_warns_but_connects_when_server_has_no_set_level_handler(self):
         """A server with no `logging/setLevel` handler answers `-32601`; that must not abort setup."""
-        if MCP_SDK_V2:
-            from mcp.server.mcpserver import MCPServer
-
-            transport = FastMCPTransport(MCPServer('bare'))
-        else:  # pragma: lax no cover
-            from mcp.server.fastmcp import FastMCP as SDKFastMCP  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
-
-            transport = FastMCPTransport(SDKFastMCP('bare'))  # pyright: ignore[reportUnknownArgumentType]
+        transport = FastMCPTransport(MCPServer('bare'))  # pyright: ignore[reportUnknownArgumentType]
         toolset = MCPToolset(make_legacy_client(transport), log_level='warning')
         with pytest.warns(UserWarning, match='`log_level` was not applied'):
             async with toolset:
@@ -2770,8 +2769,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         monkeypatch.setattr(ClientSession, 'set_logging_level', reject)
         toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
         with pytest.raises(McpError, match='boom'):
-            async with toolset:
-                pass  # pragma: no cover
+            await toolset.__aenter__()
 
     async def test_log_level_warns_but_connects_on_modern_session(
         self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None
