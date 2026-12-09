@@ -127,7 +127,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.tool_retries` | `3` | Default retries per tool call. Explicit tool retry limits take precedence. |
 | `run.code_mode` | `true` | Fold tools into a sandboxed run_code that runs each statement while the model writes. Off, every tool is called natively. |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
-| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network; read-only asks before every file write and command. /permissions sets it. |
+| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -2585,7 +2585,9 @@ not the filesystem the file tools act on there.
   `edit_file`, `create_directory`, `shell`, or `run_code`, or an
   `.approval_required()` wrapper gating one of those writing tools without
   `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
-  the agent's own, or a plugin's) also mounts it read-only for that run.
+  the agent's own, or a plugin's) also mounts it read-only for that run, and so does
+  one with protected paths outside `full`, such as the session's under `auto`,
+  since `pathlib` could change Pax's settings without asking.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
   `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
   `command` filter) that may check or hide `read_file`, an `.approval_required()`
@@ -2725,9 +2727,9 @@ The mode is the `run.permissions` setting: `/permissions MODE` saves it as the d
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
 for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
-only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
+only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
-`read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
+`auto` and `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
 can be asked in, such as `pax -p` or a web session with questions turned off, uses harness
 [`DenyUnanswered`](../../../docs/harness/deny-unanswered.md): it denies the calls `Permissions` held, saying
 `/permissions full` lets them run, denies any other call that needs approval (such as an MCP tool's) with the
@@ -2736,6 +2738,20 @@ the run finishes. A session with the terminal picker or the web UI's approval ca
 sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), which gets `/permissions`
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
+
+Outside `full`, a change to Pax's own settings always asks, and only you can approve it, one call at a time
+(the question offers no **Approve for this session**): a file write to your
+[Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
+folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+repository's `.git/hooks/`, `.git/config` or worktree `config.worktree` (where `core.hooksPath` can move the hooks); a shell command
+that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
+`grep`; `pax config set` or `reset`, `pax --login`, and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
+which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
+`config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
+mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
+can be asked in denies them. Commands are matched by their words, so one that builds the path as it runs, such as
+`cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
+a sandbox. `full` lets these run too.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/sandbox`](#sandboxes-sandbox) conversation or, on Linux,

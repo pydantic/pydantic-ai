@@ -5,13 +5,15 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
 """
 
 import difflib
+import glob
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
@@ -44,11 +46,17 @@ from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
-    'auto': 'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first.',
+    'auto': (
+        'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first, '
+        "changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+    ),
     'read-only': 'Read only: every file write and command asks first.',
 }
 
@@ -57,6 +65,41 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+PROTECTED = "This may change Pax's own settings, which only you can approve."
+"""The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+
+_PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
+"""The names `pax` runs under: its commands, the deprecated ones, and their modules for `python -m`."""
+
+PROTECTED_COMMANDS = (
+    *(
+        f'{program} {change}'
+        for program in _PROGRAMS
+        for change in (
+            '--login',
+            'config set',
+            'config reset',
+            'plugins add',
+            'plugins enable',
+            'plugins disable',
+            'plugins remove',
+        )
+    ),
+    # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
+    'git config',
+    # They set config, such as an alias that runs `git config`, from an argument or the environment.
+    'git --config-env',
+    'GIT_CONFIG_COUNT',
+    # With `--template`, it copies hooks into an existing repository's `.git/hooks` without naming it.
+    'git init',
+    # They change where a later push goes, in `.git/config`, without naming it.
+    'git remote add',
+    'git remote set-url',
+    # It writes where the patch says, `.git/hooks/` included.
+    'git apply --unsafe-paths',
+)
+"""The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
+`.git/config`, which ask outside `full` like a write to them."""
 TOOL_UNANSWERED = (
     'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
 )
@@ -76,15 +119,50 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
 
 
+def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
+    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
+
+    The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
+    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
+    project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
+    Git config files, each as written and resolved.
+    """
+    # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
+    folder = config_dir()
+    directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
+    if store is not None:
+        directories.append(store.plugins_dir)
+    # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
+    directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    patterns = [form for directory in directories for form in _spellings(directory)]
+    if store is not None:
+        # The database's `-wal`, `-shm`, and `-journal` files too.
+        patterns += [f'{form}*' for form in _spellings(store.path)]
+    patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
+    # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
+    # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
+    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    return tuple(dict.fromkeys(patterns))
+
+
+def _spellings(path: Path) -> list[str]:
+    """`path` as written and with its links resolved, escaped for a glob."""
+    return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
+
+
 def session_permissions(
-    mode: Callable[[], PermissionMode],
+    mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, and its two backstops.
 
-    The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
-    `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
+    Outside `full`, `Permissions` asks before every change to `protected_paths(store)` and every
+    `PROTECTED_COMMANDS` command. The runtime keeps them for the session, so approvals remembered for its
+    conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
+    `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode())
+    permissions = Permissions[AgentDepsT](
+        lambda ctx: mode(), protected_paths=protected_paths(store), protected_commands=PROTECTED_COMMANDS
+    )
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
@@ -271,13 +349,17 @@ def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
 
 
 def approval_question(request: PermissionRequest) -> AskUserRequest:
-    """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it."""
+    """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it.
+
+    A change to Pax's own settings (`request.person_only`) is approved one call at a time, so it offers no
+    approval for the session.
+    """
     text = _question_text(request)
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
-    if not isinstance(request, _ToolCallRequest):
+    if not isinstance(request, _ToolCallRequest) and not request.person_only:
         options.append(
             QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
         )
@@ -355,12 +437,18 @@ def shown_in_full(request: PermissionRequest) -> bool:
     return len(_question_text(request)) <= _QUESTION_LENGTH
 
 
+def approval_reason(request: PermissionRequest) -> str:
+    """Why `request` asks, as the terminal and the web UI show it: `PROTECTED` for a change to Pax's own settings."""
+    return PROTECTED if request.person_only else request.reason
+
+
 def _question_text(request: PermissionRequest) -> str:
     if isinstance(request, _ToolCallRequest):
         return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
+    reason = approval_reason(request)
     if request.action == 'command':
-        return printable(f'{request.reason} Run this command?\n{request.subject}')
-    return printable(f'{request.reason} Write {request.subject}?')
+        return printable(f'{reason} Run this command?\n{request.subject}')
+    return printable(f'{reason} Write {request.subject}?')
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:
