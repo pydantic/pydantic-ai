@@ -418,8 +418,8 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
   included, and each answers dialogs on the others' tabs too. Attaching requires the same egress settings, so each
   interceptor applies the same policy. The run that launched Chrome keeps it open until the runs in its process that
-  attached to it end, but a run in another process loses its tab when the launching run ends. The download denial is the launching run's setting, which Chrome keeps
-  only while that run's connection is open.
+  attached to it end, but a run in another process loses its tab when the launching run ends. The download denial is
+  the launching run's setting, which Chrome keeps only while that run's connection is open.
 - Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
   commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
   each other's pages separate `user_data_dir`s, or none.
