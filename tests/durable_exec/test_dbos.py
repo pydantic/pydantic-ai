@@ -60,6 +60,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai._cancel import inherited_run_deadline
@@ -4207,7 +4208,7 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
     plain = build('dbos_raw_content_enqueue_plain')
     agent = build('dbos_raw_content_enqueue', DBOSDurability())
 
-    def seen(messages: list[ModelMessage]) -> tuple[list[str], list[Any]]:
+    def seen(messages: list[ModelMessage]) -> tuple[list[str], list[UserContent]]:
         attachments = [
             attachment.content
             for message in messages
@@ -4219,7 +4220,7 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
         return _user_prompts(messages), attachments
 
     @DBOS.workflow()
-    async def run_workflow() -> tuple[list[str], list[Any]]:
+    async def run_workflow() -> tuple[list[str], list[UserContent]]:
         return seen((await agent.run('run')).all_messages())
 
     # The repaired content goes with the tool result it belongs to; the enqueued prompt follows it.
