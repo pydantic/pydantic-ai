@@ -33,7 +33,6 @@ from pydantic_ai_harness.sub_agents import (
     SubAgent,
     SubAgents,
     TaskControl,
-    _toolset as sub_agents_toolset,
 )
 from tests.harness.sub_agents._background import (
     WORKER_CALLS,
@@ -488,6 +487,23 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
     assert replay.replay_failure is None
 
 
+_REFUSAL_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow:'
+"""The prefix of the `workflow.patched()` ID that marks a delegation refused over `max_calls` in workflow code.
+
+Histories store it, so it can't change without breaking their replay.
+"""
+
+
+def _answer_refusal_patch(monkeypatch: pytest.MonkeyPatch, answer: bool) -> None:
+    """Answer `workflow.patched()` for the over-budget refusal's patch without recording it; others go through."""
+    patched = workflow.patched
+
+    def fake(patch_id: str) -> bool:
+        return answer if patch_id.startswith(_REFUSAL_PATCH) else patched(patch_id)
+
+    monkeypatch.setattr(workflow, 'patched', fake)
+
+
 @pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
 async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
     client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
@@ -495,12 +511,12 @@ async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
     """Only a call the history marks is refused over `max_calls` in workflow code, without the delegate's activity.
 
     A history recorded before ran that activity, whose tool refused the call, so replaying it under this code must
-    schedule it too. Faking the probe off stands in for the code before the upgrade, which never called it; the
+    schedule it too. Answering the patch off stands in for the code before the upgrade, which never recorded it; the
     activity then runs on this code, where the tool doesn't refuse. Without the gate, replaying that history fails.
     Unsandboxed, so the fake reaches workflow code.
     """
     if not patched:
-        monkeypatch.setattr(sub_agents_toolset, '_refuses_over_budget_in_workflow', lambda ctx: False)
+        _answer_refusal_patch(monkeypatch, False)
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -544,7 +560,8 @@ async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
     assert replay.replay_failure is None
 
     if not patched:
-        monkeypatch.setattr(sub_agents_toolset, '_refuses_over_budget_in_workflow', lambda ctx: True)
+        # Answering the patch on without recording it stands in for refusing in workflow code with no gate.
+        _answer_refusal_patch(monkeypatch, True)
         replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
         assert isinstance(replay.replay_failure, NondeterminismError)
 

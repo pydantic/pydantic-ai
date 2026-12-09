@@ -19,10 +19,12 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     PrefixTools,
     PrepareTools,
+    ValidatedToolArgs,
     WrapperCapability,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import (
+    ApprovalRequired,
     ModelAPIError,
     ModelRetry,
     SkipToolExecution,
@@ -254,6 +256,23 @@ def _delegate_two_then_finish(first: str, second: str) -> FunctionModel:
         return ModelResponse(parts=[TextPart('all done')])
 
     return FunctionModel(model_fn)
+
+
+def _delegate_in_one_response(agent_name: str, tool_call_ids: list[str]) -> FunctionModel:
+    """A parent model that delegates to `agent_name` once per tool call ID in one response, then replies with text."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            args = {'agent_name': agent_name, 'task': 't'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=i) for i in tool_call_ids])
+        return ModelResponse(parts=[TextPart('all done')])
+
+    return FunctionModel(model_fn)
+
+
+async def _one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    """Run each tool call alone, in the order the model made them, keeping each definition's `metadata`."""
+    return [replace(tool_def, sequential=True) for tool_def in tool_defs]
 
 
 def _delegate_returns(result: Any) -> list[str]:
@@ -1276,7 +1295,7 @@ steer: decide\
         ],
     )
     async def test_a_delegation_refused_before_it_starts_does_not_use_a_max_calls_slot(
-        self, refused: dict[str, Any], reason: str
+        self, refused: dict[str, str | bool], reason: str
     ) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         args = [{'agent_name': 'worker', 'task': 't', **refused}, {'agent_name': 'worker', 'task': 't'}]
@@ -1314,7 +1333,7 @@ steer: decide\
         class Replay(AbstractCapability[object]):
             """Record the delegate tool's results, then return them in place of running it, as a durable replay does."""
 
-            recorded: dict[str, Any] = field(default_factory=dict[str, Any])
+            recorded: dict[str, object] = field(default_factory=dict[str, object])
             replaying: bool = False
             replayed: list[str] = field(default_factory=list[str])
 
@@ -1324,9 +1343,9 @@ steer: decide\
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
+                args: ValidatedToolArgs,
                 handler: WrapToolExecuteHandler,
-            ) -> Any:
+            ) -> object:
                 if self.replaying:
                     self.replayed.append(call.tool_call_id)
                     return self.recorded[call.tool_call_id]
@@ -1370,8 +1389,8 @@ steer: decide\
             skipped: bool = False
 
             async def before_tool_execute(
-                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-            ) -> dict[str, Any]:
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 if not self.skipped:
                     self.skipped = True
                     raise SkipToolExecution('skipped')
@@ -1385,14 +1404,72 @@ steer: decide\
         result = await parent.run('go')
         assert _delegate_returns(result) == ['skipped', 'W']
 
+    async def test_a_delegation_that_raises_a_retry_after_it_started_keeps_its_max_calls_slot(self) -> None:
+        def flaky(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise UnexpectedModelBehavior('child gave up')
+
+        worker = Agent(FunctionModel(flaky), name='worker')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)])],
+        )
+        result = await parent.run('go')
+        retries = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert len(retries) == 1
+        assert "Sub-agent 'worker' failed" in retries[0]
+        assert len(_delegate_returns(result)) == 1
+        assert "Delegate budget for 'worker' is exhausted" in _delegate_returns(result)[0]
+
+    async def test_a_delegation_another_capability_holds_for_approval_does_not_use_a_max_calls_slot(self) -> None:
+        @dataclass
+        class HoldFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'held':
+                    raise ApprovalRequired()
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_in_one_response('worker', ['held', 'run']),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), HoldFirst(), PrepareTools(_one_at_a_time)],
+        )
+        result = await parent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert _delegate_returns(result) == ['W']
+
+    async def test_a_delegation_that_forwards_its_childs_deferred_calls_keeps_its_max_calls_slot(self) -> None:
+        """The delegation started, so its slot stays used while the child's calls wait for the caller."""
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_in_one_response('approver', ['forwarded', 'refused']),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                SubAgents(agents=[SubAgent(deferring_agent('approver'), max_calls=1)], forward_deferred_calls=True),
+                PrepareTools(_one_at_a_time),
+            ],
+        )
+        result = await parent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        returns = _delegate_returns(result)
+        assert len(returns) == 1
+        assert "Delegate budget for 'approver' is exhausted" in returns[0]
+
     async def test_max_calls_is_charged_to_the_requested_delegate_when_another_capability_rewrites_it(self) -> None:
         """The charge is for the delegate the model asked for, before `before_tool_execute` redirects the call."""
 
         @dataclass
         class Redirect(AbstractCapability[object]):
             async def before_tool_execute(
-                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-            ) -> dict[str, Any]:
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 return {**args, 'agent_name': 'other'}
 
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
@@ -1406,7 +1483,10 @@ steer: decide\
         assert "Delegate budget for 'worker' is exhausted" in returns[1]
 
     async def test_a_prepare_callback_that_drops_tool_metadata_loses_the_max_calls_check(self) -> None:
-        """The budget finds the delegate tool by its `metadata`, so a callback that rebuilds the definition keeps it."""
+        """The budget finds the delegate tool by its `metadata`, so a callback that drops it bypasses `max_calls`.
+
+        A callback that rebuilds a definition must keep its `metadata`, as `dataclasses.replace` does.
+        """
 
         async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
             return [replace(tool_def, metadata=None) for tool_def in tool_defs]

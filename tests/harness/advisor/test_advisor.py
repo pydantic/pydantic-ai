@@ -4,16 +4,24 @@ import asyncio
 import re
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import AdvisorTool, Agent, RunContext, Tool, ToolDefinition
+from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, PrefixTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    ModelFallback,
+    NativeTool,
+    PrefixTools,
+    PrepareTools,
+    ValidatedToolArgs,
+)
 from pydantic_ai.exceptions import (
+    ApprovalRequired,
     ModelAPIError,
     SkipToolExecution,
     UnexpectedModelBehavior,
@@ -398,8 +406,8 @@ class TestAdvisor:
         @dataclass
         class SkipFirst(AbstractCapability[object]):
             async def before_tool_execute(
-                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-            ) -> dict[str, Any]:
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 if call.tool_call_id == 'skipped':
                     raise SkipToolExecution('skipped')
                 return args
@@ -429,6 +437,47 @@ class TestAdvisor:
         await agent.run('Ask twice.')
 
         assert tool_returns == ['skipped', 'advice']
+
+    async def test_a_call_another_capability_holds_for_approval_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class HoldFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'held':
+                    raise ApprovalRequired()
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='held'),
+                    ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                ]
+            )
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Advisor(advisor, max_uses=1), HoldFirst(), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert consultations == 1
 
     async def test_max_uses_resets_for_each_executor_request(self) -> None:
         advisor_calls = 0
