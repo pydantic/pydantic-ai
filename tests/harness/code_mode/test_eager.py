@@ -38,7 +38,6 @@ from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
-from pydantic_ai_harness.code_mode._eager import PUMP_KIND
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
@@ -679,7 +678,7 @@ class TestEagerCodeMode:
 
             # The pump is cancelled through its registry handle, before the retry step can run.
             assert cancelled.is_set()
-            assert ctx.in_flight.live(kind=PUMP_KIND) == ()
+            assert ctx.in_flight.live() == ()
             assert stale_calls == []
 
     async def test_incomplete_compound_statement_waits_until_it_is_closed(self):
@@ -960,11 +959,61 @@ class TestEagerCodeMode:
                 ],
             )
             await asyncio.wait_for(started.wait(), timeout=5)
-            [pump] = ctx.in_flight.live(kind=PUMP_KIND)
+            [pump] = ctx.in_flight.live()
             assert (pump.id, pump.on_end) == ('c1', 'cancel')
 
         assert cancelled.is_set()
         assert pump.state == 'cancelled'
+
+    async def test_a_later_pump_of_the_same_call_gets_its_own_id(self):
+        """A pump started after an earlier one of the same call settled has a suffixed ID, so it can't collide."""
+        first_started = asyncio.Event()
+        first_release = asyncio.Event()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def probe() -> str:
+            first_started.set()
+            await first_release.wait()
+            return 'one'
+
+        async def slow() -> None:
+            started.set()
+            await release.wait()
+
+        async with prepared_eager_toolset([Tool(probe), Tool(slow)]) as (capability, _, ctx, _):
+            first = 'await probe()\nx = 1\nx'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0,
+                        part=ToolCallPart(tool_name='run_code', args={'code': first}, tool_call_id='c1'),
+                    )
+                ],
+            )
+            await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [first_pump] = ctx.in_flight.live()
+            first_release.set()
+            await asyncio.wait_for(first_pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': first + '\nawait slow()\ny = 2\ny'}, tool_call_id='c1'
+                        ),
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [second_pump] = [work for work in ctx.in_flight.live() if work is not first_pump]
+            assert (first_pump.id, second_pump.id) == ('c1', 'c1#1')
+            release.set()
+            await asyncio.wait_for(second_pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
     async def test_late_restart_abandons_a_pump_held_by_a_non_cooperative_tool(self, monkeypatch: pytest.MonkeyPatch):
         """Discarding an in-flight call waits for the cancelled pump only within the budget.
