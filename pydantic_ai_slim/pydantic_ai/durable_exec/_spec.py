@@ -124,16 +124,20 @@ class DurabilityEngineSpec:
     [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop] to `False`.
     """
 
-    replays_orchestrator_code: bool = False
+    replays_orchestrator_code: bool = True
     """Whether the engine replays durable-container code and needs each replay to take the recorded path.
 
     This tells a capability that runs its own code in the durable container whether that code must not
     branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
     replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd,
-    and pgtask set it: each re-runs the container's code on recovery and matches its durable units to
-    the recorded ones by position, or for Absurd by name and occurrence count. Prefect keeps the
-    default because it caches task results by input rather than by position, and Render because a
+    and pgtask replay: each re-runs the container's code on recovery and matches its durable units to
+    the recorded ones by position, or for Absurd by name and occurrence count. Prefect sets it to
+    `False` because it caches task results by input rather than by position, and Render because a
     retried run starts over with no recorded progress.
+
+    `True` by default, the safe assumption for an engine that doesn't declare it: such code then
+    behaves as it does under every durable engine that replays. Set it to `False` only for an engine
+    that runs container code once.
     """
 
     thread_wakeable_loop: bool = True

@@ -78,8 +78,14 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Only the commands in `allowed_methods` can be sent; anything else is a retry naming the allowed ones. The
   defaults, `DEFAULT_ALLOWED_CDP_METHODS`, read and interact with the page through `Page`, `Runtime`, `DOM` and
   `Input` commands. They leave out `Browser.*` and `Target.*`, which reach beyond the tab, `Fetch.*` and
-  `Network.*`, which could lift the egress guard, and `DOM.setFileInputFiles` and `Input.dispatchDragEvent`,
-  which take host file paths.
+  `Network.*`, which could lift the egress guard, and `FILE_UPLOAD_CDP_METHODS`, the commands for file uploads
+  (`DOM.setFileInputFiles` sets a file input, `Page.setInterceptFileChooserDialog` intercepts the file chooser so one
+  can be set, `Input.dispatchDragEvent` drops files): a page can send an uploaded file anywhere it may reach. Add those
+  to `allowed_methods` to allow uploads, and check each call before it runs with `await uploads_outside(method, params,
+  root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
+  outside `root`. It follows symlinks, retries relative paths (Chrome resolves them against its host process's
+  directory) and paths holding a NUL, and counts a network path as outside without resolving it, since that would
+  contact its server.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
@@ -92,6 +98,34 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Downloads are denied.
 - Results come back whole. Under Code Mode they stay in the script; without it, add
   [Tool Output Limits](../tool_output_limits/) to cap what reaches the model.
+
+To allow uploads only from a workspace, refuse other files in a `before_tool_execute` hook (or raise
+`ApprovalRequired` instead, to let a person decide):
+
+```python {title="cdp_browser_uploads.py"}
+from pathlib import Path
+
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness import CDPBrowser
+from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, uploads_outside
+
+hooks = Hooks()
+
+
+@hooks.on.before_tool_execute(tools=['browser_cdp'])
+async def workspace_uploads_only(
+    ctx: RunContext, *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+) -> ValidatedToolArgs:
+    if outside := await uploads_outside(str(args.get('method')), args.get('params'), root=Path('workspace')):
+        raise ModelRetry(f'Upload only files from the workspace, not {", ".join(u.written for u in outside)}')
+    return args
+
+
+browser = CDPBrowser(allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS))
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[browser, hooks])
+```
 
 The tool allows three retries in a row, since CDP mistakes are common and the model corrects them from the message.
 

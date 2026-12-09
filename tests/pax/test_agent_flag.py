@@ -1,6 +1,7 @@
 """`pax --agent`: resolution, deps guard, spec files, CLI wiring, and the session-only plugin switch-off."""
 
 import importlib
+import inspect
 import io
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax import chat
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.cli import cli, headless
 from pydantic_ai_pax.cli.agent_import import import_agent
@@ -479,3 +481,24 @@ def test_import_agent_reports_a_bad_spec_file(
         (tmp_path / name).write_text(text, encoding='utf-8')
     with pytest.raises(error, match=message):
         import_agent(name)
+
+
+async def test_agent_to_cli_opens_pax_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Agent.to_cli()` calls Pax's real `chat` signature."""
+    calls: list[inspect.BoundArguments] = []
+
+    async def recorded(*args: object, **kwargs: object) -> None:
+        calls.append(inspect.signature(chat).bind(*args, **kwargs))
+
+    monkeypatch.setattr('pydantic_ai_pax.chat', recorded)
+    agent = Agent(TestModel())
+    await agent.to_cli()
+    assert [call.arguments for call in calls] == [
+        {
+            'agent': agent,
+            'deps': None,
+            'usage_limits': None,
+            'settings': Settings(model=None, code_mode=False, session_namer=False),
+            'load_plugins': False,
+        }
+    ]
