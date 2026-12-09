@@ -73,6 +73,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # already makes `None` mean "not available here". `_run_held_toolsets` is the same: a unit may run
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit.
+# `_inner_calls` records the calls a tool makes through `call_tool` on the run's `tool_manager`, so a tool
+# running inside a unit can't make any, and `call_tool` says so.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -84,6 +86,7 @@ _NONE_UNLESS_ATTACHED = (
     '_run_capabilities_by_id',
     '_run_held_toolsets',
     '_dispatched_tool_name',
+    '_inner_calls',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,

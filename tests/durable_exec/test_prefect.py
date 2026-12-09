@@ -160,8 +160,14 @@ from pydantic_ai.realtime import (
     RealtimeSession,
     WebRTCSession,
 )
-from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolAnnotations, ToolDefinition
+from pydantic_ai.tool_manager import ToolManager, _InnerCalls  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.tools import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    ToolAnnotations,
+    ToolApproved,
+    ToolDefinition,
+)
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets._instruction_collection import flatten_instruction_contributions, make_contribution
@@ -3556,6 +3562,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
+        '_inner_calls',  # so keys of tools that call no tools don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -3601,6 +3608,11 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        _inner_calls=_InnerCalls(
+            ToolCallPart('gate', {}, tool_call_id='call-id'),
+            results={'call-id:1': ToolApproved()},
+            metadata={'call-id:1': {'approved_by': 'ops'}},
+        ),
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3646,6 +3658,10 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                '_inner_calls': (
+                    {'call-id:1': {'override_args': None, 'kind': 'tool-approved'}},
+                    {'call-id:1': {'approved_by': 'ops'}},
+                ),
             }
         }
     )
@@ -7283,3 +7299,24 @@ def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowe
     assert 'description_authority' not in operator_key
     assert lowered_key['description_authority'] == 'none'
     assert {key: value for key, value in lowered_key.items() if key != 'description_authority'} == operator_key
+
+
+def test_a_tool_that_calls_no_tools_and_a_return_without_inner_calls_key_as_before() -> None:
+    """Keys stay what they were before the fields existed; a tool that calls tools and the calls it made key apart."""
+    from pydantic_ai.durable_exec.prefect._cache_policies import (
+        _strip_cache_excluded_fields,  # pyright: ignore[reportPrivateUsage]
+    )
+    from pydantic_ai.messages import InnerToolCall, ToolCallPart, ToolReturnPart
+
+    tool_def = ToolDefinition(name='tool', description='Do it')
+    plain_def_key = _strip_cache_excluded_fields(tool_def)
+    calling_def_key = _strip_cache_excluded_fields(replace(tool_def, calls_tools=True))
+    assert 'calls_tools' not in plain_def_key
+    assert calling_def_key['calls_tools'] is True
+
+    part = ToolReturnPart(tool_name='tool', content='done', tool_call_id='call')
+    inner = InnerToolCall(parent_tool_call_id='call', call=ToolCallPart('other', {}, tool_call_id='call:1'))
+    plain_part_key = _strip_cache_excluded_fields(part)
+    calling_part_key = _strip_cache_excluded_fields(replace(part, inner_calls=[inner]))
+    assert 'inner_calls' not in plain_part_key
+    assert calling_part_key['inner_calls'][0]['call']['tool_call_id'] == 'call:1'

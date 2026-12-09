@@ -9447,3 +9447,69 @@ async def test_dbos_failed_attempt_timing_survives_a_replay(
     handle = await DBOS.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
     assert await handle.get_result() == recorded
     assert len(calls) == (1 if capability == 'fallback' else 2)
+
+
+def _gated_docs_toolset() -> AbstractToolset[None]:
+    from pydantic_ai.toolsets import FunctionToolset
+    from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
+
+    toolset = FunctionToolset[None](id='gated_docs')
+
+    @toolset.tool_plain(requires_approval=True)
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return f'found {query}'
+
+    return DefinitionAuthorityToolset(toolset, authority='none')
+
+
+def _gated_docs_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        args = {'tool_name': 'lookup', 'args_json': '{"query": "x"}'}
+        return ModelResponse(parts=[ToolCallPart('call_gated_docs_tool', args, tool_call_id='gate')])
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+gated_docs_agent = Agent(
+    FunctionModel(_gated_docs_model, profile=ModelProfile(supports_inline_system_prompts=True)),
+    name='gated_docs_agent',
+    toolsets=[_gated_docs_toolset()],
+    output_type=[str, DeferredToolRequests],
+    capabilities=[DBOSDurability()],
+)
+
+
+async def test_dbos_a_gated_tool_needing_approval_defers_the_run_and_runs_through_its_gate_on_resume(
+    dbos: DBOS,
+) -> None:
+    """The gate tool runs in the workflow, and the tool it calls runs as its own step once approved."""
+
+    @DBOS.workflow()
+    async def run_agent(
+        message_history: list[ModelMessage] | None, results: DeferredToolResults | None
+    ) -> tuple[str | DeferredToolRequests, list[ModelMessage]]:
+        result = await gated_docs_agent.run(
+            None if message_history else 'Hi', message_history=message_history, deferred_tool_results=results
+        )
+        return result.output, result.all_messages()
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        first, history = await run_agent(None, None)
+    assert isinstance(first, DeferredToolRequests)
+    assert [(call.tool_name, call.tool_call_id) for call in first.approvals] == [('lookup', 'gate:1')]
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        second, history = await run_agent(history, DeferredToolResults(approvals={'gate:1': True}))
+    assert second == 'Done.'
+    [gate_return] = [
+        part
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert (gate_return.tool_call_id, gate_return.content) == ('gate', 'found x')
+    assert gate_return.inner_calls is not None
+    assert [(inner.call.tool_call_id, inner.result and inner.result.content) for inner in gate_return.inner_calls] == [
+        ('gate:1', 'found x')
+    ]

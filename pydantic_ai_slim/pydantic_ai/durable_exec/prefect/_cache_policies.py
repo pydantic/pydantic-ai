@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelResponse,
     RunInstructionSource,
+    ToolReturnPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -189,6 +190,14 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool that calls other tools runs again on resume, with the results supplied for the calls it made then, and
+        # what it returns depends on them: an approval and a denial of the same call must not share an entry.
+        # Projected only while such a tool runs, so other keys are unchanged.
+        **(
+            {'_inner_calls': (dict(inner_calls.results), dict(inner_calls.metadata))}
+            if (inner_calls := value.__dict__.get('_inner_calls')) is not None
+            else {}
+        ),
     }
 
 
@@ -238,6 +247,21 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
+def _default_tool_definition_fields(tool_def: ToolDefinition) -> frozenset[str]:
+    """The fields of `tool_def` added after keys were first made, left out while at their defaults.
+
+    Keys then stay what they were before each field was added; a set or lowered value stays in the key.
+    """
+    fields: set[str] = set()
+    if tool_def.annotations is None:
+        fields.add('annotations')
+    if tool_def.description_authority == 'operator':
+        fields.add('description_authority')
+    if not tool_def.calls_tools:
+        fields.add('calls_tools')
+    return frozenset(fields)
+
+
 def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
     excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_framework else frozenset()
@@ -257,12 +281,11 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        # Left out while unset, so keys stay what they were before the field was added.
-        excluded_fields |= {'annotations'}
-    if isinstance(obj, ToolDefinition) and obj.description_authority == 'operator':
-        # Left out while it's the default, for the same reason; a lowered one stays in the key.
-        excluded_fields |= {'description_authority'}
+    if isinstance(obj, ToolDefinition):
+        excluded_fields |= _default_tool_definition_fields(obj)
+    if isinstance(obj, ToolReturnPart) and obj.inner_calls is None:
+        # Left out while unset, for the same reason.
+        excluded_fields |= {'inner_calls'}
     return excluded_fields
 
 
