@@ -114,10 +114,9 @@ def published_parameters(
         properties = keyword_form['properties']
         assert is_str_dict(properties)
         return set(properties)
-    if any(form.get('$ref') == f'#/$defs/short_spec_{name}' for form in forms):
-        [parameter] = [p.name for p in inspect.signature(target).parameters.values() if p.kind not in _VARIADIC]
-        return {parameter}
-    return set()
+    assert any(form.get('$ref') == f'#/$defs/short_spec_{name}' for form in forms), f'`{name}` publishes no form'
+    [parameter] = [p.name for p in inspect.signature(target).parameters.values() if p.kind not in _VARIADIC]
+    return {parameter}
 
 
 class _Instances:

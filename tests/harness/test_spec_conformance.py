@@ -34,7 +34,6 @@ from ..spec_conformance import (
     JsonSchema,
     check_capability_forms_load,
     check_capability_parameters,
-    published_parameters,
 )
 from .capability_cases import HARNESS_CAPABILITY_PACKAGES
 
@@ -212,7 +211,3 @@ def test_subclass_keeps_the_from_spec_it_defines():
     loaded = Grandchild.from_spec()
     assert isinstance(loaded, Grandchild)
     assert loaded.description == 'own'
-
-
-def test_a_class_with_no_published_form_publishes_no_parameters():
-    assert published_parameters(AskUser, 'AskUser', [], {}) == set()
