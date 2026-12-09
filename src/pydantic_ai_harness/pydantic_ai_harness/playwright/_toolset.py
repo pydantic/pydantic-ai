@@ -1920,6 +1920,10 @@ class PlaywrightBrowserSession:
         variable does not count, since Chromium ignores it. The system settings are read directly because
         `urllib.request.getproxies` skips them whenever any `*_proxy` variable is set, `NO_PROXY` included.
 
+        A proxy set any other way, such as a PAC script, a Linux desktop setting, `socks_proxy` alone, or a SOCKS-only
+        macOS system setting under Python 3.11, isn't detected: the browser still connects through the local proxy,
+        so a host it can reach only through that proxy fails.
+
         The proxy applies the private-address block to every address it dials, so a name that resolved to a public
         address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
         explicitly, so loopback and link-local hosts go through the proxy whatever
