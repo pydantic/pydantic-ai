@@ -134,6 +134,8 @@ class FakeChrome:
     """The profile preferences each launch found, which are gone once the profile is removed."""
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
+    signalled_groups: list[int] = field(default_factory=list[int])
+    """Every `killpg` call, including those for a group already gone."""
     _ws: ServerConnection | None = None
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     _verdict_events: dict[str, tuple[anyio.Event, list[str]]] = field(
@@ -164,6 +166,7 @@ class FakeChrome:
         """Replaces `os.killpg`: an exited Chrome has no group left to signal, as on Linux."""
         process = next(p for p in self.processes if p.pid == pgid)
         assert sig == signal.SIGKILL
+        self.signalled_groups.append(pgid)
         if process.returncode is not None:
             raise ProcessLookupError(pgid)
         self.killed_groups.append(pgid)

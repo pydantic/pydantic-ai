@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from itertools import islice
-from typing import Literal
+from typing import Literal, assert_never
 
 import anyio
 from PIL import Image
@@ -436,15 +436,20 @@ class LivePrompt:
         if self.queue_key(key, data):
             self.paint()
             return
+        bindings = self.bindings()
         width, height = self.console.size
-        if self.questions.menu is not None and (key == 'f2' or self.questions.focused) and min(width, height) < 6:
+        if (
+            self.questions.menu is not None
+            and (bindings.action(key) == 'question' or self.questions.focused)
+            and min(width, height) < 6
+        ):
             # Below six rows a focused question cannot show its choice, so no key may choose one unseen.
             self.questions.focused = False
             self.notice = 'Enlarge the terminal to review the question; nothing was chosen.'
             self.paint()
             return
         if self.questions.feed(
-            key, data, draft=self.buffer, bindings=self.bindings(), queue=lambda: self.accept(follow_up=True)
+            key, data, draft=self.buffer, bindings=bindings, queue=lambda: self.accept(follow_up=True)
         ):
             self.paint()
             return
@@ -480,11 +485,11 @@ class LivePrompt:
         """Visible queue actions keep an entry identity, never a position that can race turn completion."""
         if self._delivery_choice:
             return self.delivery_key(key, data)
-        if key == 'f4':
+        if self.bindings().action(key) == 'queue':
             self._queue_open = not self._queue_open
             self._queue_selected = next(iter(self.runnable_prompts()), None)
             self._queue_armed = False
-            # A key that closes the panel reaches the editor, so it must not confirm a question focused before F4.
+            # A key that closes the panel reaches the editor, so it must not confirm a question focused before queue actions.
             self.questions.focused = self.questions.routing = False
             asyncio.get_running_loop().call_soon(self.arm_queue)
             return True
@@ -536,7 +541,7 @@ class LivePrompt:
     def queue_entry_key(self, key: str) -> bool:
         """Apply an explicit action only while the selected entry is still runnable; other keys close the panel.
 
-        A key the panel does not handle falls through to the editor, so typing after F4 keeps its letters.
+        A key the panel does not handle falls through to the editor, so typing after opening queue actions keeps its letters.
         """
         entries = self.runnable_prompts()
         entry = self._queue_selected
@@ -660,10 +665,6 @@ class LivePrompt:
                 return 'toggle plan mode'
             case 'tab' | 'backtab':
                 return 'complete'
-            case 'f2':
-                return 'focus question' if self.questions.menu is not None else 'no pending question'
-            case 'f4':
-                return 'queue actions'
             case 'ctrl-n':
                 return 'steer oldest queued prompt'
             case _:
@@ -680,7 +681,9 @@ class LivePrompt:
                         return 'choose save delivery'
                     case 'question':
                         return self.questions.hint(
-                            send_label=self.key_label('send'), newline_label=self.key_label('newline')
+                            send_label=self.key_label('send'),
+                            newline_label=self.key_label('newline'),
+                            question_label=self.key_label('question'),
                         )
                     case 'choose':
                         return 'choose delivery'
@@ -700,6 +703,12 @@ class LivePrompt:
                 return 'steer' if self.interrupts.active else 'send'
             case 'newline':
                 return 'newline'
+            case 'question':
+                return 'focus question' if self.questions.menu is not None else 'no pending question'
+            case 'queue':
+                return 'queue actions'
+            case _:
+                assert_never(action)
 
     def send_route(self) -> SendRoute:
         """Whether Send saves, answers, or delivers this draft, and when."""
@@ -1158,7 +1167,11 @@ class LivePrompt:
             return self.delivery_frame(width=width, height=height)
         if self.questions.focused:
             rows = self.questions.rows(
-                width=width, height=height, send_label=self.key_label('send'), newline_label=self.key_label('newline')
+                width=width,
+                height=height,
+                send_label=self.key_label('send'),
+                newline_label=self.key_label('newline'),
+                question_label=self.key_label('question'),
             )
             # A focused question the composer frame would cut takes the frame, so its chosen row stays visible.
             if len(rows) > height - 6 - (self._editing is not None):
@@ -1219,6 +1232,7 @@ class LivePrompt:
                 height=height,
                 send_label=self.key_label('send'),
                 newline_label=self.key_label('newline'),
+                question_label=self.key_label('question'),
             )
         )
         panel = [truncate(row, width) + reset for row in self.panel(self.spinner().frame(self.clock()))]
@@ -1320,7 +1334,11 @@ class LivePrompt:
             save = 'choose delivery' if self.send_route() == 'choose-save' else 'save'
             return [f'{send} to {save}', 'Esc to stop editing', 'Clear it to remove']
         if self.questions.menu is not None:
-            return [self.questions.hint(send_label=send, newline_label=self.key_label('newline'))]
+            return [
+                self.questions.hint(
+                    send_label=send, newline_label=self.key_label('newline'), question_label=self.key_label('question')
+                )
+            ]
         if not (self.queued_messages or self.buffer.text.strip()):
             return []
         route = self.send_route()
@@ -1340,11 +1358,14 @@ class LivePrompt:
             action = 'Choose delivery' if self.send_route() == 'choose-save' else 'Save/requeue'
             return f'{send}: {action} - Esc: Stop editing - {steer}: Steer/send - Clear to remove'
         if self.questions.menu is not None:
-            return self.questions.hint(send_label=send, newline_label=newline)
+            return self.questions.hint(
+                send_label=send, newline_label=newline, question_label=self.key_label('question')
+            )
+        queue = self.key_label('queue')
         if self.queued_messages:
-            return f'F4 Queue: Edit / Remove / Steer / Delivery - {newline} newline - /input setup'
+            return f'{queue} Queue: Edit / Remove / Steer / Delivery - {newline} newline - /input setup'
         action = self.binding_action('send')
-        return f'{send}: {action} - F4 Delivery - {newline} newline - /input'
+        return f'{send}: {action} - {queue} Delivery - {newline} newline - /input'
 
     def _footer(self, width: int, *, muted: str) -> str:
         """The bottom row: the history search, or else a notice or the toolbar, with the queue's length."""
