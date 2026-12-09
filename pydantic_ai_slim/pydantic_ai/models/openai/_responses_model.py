@@ -1656,7 +1656,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if server_computer_calls is None:
             previous_response_id, new_messages, server_computer_calls = None, messages, {}
         server_tool_search_call_ids = (
-            self._server_stored_tool_search_call_ids(messages, new_messages) if previous_response_id else set[str]()
+            self._server_stored_tool_search_call_ids(messages, new_messages)
+            if previous_response_id or conversation_id
+            else set[str]()
         )
         messages = new_messages
         if not sends_effort_changes:

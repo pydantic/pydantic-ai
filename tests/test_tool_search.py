@@ -193,7 +193,12 @@ with try_import() as openai_available:
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
+    from .models.mock_openai import (
+        MockOpenAIResponses,
+        get_mock_responses_kwargs,
+        response_message,
+        with_history_digests,
+    )
 
 with try_import() as google_available:
     import google.genai  # pyright: ignore[reportUnusedImport]  # noqa: F401
@@ -5023,6 +5028,96 @@ async def test_openai_execution_client_chained_round_trip(
             }
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('chain', 'call_item_id', 'result_call_id', 'expected_type'),
+    [
+        pytest.param(
+            'previous_response_id', 'tsc_abc', 'search-a', 'tool_search_output', id='previous-response-held-call'
+        ),
+        pytest.param(
+            'previous_response_id', 'tsc_abc', 'other-call', 'function_call_output', id='previous-response-no-call'
+        ),
+        pytest.param(
+            'previous_response_id',
+            'fc_abc',
+            'search-a',
+            'function_call_output',
+            id='previous-response-call-stored-as-function-call',
+        ),
+        pytest.param('conversation_id', 'tsc_abc', 'search-a', 'tool_search_output', id='conversation-held-call'),
+        pytest.param('conversation_id', 'tsc_abc', 'other-call', 'function_call_output', id='conversation-no-call'),
+    ],
+)
+async def test_chained_client_tool_search_result_promotes_only_for_a_held_call(
+    allow_model_requests: None,
+    chain: Literal['previous_response_id', 'conversation_id'],
+    call_item_id: str,
+    result_call_id: str,
+    expected_type: str,
+) -> None:
+    """A chained request trims the stored `tool_search_call`, so only a result whose id matches it is promoted.
+
+    A unit test because the matching rule is about which ids the request knows, which a recording of
+    the matching case alone would not pin; the round trip itself is recorded in
+    `test_openai_execution_client_chained_round_trip`.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a', id=call_item_id)],
+            provider_name='openai',
+            provider_response_id='resp_1',
+            provider_details={'conversation_id': 'conv_1'},
+        ),
+        ModelRequest(parts=[ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id=result_call_id)]),
+    ]
+    settings = (
+        OpenAIResponsesModelSettings(openai_previous_response_id='auto', openai_store=True)
+        if chain == 'previous_response_id'
+        else OpenAIResponsesModelSettings(openai_conversation_id='conv_1', openai_store=True)
+    )
+    corpus_tool = ToolDefinition(name='get_weather', defer_loading=True, with_native=ToolSearchTool.kind)
+
+    await model.request(
+        with_history_digests(history),
+        settings,
+        ModelRequestParameters(function_tools=[corpus_tool], native_tools=[ToolSearchTool(optional=True)]),
+    )
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item['type'] for item in request_kwargs['input']] == [expected_type]
+
+
+async def test_chained_client_tool_search_result_needs_active_tool_search(allow_model_requests: None) -> None:
+    """Without tool search on the request, a result whose call the server holds stays a `function_call_output`.
+
+    A unit test because no single recorded run holds a `tool_search_call` yet sends no tool search tool: it takes
+    history from a run that had one, continued on a request that doesn't.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a')],
+            provider_name='openai',
+            provider_response_id='resp_1',
+        ),
+        ModelRequest(parts=[ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='search-a')]),
+    ]
+
+    await model.request(
+        with_history_digests(history),
+        OpenAIResponsesModelSettings(openai_previous_response_id='auto', openai_store=True),
+        ModelRequestParameters(),
+    )
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item['type'] for item in request_kwargs['input']] == ['function_call_output']
 
 
 @pytest.mark.vcr
