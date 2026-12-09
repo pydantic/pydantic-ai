@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import sys
 import types
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import anyio
 import pytest
@@ -24,18 +24,22 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
     ModelRetry,
+    TemplateStr,
     TextPart,
     ToolCallPart,
     __version__,
     _display,
     _version_check,
 )
-from pydantic_ai.agent import WrapperAgent
+from pydantic_ai.agent import AbstractAgent, EventStreamHandler, WrapperAgent
 from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -54,6 +58,7 @@ with try_import() as imports_successful:
         ask_agent,
         cli,
         cli_agent,
+        cli_exit,
         format_usage,
         handle_slash_command,
         run_chat,
@@ -72,6 +77,12 @@ def blockbuster_excluded_modules() -> tuple[str, ...]:
 
 
 @pytest.fixture(autouse=True)
+def no_pax(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Agent.to_cli()` opens Pax when it is installed; these tests cover `clai`."""
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', None)
+
+
+@pytest.fixture(autouse=True)
 def reset_sniffio_cvar() -> Iterator[None]:
     # The anyio pytest plugin sets `current_async_library_cvar` to 'asyncio' at session
     # start and the value leaks into sync tests, causing `anyio.run` to refuse to start.
@@ -84,6 +95,17 @@ def reset_sniffio_cvar() -> Iterator[None]:
 
 def test_cli_version(capfd: CaptureFixture[str]):
     assert cli(['--version']) == 0
+    assert capfd.readouterr().out.startswith('clai - Pydantic AI CLI')
+
+
+def test_cli_exit_warns_deprecated(capfd: CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sys, 'argv', ['clai', '--version'])
+    with (
+        pytest.warns(PydanticAIDeprecationWarning, match=r'^`clai` .* `uv tool install pydantic-ai-pax` and run `pax`'),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli_exit()
+    assert exc_info.value.code == 0
     assert capfd.readouterr().out.startswith('clai - Pydantic AI CLI')
 
 
@@ -2051,3 +2073,132 @@ def test_auto_suggest_completes_a_slash_command():
 def test_auto_suggest_falls_back_to_history_for_a_non_command():
     """Text matching no slash command leaves the history suggestion in place — here, none."""
     assert CustomAutoSuggest(['/exit']).get_suggestion(Buffer(), Document('hello')) is None
+
+
+class _OpaqueAgent(AbstractAgent[None, str]):
+    """An agent that is neither `Agent` nor `WrapperAgent`; `to_cli()` touches none of its members."""
+
+    @property
+    def model(self) -> Model | KnownModelName | str | None:
+        raise NotImplementedError
+
+    @property
+    def name(self) -> str | None:
+        raise NotImplementedError
+
+    @name.setter
+    def name(self, value: str | None) -> None:
+        raise NotImplementedError
+
+    @property
+    def description(self) -> str | None:
+        raise NotImplementedError
+
+    @description.setter
+    def description(self, value: TemplateStr[None] | str | None) -> None:
+        raise NotImplementedError
+
+    @property
+    def deps_type(self) -> type:
+        raise NotImplementedError
+
+    @property
+    def output_type(self) -> OutputSpec[str]:
+        raise NotImplementedError
+
+    @property
+    def event_stream_handler(self) -> EventStreamHandler[None] | None:
+        raise NotImplementedError
+
+    @property
+    def toolsets(self) -> Sequence[AbstractToolset[None]]:
+        raise NotImplementedError
+
+    def iter(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def override(self, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def __aenter__(self) -> AbstractAgent[None, str]:
+        raise NotImplementedError
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    'agent',
+    [Agent(TestModel()), _OpaqueAgent()],
+    ids=['agent', 'opaque'],
+)
+async def test_agent_to_cli_opens_pax(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, agent: AbstractAgent[None, str]
+):
+    """Pax opens the agent as `pax --agent` does: no plugins, code mode off."""
+    pax_chat = mocker.AsyncMock()
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=pax_chat))
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax.config', types.SimpleNamespace(Settings=dict))
+    await agent.to_cli(usage_limits=UsageLimits(request_limit=3))
+    pax_chat.assert_awaited_once_with(
+        agent,
+        deps=None,
+        usage_limits=UsageLimits(request_limit=3),
+        settings={'model': None, 'code_mode': False, 'session_namer': False},
+        load_plugins=False,
+    )
+
+
+async def test_agent_to_cli_raises_a_broken_pax(monkeypatch: pytest.MonkeyPatch):
+    """Only a missing Pax selects `clai`; a Pax that fails to import raises."""
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=None))
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax.config', None)
+    with pytest.raises(ModuleNotFoundError):
+        await Agent(TestModel()).to_cli()
+
+
+def _pax_unused(name: str) -> Never:
+    raise AssertionError(f'Pax was imported: {name}')  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        {'message_history': []},
+        {'model': 'test'},
+        {'model_settings': {'temperature': 0}},
+        {'prog_name': 'assistant'},
+    ],
+)
+async def test_agent_to_cli_keeps_clai(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]):
+    """Arguments Pax has no equivalent for keep the `clai` chat, without importing Pax."""
+    pax = types.ModuleType('pydantic_ai_pax')
+    pax.__getattr__ = _pax_unused
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', pax)
+    mock_run_chat = mocker.patch('pydantic_ai._cli.run_chat')
+    await Agent(TestModel()).to_cli(**kwargs)
+    mock_run_chat.assert_awaited_once()
+    assert kwargs.items() <= mock_run_chat.call_args.kwargs.items()
+
+
+@pytest.mark.parametrize(
+    'wrap, override',
+    [
+        (False, {'capabilities': []}),
+        (True, {'capabilities': []}),
+        (False, {'model': 'test'}),
+        (False, {'model_settings': {'temperature': 0}}),
+    ],
+)
+async def test_agent_to_cli_keeps_clai_while_overridden(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, wrap: bool, override: dict[str, Any]
+):
+    """Pax reads the agent's own model and capabilities, so an active override keeps the `clai` chat."""
+    pax = types.ModuleType('pydantic_ai_pax')
+    pax.__getattr__ = _pax_unused
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', pax)
+    mock_run_chat = mocker.patch('pydantic_ai._cli.run_chat')
+    agent = Agent(TestModel())
+    with agent.override(**override):
+        await (WrapperAgent(agent) if wrap else agent).to_cli()
+    mock_run_chat.assert_awaited_once()
