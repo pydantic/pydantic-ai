@@ -32,6 +32,8 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     ToolReturnPart,
     UserContent,
+    _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
+    _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
@@ -489,14 +491,15 @@ def _split_by_placement(
 _RUN_CODE_ADAPTER = TypeAdapter(_RunCodeArgs)
 _RUN_CODE_JSON_SCHEMA = _RUN_CODE_ADAPTER.json_schema()
 _RUN_CODE_ARGS_VALIDATOR: SchemaValidatorProt = _RUN_CODE_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
-# Used to serialize tool return values before sending into Monty (dump_python)
-# and to reconstruct multimodal types (e.g. BinaryContent) from Monty results (validate_python).
+# Used to serialize tool return values before sending into Monty.
 _TOOL_RETURN_CONTENT_TA: TypeAdapter[Any] = TypeAdapter(ToolReturnContent)
 
 # Values Monty holds as-is. `bytes` is here because Monty carries binary payloads
 # natively and JSON would utf-8 decode them, which arbitrary bytes fail. `Ellipsis`
 # is here because Monty holds it and JSON has no form for it at all.
 _SANDBOX_NATIVE_SCALARS = (str, bytes, bytearray, bool, int, float, type(None), type(Ellipsis))
+# Leaves `_jsonable_for_sandbox` returns as they are, so they skip the call.
+_PLAIN_SANDBOX_SCALARS = frozenset({str, bool, int, float, type(None)})
 
 
 def _jsonable_key(key: Any) -> Any:
@@ -507,6 +510,8 @@ def _jsonable_key(key: Any) -> Any:
     key is rejected by Monty and an `int` key silently contradicts that stub, so a
     snippet indexing with the declared `str` raises `KeyError` at runtime.
     """
+    if type(key) is str:
+        return key
     (jsonable_key,) = to_jsonable_python({key: None})
     return jsonable_key
 
@@ -527,20 +532,37 @@ def _jsonable_for_sandbox(value: Any) -> Any:
     if isinstance(value, _SANDBOX_NATIVE_SCALARS):
         return value
     if isinstance(value, Mapping):
-        jsonable: dict[Any, Any] = {}
-        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-            jsonable_key = _jsonable_key(key)
-            if jsonable_key in jsonable:
-                raise UserError(
-                    f'A tool returned a mapping where key {key!r} renders as the JSON key '
-                    f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
-                    'one entry per JSON key, so one of the two values would be dropped.'
-                )
-            jsonable[jsonable_key] = _jsonable_for_sandbox(item)
-        return jsonable
+        return _jsonable_mapping_for_sandbox(value)  # pyright: ignore[reportUnknownArgumentType]
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        return [item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     return to_jsonable_python(value)
+
+
+def _rebuild_returned_files(result: Any, record: frozenset[str]) -> Any:
+    """Rebuild the file items in a snippet's result that tools handed the sandbox, so they reach the model as files.
+
+    Only the result itself, or an item of a list or tuple it is, is rebuilt, and only if `record` holds it: a file
+    nested deeper, a mapping the snippet built, and one a tool returned as data stay as they are, whatever their shape.
+    """
+    if isinstance(result, list | tuple):
+        items = [_rebuild_recorded_file(item, record) for item in result]  # pyright: ignore[reportUnknownVariableType]
+        return tuple(items) if isinstance(result, tuple) else items
+    return _rebuild_recorded_file(result, record)
+
+
+def _jsonable_mapping_for_sandbox(value: Mapping[Any, Any]) -> dict[Any, Any]:
+    """`_jsonable_for_sandbox` for a mapping, refusing two keys that render as the same JSON key."""
+    jsonable: dict[Any, Any] = {}
+    for key, item in value.items():
+        jsonable_key = _jsonable_key(key)
+        if jsonable_key in jsonable:
+            raise UserError(
+                f'A tool returned a mapping where key {key!r} renders as the JSON key '
+                f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
+                'one entry per JSON key, so one of the two values would be dropped.'
+            )
+        jsonable[jsonable_key] = item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item)
+    return jsonable
 
 
 # Every module the sandbox imports, as `test_advertised_modules_cover_every_importable_module` checks against
@@ -865,6 +887,9 @@ class RunCodeExecution:
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
+    # The digests of the typed file items tool results handed the sandbox: the session's record, which each
+    # feed points this at, so a file kept in a variable can be returned by a later call.
+    file_digests: set[str] = field(default_factory=set[str])
 
     @property
     def output_accepted(self) -> bool:
@@ -895,8 +920,11 @@ class RunCodeExecution:
             if outcome.usage_limit_exceeded is not None:
                 self.run_ending_error = outcome.usage_limit_exceeded
             raise outcome.error
-        # Serialize to JSON-compatible form so Monty receives only plain data.
-        return _jsonable_for_sandbox(_TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False))
+        # Serialize to JSON-compatible form so Monty receives only plain data, recording the file items in it.
+        with _recording_files() as digests:
+            content = _TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False)
+        self.file_digests.update(digests)
+        return _jsonable_for_sandbox(content)
 
     def make_tool_return(self, result: Any) -> ToolReturn[Any]:
         """Build the single public result for the logical `run_code` call."""
@@ -1603,7 +1631,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         type_check_stubs: str | None,
         limits: ResourceLimits,
         replays: bool,
-        use_portal: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
@@ -1616,11 +1643,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 capture,
                 _resolve_resource_limits(self.resource_limits),
                 read_only_mounts=read_only_mounts,
+                escaped=in_durable_task_orchestration(),
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
         session = await run_state.get_session(
-            type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=use_portal
+            type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=in_temporal_workflow()
         )
         start = partial(
             session.feed_start,
@@ -1750,15 +1778,17 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # behavior as a normal call while presenting one combined result to the model.
         capture = execution.capture
 
-        # Temporal workflow code and Durable Task orchestrator code both replay, and neither loop can be
-        # woken from Monty's thread, so Monty is called through a portal (see `call_monty`).
+        # Temporal workflow code and Durable Task orchestrator code both replay. Under Durable Task every turn
+        # runs as an activity (see `_refuse_unbounded_snippets`), so only Temporal calls Monty through a portal.
         replays = in_temporal_workflow() or in_durable_task_orchestration()
         configured = _resolve_resource_limits(self.resource_limits)
         limits = replay_safe_limits(configured, replayed=replays or _in_replayed_durable_code(ctx))
         reraise = _durable_run_ending_error_types(ctx)
-        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=replays):
+        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=in_temporal_workflow()):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
+        # Set after any restore, which can reset the session and with it the record.
+        execution.file_digests = run_state.file_digests
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
@@ -1784,7 +1814,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
                 replays=replays,
-                use_portal=replays,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 
@@ -1798,10 +1827,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         _raise_run_ending_error(execution)
         result = completed.output
-        # Validate result to reconstruct multimodal types (e.g. BinaryContent from
-        # serialized dicts) so they flow through to the model natively.
         if result is not None:
-            result = model_safe_result(_TOOL_RETURN_CONTENT_TA.validate_python(result))
+            result = model_safe_result(_rebuild_returned_files(result, frozenset(run_state.file_digests)))
 
         return result
 

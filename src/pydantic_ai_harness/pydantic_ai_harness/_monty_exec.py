@@ -98,7 +98,7 @@ def in_temporal_workflow() -> bool:
 
 
 def in_durable_task_orchestration() -> bool:
-    """Whether this code runs in an Azure Durable Task orchestration, where Monty must be called through the portal.
+    """Whether this code runs in an Azure Durable Task orchestration, where Code Mode turns run as activities.
 
     Reads `sys.modules` so the optional extra is never imported.
     """
@@ -133,12 +133,11 @@ def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resourc
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
-# Running Monty inside a Temporal workflow or a Durable Task orchestration
-# ------------------------------------------------------------------------
+# Running Monty inside a Temporal workflow
+# ----------------------------------------
 # Monty's bindings are async and complete each awaited call from Monty's own I/O thread by waking
-# the event loop the `await` started on (`loop.call_soon_threadsafe`). Neither a Temporal workflow's
-# event loop nor the loop that drives an Azure Durable Task orchestrator can be woken that way, so
-# the call would never complete. Inside a workflow or orchestration, the
+# the event loop the `await` started on (`loop.call_soon_threadsafe`). A Temporal workflow's event
+# loop cannot be woken that way, so the call would never complete. Inside a workflow, the
 # helpers below therefore route every Monty call through an `anyio` blocking portal: a helper
 # thread running a normal asyncio loop. The workflow thread blocks until the sandbox suspends or
 # completes, exactly as it did with Monty's former sync bindings, and control is back in the
@@ -312,8 +311,8 @@ class MontyRunState:
     """A Monty worker pool and its checked-out REPL session, opened lazily and closed together.
 
     Workers are local subprocesses from `AsyncMonty`, or remote ones from `sandbox` when it is set
-    (see `build_remote_pool`). Inside a Temporal workflow or a Durable Task orchestration every Monty
-    call goes through `portal`, opened with the pool and closed after it.
+    (see `build_remote_pool`). Inside a Temporal workflow every Monty call goes through `portal`,
+    opened with the pool and closed after it.
     """
 
     sandbox: MontySandbox | None = field(default=None, repr=False)
@@ -332,6 +331,8 @@ class MontyRunState:
     """False once a turn found that the server stores no sessions; the run's turns then stay in the workflow."""
     suspensions: int = 0
     """The pauses the session's turns made, which count toward its `max_suspensions` (see `TurnFeed`)."""
+    file_digests: set[str] = field(default_factory=set[str])
+    """The digests of the typed file items tool results handed the session, which Code Mode rebuilds from a result."""
     _pool_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
     _session_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
 
@@ -387,6 +388,7 @@ class MontyRunState:
         self.stored_state = None
         self.suspensions = 0
         self.has_executed_feed = False
+        self.file_digests = set()
         await _release_monty(stack)
 
     async def aclose(self) -> None:
@@ -526,6 +528,8 @@ class TurnFeed:
     capture: PrintCapture
     limits: ResourceLimits
     read_only_mounts: bool = False
+    escaped: bool = False
+    """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
@@ -537,6 +541,7 @@ class TurnFeed:
             code=code,
             type_check_stubs=type_check_stubs,
             read_only_mounts=self.read_only_mounts,
+            escaped=self.escaped,
         )
         return await self._turn(request)
 
@@ -555,6 +560,7 @@ class TurnFeed:
             self.capture.unused_bytes,
             resume=resume,
             read_only_mounts=self.read_only_mounts,
+            escaped=self.escaped,
         )
         return await self._turn(request)
 
@@ -672,7 +678,7 @@ class MontyExecutor:
     valid_names: Container[str]
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
-    # Set inside a Temporal workflow or a Durable Task orchestration; see `call_monty`.
+    # Set inside a Temporal workflow; see `call_monty`.
     portal: BlockingPortal | None = None
     # Total seconds the code may sleep, or `None` for no cap. Sleep time does not count toward
     # Monty's execution-time limit, so it gets the same allowance separately.

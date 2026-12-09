@@ -119,6 +119,19 @@ def test_remote_turns_run_as_activities_and_resume_from_history(durable_worker: 
     assert portal_threads() == []
 
 
+def test_turns_are_cut_to_their_escaped_payload_size(
+    durable_worker: InMemoryWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Azure Durable Task sends JSON with non-ASCII text escaped, so prints that fit in UTF-8 are still cut."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    agent = _make_agent([], CodeMode(monty_sandbox=stored_session_pool), 'print("中" * 400)')
+    with registered_agent(durable_worker, agent):
+        output = completed(durable_worker, schedule_agent(durable_worker, agent, deps=None))
+    assert isinstance(output, str)
+    assert '[the rest is not shown: a turn returns at most 2000 bytes]' in output
+    assert '中' * 400 not in output
+
+
 _SECRET = 'token-4d1f9c'
 
 
@@ -243,7 +256,8 @@ def test_agent_with_another_engines_durability_in_an_orchestration_is_refused(du
     temporal = pytest.importorskip('pydantic_ai.durable_exec.temporal')
     calls: list[tuple[int, int]] = []
 
-    def add(a: int, b: int) -> int:  # pragma: no cover - the run is refused before any tool runs
+    # The run is refused before any tool runs, so this body never executes.
+    def add(a: int, b: int) -> int:  # pragma: no cover
         """Add two numbers."""
         calls.append((a, b))
         return a + b
