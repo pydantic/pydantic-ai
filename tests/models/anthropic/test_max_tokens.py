@@ -257,7 +257,7 @@ def test_thinking_budget_is_fitted_only_where_the_rejection_is_verified(
 ) -> None:
     """Other clients and models keep the budget unified `thinking` maps to, as the rejection is unverified there.
 
-    This reads the profile, since there are no Foundry credentials to record with and no real model named `not-claude`.
+    This reads the profile, since there are no Foundry credentials to record with.
     """
     client_class = AsyncAnthropicFoundry if client_type == 'AsyncAnthropicFoundry' else AsyncAnthropic
     client = client_class(api_key='test', base_url='https://example.com')
@@ -266,18 +266,15 @@ def test_thinking_budget_is_fitted_only_where_the_rejection_is_verified(
     assert model.profile.get('anthropic_fits_thinking_budget_to_max_tokens') is fits
 
 
-async def test_thinking_budget_is_sent_as_is_when_not_fitted(allow_model_requests: None) -> None:
-    """A client the rejection isn't verified on sends the budget unified `thinking` maps to.
+async def test_thinking_budget_is_sent_as_is_when_not_fitted(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+) -> None:
+    """A model the rejection isn't verified on sends the budget unified `thinking` maps to."""
+    agent = Agent(anthropic_model('not-claude', capture=True))
+    with pytest.raises(ModelHTTPError):
+        await agent.run('What is 17 * 23?', model_settings={'thinking': 'high', 'max_tokens': 16000})
 
-    This is mocked because that rejection can't be recorded on a client it isn't verified on.
-    """
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='391', type='text')], BetaUsage(input_tokens=5, output_tokens=2))
-    )
-    agent = Agent(AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=mock_client)))
-    await agent.run('What is 17 * 23?', model_settings={'thinking': 'high', 'max_tokens': 16000})
-
-    assert get_mock_chat_completion_kwargs(mock_client)[0]['thinking'] == {
+    assert request_capture.body('/v1/messages')['thinking'] == {
         'type': 'enabled',
         'budget_tokens': 16384,
         'display': 'summarized',
