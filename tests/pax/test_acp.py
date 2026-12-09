@@ -782,9 +782,7 @@ async def test_open_acp_router_serves_v1_clients_with_pax_session_config(tmp_pat
 
     assert init.protocol_version == 1
     assert init.agent_capabilities is not None
-    assert init.agent_capabilities.prompt_capabilities is not None
-    assert init.agent_capabilities.prompt_capabilities.image is True
-    assert init.agent_capabilities.prompt_capabilities.embedded_context is True
+    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(embedded_context=True)
     assert res.stop_reason == 'end_turn'
     assert client.texts() == 'v1 ok'
     assert seen_instructions and 'Trusted v1 router rule.' in seen_instructions[0]
