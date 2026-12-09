@@ -12,6 +12,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextvars
+import copy
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -23,6 +24,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
+from pydantic_ai._framing import SYSTEM_TAG, wrap
 from pydantic_ai._instrumentation import get_instructions
 from pydantic_ai.capabilities import (
     BatchModelRequests,
@@ -56,6 +58,7 @@ from pydantic_ai.messages import (
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -85,6 +88,7 @@ from pydantic_ai.realtime import (
     RealtimeSession,
     RealtimeTurnCompleteEvent,
 )
+from pydantic_ai.realtime._utils import InstructionChangeContext
 from pydantic_ai.realtime.codec import (
     OutputTranscript,
     RealtimeCodecEvent,
@@ -106,9 +110,15 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import tool_part_stamps
 from ..realtime_connections import InferredConnection
 from .test_session import (
+    _CHUNK,  # pyright: ignore[reportPrivateUsage]
     FakeRealtimeConnection,
     FakeRealtimeModel,
+    _consume_until,  # pyright: ignore[reportPrivateUsage]
+    _GatedRealtimeConnection,  # pyright: ignore[reportPrivateUsage]
+    _is_turn_complete,  # pyright: ignore[reportPrivateUsage]
     _profile,  # pyright: ignore[reportPrivateUsage]
+    _speech,  # pyright: ignore[reportPrivateUsage]
+    _until,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -760,10 +770,10 @@ async def test_cancelled_session_new_messages_follow_processed_history() -> None
             await asyncio.sleep(0)
             return result  # pragma: no cover
 
-    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
-        return messages[1:]
+    def drop_secret(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [message for message in messages if message is not _SECRET_HISTORY[0]]
 
-    agent = Agent(capabilities=[ProcessHistory(drop_first), CancelAfterRun()], deps_type=type(None))
+    agent = Agent(capabilities=[ProcessHistory(drop_secret), CancelAfterRun()], deps_type=type(None))
     model = _RecordingModel(connection_events=[OutputTranscript(text='answer', is_final=True), ResponseDone()])
     sessions: list[RealtimeSession] = []
     with pytest.raises(RunCancelled) as exc_info:
@@ -939,6 +949,368 @@ async def test_process_history_error_goes_through_on_run_error() -> None:
         await _drain(Agent(capabilities=[hooks], deps_type=type(None)), model, message_history=_SECRET_HISTORY)
     assert [str(error) for error in errors] == ['seed rejected']
     assert model.messages is None
+
+
+class _Exchanges(FakeRealtimeConnection):
+    """Replays each batch of events once the one before it is released, then stays open until the session closes."""
+
+    def __init__(self, *batches: list[RealtimeCodecEvent]) -> None:
+        super().__init__([])
+        self._batches = batches
+        self.releases = [asyncio.Event() for _ in batches[1:]]
+
+    async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+        for index, batch in enumerate(self._batches):
+            if index:
+                await self.releases[index - 1].wait()
+            for event in batch:
+                yield event
+        await asyncio.Event().wait()
+
+
+def _said(text: str) -> list[RealtimeCodecEvent]:
+    return [OutputTranscript(text=text, is_final=True), ResponseDone()]
+
+
+def _redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Each message that mentions a secret, rebuilt without it."""
+    return [
+        message
+        if 'secret' not in str(message.parts)
+        else replace(message, parts=[UserPromptPart('[redacted]')])
+        if isinstance(message, ModelRequest)
+        else replace(message, parts=[TextPart('[redacted]')])
+        for message in messages
+    ]
+
+
+def _processed(session: RealtimeSession) -> bool:
+    """Whether the history processors are done with what the session handed them."""
+    task = session._history_processing  # pyright: ignore[reportPrivateUsage]
+    return task is not None and task.done()
+
+
+def _replies(messages: Sequence[ModelMessage]) -> list[str]:
+    return [message.text or '' for message in messages if isinstance(message, ModelResponse)]
+
+
+async def test_process_history_runs_over_what_the_session_records() -> None:
+    """The history processors run after each exchange, over what the session recorded, as a standard run's do.
+
+    A redaction applies to what the model said during the session: `all_messages()` shows it once the exchange is
+    over, and the run result and its `new_messages()` hold it.
+    """
+    conn = _Exchanges(_said('Your code is secret-7.'))
+    agent = Agent(capabilities=[ProcessHistory(_redact)], deps_type=type(None))
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        await _consume_until(aiter(session), _is_turn_complete)
+        await _until(lambda: 'secret' not in str(session.all_messages()))
+        assert _replies(session.new_messages()) == ['[redacted]']
+
+    assert session.result is not None
+    assert 'secret' not in str(session.result.all_messages())
+    assert session.result.new_messages() == session.new_messages() == session.all_messages()
+
+
+async def test_process_history_gets_its_previous_output() -> None:
+    """Each run gets what the processors made of the history before, followed by what was recorded since.
+
+    As a standard run feeds its processed history into the next request, rather than processing the raw history
+    again. Processors get a copy of the run context, whose `messages` is what they process. With nothing new
+    recorded, they don't run again as the session closes.
+    """
+    inputs: list[list[ModelMessage]] = []
+    outputs: list[list[ModelMessage]] = []
+
+    def copy_responses(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        assert ctx.messages == messages
+        assert ctx.messages is not messages
+        inputs.append(messages)
+        outputs.append([replace(message) if isinstance(message, ModelResponse) else message for message in messages])
+        return outputs[-1]
+
+    conn = _Exchanges(_said('One.'), _said('Two.'))
+    agent = Agent(capabilities=[ProcessHistory(copy_responses)], deps_type=type(None))
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = aiter(session)
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: len(outputs) == 1)
+        conn.releases[0].set()
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: len(outputs) == 2)
+
+    assert len(inputs) == 2
+    assert len(inputs[1]) == len(outputs[0]) + 1
+    assert all(seen is made for seen, made in zip(inputs[1], outputs[0]))
+    assert all(message is made for message, made in zip(session.all_messages(), outputs[1], strict=True))
+
+
+async def test_process_history_runs_as_the_session_closes() -> None:
+    """What the session recorded after its last exchange is processed as it closes, before the run result is built.
+
+    Until then, `all_messages()` holds it as recorded.
+    """
+    conn = _Exchanges(_said('Hello.'))
+    agent = Agent(capabilities=[ProcessHistory(_redact)], deps_type=type(None))
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        await _consume_until(aiter(session), _is_turn_complete)
+        await session.send('My code is secret-7.', respond=False)
+        await _until(lambda: 'secret' in str(session.all_messages()))
+
+    assert session.result is not None
+    assert 'secret' not in str(session.result.all_messages())
+    assert 'secret' not in str(session.all_messages())
+
+
+async def test_session_records_while_history_processors_run() -> None:
+    """The session goes on recording while a processor awaits, and the processors run one at a time.
+
+    What was recorded while they ran is processed in another run once they're done.
+    """
+    release = asyncio.Event()
+    running: list[int] = []
+    inputs: list[list[ModelMessage]] = []
+
+    async def slow(messages: list[ModelMessage]) -> list[ModelMessage]:
+        running.append(len(running) + 1)
+        inputs.append(messages)
+        await release.wait()
+        assert running.pop() == 1
+        return messages
+
+    conn = _Exchanges(_said('One.'), _said('Two.'))
+    agent = Agent(capabilities=[ProcessHistory(slow)], deps_type=type(None))
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = aiter(session)
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: len(inputs) == 1)
+        conn.releases[0].set()
+        await _consume_until(events, _is_turn_complete)
+        assert _replies(session.all_messages()) == ['One.', 'Two.']
+        assert running == [1]
+        release.set()
+        await _until(lambda: len(inputs) == 2)
+        assert _replies(inputs[1]) == ['One.', 'Two.']
+
+    assert len(inputs) == 2
+
+
+async def test_tools_and_reconnects_get_the_processed_history() -> None:
+    """A tool's `ctx.messages` and the history a reconnect replays are what the processors made of the history."""
+    seen: list[ModelMessage] = []
+    agent = Agent(capabilities=[ProcessHistory(_redact)], deps_type=type(None))
+
+    @agent.tool
+    async def recall(ctx: RunContext[None]) -> str:
+        seen.extend(ctx.messages)
+        return 'ok'
+
+    conn = _Exchanges(
+        _said('Your code is secret-7.'), [ToolCall(tool_call_id='t1', tool_name='recall', args='{}'), ResponseDone()]
+    )
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = aiter(session)
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: 'secret' not in str(session.all_messages()))
+        replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
+        conn.releases[0].set()
+        await _consume_until(events, lambda event: isinstance(event, FunctionToolResultEvent))
+
+    assert _replies(replayed) == ['[redacted]']
+    assert _replies(seen) == ['[redacted]', '']
+
+
+def _cuts(messages: Sequence[ModelMessage]) -> list[tuple[str, list[int | None]]]:
+    return [
+        (message.state, [part.interrupted_at_ms for part in message.parts if isinstance(part, SpeechPart)])
+        for message in messages
+        if isinstance(message, ModelResponse)
+    ]
+
+
+@pytest.mark.parametrize('rebuilds', [False, True], ids=['passed-through', 'rebuilt'])
+@pytest.mark.parametrize('during_a_run', [False, True], ids=['after-the-run', 'during-a-run'])
+async def test_barge_in_cut_after_the_exchange_reaches_the_processed_history(
+    rebuilds: bool, during_a_run: bool
+) -> None:
+    """A barge-in cuts off a reply that already finished, often once its exchange is over and being processed.
+
+    A reply the processors passed through is swapped for its cut copy, as the session's own history swaps it. One they
+    rebuilt is processed again, from the history before it. A cut made while they run reaches what they return.
+    """
+    release = asyncio.Event()
+    inputs: list[list[ModelMessage]] = []
+
+    async def process(messages: list[ModelMessage]) -> list[ModelMessage]:
+        inputs.append(messages)
+        if during_a_run and len(inputs) == 1:
+            await release.wait()
+        return [
+            replace(message) if rebuilds and isinstance(message, ModelResponse) else message for message in messages
+        ]
+
+    conn = _GatedRealtimeConnection([*_speech('item-a', 2), ResponseDone()], [])
+    agent = Agent(capabilities=[ProcessHistory(process)], deps_type=type(None))
+    runs = 2 if rebuilds else 1
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        stream = session.stream_audio()
+        events = aiter(session)
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: len(inputs) == 1 and (during_a_run or _processed(session)))
+        await anext(stream)  # the second chunk stays buffered and unheard
+        assert await session.interrupt(played_bytes=_CHUNK) is True
+        release.set()
+        await _until(lambda: len(inputs) == runs and _processed(session))
+        assert _cuts(session.all_messages()) == [('interrupted', [100])]
+        conn.release.set()
+        _ = [event async for event in events]
+
+    assert len(inputs) == runs
+    assert _cuts(inputs[-1]) == ([('interrupted', [100])] if rebuilds else [('complete', [None])])
+
+
+async def test_history_processor_failing_mid_session_fails_the_session() -> None:
+    """A processor failing after an exchange is the session's failure, as a failing tool's is.
+
+    The session keeps what the processors made of its history before, and they run again as it closes.
+    """
+    calls = 0
+
+    def flaky(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError('history rejected')
+        return _redact(messages)
+
+    conn = _Exchanges(_said('Your code is secret-7.'), _said('Two.'))
+    agent = Agent(capabilities=[ProcessHistory(flaky)], deps_type=type(None))
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = aiter(session)
+        await _consume_until(events, _is_turn_complete)
+        await _until(lambda: 'secret' not in str(session.all_messages()))
+        conn.releases[0].set()
+        with pytest.raises(RuntimeError, match='history rejected'):
+            async for _ in events:
+                pass
+        assert _replies(session.all_messages()) == ['[redacted]', 'Two.']
+
+    assert calls == 3
+    assert session.result is not None
+    assert _replies(session.result.all_messages()) == ['[redacted]', 'Two.']
+
+
+async def test_history_processor_failing_as_the_session_closes_goes_through_on_run_error() -> None:
+    """A processor failing as the session closes fails the session's run, through `on_run_error`, as one at connect does."""
+    errors: list[BaseException] = []
+    hooks = Hooks[None]()
+
+    @hooks.on.process_history
+    async def fail(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        raise RuntimeError('history rejected')
+
+    @hooks.on.run_error
+    async def record(ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+        errors.append(error)
+        raise error
+
+    agent = Agent(system_prompt='Be brief.', capabilities=[hooks], deps_type=type(None))
+    with pytest.raises(RuntimeError, match='history rejected'):
+        async with agent.realtime(_RecordingModel(connection_events=())).session():
+            pass
+    assert [str(error) for error in errors] == ['history rejected']
+
+
+@pytest.mark.parametrize('processing', [False, True], ids=['idle', 'processing'])
+async def test_cancelled_session_stops_processing_history(processing: bool) -> None:
+    """A session closed by cancellation stops its history processors rather than running them again, as a cancelled
+    run does."""
+    started = asyncio.Event()
+    calls: list[str] = []
+
+    async def process(messages: list[ModelMessage]) -> list[ModelMessage]:
+        calls.append('started')
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            calls.append('stopped')
+        return messages  # pragma: no cover
+
+    conn = _Exchanges(_said('Hello.') if processing else [])
+    agent = Agent(system_prompt='Be brief.', capabilities=[ProcessHistory(process)], deps_type=type(None))
+    with anyio.CancelScope() as scope:
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            if processing:
+                await _consume_until(aiter(session), _is_turn_complete)
+                await started.wait()
+            scope.cancel()
+            await asyncio.Event().wait()
+
+    assert session.closed
+    assert calls == (['started', 'stopped'] if processing else [])
+
+
+async def test_a_processors_copy_of_an_instruction_change_is_still_the_change() -> None:
+    """A processor that copies the history copies the instruction changes the session delivered too.
+
+    The copy is still taken for the change: a reconnect replays it as the system prompt it was sent as, rather than as
+    what the request holds, and the change isn't delivered again.
+    """
+    state = {'mood': 'cheerful'}
+    agent = Agent(
+        instructions='You are a voice assistant.',
+        capabilities=[ProcessHistory(lambda messages: copy.deepcopy(messages))],
+        deps_type=type(None),
+    )
+
+    @agent.instructions(name='mood')
+    async def mood() -> str:
+        return f'Be {state["mood"]}.'
+
+    conn = _Exchanges(*(_said(f'Reply {number}.') for number in range(4)))
+    releases = iter(conn.releases)
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = aiter(session)
+        changes = session._instruction_changes  # pyright: ignore[reportPrivateUsage]
+
+        def copied() -> bool:
+            return any(message == changes[0] and message is not changes[0] for message in session.all_messages())
+
+        state['mood'] = 'calm'
+        await _consume_until(events, _is_turn_complete)
+        await session._await_instruction_refresh()  # pyright: ignore[reportPrivateUsage]
+        assert changes
+        # The provider adds the change to its conversation with the next response.
+        next(releases).set()
+        await _consume_until(events, _is_turn_complete)
+        assert any(message is changes[0] for message in session._core.all_messages())  # pyright: ignore[reportPrivateUsage]
+        next(releases).set()
+        await _consume_until(events, _is_turn_complete)
+        await _until(copied)
+        next(releases).set()
+        await _consume_until(events, _is_turn_complete)
+        await session._await_instruction_refresh()  # pyright: ignore[reportPrivateUsage]
+        replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
+
+    (change,) = [content for content in conn.sent if isinstance(content, InstructionChangeContext)]
+    assert not any(isinstance(part, InstructionDeltaPart) for message in replayed for part in message.parts)
+    assert any(
+        isinstance(part, UserPromptPart) and part.content == wrap(SYSTEM_TAG, change.system_prompt)
+        for message in replayed
+        for part in message.parts
+    )
+
+
+async def test_sessions_without_history_processors_read_history_as_recorded() -> None:
+    """Without history processors, the session reads its history straight off what it recorded, and starts no runs."""
+    conn = _Exchanges(_said('Hello.'))
+    async with Agent(deps_type=type(None)).realtime(FakeRealtimeModel(conn)).session() as session:
+        await _consume_until(aiter(session), _is_turn_complete)
+        recorded = session._core.all_messages()  # pyright: ignore[reportPrivateUsage]
+        assert all(message is kept for message, kept in zip(session.all_messages(), recorded, strict=True))
+
+    assert session._history_processing is None  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_capability_native_tool_survives_native_tools_override() -> None:

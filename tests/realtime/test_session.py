@@ -95,6 +95,7 @@ from pydantic_ai.realtime import (
     TranscriptUpdate,
     _session as realtime_session_module,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.realtime._processed_history import ProcessedHistory
 from pydantic_ai.realtime._retained_audio import RetainedAudioBudget
 from pydantic_ai.realtime._session import (
     _AUDIO_TAP_MAX_CHUNKS,  # pyright: ignore[reportPrivateUsage]
@@ -13454,3 +13455,105 @@ async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approv
         'take tool:transfer_funds',
         'give back',
     ]
+
+
+# --- the processed history's bookkeeping --------------------------------------------------------------
+# Unit tests: the session reaches these only through timing a recording can't reproduce (a tool's result recorded
+# behind messages already processed, a swap landing while a processor runs, a recorded message taken out). The session
+# tests in `test_capabilities.py` cover the paths a session takes through it on its own.
+
+
+def _request(text: str) -> ModelRequest:
+    return ModelRequest(parts=[UserPromptPart(text)])
+
+
+def _response(text: str) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(text)])
+
+
+def test_processed_history_reprocesses_a_message_recorded_ahead_of_processed_ones() -> None:
+    """A tool's result recorded after messages already processed runs the processors over the session again.
+
+    Until it's processed, readers get it right after the processors' output.
+    """
+    seed, call, later = _request('seed'), _response('call'), _request('later')
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, call, later])
+    assert run is not None
+    assert run.messages == [seed, call, later]
+    rebuilt = replace(call)
+    assert history.finish_run(run, [seed, rebuilt, later]) is False
+    assert history.start_run([seed, call, later]) is None
+
+    result = _request('result')
+    recorded = [seed, call, result, later]
+    assert history.view(recorded) == [seed, rebuilt, later, result]
+    run = history.start_run(recorded)
+    assert run is not None
+    assert run.messages == recorded
+
+
+def test_processed_history_takes_swaps_made_during_a_run() -> None:
+    """A message swapped while the processors run is swapped in their output, or processed again if they rebuilt it."""
+    seed, reply = _request('seed'), _response('reply')
+    cut = replace(reply, state='interrupted')
+
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, reply])
+    assert run is not None
+    assert history.swapped(reply, cut) is False
+    assert history.view([seed, cut]) == [seed, cut]
+    assert history.finish_run(run, [seed, reply]) is False
+    assert history.view([seed, cut]) == [seed, cut]
+
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, reply])
+    assert run is not None
+    history.swapped(reply, cut)
+    assert history.finish_run(run, [seed, replace(reply)]) is True
+    run = history.start_run([seed, cut])
+    assert run is not None
+    assert run.messages == [seed, cut]
+
+
+def test_processed_history_leaves_a_message_an_earlier_run_rebuilt_as_it_made_it() -> None:
+    """A late change to a message an earlier run rebuilt doesn't run the processors over the session again."""
+    seed, first, second = _request('seed'), _response('first'), _response('second')
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, first])
+    assert run is not None
+    rebuilt = replace(first)
+    history.finish_run(run, [seed, rebuilt])
+    run = history.start_run([seed, first, second])
+    assert run is not None
+    assert run.messages == [seed, rebuilt, second]
+    history.finish_run(run, run.messages)
+
+    cut = replace(first, state='interrupted')
+    assert history.swapped(first, cut) is False
+    assert history.view([seed, cut, second]) == [seed, rebuilt, second]
+    assert history.start_run([seed, cut, second]) is None
+
+
+def test_processed_history_follows_a_message_taken_out() -> None:
+    """A recorded message taken out of history (an image evicted, say) goes from the processors' output too."""
+    seed, image, reply = _request('seed'), _request('image'), _response('reply')
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, image, reply])
+    assert run is not None
+    history.finish_run(run, [seed, image, reply])
+    assert history.swapped(image, None) is False
+    assert history.view([seed, reply]) == [seed, reply]
+    assert history.start_run([seed, reply]) is None
+
+
+def test_processed_history_keeps_its_output_when_a_run_fails() -> None:
+    """A failed run leaves the processors' last output, and swaps after it aren't held for it."""
+    seed, reply = _request('seed'), _response('reply')
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, reply])
+    assert run is not None
+    history.abandon_run()
+    cut = replace(reply, state='interrupted')
+    assert history.swapped(reply, cut) is False
+    assert history.view([seed, cut]) == [seed, cut]

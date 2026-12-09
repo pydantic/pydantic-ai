@@ -1,0 +1,141 @@
+"""What a realtime session's history processors last made of its history.
+
+A session keeps no history list of its own to write a processor's output back to: `SessionCore` builds its history from
+its records whenever it's read, and its bookkeeping (barge-in cuts, retained audio and images, tool returns) is tied to
+those records. So the processors' output is kept next to the core instead, with the core's messages it was made from.
+A reader gets that output, followed by the messages the core recorded since, which the processors haven't seen yet.
+
+The processors run again over their own last output plus what the core recorded since, as a standard run feeds its
+processed history into the next request. A recorded message the core swaps for an updated copy afterwards (see the
+core's module docstring) is swapped in the output too, if a processor passed it through; if one rebuilt it, the latest
+run is run again with the updated copy.
+"""
+
+from __future__ import annotations as _annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from ..messages import ModelMessage
+
+
+@dataclass(frozen=True)
+class _Processed:
+    """The processors' output, and the core's messages it was made from."""
+
+    messages: list[ModelMessage]
+    covers: list[ModelMessage]
+    _covered: frozenset[int] = field(init=False, repr=False)
+    """The ids of `covers`, which holds the messages, so the ids stay theirs."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, '_covered', frozenset(id(message) for message in self.covers))
+
+    def covers_message(self, message: ModelMessage) -> bool:
+        return id(message) in self._covered
+
+    def unseen(self, raw: Sequence[ModelMessage]) -> list[ModelMessage]:
+        """The messages of `raw` the processors haven't seen, in order."""
+        return [message for message in raw if id(message) not in self._covered]
+
+    def interleaved(self, raw: Sequence[ModelMessage]) -> bool:
+        """Whether `raw` has a message the processors haven't seen ahead of one they have.
+
+        Only a tool's result goes in ahead of a message already recorded: it sits right after the response that called
+        it, which may be well before the end of history by the time the result is recorded.
+        """
+        last_seen = max((index for index, message in enumerate(raw) if id(message) in self._covered), default=-1)
+        return any(id(message) not in self._covered for message in raw[:last_seen])
+
+    def swapped(self, old: ModelMessage, new: ModelMessage | None) -> _Processed:
+        """This output with `old` swapped for `new` (or taken out, for `None`), where it holds it."""
+
+        def swap(messages: list[ModelMessage]) -> list[ModelMessage]:
+            swapped = [new if message is old else message for message in messages]
+            return [message for message in swapped if message is not None]
+
+        return _Processed(swap(self.messages), swap(self.covers))
+
+
+@dataclass(frozen=True)
+class ProcessingRun:
+    """One run of the history processors: what it starts from, the core's history it covers, and its input."""
+
+    start: _Processed
+    raw: list[ModelMessage]
+    messages: list[ModelMessage]
+
+
+class ProcessedHistory:
+    """What the history processors last made of a session's history; see the module docstring."""
+
+    def __init__(self, seed: Sequence[ModelMessage]) -> None:
+        # The seed was processed before the session connected, so it's where the processors' output starts.
+        self._initial = _Processed(list(seed), list(seed))
+        self._latest = self._initial
+        """What readers get, followed by what the processors haven't seen."""
+        self._base = self._initial
+        """What the latest run started from, which it runs from again when a message it rebuilt is swapped."""
+        self._rerun_latest = False
+        self._run_swaps: list[tuple[ModelMessage, ModelMessage | None]] | None = None
+        """The swaps made while a run is under way, which its output gets too; `None` while none is."""
+
+    def view(self, raw: Sequence[ModelMessage]) -> list[ModelMessage]:
+        """`raw`, a history the core built, as the processors last left it: their output, then what they haven't seen.
+
+        A tool's result recorded after the response that called it was processed comes after the output, not right
+        after the call: until the processors run again, which put it back in place (see `start_run`).
+        """
+        return [*self._latest.messages, *self._latest.unseen(raw)]
+
+    def start_run(self, raw: list[ModelMessage]) -> ProcessingRun | None:
+        """Start a run over the core's history `raw`, or return `None` if there's nothing new to process."""
+        start = self._base if self._rerun_latest else self._latest
+        if start.interleaved(raw):
+            # A message went in ahead of what the processors saw, which only they can put in their output: they run
+            # over the whole session again, from the processed seed.
+            start = self._initial
+        unseen = start.unseen(raw)
+        if not unseen and start is self._latest:
+            return None
+        self._run_swaps = []
+        return ProcessingRun(start, raw, [*start.messages, *unseen])
+
+    def finish_run(self, run: ProcessingRun, messages: Sequence[ModelMessage]) -> bool:
+        """Take a run's output, returning whether a swap made during the run calls for another one."""
+        swaps, self._run_swaps = self._run_swaps or [], None
+        self._base = run.start
+        self._latest = _Processed(list(messages), run.raw)
+        self._rerun_latest = False
+        rerun = False
+        for old, new in swaps:
+            rerun = self._swap(old, new) or rerun
+        return rerun
+
+    def abandon_run(self) -> None:
+        """A run failed: what the processors last made stays."""
+        self._run_swaps = None
+
+    def swapped(self, old: ModelMessage, new: ModelMessage | None) -> bool:
+        """The core swapped `old` for `new` (or took it out, for `None`): return whether the processors run again."""
+        if self._run_swaps is not None:
+            self._run_swaps.append((old, new))
+        return self._swap(old, new)
+
+    def _swap(self, old: ModelMessage, new: ModelMessage | None) -> bool:
+        in_base = self._base.covers_message(old)
+        if in_base:
+            self._base = self._base.swapped(old, new)
+        latest = self._latest
+        if not latest.covers_message(old):
+            # Not processed yet: readers get the core's updated copy, among what the processors haven't seen.
+            return False
+        passed_through = any(message is old for message in latest.messages)
+        self._latest = latest.swapped(old, new)
+        if passed_through or in_base:
+            # Swapped in the output too; or, for a message an earlier run rebuilt, its version stands, as running every
+            # run since again isn't worth a late change to one message (a cut, or retained audio evicted).
+            return False
+        # The latest run rebuilt (or dropped) it, so only the processors can say what to make of the updated copy.
+        self._rerun_latest = True
+        return True

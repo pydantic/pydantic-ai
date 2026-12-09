@@ -4995,6 +4995,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     for ref, runner in self._system_prompt_dynamic_functions.items()
                     if runner.context_id is not None
                 },
+                # The same processors keep processing what the session records, after each exchange and as it closes.
+                # Without any, the session reads its history straight off what it recorded.
+                process_history=run_capability.process_history if run_capability._has_process_history else None,  # pyright: ignore[reportPrivateUsage]
             )
             try:
                 yield resolution
@@ -5220,6 +5223,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
+                    _process_history=resolved.process_history,
                 )
                 lifecycle.session = session
                 resolved.run_context.realtime_session = session
