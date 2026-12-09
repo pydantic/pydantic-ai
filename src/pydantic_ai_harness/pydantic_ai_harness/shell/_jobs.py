@@ -462,6 +462,11 @@ class Job:
             return f'& {_powershell.literal(self.workspace.paths.join(self.directory, "stop.ps1"))}'
         return f'kill -- -{self.pgid}' if self.pgid is not None else f'kill {self.pid}'
 
+    @property
+    def exited(self) -> bool:
+        """Whether a status read has seen the job's exit code, without reading the status again."""
+        return self._final_status is not None
+
     async def status_text(self) -> str | None:
         """`status.json` as the wrapper published it, or `None` before the first publication."""
         if self._final_status is not None:

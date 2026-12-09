@@ -245,7 +245,10 @@ async def run_persistent_command(
         if output.ctx is not None:
             await output.ctx.emit(CommandStartedEvent(tool_call_id=ctx.tool_call_id, command=command, pid=job.pid))
         if mode == 'foreground':
-            await _wait_for_exit(ctx, job, output, timeout, command_id)
+            if (time_left := unit_time_left(ctx)) is None:
+                await _wait_counted(job, output, timeout)
+            else:
+                await _wait_on_clock(job, output, timeout, time_left)
             await output.drain()
         await output.finish()
 
@@ -262,6 +265,11 @@ async def run_persistent_command(
         )
         if (status := await job.status_text()) is not None:
             result += f'\n{status}'
+        # Settled from the read above rather than from a poll of its own, so a call makes the same workspace calls
+        # whether or not it settles: a durable engine records each one. It also sees a job that exited during the
+        # wait's last sleep.
+        if job.exited:
+            settle_job(ctx, command_id)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
@@ -272,30 +280,16 @@ async def run_persistent_command(
     return result
 
 
-async def _wait_for_exit(
-    ctx: RunContext[AgentDepsT], job: Job, output: _CommandOutput[AgentDepsT], timeout: float, command_id: str
-) -> None:
-    """Wait for the job to exit, within `timeout`, and settle its in-flight work if it did."""
-    if (time_left := unit_time_left(ctx)) is not None:
-        # A durable unit has no registry to settle on.
-        await _wait_on_clock(job, output, timeout, time_left)
-    elif not await _wait_counted(job, output, timeout):
-        settle_job(ctx, command_id)
-
-
-async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> bool:
-    """Wait for the job to exit for up to `timeout` seconds slept between polls; whether it is still running."""
+async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
+    """Wait for the job to exit for up to `timeout` seconds slept between polls."""
     interval = POLL_MIN
     waited = 0.0
-    running = True
-    while waited < timeout and (running := (await job.status())[0]):
+    while waited < timeout and (await job.status())[0]:
         emitted = await output.emit()
         pause = min(interval, timeout - waited)
         await anyio.sleep(pause)
         waited += pause
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
-    # A job that exited during the last sleep is only seen by one more poll.
-    return running and (await job.status())[0]
 
 
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:

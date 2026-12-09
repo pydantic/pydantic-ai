@@ -169,17 +169,20 @@ async def test_persistent_shell_lists_a_job_until_it_exits(
         capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), seen],
     )
     result = await agent.run('go')
-    # A foreground call that sees the job exit settles it; a background job stays listed, and the run ends anyway.
-    assert seen.events == expected
-    if mode == 'background':
-        output = next(
-            str(part.content)
-            for message in result.all_messages()
-            for part in message.parts
-            if isinstance(part, ToolReturnPart)
-        )
-        # The supervisor leads the job's process group; signalling only the supervisor would leave the command running.
-        os.killpg(int(output.split('PID: ')[1].split()[0]), signal.SIGTERM)
+    output = next(
+        str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    try:
+        # A foreground call that sees the job exit settles it; a background job stays listed, and the run ends anyway.
+        assert seen.events == expected
+    finally:
+        if mode == 'background':
+            # The group from the result's `kill -- -<pgid>` handle: without `setsid` (macOS) the supervisor is not
+            # its leader, and signalling only the supervisor would leave the command running.
+            os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
 
 
 async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
@@ -188,18 +191,19 @@ async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
     status = Job.status
     polls: list[bool] = []
 
-    async def exits_after_the_first_poll(job: Job) -> tuple[bool, int | None]:
+    async def exits_during_the_first_sleep(job: Job) -> tuple[bool, int | None]:
         # The first poll reports the job running, but it has exited by the end of the sleep that follows.
-        if polls:
-            return await status(job)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            # real-wait: a real subprocess exits without setting an event
-            while (await status(job))[0]:
-                await anyio.sleep(0.01)
-        polls.append(True)
-        return True, None
+        if not polls:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: a real subprocess exits without setting an event
+                while (await status(job))[0]:
+                    await anyio.sleep(0.01)
+            polls.append(True)
+            return True, None
+        polls.append((polled := await status(job))[0])
+        return polled
 
-    monkeypatch.setattr(Job, 'status', exits_after_the_first_poll)
+    monkeypatch.setattr(Job, 'status', exits_during_the_first_sleep)
     seen = Seen()
     agent = Agent(
         scripted_model([('shell', {'command': 'true', 'timeout': 0.01})]),
@@ -207,7 +211,8 @@ async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
         capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), seen],
     )
     await agent.run('go')
-    assert polls == [True]
+    # The wait's one poll and the finished event's status read: settling adds no poll of its own.
+    assert polls == [True, False]
     assert seen.events == [('started', 'shell_job', 'detach'), ('settled', 'shell_job', 'detach')]
 
 
@@ -216,7 +221,8 @@ async def test_a_context_without_a_registry_tracks_nothing(tmp_path: Path) -> No
     ctx = run_context(tmp_path)
     command_id = _command_id(await toolset.start_command(ctx, 'true'))
     await _exited(toolset, ctx, command_id)
-    await toolset.stop_command(ctx, command_id)
+    assert '[status: finished]' in await toolset.check_command(ctx, command_id)
+    assert '[stopped]' in await toolset.stop_command(ctx, command_id)
 
 
 async def test_a_failed_persistent_call_settles_the_job_it_stopped(tmp_path: Path) -> None:
