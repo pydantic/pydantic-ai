@@ -1260,7 +1260,7 @@ async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) ->
     # A path outside the working directory is not the workspace's, and `lower` can't bring it in.
     outside = str(root.parent / 'elsewhere' / 'AGENTS.md')
     assert await lowered.authority_of(outside) == 'none'
-    named = AuthorityWorkspace(plain, lower={str(root.parent / 'elsewhere'): 'none'})
+    named = AuthorityWorkspace(plain, lower={str(root.parent / 'elsewhere'): 'user'})
     with pytest.raises(UserError, match=r'outside the workspace.*`LocalWorkspace\(path_authority=\.\.\.\)`'):
         await named.authority_of(outside)
     # Unless the wrapped workspace covers it, as the operator's own `path_authority` does.
@@ -1277,6 +1277,25 @@ async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) ->
 
     with pytest.raises(UserError, match=r"`~` is not expanded: got '~/.config/app'"):
         AuthorityWorkspace(plain, lower={'~/.config/app': 'none'})
+
+
+@posix_only
+async def test_a_lower_path_at_none_outside_the_working_directory_stays_none(authority_root: Path) -> None:
+    # Pax's Review runs in a subfolder and lowers the folder's untrusted root `AGENTS.md`, which `RepoContext`'s
+    # walk-up view then names, with its ancestors, at the wrapped workspace's level.
+    root = authority_root.parent
+    (root / 'AGENTS.md').write_text('Root rules.')
+    agents = str(root / 'AGENTS.md')
+    plain = Workspace(LocalWorkspaceBackend(authority_root))
+    lowered = AuthorityWorkspace(plain, lower={agents: 'none'})
+    assert await lowered.authority_of(agents) == 'none'
+    walk_up = operator_authority_workspace(lowered, 'operator', {str(root): 'operator'})
+    assert await walk_up.authority_of(agents) == 'none'
+    assert await walk_up.authority_of(str(root / 'README.md')) == 'operator'
+    # Without the entry, the walk-up view gives the root file the operator's level.
+    assert await operator_authority_workspace(plain, 'operator', {str(root): 'operator'}).authority_of(agents) == (
+        'operator'
+    )
 
 
 @posix_only

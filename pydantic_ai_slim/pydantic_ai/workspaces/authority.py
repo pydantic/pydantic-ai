@@ -32,11 +32,13 @@ class AuthorityWorkspace(WrapperWorkspace):
     has no effect, and `lower_all='none'` with `lower={'docs': 'user'}` leaves `docs` at `'none'`. To raise a level
     for the operator's own files, use [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]'s `path_authority`.
     Paths resolve against the working directory (`~` is not expanded, so a path starting with it raises `UserError`),
-    and the longest matching path wins. A `lower` path must be in the workspace
+    and the longest matching path wins. A `lower` path above `'none'` must be in the workspace
     the wrapper wraps: one outside its working directory that the wrapped workspace doesn't cover makes `authority_of`
     raise `UserError`, since naming a path brings it into the workspace, which only the operator may do, with
-    [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]'s `path_authority`. Wrapping
-    never raises a level: with several wrappers, a file gets the lowest level any of them gives it.
+    [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]'s `path_authority`. A path at `'none'` can be anywhere:
+    it stays at `'none'` when an outer wrapper brings it into the workspace, such as a view that reads the working
+    directory's ancestors. Wrapping never raises a level: with several wrappers, a file gets the lowest level any of
+    them gives it.
 
     Args:
         wrapped: The workspace whose files' authority is capped.
@@ -95,8 +97,10 @@ class AuthorityWorkspace(WrapperWorkspace):
         own = len(self._layers)
         zones = [root, *(key for _, entries in layers[:-own] for key in entries)]
         # The paths as written: a link among them that leads outside only has its target covered, which isn't a name.
-        for path in (key for _, entries in written[-own:] for key in entries):
-            if not any(is_within(path, zone, sep=paths.sep) for zone in zones):
+        # A path at `'none'` may be outside: it joins the workspace at the level a path outside it has, so it can't
+        # raise anything, and it keeps the path at `'none'` once an outer wrapper, such as a walk-up view, names it.
+        for path, level in (item for _, entries in written[-own:] for item in entries.items()):
+            if level != 'none' and not any(is_within(path, zone, sep=paths.sep) for zone in zones):
                 raise UserError(
                     f'`lower` names {path!r}, which is outside the workspace: it can only lower the level of a '
                     'path the wrapped workspace covers. An operator declares its own files outside the '
