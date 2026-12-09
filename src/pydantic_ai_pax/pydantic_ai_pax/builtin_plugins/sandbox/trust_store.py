@@ -42,7 +42,7 @@ class SandboxTrustStore:
         try:
             if write:
                 ensure_private_file(self.database)
-            with closing(sqlite3.connect(self.database, timeout=5)) as connection, connection:
+            with closing(sqlite3.connect(self.database, timeout=30)) as connection, connection:
                 if write:
                     connection.execute(
                         'CREATE TABLE IF NOT EXISTS pax_sandbox_trust '
