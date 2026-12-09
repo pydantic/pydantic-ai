@@ -2,6 +2,7 @@
 
 import gc
 import importlib
+import inspect
 import io
 import sys
 import warnings
@@ -14,6 +15,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax import chat
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.cli import cli, headless
 from pydantic_ai_pax.cli.agent_import import import_agent
@@ -57,6 +59,8 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'callback_deps_agent = Agent(TestModel(), deps_type=Callable[[str], None])\n'
         'either_deps_agent = Agent(TestModel(), deps_type=int | str)\n'
         'typing_optional_deps_agent = Agent(TestModel(), deps_type=Optional[Deps])\n'
+        'def deps_agent_without_deps():\n'
+        '    return deps_agent, None\n'
         'def deps_agent_alone():\n'
         '    return deps_agent\n'
         'def make_agent():\n'
@@ -185,11 +189,12 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
         (
             f'{_MODULE}:make_without_key',
             ValueError,
-            rf"^--agent {_MODULE}:make_without_key: make_without_key\(\) raised KeyError\('API_KEY'\)$",
+            rf'^--agent {_MODULE}:make_without_key: make_without_key\(\) raised KeyError$',
         ),
         (f'{_MODULE}:make_async', TypeError, "'make_async' is async; the factory must be a synchronous function"),
         (f'{_MODULE}:deps_agent', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:deps_agent_alone', TypeError, 'the agent needs deps of type Deps'),
+        (f'{_MODULE}:deps_agent_without_deps', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:listed_deps_agent', TypeError, r'the agent needs deps of type list\[.*Deps\]'),
         (f'{_MODULE}:callback_deps_agent', TypeError, r'the agent needs deps of type typing.Callable'),
         (f'{_MODULE}:either_deps_agent', TypeError, r'the agent needs deps of type int \| str'),
@@ -334,6 +339,46 @@ def test_cli_prompt_passes_agent_to_headless(fixture_module: Path, monkeypatch: 
         cli.run()
     assert error.value.code == 0
     assert seen == [sys.modules[_MODULE].agent]
+
+
+@pytest.mark.parametrize(
+    ('mode', 'target', 'flags'),
+    [
+        ('chat', 'pydantic_ai_pax.app.chat', []),
+        ('headless', 'pydantic_ai_pax.cli.headless.run_headless', ['-p', 'hi']),
+        ('web', 'pydantic_ai_pax.cli.web.run_web', ['--web']),
+    ],
+)
+def test_agent_folder_is_where_the_agent_was_imported_before_pax_moves(
+    fixture_module: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    target: str,
+    flags: list[str],
+) -> None:
+    """`--worktree` or `--resume` changes directory after `--agent` is imported; the folder Pax compares with is the import's."""
+    moved = tmp_path_factory.mktemp('moved')
+
+    def enter(*_: object, **__: object) -> None:
+        monkeypatch.chdir(moved)
+
+    monkeypatch.setattr(cli, '_enter_launch_directory', enter)
+    monkeypatch.setattr(
+        'sys.argv', ['pax', '--database', str(fixture_module / 'config.db'), '-a', f'{_MODULE}:agent', *flags]
+    )
+    seen: list[Path | None] = []
+
+    async def launch(*_: object, agent_folder: Path | None, **__: object) -> int:
+        seen.append(agent_folder)
+        return 0
+
+    monkeypatch.setattr(target, launch)
+    try:
+        cli.run()
+    except SystemExit as error:
+        assert error.code == 0, mode
+    assert seen == [fixture_module.resolve()]
 
 
 def _plugin_sources(tmp_path: Path) -> tuple[SettingsStore, ProjectSettings]:
@@ -529,3 +574,24 @@ def test_import_agent_reports_a_bad_spec_file(
         (tmp_path / name).write_text(text, encoding='utf-8')
     with pytest.raises(error, match=message):
         import_agent(name)
+
+
+async def test_agent_to_cli_opens_pax_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Agent.to_cli()` calls Pax's real `chat` signature."""
+    calls: list[inspect.BoundArguments] = []
+
+    async def recorded(*args: object, **kwargs: object) -> None:
+        calls.append(inspect.signature(chat).bind(*args, **kwargs))
+
+    monkeypatch.setattr('pydantic_ai_pax.chat', recorded)
+    agent = Agent(TestModel())
+    await agent.to_cli()
+    assert [call.arguments for call in calls] == [
+        {
+            'agent': agent,
+            'deps': None,
+            'usage_limits': None,
+            'settings': Settings(model=None, code_mode=False, session_namer=False),
+            'load_plugins': False,
+        }
+    ]

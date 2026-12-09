@@ -36,6 +36,19 @@ def is_spec_file(path: str) -> bool:
     return Path(path).suffix.lower() in SPEC_SUFFIXES
 
 
+def imported_from(path: str, folder: Path) -> bool:
+    """Whether the `MODULE:ATTR` agent `path` was imported from a file under `folder`, not from an installed package.
+
+    A `MODULE` that nothing installed provides is found in the directory Pax started in, so the same `--agent`
+    imports a different module, or fails, from another directory.
+    """
+    module = sys.modules.get(path.partition(':')[0]) if not is_spec_file(path) else None
+    if module is None or module.__file__ is None:
+        return False
+    file = Path(module.__file__).resolve()
+    return file.is_relative_to(folder) and not file.is_relative_to(Path(sys.prefix).resolve())
+
+
 def import_agent(path: str) -> ImportedAgent:
     """Import `MODULE:ATTR`, or load an agent spec file, and return the agent with its deps.
 
@@ -87,14 +100,7 @@ def _from_module(path: str) -> ImportedAgent:
         raise TypeError(
             f'--agent {path}: expected a Pydantic AI Agent instance or a factory function, got {type(target).__name__}'
         )
-    result = _call_factory(path, attr, target)
-    if (agent := _as_agent(result)) is not None:
-        return _without_deps(path, agent)
-    if (imported := _agent_and_deps(result)) is not None:
-        return imported
-    raise TypeError(
-        f'--agent {path}: expected {attr!r} to return an Agent or an (agent, deps) tuple, got {type(result).__name__}'
-    )
+    return _from_factory(path, attr, target)
 
 
 def _from_spec_file(path: str) -> ImportedAgent:
@@ -127,12 +133,24 @@ def _from_spec_file(path: str) -> ImportedAgent:
     return ImportedAgent(agent=agent, spec_model=model)
 
 
+def _from_factory(path: str, attr: str, factory: Callable[[], object]) -> ImportedAgent:
+    """The agent, and any deps, the `--agent` factory returns; an agent without deps gets the launch check."""
+    result = _call_factory(path, attr, factory)
+    if (agent := _as_agent(result)) is not None:
+        return _without_deps(path, agent)
+    if (imported := _agent_and_deps(result)) is not None:
+        return _without_deps(path, imported.agent) if imported.deps is None else imported
+    raise TypeError(
+        f'--agent {path}: expected {attr!r} to return an Agent or an (agent, deps) tuple, got {type(result).__name__}'
+    )
+
+
 def _call_factory(path: str, attr: str, factory: Callable[[], object]) -> object:
     """Call the `--agent` factory, naming it in any error it raises, and refuse an `async def` one."""
     try:
         result = factory()
     except Exception as exc:
-        raise ValueError(f'--agent {path}: {attr}() raised {exc!r}') from exc
+        raise ValueError(f'--agent {path}: {attr}() raised {type(exc).__name__}') from exc
     if inspect.iscoroutine(result):
         result.close()
         raise TypeError(f'--agent {path}: {attr!r} is async; the factory must be a synchronous function')
