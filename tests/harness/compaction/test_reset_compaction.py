@@ -53,7 +53,6 @@ from pydantic_ai_harness.compaction import (
     default_reset_notice,
     pin,
 )
-from pydantic_ai_harness.planning import PlanReminderPart
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence, continue_run
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkspaceWorkLogStore
 from tests.conftest import try_import
@@ -121,8 +120,6 @@ def _describe(part: object) -> str:
             return f'notice #{part.number}'
         case CurrentStatePart():
             return f'restate {part.content!r}'
-        case PlanReminderPart():
-            return f'plan {part.content!r}'
         case UserPromptPart() if (origin := _origin(part)) is not None:
             return f'{origin} {_text(part)!r}'
         case UserPromptPart():
