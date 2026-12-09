@@ -269,6 +269,20 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
         await shell.close('exit')
 
 
+async def test_a_workspaceless_pax_agent_is_not_asked_about_the_launch_directory(tmp_path: Path) -> None:
+    """`--agent` with no workspace gets none from Pax: no question, no marker, and shell lines keep the saved decision."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    shell, _ = agent_shell(tmp_path, store, agent_folder=tmp_path.resolve())
+    try:
+        assert shell.session.trust is None
+        assert 'trusted' not in shell.status.text()
+        with shell.session.shell_line_scope():
+            assert run_folder_authority() == 'none'
+    finally:
+        await shell.close('exit')
+
+
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -369,6 +383,7 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     link.symlink_to(launch)
 
     assert needs_folder_trust([], launch), 'no workspace of its own: Pax adds one in the launch directory'
+    assert not needs_folder_trust([], launch, agent_supplied=True), '`--agent` gets no workspace from Pax'
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
     # A link the checkout retargets into a folder in it still gets the question; a folder named directly doesn't.

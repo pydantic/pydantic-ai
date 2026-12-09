@@ -354,7 +354,8 @@ Where the decision is kept:
 
 With your own agent (`pax -a`), Pax asks only about a folder it picked:
 
-- When the agent brings no workspace, Pax gives it one in the launch directory, so it asks.
+- When the agent brings no workspace, Pax gives it none and does not ask; `!` lines and `/sandbox` copies
+  still follow your saved decision for the launch directory.
 - When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
   through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Your
   answer doesn't change that workspace's authority yet; set `authority=` on it to lower what its files may say.
@@ -4888,9 +4889,10 @@ tools scoped to `root`.
 
 Pax asks "Trust this folder?" for your own agent only about a folder it picked:
 
-- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`, or a link leading into it)
+- The agent's `LocalWorkspace` is the launch directory (`'.'`, or a link leading into it)
   and leaves `authority` at its default.
 - A workspace whose root your agent's code names is yours, and keeps the authority it declares.
+- An agent with no workspace gets none from Pax, so there is no folder to ask about.
 
 See [Folder trust](#folder-trust).
 

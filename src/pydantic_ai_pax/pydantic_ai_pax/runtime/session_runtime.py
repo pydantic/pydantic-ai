@@ -312,7 +312,9 @@ def _attach_trust(
         )
     )
     if not needs_folder_trust(
-        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
+        session.configured_capabilities,
+        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+        agent_supplied=session.agent_folder is not None,
     ):
         session.folder_trust = process.trust_for(Path(session.workspace))
         return
