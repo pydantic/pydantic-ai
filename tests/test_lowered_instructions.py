@@ -360,6 +360,8 @@ async def test_a_statement_round_trips_and_older_history_loads_unchanged():
 
     dumped = ModelMessagesTypeAdapter.dump_json(messages)
     assert b'"source":{"capability_id":' in dumped
+    # An older reader still finds the `authority` it reads.
+    assert b'"authority":"none"' in dumped
     assert ModelMessagesTypeAdapter.validate_json(dumped) == messages
 
     # A history stored before `source` existed has `authority` on the part instead, and nothing else about it changed.
@@ -447,7 +449,10 @@ def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Aut
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_serializing_by_inference_carries_the_derived_authority(authority: Authority):
-    """`pydantic_core.to_json`, which Temporal's converter calls, writes `authority` too, so an older worker reads it."""
+    """`pydantic_core.to_json`, which Temporal's converter calls, writes `authority` too, so an older worker reads it.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
     source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
     part = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp')), content='Note.', source=source)
 
@@ -469,7 +474,10 @@ def test_serializing_by_inference_carries_the_derived_authority(authority: Autho
 def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     source: Authority, legacy: Authority, expected: Authority
 ):
-    """A stored level only goes down: a doctored or mismatched pair is never raised."""
+    """A stored level only goes down: a doctored or mismatched pair is never raised.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
     stored: dict[str, object] = {
         'part_kind': 'instruction-delta',
         'id': 'capability:mcp',
@@ -491,6 +499,8 @@ def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(autho
     """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`.
 
     One pickled before `authority` existed either (`None` here) has neither, and is the operator's.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
     """
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
     old = object.__new__(InstructionDeltaPart)
