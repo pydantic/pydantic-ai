@@ -114,12 +114,15 @@ structure. Tag names are lowercase snake_case. See
 
 Reviewers enforce this: a capability that reads or writes files, runs commands, or starts processes does so
 through `ctx.workspace`, or through a backend or store the user passes to it explicitly. It never calls
-`open()`, `pathlib`, `subprocess` or `os` on the host. The workspace capability alone sets where the agent
+host I/O: `open()`, `Path.read_*`/`write_*`/`exists()`, `os` file calls or `subprocess` (pure path
+manipulation with `pathlib` is fine). The workspace capability alone sets where the agent
 works, its working directory and its limits, so every capability follows them, and adding a capability to an
 app that serves many users can't start touching the server's filesystem or open a path to running code on
-it. The exceptions are capabilities whose job is to provide the workspace, such as core's `LocalWorkspace`,
-and a `working_dir=` option that adds one explicitly, as on `FileSystem`, `Shell` and `Coder`. Never make a
-local workspace the default when the run has none. See
+it. The exceptions are capabilities whose job is to provide the workspace, such as core's `LocalWorkspace`;
+a `working_dir=` option that adds one explicitly, as on `FileSystem`, `Shell` and `Coder`; and `CDPBrowser`,
+which may connect to, and launch, a browser on the local machine. No other capability gets an exception. Never
+make a local workspace the default when the run has none. New capabilities are reviewed against this rule;
+existing ones that don't comply yet are tracked in https://github.com/pydantic/pydantic-ai/issues/16938. See
 <https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability> and
 <https://pydantic.dev/docs/ai/capabilities/custom/#files-and-commands-go-through-the-workspace>.
 

@@ -185,14 +185,17 @@ For [native tools](../native-tools.md), override [`get_native_tools`][pydantic_a
 
 A capability that reads or writes files, runs commands or starts processes does so through
 [`ctx.workspace`][pydantic_ai.tools.RunContext.workspace], or through a backend or store the user passes to it
-explicitly. It doesn't use `open()`, `pathlib`, `subprocess` or `os` on the machine the agent runs on. The
+explicitly. It doesn't do I/O on the machine the agent runs on: no `open()`, `Path.read_*`/`write_*`/`exists()`,
+`os` file calls or `subprocess` there (building and joining paths is fine). The
 run's [workspace capability](../workspace.md#why-the-workspace-is-a-separate-capability) then decides where
 that happens, so the capability works the same on your machine and in a sandbox, and adding it to an app that
 serves many users doesn't give the model a way into the server's files or a way to run code there.
 
-The exception is a capability whose job is to provide the workspace, such as
+The exceptions are a capability whose job is to provide the workspace, such as
 [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], or a `working_dir=` option that adds one, as on
-the harness's `FileSystem` and `Shell`. Capabilities in Pydantic AI Harness are reviewed against this rule.
+the harness's `FileSystem` and `Shell`, and the harness's [`CDPBrowser`](../harness/cdp-browser.md), which
+connects to a browser and can launch one on the local machine. New capabilities in Pydantic AI Harness are
+reviewed against this rule.
 [Using the workspace in tools](../workspace.md#using-the-workspace-in-tools) lists what `ctx.workspace` can do.
 
 ### Toolset wrapping
