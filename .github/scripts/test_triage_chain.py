@@ -291,7 +291,7 @@ def test_build_prompt_schema_declares_item_number_as_decimal_string(task_name: r
 
 
 def test_step_budget_exhausted_skips_correction_turn_and_hands_off(
-    triage_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    triage_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """When the first link already spent `MAX_STEPS`, skip correction (`steps<=0`) and hand off cleanly."""
     del triage_env
@@ -311,10 +311,16 @@ def test_step_budget_exhausted_skips_correction_turn_and_hands_off(
     ) -> Usage:
         del prompt, cwd, env, seconds
         opencode_calls.append(command)
-        # Emit `MAX_STEPS` `step_finish` events plus an invalid answer so remaining_steps == 0.
-        step = json.dumps({'type': 'step_finish', 'sessionID': 'ses_1', 'part': {'tokens': {'input': 1}}})
-        log.write('\n'.join([step] * run_triage_chain.MAX_STEPS) + '\n')
-        log.write(json.dumps({'type': 'text', 'sessionID': 'ses_1', 'part': {'text': '{"verdicts":[]}'}}) + '\n')
+        # Emit `MAX_STEPS - 1` prior tool-call steps followed by a completed invalid answer (`attempt.steps == MAX_STEPS`).
+        prior_step = json.dumps(
+            {
+                'type': 'step_finish',
+                'sessionID': 'ses_1',
+                'part': {'messageID': 'msg_0', 'reason': 'tool-calls', 'tokens': {'input': 1}},
+            }
+        )
+        log.write('\n'.join([prior_step] * (run_triage_chain.MAX_STEPS - 1)) + '\n')
+        log.write(_opencode_stream('{"verdicts":[]}', session='ses_1'))
         return Usage(steps=run_triage_chain.MAX_STEPS, tokens=run_triage_chain.MAX_STEPS, seconds=1)
 
     def fake_vibe(
@@ -335,6 +341,10 @@ def test_step_budget_exhausted_skips_correction_turn_and_hands_off(
         run_triage_chain.TASKS['community-demand'], snapshot_path=snapshot, output_path=output
     )
 
+    out = capsys.readouterr().out
+    assert 'must classify every snapshot candidate exactly once' in out
+    assert 'OpenCode review did not complete' not in out
+    assert 'continuing its session once' not in out
     assert len(opencode_calls) == 1
     assert '--session' not in opencode_calls[0]
     assert items == [
