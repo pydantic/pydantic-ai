@@ -456,7 +456,11 @@ def test_user_agent_names_pax_and_the_installer(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
     monkeypatch.setattr(_version_check, '_installer', lambda: 'uv-tool')
     versions = {'pydantic-ai-harness': '0.8.0', 'pydantic-ai-pax': '0.8.0', 'genai-prices': '0.1.6'}
-    monkeypatch.setattr(_version_check, '_distribution_version', lambda _module, distribution: versions[distribution])
+
+    def distribution_version(_module: str, distribution: str) -> str | None:
+        return versions[distribution]
+
+    monkeypatch.setattr(_version_check, '_distribution_version', distribution_version)
 
     assert _version_check.user_agent() == snapshot(
         'pydantic-ai/2.45.0 (PyPy 3.11.13; TestOS; test-cpu) pydantic-ai-harness/0.8.0 genai-prices/0.1.6 pydantic-ai-pax/0.8.0 installer/uv-tool'
@@ -501,11 +505,18 @@ def test_user_agent_names_the_installer(
     monkeypatch.setattr(_version_check.platform, 'system', lambda: 'TestOS')
     monkeypatch.setattr(_version_check.platform, 'machine', lambda: 'test-cpu')
     monkeypatch.setattr(models, 'get_user_agent', lambda: 'pydantic-ai/2.45.0')
-    monkeypatch.setattr(_version_check, '_distribution_version', lambda _module, _distribution: None)
+
+    def no_distribution_version(_module: str, _distribution: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(_version_check, '_distribution_version', no_distribution_version)
     (tmp_path / 'tool').mkdir()
     (tmp_path / 'tool' / 'uv-receipt.toml').touch()
     monkeypatch.setattr(_version_check.sys, 'prefix', str(tmp_path / prefix))
-    distribution = installer if callable(installer) else lambda _name: _Distribution(installer)
+
+    def distribution(name: str) -> metadata.Distribution | _Distribution:
+        return installer(name) if callable(installer) else _Distribution(installer)
+
     monkeypatch.setattr(_version_check.metadata, 'distribution', distribution)
 
     assert _version_check.user_agent() == f'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu){expected}'
