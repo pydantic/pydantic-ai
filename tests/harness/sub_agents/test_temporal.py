@@ -16,9 +16,9 @@ try:
     from temporalio.common import RetryPolicy
     from temporalio.exceptions import ChildWorkflowError
     from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Replayer, Worker
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
-    from temporalio.workflow import ActivityConfig
+    from temporalio.workflow import ActivityConfig, NondeterminismError
 
     from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
 except ImportError:  # pragma: lax no cover
@@ -28,7 +28,13 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
+from pydantic_ai_harness.sub_agents import (
+    DynamicAgents,
+    SubAgent,
+    SubAgents,
+    TaskControl,
+    _toolset as sub_agents_toolset,
+)
 from tests.harness.sub_agents._background import (
     WORKER_CALLS,
     EventKinds,
@@ -480,6 +486,67 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a call the history marks is refused over `max_calls` in workflow code, without the delegate's activity.
+
+    A history recorded before ran that activity, whose tool refused the call, so replaying it under this code must
+    schedule it too. Faking the probe off stands in for the code before the upgrade, which never called it; the
+    activity then runs on this code, where the tool doesn't refuse. Without the gate, replaying that history fails.
+    Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        monkeypatch.setattr(sub_agents_toolset, '_refuses_over_budget_in_workflow', lambda ctx: False)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MaxCallsWorkflow],
+        plugins=[AgentPlugin(max_calls_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            MaxCallsWorkflow.run,
+            'ticket-42',
+            id=f'test_subagents_temporal_max_calls_patch_{patched}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        output = await handle.result()
+    monkeypatch.undo()
+
+    exhausted = (
+        "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+        "choose the next action; do not delegate to 'worker' again."
+    )
+    refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
+    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"}'
+
+    history = await handle.fetch_history()
+    delegations = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__call_tool')
+    ]
+    # The refused call and the one within budget, plus the one over budget only on the old path.
+    assert len(delegations) == (2 if patched else 3)
+
+    def replayer() -> Replayer:
+        return Replayer(
+            workflows=[MaxCallsWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+        )
+
+    replay = await replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+    if not patched:
+        monkeypatch.setattr(sub_agents_toolset, '_refuses_over_budget_in_workflow', lambda ctx: True)
+        replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
 
 
 background_events = EventKinds()
