@@ -10,7 +10,7 @@ Areas (`id`: scope. Doc):
 
 Rules:
 
-- Return `findings: []`, `private_report: ""` and `outcome: COMPLETE`.
+- Return `findings: []` and `private_report: ""`.
 - Put each area the pull request touches in `areas` as `{"area": "<id>", "evidence": "<one line>"}`. `area` is exactly one of the ids above. `evidence` is one line, at most 250 characters, naming the file or behavior that touches the area. Use plain words: no links, mentions or markup.
 - Do not repeat an area. Do not invent an id.
 - Do not claim an area for a file that only sits next to it, such as a test for an unrelated area. A test, doc or example for an area's behavior does touch that area.
