@@ -43,7 +43,7 @@ Where each piece of a production deployment runs, and **who operates it**.
 ```mermaid
 flowchart TB
     accTitle: What a Pydantic AI deployment is made of, and who operates each piece
-    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover. In your infrastructure: your database holds each run's Conversation, and the durable engine's journal, which is a Temporal or Restate server you operate or just the Postgres or SQLite that DBOS writes to, holds the finished steps your process replays after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
+    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover. In your infrastructure: your database holds each run's Conversation, and the durable engine's journal, which is either a database you already run or a server you operate depending on the engine, holds the finished steps your process replays after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
     subgraph proc["Your process, whatever starts it"]
         entry["your web route,<br/>worker or job"]
         agent(["Agent.run()"])
@@ -52,7 +52,7 @@ flowchart TB
     end
     subgraph infra["Your infrastructure"]
         db[("your database:<br/>each run's Conversation")]:::external
-        engine["the durable engine's server or journal:<br/>a Temporal or Restate server, or<br/>the Postgres or SQLite that DBOS writes to"]:::external
+        engine["the durable engine's journal:<br/>a database you already run,<br/>or the engine's own server"]:::external
     end
     subgraph theirs["Outside your process"]
         prov(["model provider,<br/>or the Gateway"]):::external
@@ -80,7 +80,7 @@ Everything in the first group is your own Python process, so it scales and fails
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
-| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process: DBOS, Absurd and pgtask need only Postgres or SQLite, while a Temporal or Restate server is **yours** to run or to buy as that engine's own cloud | [when the process crashes](#crash) |
+| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process, and its journal is either a database you already run or a server that is **yours** to run or to buy as that engine's own cloud; [when the process crashes](#crash) says which engine needs which | [when the process crashes](#crash) |
 | Cost and loop bounds | Your process | [`UsageLimits`][pydantic_ai.usage.UsageLimits] is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
 | Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
