@@ -375,13 +375,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    capability_namespace: ClassVar[str | None] = None
-    """The capability's stable namespace: snake_case, and dotted if it needs levels, such as `acme.no_deletes`.
+    telemetry_namespace: ClassVar[str | None] = None
+    """The capability's stable telemetry namespace: snake_case, and dotted if it needs levels, such as `acme.no_deletes`.
 
     Shared by all instances of the class, and separate from the per-instance [`id`][pydantic_ai.capabilities.AbstractCapability.id].
     It is stamped on the spans the capability records through
     [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation] as `pydantic_ai.capability.namespace`,
-    and is the namespace the capability's own trace attributes, events and parts should use. Those attributes must
+    and prefixes the capability's own trace attributes. Those attributes must
     start with `pydantic_ai.<namespace>.` for a capability that ships in Pydantic AI or the Pydantic AI Harness,
     and with `<namespace>.` for any other. Its first segment can't be `pydantic_ai` or a standard OpenTelemetry
     namespace such as `gen_ai`.
@@ -389,13 +389,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        namespace = cls.__dict__.get('capability_namespace')
+        namespace = cls.__dict__.get('telemetry_namespace')
         # An empty namespace, or one with an empty dotted segment, would make the attribute prefix `.` or `acme..`. A
         # namespace under `pydantic_ai` or a standard OpenTelemetry root would claim keys that aren't the capability's.
         if namespace is not None and (
             not namespace or not all(namespace.split('.')) or namespace.split('.')[0] in RESERVED_NAMESPACE_ROOTS
         ):
-            raise UserError(f'`{cls.__qualname__}` has an invalid `capability_namespace`: {namespace!r}.')
+            raise UserError(f'`{cls.__qualname__}` has an invalid `telemetry_namespace`: {namespace!r}.')
 
     _: KW_ONLY
 

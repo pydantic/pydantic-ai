@@ -1474,7 +1474,7 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     class Lookup(AbstractCapability[None]):
         """A capability's tool: the helpers are for capabilities."""
 
-        capability_namespace = 'example'
+        telemetry_namespace = 'example'
 
         def get_toolset(self) -> FunctionToolset[None]:
             return FunctionToolset([lookup])

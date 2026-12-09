@@ -139,7 +139,7 @@ _CAPABILITY_NAMESPACE_ATTR = 'pydantic_ai.capability.namespace'
 _STANDARD_PREFIXES = ('gen_ai.', 'error.', 'exception.', 'http.', 'url.', 'server.', 'file.', 'process.')
 """OpenTelemetry namespaces any capability may use for the attributes they define."""
 RESERVED_NAMESPACE_ROOTS = frozenset(('pydantic_ai', *(prefix.removesuffix('.') for prefix in _STANDARD_PREFIXES)))
-"""First segments a `capability_namespace` can't start with: Pydantic AI's own and the OpenTelemetry ones above."""
+"""First segments a `telemetry_namespace` can't start with: Pydantic AI's own and the OpenTelemetry ones above."""
 _FIRST_PARTY_PACKAGES = ('pydantic_ai', 'pydantic_ai_harness')
 
 
@@ -149,15 +149,15 @@ def _is_first_party(capability_type: type) -> bool:
 
 
 def _namespace_owner(capability_type: type[AbstractCapability[Any]]) -> type:
-    """The class that declares `capability_namespace`.
+    """The class that declares `telemetry_namespace`.
 
     A subclass that doesn't redeclare it inherits it along with the hooks that record under it.
     """
-    return next((klass for klass in capability_type.__mro__ if 'capability_namespace' in vars(klass)), capability_type)
+    return next((klass for klass in capability_type.__mro__ if 'telemetry_namespace' in vars(klass)), capability_type)
 
 
 def _allowed_prefixes(capability_type: type[AbstractCapability[Any]]) -> tuple[str, ...]:
-    namespace = capability_type.capability_namespace
+    namespace = capability_type.telemetry_namespace
     if namespace is None:
         return _STANDARD_PREFIXES
     # Decided by the class that declares the namespace, so an application's subclass of a first-party capability keeps
@@ -175,7 +175,7 @@ def _recording_capability(capability: AbstractCapability[Any]) -> AbstractCapabi
     """
     from .capabilities.wrapper import WrapperCapability
 
-    while capability.capability_namespace is None and isinstance(capability, WrapperCapability):
+    while capability.telemetry_namespace is None and isinstance(capability, WrapperCapability):
         capability = capability.wrapped
     return capability
 
@@ -194,8 +194,8 @@ def _check_keys(
         allowed_listed = ', '.join(f'`{prefix}*`' for prefix in allowed)
         hint = (
             ''
-            if capability_type.capability_namespace is not None
-            else f' Set `capability_namespace` on `{capability_type.__name__}` to use attributes of its own.'
+            if capability_type.telemetry_namespace is not None
+            else f' Set `telemetry_namespace` on `{capability_type.__name__}` to use attributes of its own.'
         )
         raise UserError(
             f'`{capability_type.__name__}` can only record attributes named {allowed_listed}, not {listed}.{hint}'
@@ -214,7 +214,7 @@ class RunInstrumentation:
     unit that carries no capability, such as a tool running in a Temporal activity.
 
     Attribute names are recorded as passed, not prefixed, so put your own in the capability's own namespace: declare
-    [`capability_namespace`][pydantic_ai.capabilities.AbstractCapability.capability_namespace] on the class (such as
+    [`telemetry_namespace`][pydantic_ai.capabilities.AbstractCapability.telemetry_namespace] on the class (such as
     `'acme.no_deletes'`) and start every key of `attributes` and `content` with `acme.no_deletes.`, or, for a
     capability in `pydantic_ai` or `pydantic_ai_harness`, with `pydantic_ai.<namespace>.`. Standard OpenTelemetry
     namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) are also allowed;
@@ -259,7 +259,7 @@ class RunInstrumentation:
         stamped: dict[str, AttributeValue] = {}
         if capability_id is not None:
             stamped[_CAPABILITY_ID_ATTR] = capability_id
-        if (namespace := capability.capability_namespace) is not None:
+        if (namespace := capability.telemetry_namespace) is not None:
             stamped[_CAPABILITY_NAMESPACE_ATTR] = namespace
         return stamped
 

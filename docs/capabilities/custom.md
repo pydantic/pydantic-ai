@@ -1412,7 +1412,7 @@ from pydantic_ai.models.test import TestModel
 class NoDeletes(AbstractCapability[Any]):
     """Refuses `delete_*` tools, and times every other tool call."""
 
-    capability_namespace = 'acme.no_deletes'
+    telemetry_namespace = 'acme.no_deletes'
 
     async def wrap_tool_execute(
         self,
@@ -1452,7 +1452,7 @@ With the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capabilit
 
 [`open_span`][pydantic_ai.tools.RunInstrumentation.open_span] marks the span as failed if the work raises, sets `error.type`, and records the error's message only when content is allowed. A cancellation, a deferral, an approval request, a skip or a retried model request (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`) is not a failure: it leaves the span unmarked and sets `pydantic_ai.control_flow` to the exception's class name. A tool's [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] is a failure, as it is on the tool call's `execute_tool` span.
 
-Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.tool.call.id`, and put your own attributes in your capability's `capability_namespace`, such as `acme.no_deletes.*`: every span carries it as `pydantic_ai.capability.namespace`, and a key outside it and the standard OpenTelemetry namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) raises a `UserError`, as does any non-standard key when no `capability_namespace` is set. Capabilities that ship in `pydantic_ai` or `pydantic_ai_harness` use `pydantic_ai.<namespace>.*`.
+Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.tool.call.id`, and put your own attributes in your capability's `telemetry_namespace`, such as `acme.no_deletes.*`: every span carries it as `pydantic_ai.capability.namespace`, and a key outside it and the standard OpenTelemetry namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) raises a `UserError`, as does any non-standard key when no `telemetry_namespace` is set. Capabilities that ship in `pydantic_ai` or `pydantic_ai_harness` use `pydantic_ai.<namespace>.*`.
 
 For work that outlives the call that started it, such as a background task, pass `links=` with a link to that call's span instead of leaving it as the span's parent.
 

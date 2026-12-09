@@ -65,7 +65,7 @@ pytestmark = pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-
 class TraceBeforeRun(AbstractCapability[object]):
     """Records a span and a decision from `before_run`, which runs inside the run's span."""
 
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     async def before_run(self, ctx: RunContext[object]) -> None:
         with ctx.instrumentation.open_span(
@@ -159,7 +159,7 @@ async def test_a_sub_agent_on_its_parents_tracer_follows_its_own_content_setting
 
 @dataclass
 class MarkToolCall(AbstractCapability[object]):
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
@@ -184,7 +184,7 @@ class MarkToolCall(AbstractCapability[object]):
 class MarkInToolBody(AbstractCapability[object]):
     """Contributes a tool that marks its own call's span."""
 
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     def get_toolset(self) -> AbstractToolset[object]:
         def noop(ctx: RunContext[object]) -> str:
@@ -221,7 +221,7 @@ class MarkingToolset(WrapperToolset[object]):
 
 @dataclass
 class MarkingToolsetCapability(AbstractCapability[object]):
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     def get_toolset(self) -> AbstractToolset[object]:
         def noop() -> str:
@@ -250,7 +250,7 @@ async def test_annotate_tool_call_leaves_the_applications_span_alone_in_an_unins
 
 @dataclass
 class MarkWhenPrepared(AbstractCapability[object]):
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
         ctx.instrumentation.annotate_tool_call({'example.prompt': 'secret'})
@@ -259,7 +259,7 @@ class MarkWhenPrepared(AbstractCapability[object]):
 
 @dataclass
 class MarkAroundTheRun(AbstractCapability[object]):
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     def get_ordering(self) -> CapabilityOrdering:
         # `Instrumentation` is outermost too; listed first, this one wraps it.
@@ -411,7 +411,7 @@ async def test_spans_and_decisions_carry_the_capability_id(instrumented: Instrum
 
     @dataclass
     class TraceInTool(AbstractCapability[object]):
-        capability_namespace = 'example'
+        telemetry_namespace = 'example'
 
         def get_toolset(self) -> AbstractToolset[object]:
             def noop(ctx: RunContext[object]) -> str:
@@ -463,7 +463,7 @@ async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
 
     @dataclass
     class AnnotateWithContent(AbstractCapability[object]):
-        capability_namespace = 'example'
+        telemetry_namespace = 'example'
 
         async def before_tool_execute(
             self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
@@ -616,7 +616,7 @@ def test_an_errored_span_sets_error_type_without_content():
 class AnnotateOutsideToolCalls(AbstractCapability[object]):
     """Annotates a tool call in hooks that run outside any tool call."""
 
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
         ctx.instrumentation.annotate_tool_call({'example.prompt': 'for_run'})
@@ -716,7 +716,7 @@ async def test_annotate_tool_call_does_nothing_in_a_realtime_sessions_before_run
 class AnnotateAroundTheCall(AbstractCapability[object]):
     """Annotates where `Instrumentation` doesn't have the call's span open, and from a task that outlives the call."""
 
-    capability_namespace = 'example'
+    telemetry_namespace = 'example'
 
     late_tasks: list[asyncio.Task[None]]
     tool_returned: asyncio.Event
@@ -790,7 +790,7 @@ def _context_of(capability: AbstractCapability[object], provider: TracerProvider
 
 @dataclass
 class AcmeNoDeletes(AbstractCapability[object]):
-    capability_namespace = 'acme.no_deletes'
+    telemetry_namespace = 'acme.no_deletes'
 
 
 @dataclass
@@ -800,7 +800,7 @@ class NoNamespace(AbstractCapability[object]):
 
 @dataclass
 class InPackage(AbstractCapability[object]):
-    capability_namespace = 'guardrail'
+    telemetry_namespace = 'guardrail'
 
 
 InPackage.__module__ = 'pydantic_ai_harness.guardrails'
@@ -816,7 +816,7 @@ def _record(ctx: RunContext[object], method: str, attributes: dict[str, Attribut
         ctx.instrumentation.annotate_tool_call(attributes, content=content)
 
 
-def test_the_capability_namespace_is_stamped_next_to_the_id():
+def test_the_telemetry_namespace_is_stamped_next_to_the_id():
     provider, exporter = _provider()
     ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
 
@@ -891,7 +891,7 @@ def test_without_a_namespace_only_standard_keys_are_allowed():
     ctx = _context_of(NoNamespace(id='plain'), provider)
 
     ctx.instrumentation.record_decision('example decided', attributes={'gen_ai.tool.name': 't'})
-    with pytest.raises(UserError, match=r'Set `capability_namespace` on `NoNamespace`') as error:
+    with pytest.raises(UserError, match=r'Set `telemetry_namespace` on `NoNamespace`') as error:
         ctx.instrumentation.record_decision('example decided', attributes={'example.kind': 'x'})
     assert '`example.kind`' in str(error.value)
 
@@ -923,11 +923,11 @@ def test_an_application_subclass_of_a_first_party_capability_keeps_its_prefix():
 
 
 @pytest.mark.parametrize('namespace', ['', 'acme..x', '.acme', 'pydantic_ai.foo', 'gen_ai', 'http.acme'])
-def test_an_invalid_capability_namespace_is_rejected_at_class_definition(namespace: str):
-    with pytest.raises(UserError, match='invalid `capability_namespace`'):
+def test_an_invalid_telemetry_namespace_is_rejected_at_class_definition(namespace: str):
+    with pytest.raises(UserError, match='invalid `telemetry_namespace`'):
 
         class Bad(AbstractCapability[object]):  # pyright: ignore[reportUnusedClass]
-            capability_namespace = namespace
+            telemetry_namespace = namespace
 
 
 def test_third_party_capabilities_do_not_get_the_pydantic_ai_prefix():
@@ -958,7 +958,7 @@ def test_a_for_run_capability_without_an_id_is_checked_and_stamped_with_its_name
 class GuardsDeletes(AbstractCapability[object]):
     """Records from a hook and from a tool body it contributes, under its own namespace."""
 
-    capability_namespace = 'acme.no_deletes'
+    telemetry_namespace = 'acme.no_deletes'
 
     def get_toolset(self) -> FunctionToolset[object]:
         toolset = FunctionToolset[object]()

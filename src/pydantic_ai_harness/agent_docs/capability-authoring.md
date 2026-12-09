@@ -350,14 +350,14 @@ undocumented silence is indistinguishable from an oversight.
 The house pattern uses three methods of `ctx.instrumentation`, the same ones a user writing their own
 capability uses. They do nothing when the run isn't traced, so an uninstrumented run pays nothing.
 Every span carries `pydantic_ai.capability.id`, the id of the capability whose hook or tool called
-them, and `pydantic_ai.capability.namespace`, its `capability_namespace`, so don't add either yourself.
-Declare `capability_namespace` on the capability class (a `ClassVar`, snake_case, shared by all its instances). Application code isn't a capability and gets a `UserError`: it uses
+them, and `pydantic_ai.capability.namespace`, its `telemetry_namespace`, so don't add either yourself.
+Declare `telemetry_namespace` on the capability class (a `ClassVar`, snake_case, shared by all its instances). Application code isn't a capability and gets a `UserError`: it uses
 `logfire.span` or its own tracer. Attribute keys are recorded as passed, never prefixed, and every key must start with
 `pydantic_ai.<namespace>.` or a standard OpenTelemetry namespace (`gen_ai.`, `error.`, `exception.`, `http.`,
 `url.`, `server.`, `file.`, `process.`): a key outside them raises a `UserError` at runtime.
 
 ```python
-# Work that takes time and can fail (a hypothetical `notes` capability, `capability_namespace = 'notes'`).
+# Work that takes time and can fail (a hypothetical `notes` capability, `telemetry_namespace = 'notes'`).
 with ctx.instrumentation.open_span(
     'notes search', attributes={'pydantic_ai.notes.backend': backend}, content={'pydantic_ai.notes.query': query}
 ) as span:
@@ -452,7 +452,7 @@ Names:
   is a trailing tool name on a span that mirrors core's `execute_tool {tool_name}`, with the name also
   in `gen_ai.tool.name`. Some existing names (`memory.write`, `repair_tool_arguments`, `loop detected`,
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
-- Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `capability_namespace`,
+- Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `telemetry_namespace`,
   chosen once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
   `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
   bare top-level namespaces for the conventions themselves, and some (`browser.*`) are already taken.
