@@ -190,6 +190,8 @@ LatestGoogleModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini models: per line, the newest model of the newest generation and of the previous one."""
 
@@ -229,7 +231,7 @@ _FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'MODEL_ARMOR': 'content_filter',
 }
 
-_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K']
+_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K', '8K']
 _GOOGLE_IMAGE_SIZES: tuple[_GOOGLE_IMAGE_SIZE, ...] = get_args(_GOOGLE_IMAGE_SIZE)
 
 _GOOGLE_IMAGE_OUTPUT_FORMAT = Literal['png', 'jpeg', 'webp']
@@ -788,8 +790,9 @@ class GoogleModel(Model[Client]):
         """The model profile.
 
         When the client talks to the Gemini API, `gemini-3.1-flash-image` models default to
-        `google_thinking_levels` of `MINIMAL` and `HIGH`; on Vertex AI they keep the default levels. A
-        `google_thinking_levels` set by the provider or the `profile=` argument takes precedence.
+        `google_thinking_levels` of `MINIMAL` and `HIGH`, and `gemini-nano-banana-2.1` to `MINIMAL`, `MEDIUM` and
+        `HIGH`; on Vertex AI they keep the default levels. `gemini-nano-banana-3` takes `MINIMAL`, `MEDIUM` and `HIGH`
+        on both. A `google_thinking_levels` set by the provider or the `profile=` argument takes precedence.
 
         On Vertex AI, `gemini-3.1-pro-preview` can turn thinking off with `thinking_budget=0`, so it isn't
         marked always-on there and gets `google_disables_thinking_with_zero_budget`, unless the provider or

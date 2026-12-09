@@ -15,6 +15,7 @@ from typing import Protocol
 
 from anyio import CancelScope, Event, create_task_group, sleep, to_thread
 from anyio.abc import TaskGroup, TaskStatus
+from rich.console import Console
 
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -113,6 +114,8 @@ class LiveRuntimes(JoinedSessions):
 
         `False` with no terminal, as with `-p` or `pax --web`, and with a line prompt, which never opens an editor.
         """
+        self.shown_console: Console | None = None
+        """Where a hidden session lists the input it drops at close: the shown session's console, or `pax --web`'s."""
         self.dialogs: Dialogs | None = None
         """A remote UI's dialogs, where a command asks while Pax has no terminal; the web UI sets its own."""
         self._group: TaskGroup | None = None
