@@ -1,18 +1,20 @@
 """The built-in `cdp_browser` plugin: opt-in deferred `CDPBrowser` with graceful missing-Chrome handling."""
 
 import io
+import json
 import os
 import shutil
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 
+import anyio
 import pytest
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from websockets.asyncio.server import serve
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -23,13 +25,23 @@ from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.builtin_plugins import cdp_browser as cdp_browser_module
-from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBrowserSettings, CDPBrowserSource
+from pydantic_ai_pax.builtin_plugins.cdp_browser import (
+    CDPBrowserPlugin,
+    CDPBrowserSettings,
+    CDPBrowserSource,
+)
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionEnd, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
+from pydantic_ai_pax.runtime.permissions import (
+    TOOL_UNANSWERED,
+    ApprovalHandler,
+    approval_handler,
+    session_permissions,
+    unattended_only,
+)
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
@@ -56,6 +68,7 @@ def _host(
     saved: list[dict[str, JsonValue]] | None = None,
     *,
     permission_mode: PermissionMode | None = 'full',
+    workspace: Path | None = None,
 ) -> PluginHost[None]:
     def read_setting(key: str) -> JsonValue:
         if key == PERMISSIONS_SETTING and permission_mode is not None:
@@ -68,6 +81,7 @@ def _host(
             console=Console(file=io.StringIO()),
             settings=settings or {},
             setting=read_setting,
+            workspace=(lambda: workspace) if workspace is not None else Path.cwd,
         )
     return PluginHost[None](
         name='cdp_browser',
@@ -552,6 +566,168 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
     assert len(seen) == 1
     assert 'Runtime.evaluate' in seen[0].subject and 'document.title' in seen[0].subject
     assert len(fake_chrome.launches) == 1
+
+
+async def _upload(
+    fake_chrome: FakeChrome,
+    workspace: Path,
+    method: str,
+    params: dict[str, JsonValue],
+    *,
+    approve: bool | None = None,
+    mode: PermissionMode = 'full',
+) -> tuple[ToolReturnPart, list[PermissionRequest]]:
+    """Run one `browser_cdp` upload call and return its result and the approvals asked.
+
+    `approve=None` binds no approver, so a held call is denied.
+    """
+    loaded = load_plugin(CDPBrowserPlugin, _host(workspace=workspace, permission_mode=mode))
+    asked: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        asked.append(request)
+        return PermissionDecision(approved=bool(approve))
+
+    answering: list[AgentCapability[None]] = [DenyUnanswered[None]()]
+    if approve is not None:
+        handler: ApprovalHandler[None] = approval_handler(approver)
+        permissions: Sequence[AgentCapability[None]] = session_permissions(lambda: mode)
+        answering = [*unattended_only(permissions, (handler,)), handler]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        if isinstance(last := messages[-1].parts[-1], ToolReturnPart) and last.tool_name == 'browser_cdp':
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': method, 'params': params})])
+
+    result = await Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[*loaded.capabilities, *answering]
+    ).run('upload')
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+    ]
+    return part, asked
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize(
+    ('method', 'params'),
+    [
+        pytest.param('DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'}, id='file_input'),
+        pytest.param('Input.dispatchDragEvent', {'type': 'drop', 'data': {'files': ['cover.png']}}, id='drop'),
+    ],
+)
+async def test_uploads_from_the_workspace_go_through(
+    fake_chrome: FakeChrome, tmp_path: Path, method: str, params: dict[str, JsonValue]
+) -> None:
+    """Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded."""
+    (tmp_path / 'cover.png').write_bytes(b'png')
+    sent = json.loads(json.dumps(params).replace('cover.png', str(tmp_path / 'cover.png')))
+    returned, _ = await _upload(fake_chrome, tmp_path, method, sent)
+    assert returned.outcome == 'success'
+    assert (PAGE_SESSION, method, sent) in fake_chrome.received
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_the_file_chooser_can_be_intercepted(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """It takes no paths: the files are then set with `DOM.setFileInputFiles`, which is checked.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    returned, asked = await _upload(fake_chrome, tmp_path, 'Page.setInterceptFileChooserDialog', {'enabled': True})
+    assert (returned.outcome, asked) == ('success', [])
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('escape', ['outside', 'symlink'])
+async def test_uploads_from_outside_the_workspace_are_held_in_full_mode(
+    fake_chrome: FakeChrome, tmp_path: Path, escape: str
+) -> None:
+    """A file outside the workspace, or a link inside it to one outside, asks first even in `full`.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    workspace, secret = tmp_path / 'workspace', tmp_path / 'id_rsa'
+    workspace.mkdir()
+    secret.write_text('key')
+    file = secret
+    if escape == 'symlink':
+        file = workspace / 'innocent.txt'
+        file.symlink_to(secret)
+    upload: dict[str, JsonValue] = {'files': [str(file)], 'objectId': '1'}
+    returned, _ = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', upload)
+    assert returned.outcome == 'denied'
+    assert 'DOM.setFileInputFiles' not in [method for _, method, _ in fake_chrome.received]
+
+    returned, [asked] = await _upload(fake_chrome, workspace, 'DOM.setFileInputFiles', upload, approve=True)
+    shown = str(file) if escape == 'outside' else f'{file} -> {secret.resolve()}'
+    assert (
+        asked.reason
+        == f'Uploads files from outside the workspace, which the page can send to any site it may reach: {shown}'
+    )
+    assert returned.outcome == 'success'
+    assert (PAGE_SESSION, 'DOM.setFileInputFiles', upload) in fake_chrome.received
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_uploads_from_the_workspace_are_held_outside_full_mode(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """Outside `full`, an upload from the workspace is held like any browser call.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    upload: dict[str, JsonValue] = {'files': [str(tmp_path / 'cover.png')], 'objectId': '1'}
+    _, [asked] = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', upload, approve=False, mode='auto')
+    assert asked.reason == 'Browser access can reach external hosts.'
+    assert 'DOM.setFileInputFiles' not in [method for _, method, _ in fake_chrome.received]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_uploads_need_an_absolute_path(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """Chrome would resolve a relative path against Pax's own directory, not the workspace, so it is a retry.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    returned, _ = await _upload(
+        fake_chrome, tmp_path, 'DOM.setFileInputFiles', {'files': ['cover.png'], 'objectId': '1'}
+    )
+    assert (returned.outcome, returned.content) == ('retried', 'Upload files by absolute path, got cover.png')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_uploads_refuse_nul_characters(fake_chrome: FakeChrome, tmp_path: Path) -> None:
+    """Windows path resolution and Chrome read a path with a NUL in it differently, so it is a retry.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    drop: dict[str, JsonValue] = {'type': 'drop', 'x': 1, 'y': 1, 'data': {'files': [f'/secret\x00/../{tmp_path}/a']}}
+    returned, _ = await _upload(fake_chrome, tmp_path, 'Input.dispatchDragEvent', drop)
+    assert (returned.outcome, returned.content) == ('retried', 'Upload paths must not contain NUL characters')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_network_paths_ask_before_being_resolved(
+    fake_chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UNC-style path is held as is: resolving it would contact its server before anyone approved.
+
+    Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
+    """
+    resolved: list[str] = []
+    resolve = anyio.Path.resolve
+
+    async def spy(self: anyio.Path, strict: bool = False) -> anyio.Path:
+        resolved.append(str(self))
+        return await resolve(self, strict)
+
+    monkeypatch.setattr(anyio.Path, 'resolve', spy)
+    upload: dict[str, JsonValue] = {'files': ['//attacker.example/share/f'], 'objectId': '1'}
+    _, [asked] = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', upload, approve=False)
+    assert asked.reason is not None and asked.reason.endswith(': //attacker.example/share/f')
+    assert resolved == [str(tmp_path)]
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
