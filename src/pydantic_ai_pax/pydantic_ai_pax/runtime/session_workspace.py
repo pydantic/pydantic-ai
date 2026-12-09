@@ -83,7 +83,7 @@ class SessionWorkspace(Generic[DepsT, OutputT]):
         # A session the agent's own workspace keeps out of folder trust stays out of it in any folder.
         # The agent's workspace stays in the folder Pax picked for it, so the decision stays about that folder, not the
         # one the session moves to.
-        folder = trust_folder(self.session.configured_capabilities, directory, self.session.agent_folder)
+        folder = trust_folder(self.session.configured_capabilities, directory, agent_folder=self.session.agent_folder)
         trust = None if self.session.trust is None else await self.session.resolve_trust(folder)
         settings = self.settings(project)
         self.session.workspace = self.status.workspace = str(directory)

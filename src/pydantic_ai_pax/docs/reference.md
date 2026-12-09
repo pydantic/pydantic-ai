@@ -328,7 +328,8 @@ With your own agent (`pax -a`), Pax asks only about a folder it picked:
   Pax does not ask, shows no `trusted` or `untrusted` marker, and `/trust` does not exist for that session. The
   workspace keeps the `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your
   saved decision for the launch directory never lowers it.
-- A `LocalWorkspace` on the launch directory with a lower `authority` keeps its own; trust only ever lowers.
+- A `LocalWorkspace` on the launch directory with a lower `authority`, such as `'none'`, is also your agent's
+  choice: Pax does not ask, and it keeps that authority.
 - With several `LocalWorkspace`s, Pax asks if any of them is on the launch directory.
 
 To be asked about the folder, use `LocalWorkspace('.')`; to lower what a workspace's files may say, set
@@ -4561,7 +4562,8 @@ tools scoped to `root`.
 
 Pax asks "Trust this folder?" for your own agent only about a folder it picked:
 
-- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`).
+- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`) and leaves `authority` at
+  its default.
 - A workspace whose root your agent's code names is yours, and keeps the authority it declares.
 
 See [Folder trust](#folder-trust).

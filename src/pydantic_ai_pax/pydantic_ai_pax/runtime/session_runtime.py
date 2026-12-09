@@ -292,11 +292,11 @@ def _attach_trust(
     """
     session.resolve_trust = process.resolve_trust
     if not needs_folder_trust(
-        session.configured_capabilities, folder_pax_picked(Path(session.workspace), session.agent_folder)
+        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
     ):
         return
     session.trust = process.trust_for(
-        trust_folder(session.configured_capabilities, Path(session.workspace), session.agent_folder),
+        trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder),
         initial=trust,
     )
     status.trust = lambda: None if session.trust is None else session.trust.level
@@ -313,7 +313,7 @@ def _attach_trust(
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
     """`/trust` for `session`, which `_attach_trust` registers it on only when it gave the session a trust decision."""
     assert session.trust is not None, '`/trust` exists only on sessions that have a trust decision'
-    folder = trust_folder(session.configured_capabilities, Path(session.workspace), session.agent_folder)
+    folder = trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder)
     return await process.run_trust_command(session.trust, folder, args)
 
 

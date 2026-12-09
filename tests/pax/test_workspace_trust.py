@@ -357,6 +357,12 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert needs_folder_trust([], launch), 'no workspace of its own: Pax adds one in the launch directory'
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
+    # A link the checkout retargets into a folder in it still gets the question; a folder named directly doesn't.
+    (launch / 'docs').mkdir()
+    current = tmp_path / 'current'
+    current.symlink_to(launch / 'docs')
+    assert needs_folder_trust([LocalWorkspace(current)], launch)
+    assert not needs_folder_trust([LocalWorkspace(launch / 'docs')], launch)
     assert not needs_folder_trust([LocalWorkspace(pinned)], launch)
     # A plain wrapper stands in for the workspace it wraps, so it is read through.
     assert not needs_folder_trust([WrapperCapability(LocalWorkspace(pinned))], launch)

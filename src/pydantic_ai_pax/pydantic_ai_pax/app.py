@@ -390,7 +390,7 @@ async def _decide_trust(
                 trust_folder(
                     shell.session.configured_capabilities,
                     Path(shell.session.workspace),
-                    shell.session.agent_folder,
+                    agent_folder=shell.session.agent_folder,
                 ),
             ),
         )
