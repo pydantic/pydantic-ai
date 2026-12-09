@@ -17,9 +17,10 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import FileSystem, Shell
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest, SubAgent, SubAgents
 
 CapabilityFactory = Callable[[str | Path], AbstractCapability[object]]
 ToolArgs = dict[str, object]
@@ -42,18 +43,18 @@ class _Sandbox(AbstractCapability[object]):
 
 
 def _calls(tool: str, args: ToolArgs) -> FunctionModel:
-    """Call `tool` once, then answer; `Coder`'s runs stream."""
+    """Call `tool` once, then answer with its output; `Coder`'s runs stream."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart(tool, args)])
-        return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[TextPart(_tool_output(messages))])
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if len(messages) == 1:
             yield {0: DeltaToolCall(name=tool, json_args=json.dumps(args))}
         else:
-            yield 'done'
+            yield _tool_output(messages)
 
     return FunctionModel(respond, stream_function=stream)
 
@@ -121,6 +122,27 @@ class TestWorkingDir:
         (tmp_path / 'a.txt').write_text('wrapped\n')
         wrapped = await Agent(_calls(f'x_{tool}', args), capabilities=[make(tmp_path).prefix_tools('x')]).run('go')
         assert 'wrapped' in _tool_output(wrapped.all_messages())
+
+    async def test_a_delegation_to_another_directory_runs_there(
+        self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs
+    ) -> None:
+        (tmp_path / 'sub').mkdir()
+        (tmp_path / 'sub' / 'a.txt').write_text('in sub\n')
+        child = Agent(_calls(tool, args), name='worker', capabilities=[make(tmp_path)])
+
+        async def resolve(ctx: RunContext[object], request: DelegationWorkspaceRequest) -> Workspace:
+            return Workspace(LocalWorkspaceBackend(await ctx.workspace.resolve(request.directory)))
+
+        delegate = ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go', 'working_directory': 'sub'})
+        parent = Agent(
+            FunctionModel(lambda m, i: ModelResponse(parts=[delegate] if len(m) == 1 else [TextPart('done')])),
+            capabilities=[
+                LocalWorkspace[object](tmp_path),
+                SubAgents[object](agents=[SubAgent(child)], workspace_resolver=resolve),
+            ],
+        )
+        result = await parent.run('go')
+        assert 'in sub' in _tool_output(result.all_messages())
 
     async def test_a_workspace_passed_to_the_run_fails_it(
         self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs

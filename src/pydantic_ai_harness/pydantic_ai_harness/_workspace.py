@@ -8,7 +8,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import NoReturn
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -176,8 +176,11 @@ class RequireWorkspace(AbstractCapability[AgentDepsT]):
         require_workspace(ctx.workspace, self.owner, ctx.messages)
 
 
-_HOST_WORKSPACES: Mapping[str, type[LocalWorkspace[Any]]] = {'win32': WindowsWorkspace}
-"""This machine's workspace capability by `sys.platform`, where it isn't `LocalWorkspace`."""
+def _host_workspace(working_dir: str | Path) -> LocalWorkspace[AgentDepsT]:
+    """This machine's workspace capability at `working_dir`."""
+    if sys.platform == 'win32':  # pragma: no cover - the Windows job runs this
+        return WindowsWorkspace[AgentDepsT](working_dir, id=None)
+    return LocalWorkspace[AgentDepsT](working_dir, id=None)
 
 
 @dataclass
@@ -193,7 +196,7 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
     _workspace: LocalWorkspace[AgentDepsT] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self._workspace = _HOST_WORKSPACES.get(sys.platform, LocalWorkspace)(self.working_dir, id=None)
+        self._workspace = _host_workspace(self.working_dir)
         self.working_dir = self._workspace.working_dir
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
@@ -222,7 +225,10 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
                 isinstance(leaf, WrapperCapability) and own is not None and backend.ref == own.ref
             ):
                 return f'`{type(leaf).__name__}`'
-        if own is None or ctx.workspace.ref != own.ref:
+        from pydantic_ai_harness.sub_agents._toolset import delegation_depth  # imports this module
+
+        # A delegation's `working_directory` reaches its child as `workspace=`, which the parent chose.
+        if delegation_depth() == 1 and (own is None or ctx.workspace.ref != own.ref):
             return f'the workspace passed with `workspace=` ({ctx.workspace.ref!r})'
         return None
 
