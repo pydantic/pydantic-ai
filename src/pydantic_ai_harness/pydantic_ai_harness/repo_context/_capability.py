@@ -746,8 +746,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """The file's `content` inlined, or a pointer to it when there's none, as repository data read from `workspace`.
 
         The contents and the path are the repository's, not the operator's or the framework's, so they are data on
-        the user channel. Only the pointer's note, Pydantic AI's rendering of the part's class, speaks in the
-        application's voice, followed by who wrote the file when the operator doesn't control the workspace.
+        the user channel. Only the notes on a pointer and on a re-sent file, Pydantic AI's rendering of the part's
+        class, speak in the application's voice, followed by who wrote the file when the operator doesn't control
+        the workspace.
         """
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         label = context_file_label(context_file.path, self._cached_working_dir)
