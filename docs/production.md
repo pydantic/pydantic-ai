@@ -40,38 +40,7 @@ Where each piece of a production deployment runs, and **who operates it**.
 
 **There is no single shape**: runs begin in the ways described at the top of this page, and the pieces below combine differently for an agent inside a web request, a worker pulling a queue, an internal agent service that your other services call, or an agent with a sandboxed computer of its own. What holds across all of them is the boundaries: which process the agent loop runs in, which state is yours to keep, and which services you depend on.
 
-```mermaid
-flowchart TB
-    accTitle: What a Pydantic AI deployment is made of, and who operates each piece
-    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover, with permissions, spend limits and sandboxes coming from the Harness rather than core. In your infrastructure: your database holds each run's Conversation, and the durable engine's journal, which is either a database you already run or a server you operate depending on the engine, holds the finished steps your process replays after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
-    subgraph proc["Your process, whatever starts it"]
-        entry["your web route,<br/>worker or job"]
-        agent(["Agent.run()"])
-        caps["capabilities: tools, file and shell<br/>access, permissions, compaction,<br/>ModelFallback, SpendLimits<br/>(permissions, spend limits and<br/>sandboxes are in the Harness)"]:::capability
-        limits["UsageLimits,<br/>a run argument"]
-    end
-    subgraph infra["Your infrastructure"]
-        db[("your database:<br/>each run's Conversation")]:::external
-        engine["the durable engine's journal:<br/>a database you already run,<br/>or the engine's own server"]:::external
-    end
-    subgraph theirs["Outside your process"]
-        prov(["model provider,<br/>or the Gateway"]):::external
-        obs[("Logfire, or any<br/>OpenTelemetry backend")]:::external
-        box["sandbox or container host"]:::external
-    end
-    entry --> agent
-    agent --> caps
-    agent --> limits
-    agent -->|"model requests"| prov
-    agent -->|"traces"| obs
-    entry -->|"stores each run's<br/>Conversation"| db
-    caps -->|"shell and file calls"| box
-    engine -->|"the finished steps your<br/>process replays after a crash"| agent
-    classDef capability stroke:#E520E9,stroke-width:2px
-    classDef external stroke:#0E9C86,stroke-width:2px
-```
-
-Everything in the first group is your own Python process, so it scales and fails the way that process does. Everything in the second is state you keep. In the third, **a model provider is not optional**: what you choose is which one and how you reach it, directly, through the [Gateway](gateway.md), or by [hosting a model yourself](models/ollama.md), which moves it into your own infrastructure. Tracing and a sandbox are genuinely optional, and each has a way to run without it.
+Your own Python process holds the agent loop and its capabilities, so it scales and fails the way that process does. The state around it is yours to keep: your database always, a durable engine's journal only if you put runs on one. Outside the process, **a model provider is not optional**: what you choose is which one and how you reach it, directly, through the [Gateway](gateway.md), or by [hosting a model yourself](models/ollama.md), which moves it into your own infrastructure. Tracing and a sandbox are optional: without them you have no traces, and file and shell calls run in your own process through [`LocalWorkspace`](workspace.md#supported-workspaces).
 
 | Piece | Where it runs | Who operates it | Answered in |
 |---|---|---|---|
@@ -80,7 +49,7 @@ Everything in the first group is your own Python process, so it scales and fails
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | The database is **yours**; [`ConversationStore`](persistence.md#using-a-conversation-store) is built in, with SQLite, PostgreSQL and MongoDB backends in the Harness, or store the `Conversation` yourself | [keeping conversation state](#state) |
-| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process, and its journal is either a database you already run or a server that is **yours** to run or to buy as that engine's own cloud, and the section at right says which engine needs which | [when the process crashes](#crash) |
+| Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process, and its journal is either a database you already run or a server that is **yours** to run or to buy as that engine's own cloud; [the crash section](#crash) says which | [when the process crashes](#crash) |
 | Cost and loop bounds | Your process | [`UsageLimits`][pydantic_ai.usage.UsageLimits] is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
 | Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
