@@ -721,18 +721,28 @@ async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Pat
     assert from_root(wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
         wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')
     )
-    with pytest.warns(HarnessDeprecationWarning, match=r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed'):
-        assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
-    with pytest.warns(HarnessDeprecationWarning, match=r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed'):
-        assert BubblewrappedWorkspace(wrapped, network=False).allow_internet_access is False
-    with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
-        BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
     agent = Agent(TestModel(), capabilities=[from_root(wrapped)])
     result = await agent.run('go')
     assert workspace_layers(result.workspace) == [BubblewrapWorkspace, LocalWorkspaceBackend]
 
+
+async def test_network_is_a_deprecated_name_for_allow_internet_access(tmp_path: Path) -> None:
+    wrapped = LocalWorkspace(tmp_path)
+    renamed = r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed to `BubblewrappedWorkspace\(allow_internet_access=\.\.\.\)`'
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=False).allow_internet_access is False
+    with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
+        BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
+
     capability = BubblewrappedWorkspace(wrapped, allow_internet_access=True)
     capability.network = False
+    result = await Agent(TestModel(), capabilities=[capability]).run('go')
+    assert isinstance(result.workspace, BubblewrapWorkspace) and result.workspace.durable_policy()[0] is False
+
+    capability.network = True
+    capability.allow_internet_access = False
     result = await Agent(TestModel(), capabilities=[capability]).run('go')
     assert isinstance(result.workspace, BubblewrapWorkspace) and result.workspace.durable_policy()[0] is False
 

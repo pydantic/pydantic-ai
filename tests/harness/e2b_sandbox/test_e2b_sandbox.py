@@ -52,11 +52,17 @@ def test_env_is_not_shown_in_repr() -> None:
 
 
 def test_network_is_a_deprecated_name_for_network_options() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match=r'`E2BSandbox\(network=\.\.\.\)` has been renamed'):
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=r'`E2BSandbox\(network=\.\.\.\)` has been renamed to `E2BSandbox\(network_options=\.\.\.\)`',
+    ):
         capability = E2BSandbox[None](network={'allow_public_traffic': False})
     assert capability.network_options == {'allow_public_traffic': False}
     with pytest.raises(TypeError, match='Pass `network_options` only'):
         E2BSandbox[None](network={}, network_options={})
+
+    capability.network = {'allow_public_traffic': True}
+    assert capability.network_options == {'allow_public_traffic': True}
 
 
 def test_root_package_exports_the_capability_and_backend() -> None:

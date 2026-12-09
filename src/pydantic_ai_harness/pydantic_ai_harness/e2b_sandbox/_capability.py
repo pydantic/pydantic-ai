@@ -107,6 +107,13 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     network: SandboxNetworkOpts | None = field(default=None, repr=False)
     """Deprecated: renamed to `network_options`."""
 
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == 'network' and value is not None and 'network' in self.__dict__:
+            name = (
+                'network_options'  # a later write to the deprecated name lands on the new one, so the last write wins
+            )
+        super().__setattr__(name, value)
+
     def __post_init__(self) -> None:
         if self.network is not None:
             if self.network_options is not None:
@@ -197,6 +204,6 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
             idle_timeout=self.idle_timeout,
             working_dir=self.working_dir,
             env=self.env,
-            network=self.network_options if self.network is None else self.network,
+            network=self.network_options,
             desktop=self.desktop,
         )
