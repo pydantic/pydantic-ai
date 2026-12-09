@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelSettingsDeltaPart,
     ModelSource,
     OperatorSource,
     OperatorText,
@@ -834,6 +835,9 @@ def _read_part(part: ModelRequestPart, sent: _Sent) -> None:
     elif isinstance(part, (InstructionDeltaPart, InstructionBaselinePart)):
         sent.streams.add(('instructions', 'operator', effective_authority(part)))
     elif getattr(part, 'tool_name', None) == echo.__name__:
+        return
+    elif isinstance(part, ModelSettingsDeltaPart):
+        # The framework's record of a settings change, such as the `thinking` effort: no text a capability wrote.
         return
     elif isinstance(part, ToolReturnPart):
         sent.streams.add(('tool_returns', 'tool-result', effective_authority(part)))

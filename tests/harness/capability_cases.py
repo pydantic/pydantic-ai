@@ -751,6 +751,10 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
             _check_in_context,
         ),
+        streams=(
+            # The record's summary and quotes, which the compaction model wrote, in place of the history it replaces.
+            Stream('capability_parts', 'model', 'none', None),
+        ),
     ),
     'ComputerUse': CapabilityCase(
         Combines(
@@ -845,7 +849,9 @@ CASES: dict[str, CapabilityCase] = {
             'one effort policy per agent; each sets the same `thinking` setting',
             lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
             _check_adaptive_reasoning,
-        )
+        ),
+        # Only a `thinking` model setting.
+        streams=(),
     ),
     'Advisor': CapabilityCase(
         Combines(
@@ -991,7 +997,8 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
-    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
+    # Supplies the run's workspace backend; the tools and instructions over it come from the capabilities that use it.
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3', streams=()),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -1720,6 +1727,12 @@ CASES: dict[str, CapabilityCase] = {
                 temporal=('toolset__firecrawl_search__call_tool',) * 2,
                 requests=('firecrawl.search', 'firecrawl.scrape'),
             ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            # Pages and search results from the web.
+            Stream('tool_returns', 'tool-result', 'none', None),
         ),
     ),
     'KeenableSearch': CapabilityCase(
