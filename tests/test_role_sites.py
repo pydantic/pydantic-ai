@@ -90,6 +90,11 @@ ROLE_SITES: dict[Site, str] = {
         'restates an instruction change (an `InstructionDeltaPart`) in the current window; a change below '
         "'operator' is handled before it, by `is_lowered_statement`"
     ),
+    (CORE + 'models/__init__.py', '_insert_instruction_restatement', SYSTEM_PART): (
+        "restates the request's own instructions after a provider compaction item: the text is "
+        '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
+        "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
+    ),
     (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
         'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
         'kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
