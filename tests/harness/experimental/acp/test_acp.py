@@ -2866,6 +2866,7 @@ class TestToolInputAndOutputContent:
         calls = (
             DeltaToolCall(name='ping', json_args=None, tool_call_id='c-none'),
             DeltaToolCall(name='bad_args', json_args='not json', tool_call_id='c-bad'),
+            DeltaToolCall(name='bad_args', json_args='null', tool_call_id='c-null'),
         )
         agent = Agent(_calls_tool_each_turn(*calls))
 
@@ -2886,6 +2887,7 @@ class TestToolInputAndOutputContent:
         starts = {u.tool_call_id: u for u in _starts(client) if isinstance(u, schema.ToolCallStart)}
         assert starts['c-none'].raw_input is None
         assert starts['c-bad'].raw_input == 'not json'
+        assert starts['c-null'].raw_input == 'null'
 
         # `TestModel` produces dict-typed `call.args` directly.
         dict_agent = Agent(TestModel())
@@ -3025,6 +3027,7 @@ class TestDisplayTerminalOutput:
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'timeout'}), tool_call_id='c-timeout'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'true'}), tool_call_id='c-empty'),
             DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'json'}), tool_call_id='c-json'),
+            DeltaToolCall(name='read_file', json_args=json.dumps({'path': '/work/a.py'}), tool_call_id='c-read'),
         )
         agent = Agent(_calls_tool_each_turn(*calls))
 
@@ -3045,6 +3048,10 @@ class TestDisplayTerminalOutput:
                 return {'ok': True}
             return 'ok\n'
 
+        @agent.tool_plain
+        def read_file(path: str) -> str:
+            return f'contents of {path}'
+
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
         client = FakeClient()
         session_id = await self._start_with_terminal_output(adapter, client, cwd='/work')
@@ -3055,8 +3062,17 @@ class TestDisplayTerminalOutput:
         assert starts['c-ok'].title == 'echo ok'
         assert starts['c-ok'].content == [acp.tool_terminal_ref('c-ok')]
         assert starts['c-ok'].field_meta == {'terminal_info': {'terminal_id': 'c-ok', 'cwd': '/work'}}
+        # Non-execute tools do not attach display terminals even when the client supports them.
+        assert starts['c-read'].title == 'Read /work/a.py'
+        assert starts['c-read'].content is None
+        assert starts['c-read'].field_meta is None
 
         done = {u.tool_call_id: u for u in _tool_progress_updates(client) if u.status == 'completed'}
+        assert done['c-read'].field_meta is None
+        read_content = done['c-read'].content
+        assert read_content is not None and isinstance(read_content[0], schema.ContentToolCallContent)
+        assert isinstance(read_content[0].content, schema.TextContentBlock)
+        assert read_content[0].content.text == 'contents of /work/a.py'
         assert done['c-ok'].content is None
         assert done['c-ok'].field_meta == {
             'terminal_output': {'terminal_id': 'c-ok', 'data': 'ok\n'},
