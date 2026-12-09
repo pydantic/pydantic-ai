@@ -175,7 +175,10 @@ def test_zai_provider_model_profile(mocker: MockerFixture):
     ],
 )
 def test_zai_provider_tool_stream_flag(model_name: str, expected: bool | None):
-    """Only the ids Z.AI's API reference lists for `tool_stream` on the text-model request get the flag."""
+    """Only the ids Z.AI's API reference lists for `tool_stream` on the text-model request get the flag.
+
+    Unit (not VCR): the flag is a static model-profile fact, so no request is made.
+    """
     profile = ZaiProvider.model_profile(model_name)
     assert profile is not None
     assert profile.get('zai_supports_tool_stream') is expected
