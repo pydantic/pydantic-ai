@@ -18,10 +18,12 @@ from pydantic import (
 
 from pydantic_ai_pax.config.input_bindings import (
     BusyDelivery,
+    InputAction,
     InputBindings,
     KeyboardLabels,
     QuestionPlacement,
     QuestionSubmit,
+    canonical_key,
 )
 from pydantic_ai_pax.config.theme_names import names
 
@@ -176,7 +178,7 @@ class Settings(BaseModel):
     )
     input_bindings: InputBindings = Field(
         default=InputBindings(),
-        description='Decoded send, steer and newline keys. /input test checks your terminal.',
+        description='Decoded send, steer, newline, question and queue keys. /input test checks your terminal.',
     )
     keyboard_labels: KeyboardLabels = Field(
         default='neutral',
@@ -197,7 +199,7 @@ class Settings(BaseModel):
         default='picker',
         description=(
             'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
-            'your draft and keys, and F2 reviews the choices.'
+            'your draft and keys, and the question binding (F2 by default) reviews the choices.'
         ),
     )
     request_limit: int = Field(
@@ -543,6 +545,43 @@ NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_mod
 """Keys whose typed value is taken as text, except `null`, which resets them."""
 
 
+_BINDING_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
+
+
+def _colliding_bindings(chosen: dict[InputAction, str], defaults: InputBindings) -> set[InputAction]:
+    seen: dict[str, InputAction] = {}
+    drop: set[InputAction] = set()
+    for action in _BINDING_ACTIONS:
+        key = chosen.get(action, defaults.key(action))
+        if key in seen:
+            drop.add(action if action in chosen else seen[key])
+        else:
+            seen[key] = action
+    return drop
+
+
+def _sanitize_stored_bindings(raw: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Drop future actions, future keys, and cross-version collisions; preserve invalid types for validation."""
+    chosen: dict[InputAction, str] = {}
+    invalid: dict[str, JsonValue] = {}
+    for action in _BINDING_ACTIONS:
+        if action not in raw:
+            continue
+        value = raw[action]
+        if not isinstance(value, str):
+            invalid[action] = value
+            continue
+        try:
+            chosen[action] = canonical_key(value)
+        except ValueError:
+            continue
+    defaults = InputBindings()
+    while drop := _colliding_bindings(chosen, defaults):
+        for action in drop:
+            chosen.pop(action, None)
+    return {**chosen, **invalid}
+
+
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:
     """Validate values; stored layouts may name fields supported only by another build."""
     unknown = overrides.keys() - SETTING_FIELDS.keys()
@@ -553,6 +592,8 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
         # Project and store overrides remain raw; only the effective snapshot skips future names.
         fields = _STORED_FOOTER_FIELDS.validate_python(values['footer_fields'], strict=True)
         values['footer_fields'] = [field for name in fields for field in FOOTER_FIELDS if field == name]
+    if stored and isinstance(stored_bindings := values.get('input_bindings'), dict):
+        values['input_bindings'] = _sanitize_stored_bindings(stored_bindings)
     return Settings.model_validate(values)
 
 
