@@ -148,14 +148,16 @@ RESERVED_FLAGS = frozenset(
 
 def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
     """Refuse a flag in `RESERVED_FLAGS` and anything that is not a flag, and return the flags as a tuple."""
-    if positional := [index for index, arg in enumerate(extra_args) if not arg.strip().startswith('--')]:
-        # Chrome opens a bare argument as a URL at startup, before the egress guard is attached. The values are not
-        # repeated, since one can be a secret meant as a flag's `=value`.
+    names = [arg.strip().split('=', 1)[0] for arg in extra_args]
+    if positional := [index for index, name in enumerate(names) if not name.startswith('--') or name == '--']:
+        # Chrome opens a bare argument as a URL at startup, before the egress guard is attached, and a bare `--` ends
+        # its switches, so it opens the items after one too. The values are not repeated, since one can be a secret
+        # meant as a flag's `=value`.
         raise UserError(
             f'extra_args takes only `--flag` or `--flag=value` items; item {", ".join(map(str, positional))} is not one.'
         )
     # Chrome trims its arguments, and on Windows lowercases switch names, before reading them.
-    if reserved := sorted({flag.strip().split('=', 1)[0].lower() for flag in extra_args} & RESERVED_FLAGS):
+    if reserved := sorted({name.lower() for name in names} & RESERVED_FLAGS):
         raise UserError(
             f'extra_args cannot set {", ".join(reserved)}: CDPBrowser sets these itself, from its own options and its '
             'egress guard.'

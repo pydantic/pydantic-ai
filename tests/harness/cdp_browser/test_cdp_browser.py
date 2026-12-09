@@ -1912,6 +1912,8 @@ class TestCDPBrowserProfile:
         with pytest.raises(UserError, match=r'item 1 is not one') as error:
             CDPBrowser(extra_args=['--lang=en', 'https://internal.example/?token=secret'])
         assert 'secret' not in str(error.value)
+        with pytest.raises(UserError, match=r'item 0, 2 is not one'):
+            CDPBrowser(extra_args=['--', '--lang=en', '--=x', '--window-size=1280,900'])
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-seccomp-filter-sandbox'):
             CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-extensions-except, --load-extension'):
