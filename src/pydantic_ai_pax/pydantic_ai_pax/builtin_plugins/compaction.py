@@ -472,6 +472,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 name='auto-compact',
                 description='Choose when compaction runs, or set it: a share of the window (70%) or tokens (150k)',
                 handler=self._auto_compact,
+                during_turn=True,
                 ahead=True,
                 complete=lambda args: ('150k', '70%', 'reset') if len(args) <= 1 else (),
             ),

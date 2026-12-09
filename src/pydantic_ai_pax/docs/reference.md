@@ -617,20 +617,35 @@ immediately, the same as `/set KEY VALUE`; **Save & close** only leaves the menu
 with those edits already saved. `/settings` is
 an alias of `/set` and accepts the same arguments.
 
-While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model decision`,
-`/model settings`, `/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/diffs`, `/keys`, `/login`, `/resume`, and the
-`/google_workspace`, `/grain`, and `/pylon` settings menus typed without further
-arguments open right away instead of queueing.
-The turn keeps running: its output is held while the menu is open
+While a turn is running, non-blocking menus, status queries, and quick controls
+run right away instead of queueing:
+
+- Menus and pickers (typed without further arguments): `/set`, `/settings`,
+  `/system_prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
+  `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
+  `/auto-compact`, and the `/google_workspace`, `/grain`, and `/pylon` settings
+  menus.
+- Read-only status commands: `/help` (with or without arguments), `/usage`,
+  `/cost`, `/forks`, `/workspace`, `/sandbox`, `/trust`, `/project` (and
+  `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
+  status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
+  `/logfire_mcp`, `/ordinal`).
+- Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
+  `/effort`, `/fast`, `/config`, `/web`, `/permissions`, `/plan`, `/input`, and
+  `/diffs`.
+
+The turn keeps running: its output is held while a full-screen menu is open
 and printed in order when the menu closes. A question from the agent waits for
-the menu to close. Model and run settings saved in the menu apply once the
+the menu to close. Model and run settings saved in `/set` or `/model` apply once the
 running turn ends, and so do account changes: the running turn keeps the
-accounts it started with. `/model settings` edits to the running model apply to its
-next model request in the same turn. `/resume` can browse, rename, and delete
-sessions mid-turn, but a running conversation cannot be swapped out: picking one
-tells you to enter `/resume ID`, which restores it once the turn ends. With
-arguments, these commands queue like any other, except `/theme NAME`, which
-repaints at once as the picker does.
+accounts it started with. `/model settings`, `/effort`, and `/fast` edits to the
+running model apply to its next model request in the same turn. `/resume` can
+browse, rename, and delete sessions mid-turn, but a running conversation cannot
+be swapped out: picking one tells you to enter `/resume ID`, which restores it
+once the turn ends. With other arguments, commands from the bare-only groups
+queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
+`/workspace DIR`, `/trust yes`, `/project approve`, `/sandbox ...`,
+`/auto-compact VALUE`, and `/NAME login|logout`).
 
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
@@ -999,7 +1014,8 @@ among them. `/fast` still toggles, as in the terminal.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes the native effort override. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. Like `/fast`, `/effort` waits for the current turn to finish.
+control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
+model's next request.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
@@ -1037,7 +1053,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
@@ -1662,7 +1678,7 @@ Pending text appears above the editor as `Follow-up:` previews, with queued
 slash commands labeled `Command:`; in next-checkpoint mode they read
 `Follow-up (after turn):` and `Command (after turn):`. Previews are shown in
 execution order and disappear as each submission starts. A queued `/compact` or
-`/auto-compact` goes ahead of the prompts queued since the last command, so they
+`/auto-compact VALUE` goes ahead of the prompts queued since the last command, so they
 run on the compacted context, but stays behind earlier commands. An edit that turns a
 queued entry into one of these, or one of these into something else, moves it only among the
 prompts between the same two commands. Long or multiline messages

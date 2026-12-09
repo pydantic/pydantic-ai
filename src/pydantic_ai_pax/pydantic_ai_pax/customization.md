@@ -646,15 +646,14 @@ terminal owned until the worker restores its screen. Do not fire-and-forget a
 thread that is still reading input. If a menu key needs an async action, follow
 plugin_menu.py's bridge back to the main event loop.
 
-Pass during_turn=True to Command when the menu is safe to open mid-turn, so the
-bare command opens at once instead of queueing behind the running turn. While
-run_worker runs, Pax leaves the live panel temporarily. The turn's output stays
-in the transcript and paints when the menu closes.
-Only opt in when the running turn cannot observe what the menu changes.
-during_turn_subcommands=('add',) does the same for a bare subcommand such as
-/model add. Pass args_during_turn=True when every form of the command is safe
-mid-turn; it then runs at once with arguments too, ahead of queued follow-ups,
-as /plugins does.
+Pass during_turn=True to Command when the bare command is safe mid-turn:
+read-only status queries, menus whose changes apply next turn, or controls whose
+edits apply to the running turn's next request. While run_worker runs a menu,
+Pax hides the live panel and paints buffered output when it closes.
+during_turn_subcommands=('add',) covers bare subcommands such as /model add or
+/project list. Pass args_during_turn=True when every form is safe mid-turn; it
+then runs with arguments ahead of queued follow-ups, as /plugins, /effort, and
+/fast do.
 
 Pass live=True to Command for a slow handler that only prints, such as /compact,
 so the editor stays live while it runs: the working spinner shows, Esc or Ctrl+C
@@ -662,7 +661,7 @@ cancels it, and Enter queues a follow-up. Leave it off for anything that reads
 keys or opens a menu; those need the suspended editor.
 
 Pass ahead=True for a command that queued prompts should run after, as /compact
-and /auto-compact do: it queues before the prompts entered since the last
+and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
 For named validated fields, reuse FieldSource, FieldMenu and run_flow in
@@ -774,7 +773,8 @@ ValueError.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes the native effort override. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. Like `/fast`, `/effort` waits for the current turn to finish.
+control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
+model's next request.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
@@ -802,7 +802,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an

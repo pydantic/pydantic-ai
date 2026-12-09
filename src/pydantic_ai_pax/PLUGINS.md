@@ -4031,7 +4031,8 @@ menu or a command, and runs use only what is already stored.
   plain text. While the screen is open, the session being handled reports the
   user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
   that value and the web UI and live registry show it as waiting.
-- `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
+- `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`, with
+  `during_turn=True` so bare `/NAME` reports sign-in status mid-turn.
   `sign_in_subcommands(method, *, dialogs=None)` returns that handler dict
   (accepting a `SignInMethod` or a zero-argument callable returning one) for
   merging into `Command.subcommands` when a command adds or overrides
@@ -4932,7 +4933,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
