@@ -926,7 +926,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """Log level requested from the server via `logging/setLevel` after initialization.
 
     This is supported by FastMCP 3, and by FastMCP 4 on legacy protocol sessions; a modern session
-    warns and leaves it unapplied. `None` (default) leaves the server's default log level alone.
+    warns and leaves it unapplied, as does a server that doesn't handle `logging/setLevel`.
+    `None` (default) leaves the server's default log level alone.
     Combine with `log_handler` to receive log messages.
     """
 
@@ -962,6 +963,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # Same guard for the resource and prompt listings, bumped by their matching `list_changed` notifications.
+    _resources_cache_generation: int = 0
+    _prompts_cache_generation: int = 0
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
@@ -1056,7 +1060,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             log_level: Log level requested via `logging/setLevel` after initialization. A modern MCP
                 session warns and skips it because the method is handshake-era only, and expects the
                 client to filter in `log_handler`; legacy sessions remain supported despite the
-                upstream deprecation.
+                upstream deprecation. A server that answers `logging/setLevel` with "method not
+                found" also warns, and the connection continues.
             progress_handler: A FastMCP-shaped progress handler.
             message_handler: A FastMCP-shaped message handler called for every server-sent message.
                 Pydantic AI installs its own message handler internally to invalidate caches on
@@ -1410,9 +1415,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._cached_tools = None
 
     def _invalidate_resources_cache(self) -> None:
+        self._resources_cache_generation += 1
         self._cached_resources = None
 
     def _invalidate_prompts_cache(self) -> None:
+        self._prompts_cache_generation += 1
         self._cached_prompts = None
 
     def _server_metadata(
@@ -1515,7 +1522,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                             message='The logging capability is deprecated.*',
                             category=Warning,
                         )
-                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        try:
+                            await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        except McpError as e:
+                            if e.error.code != mcp_types.METHOD_NOT_FOUND:
+                                raise
+                            warnings.warn(
+                                f'`log_level` was not applied: {self.label} does not handle `logging/setLevel`.',
+                                UserWarning,
+                                stacklevel=3,
+                            )
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
@@ -1866,12 +1882,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
+            generation = self._prompts_cache_generation
             try:
                 mcp_prompts = await self.client.list_prompts()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
             return prompts
 
@@ -1921,12 +1939,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.resources:
                 return []
+            generation = self._resources_cache_generation
             try:
                 mcp_resources = await self.client.list_resources()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
             return resources
 
