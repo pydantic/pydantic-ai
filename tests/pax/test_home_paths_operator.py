@@ -3,6 +3,7 @@
 import io
 import sys
 from collections.abc import AsyncIterator, Sequence
+from inspect import isawaitable
 from pathlib import Path
 
 import acp
@@ -406,7 +407,8 @@ async def test_pax_acp_keeps_your_home_agent_folders_yours_in_an_untrusted_folde
     store = SettingsStore(tmp_path / 'config.db')
     async with open_acp_agent(workspace=repo, model=TestModel(), store=store, usage_limits=UsageLimits()) as adapter:
         assert adapter._session_config is not None  # pyright: ignore[reportPrivateUsage]
-        config = await adapter._session_config(acp_session)  # pyright: ignore[reportPrivateUsage]
+        result = adapter._session_config(acp_session)  # pyright: ignore[reportPrivateUsage]
+        config = await result if isawaitable(result) else result
     assert config.capabilities is not None
 
     await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*config.capabilities, probe])
