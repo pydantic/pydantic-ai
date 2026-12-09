@@ -226,6 +226,10 @@ capability start no browser, and a launch failure is returned to the model as a 
 both modes, when the run ends, Chrome is asked to close, its process group is killed, and its profile directory is
 removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
+With `session_scope='agent'`, every run of the agent, concurrent ones included, shares one Chrome and its tab,
+sign-ins and page state, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits
+between runs, such as a window someone closed, is relaunched by the next call.
+
 An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.

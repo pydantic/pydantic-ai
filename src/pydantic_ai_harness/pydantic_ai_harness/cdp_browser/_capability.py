@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
@@ -30,7 +30,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
     Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
-    throwaway profile and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
+    throwaway profile and closes it when the run ends, unless `session_scope='agent'`. Raw CDP is a low-level API, so models do best with it when they
     write code that calls the tool in loops: combine it with `CodeMode`.
 
     ```python
@@ -116,6 +116,15 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     limits. `None` (default) adds only `browser_cdp`.
     """
 
+    session_scope: Literal['run', 'agent'] = 'run'
+    """How long a Chrome lives.
+
+    `'run'` (the default) launches one per run and closes it when the run ends. `'agent'` keeps one Chrome, and its
+    tab, signed-in sites and page state, across every run of the agent, concurrent ones included, until `aclose()` is
+    called (or the capability is used as an async context manager). A Chrome that exits between runs, such as a
+    window someone closed, is replaced by the next call.
+    """
+
     id: str | None = 'cdp_browser'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -126,6 +135,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
     _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
+    _shared: CDPBrowserToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -164,6 +174,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
         """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
+        if self._shared is not None:
+            return self._shared
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
@@ -172,10 +184,24 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             policy=self._policy,
             overlay=self.overlay,
             driver=self._driver,
+            session_scope=self.session_scope,
             id=self.id,
         )
         toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        if self.session_scope == 'agent':
+            self._shared = toolset
         return toolset
+
+    async def aclose(self) -> None:
+        """Close the Chrome an `'agent'`-scoped capability keeps; a no-op in `'run'` scope or before one started."""
+        if self._shared is not None:
+            await self._shared.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
 
     @classmethod
     def from_spec(
@@ -189,6 +215,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         block_private_addresses: bool = True,
         overlay: bool = False,
         driver: str | None = None,
+        session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = 'cdp_browser',
         description: str | None = None,
         defer_loading: bool = False,
@@ -203,6 +230,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             block_private_addresses=block_private_addresses,
             overlay=overlay,
             driver=driver,
+            session_scope=session_scope,
             id=id,
             description=description,
             defer_loading=defer_loading,

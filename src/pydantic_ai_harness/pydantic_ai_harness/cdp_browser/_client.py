@@ -220,11 +220,17 @@ class CDPClient:
         self._handlers: dict[str, EventHandler] = {}
         self._handler_tasks: set[asyncio.Task[None]] = set()
         self._session_futures: list[asyncio.Future[CDPSession]] = []
+        self._reader: asyncio.Task[None] | None = None
+
+    @property
+    def closed(self) -> bool:
+        """Whether the connection is gone, as when Chrome exited or its window was closed."""
+        return self._reader is not None and self._reader.done()
 
     @asynccontextmanager
     async def run(self) -> AsyncGenerator[None]:
         """Read messages in the background for the lifetime of the block, and stop every handler at its end."""
-        reader = asyncio.create_task(self._read_loop(), name='cdp-read-loop')
+        reader = self._reader = asyncio.create_task(self._read_loop(), name='cdp-read-loop')
         try:
             yield
         finally:

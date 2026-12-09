@@ -7,7 +7,7 @@ import base64
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
 
 import anyio
@@ -162,9 +162,9 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
-    Each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred `CDPBrowser`, on the
-    first tool call) and closed when it ends. Every request
-    any of its targets makes is paused until `policy` allows or refuses it.
+    In `'run'` scope each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred
+    `CDPBrowser`, on the first tool call) and closed when it ends. In `'agent'` scope every run shares one Chrome until
+    `aclose()`. Every request any of its targets makes is paused until `policy` allows or refuses it.
     """
 
     def __init__(
@@ -177,6 +177,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         policy: EgressPolicy | None = None,
         overlay: bool = False,
         driver: CDPDriver | None = None,
+        session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
@@ -189,6 +190,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._lazy = False
         self.overlay = overlay
         self.driver = driver
+        self.session_scope: Literal['run', 'agent'] = session_scope
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
         if driver is not None:
             self.add_function(self.browser_drive, takes_ctx=True, name='browser_drive')
@@ -210,7 +212,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
-        """Give each run a fresh toolset, so concurrent runs never share a browser."""
+        """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        if self.session_scope == 'agent':
+            return self
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
@@ -248,13 +252,19 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise
         self._exit_stack = stack
 
+    def _open(self) -> bool:
+        return self._tab is not None and self._client is not None and not self._client.closed
+
     async def _ensure_tab(self) -> CDPSession:
-        if self._tab is not None:
+        if self._open():
+            assert self._tab is not None
             return self._tab
         if self._entered == 0:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
-            if self._tab is None:
+            if not self._open():
+                # A Chrome whose window was closed between runs is replaced rather than left failing every call.
+                await self._close_browser()
                 try:
                     await self._start()
                 except (OSError, RuntimeError) as e:
@@ -263,18 +273,27 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             return self._tab
 
     async def __aenter__(self) -> Self:
-        if self._entered == 0 and not self._lazy:
+        if self._entered == 0 and not self._lazy and self._exit_stack is None:
             await self._start()
         self._entered += 1
         return self
 
     async def __aexit__(self, *args: object) -> bool | None:
         self._entered -= 1
-        if self._entered == 0 and self._exit_stack is not None:
-            stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
-            self._targets.clear()
-            await stack.aclose()
+        if self._entered == 0 and self.session_scope == 'run':
+            await self._close_browser()
         return None
+
+    async def aclose(self) -> None:
+        """Close the shared Chrome of an `'agent'`-scoped toolset; the next run that uses the tool starts another."""
+        async with self._start_lock:
+            await self._close_browser()
+
+    async def _close_browser(self) -> None:
+        stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
+        self._targets.clear()
+        if stack is not None:
+            await stack.aclose()
 
     async def _open_tab(self, client: CDPClient) -> CDPSession:
         """Guard every target Chrome has or opens, and return the session of the tab it started with."""

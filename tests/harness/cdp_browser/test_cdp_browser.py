@@ -511,6 +511,33 @@ class TestCDPBrowser:
             assert commands(chrome, None).count('Browser.close') == 0
         assert len(chrome.launches) == 1 and commands(chrome, None).count('Browser.close') == 1
 
+    async def test_agent_scope_shares_one_browser_across_runs(self, chrome: FakeChrome):
+        browser = CDPBrowser(session_scope='agent')
+        agent = Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser])
+        async with browser:
+            await agent.run('go')
+            await agent.run('again')
+            assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
+        assert commands(chrome, None).count('Browser.close') == 1 and not profile_of(chrome).exists()
+        await agent.run('after closing')
+        assert len(chrome.launches) == 2
+        await browser.aclose()
+        assert commands(chrome, None).count('Browser.close') == 2
+        async with CDPBrowser[None]():
+            pass
+
+    async def test_agent_scope_replaces_a_browser_that_exited(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A window someone closed between runs is relaunched by the next call instead of failing every call."""
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.01)
+        async with CDPBrowser(session_scope='agent') as browser:
+            with pytest.raises(ConnectionError):
+                await Agent(calls_then_reply(evaluate('disconnect')), capabilities=[browser]).run('go')
+            result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('again')
+            assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+            assert len(chrome.launches) == 2 and chrome.processes[0].returncode is not None
+
     @pytest.mark.parametrize(
         ('allowed_domains', 'block_private_addresses'),
         [
@@ -543,13 +570,17 @@ class TestCDPBrowser:
 
     def test_from_spec(self):
         capability = CDPBrowser[None].from_spec(
-            chrome_sandbox=False, allowed_methods=['Runtime.evaluate'], allowed_domains=['example.com']
+            chrome_sandbox=False,
+            allowed_methods=['Runtime.evaluate'],
+            allowed_domains=['example.com'],
+            session_scope='agent',
         )
-        assert (capability.chrome_sandbox, capability.allowed_methods, capability.allowed_domains) == (
-            False,
-            ('Runtime.evaluate',),
-            ['example.com'],
-        )
+        assert (
+            capability.chrome_sandbox,
+            capability.allowed_methods,
+            capability.allowed_domains,
+            capability.session_scope,
+        ) == (False, ('Runtime.evaluate',), ['example.com'], 'agent')
         assert CDPBrowser[None].from_spec().allowed_methods == DEFAULT_ALLOWED_CDP_METHODS
 
     def test_methods_given_as_a_list_compare_equal(self):
