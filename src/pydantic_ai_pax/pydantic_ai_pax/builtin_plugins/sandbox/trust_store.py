@@ -31,7 +31,7 @@ class SandboxTrustStore:
     def __init__(self, database: Path) -> None:
         self.database = database
 
-    async def lower(self, ref: WorkspaceRef, level: Authority = 'operator') -> Authority:
+    async def lower(self, ref: WorkspaceRef, level: Authority) -> Authority:
         """Lower `ref`'s saved trust to `level`, and return what is saved; `'operator'`, the top, only reads."""
         return await run_sync(self._lower, ref, level)
 
@@ -62,4 +62,8 @@ class SandboxTrustStore:
                 ).fetchone()
         except (OSError, sqlite3.Error) as exc:
             raise UserError(f"Could not read or save this sandbox's trust in {self.database}: {exc}") from exc
-        return 'operator' if row is None else TRUST_ORDER[row[0]]
+        if row is None:
+            return 'operator'
+        if not isinstance(row[0], int) or not 0 <= row[0] < len(TRUST_ORDER):
+            raise UserError(f"This sandbox's saved trust in {self.database} is not a trust level: {row[0]!r}")
+        return TRUST_ORDER[row[0]]

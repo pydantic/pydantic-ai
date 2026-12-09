@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -20,6 +21,7 @@ import sys
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
@@ -99,6 +101,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     seed,
     snapshot,
 )
+from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import SandboxTrustStore
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
 from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -3282,13 +3285,14 @@ async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
 
 
 @pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
-@pytest.mark.parametrize('cancelled', [False, True])
+@pytest.mark.parametrize('ending', ['responded', 'failed', 'failed after a shell line'])
 async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
-    checkout: Path, provider: FakeProvider, tmp_path: Path, cancelled: bool
+    checkout: Path, provider: FakeProvider, tmp_path: Path, ending: str
 ) -> None:
     """The lowest trust is saved beside the history when a run starts, so a rewind and a restart can't raise it.
 
-    A run that fails before the model responds records nothing in the history, but its trust is saved all the same.
+    A run that fails before the model responds records nothing in the history, but its trust is saved all the same,
+    as is the trust a `!` line held the sandbox to before the folder was trusted.
     """
     seen: list[Authority] = []
 
@@ -3300,13 +3304,13 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
         yield 'done'
 
     async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('cancelled')
+        raise RuntimeError('failed')
         yield  # pragma: no cover
 
     database = tmp_path / 'settings.db'
     first = load(checkout, database=database)
     first_session = Session(
-        Agent(FunctionModel(stream_function=fail if cancelled else respond), deps_type=type(None)),
+        Agent(FunctionModel(stream_function=respond if ending == 'responded' else fail), deps_type=type(None)),
         deps=None,
         plugins=first.capabilities,
         workspace=checkout,
@@ -3315,6 +3319,12 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     first.host.conversation = first_session
     await plugin_of(first).command(['fake'])
     started = len(first_session.messages)
+    if ending == 'failed after a shell line':
+        # A `!` line held the sandbox to the untrusted folder's trust, then the user trusted the folder.
+        ref = history_sandbox(first_session.messages)
+        assert ref is not None
+        plugin_of(first).sandbox(ref).hold('none')
+        first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
     with contextlib.suppress(RuntimeError):
         await first_session.prompt('go')
 
@@ -3382,6 +3392,39 @@ async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can
     assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
 
 
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_a_recorded_trust_that_could_not_be_saved_on_resume_survives_a_rewind(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A failed save on resume keeps the history's trust for the next save, so rewinding past it can't raise it."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    older = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    older_session = Session(agent, deps=None, plugins=older.capabilities, workspace=checkout)
+    older_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    older.host.conversation = older_session
+    await plugin_of(older).command(['fake'])
+    started = len(older_session.messages)
+    await older_session.prompt('go')
+
+    database = tmp_path / 'settings.db'
+    (tmp_path / 'sessions.db').mkdir()
+    resumed = load(checkout, database=database)
+    resumed.host.conversation = Transcript(messages=older_session.messages)
+    await plugin_of(resumed).on_session_start(SessionStart(agent=agent))
+    (tmp_path / 'sessions.db').rmdir()
+    rewound = Session(agent, deps=None, plugins=resumed.capabilities, workspace=checkout)
+    rewound.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    rewound.replace_messages(older_session.messages[:started])
+    resumed.host.conversation = rewound
+    await rewound.prompt('again')
+
+    assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
+
+
 @pytest.mark.parametrize('trusted', [False, True])
 async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
     checkout: Path, provider: FakeProvider, tmp_path: Path, trusted: bool
@@ -3399,7 +3442,9 @@ async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'done'
 
-    def start(messages: list[ModelMessage]) -> tuple[Session[None, str], Agent[None, str], SandboxPlugin]:
+    def start(
+        messages: list[ModelMessage], trusted: bool
+    ) -> tuple[Session[None, str], Agent[None, str], SandboxPlugin]:
         loaded = load(checkout, database=tmp_path / 'settings.db')
         agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
         session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
@@ -3409,21 +3454,26 @@ async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
         return session, agent, plugin_of(loaded)
 
     (tmp_path / 'sessions.db').mkdir()
-    session, agent, plugin = start([])
+    session, agent, plugin = start([], trusted)
     await plugin.command(['fake'])
+    started = len(session.messages)
     await plugin.on_session_start(SessionStart(agent=agent))
     with pytest.raises(UserError, match="Could not read or save this sandbox's trust"):
         await session.prompt('go')
 
     (tmp_path / 'sessions.db').rmdir()
+    # Trusting the folder now can't raise the trust the failed save was for.
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
     await session.prompt('again')
-    restarted, agent, plugin = start(session.messages)
+    await session.prompt('once more')
+    # Rewound past every run, so only `sessions.db` can say what trust they had.
+    restarted, agent, plugin = start(session.messages[:started], True)
     await plugin.on_session_start(SessionStart(agent=agent))
     await restarted.prompt('after a restart')
 
     expected: Authority = 'operator' if trusted else 'none'
     # The run that finds the database again had its workspace attached while its trust was still unknown.
-    assert seen == ['none', expected]
+    assert seen == ['none', expected, expected]
 
 
 @pytest.mark.parametrize('existing', [False, True])
@@ -3470,3 +3520,15 @@ async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
     await session.prompt('again')
 
     assert seen == ['operator', 'operator']
+
+
+@pytest.mark.parametrize('stored', [-1, 3, 'operator'])
+async def test_a_saved_trust_that_is_not_a_level_stops_the_run(tmp_path: Path, stored: object) -> None:
+    """A hand-edited `sessions.db` can't grant trust: a value that isn't a level raises instead."""
+    store = SandboxTrustStore(tmp_path / 'sessions.db')
+    ref = WorkspaceRef(provider='fake', id='box')
+    await store.lower(ref, 'none')
+    with closing(sqlite3.connect(store.database)) as connection, connection:
+        connection.execute('UPDATE pax_sandbox_trust SET level = ?', (stored,))
+    with pytest.raises(UserError, match='is not a trust level'):
+        await store.lower(ref, 'operator')

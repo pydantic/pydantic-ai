@@ -311,7 +311,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         return None if (ref := _owned(ref)) is None else self._workspace(ref, messages)
 
     async def before_run(self, ctx: RunContext[None]) -> None:
-        """Save the trust the run's sandbox is held to before the model sees anything, so a cancelled run saves it too."""
+        """Save the trust the run's sandbox is held to before the model sees anything, so a failed run saves it too."""
         if (ref := _owned(ctx.workspace.ref)) is not None:
             await self.plugin.sync_trust(ref, run_folder_authority(), *_recorded_authority(ctx.messages))
 
@@ -535,12 +535,14 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     async def sync_trust(self, ref: WorkspaceRef, *levels: Authority) -> None:
         """Lower the saved trust of the sandbox `ref` names to `levels`, and hold the sandbox to what is saved.
 
-        Only trust a run or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
+        Only trust a run, a `!` command or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
         answers, `levels` are kept for the next save, and `UserError` is raised.
         """
         if self._trust_store is None:
             return
-        level = min(('operator', self._unsaved.get(ref, 'operator'), *levels), key=TRUST_ORDER.index)
+        sandbox = self._sandboxes.get(ref)
+        held = 'operator' if sandbox is None else sandbox.hold()
+        level = min((held, self._unsaved.get(ref, 'operator'), *levels), key=TRUST_ORDER.index)
         try:
             saved = await self._trust_store.lower(ref, level)
         except UserError:
@@ -550,7 +552,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         self._unsaved.pop(ref, None)
         self.unread.discard(ref)
         self._saved[ref] = saved
-        if (sandbox := self._sandboxes.get(ref)) is not None:
+        if sandbox is not None:
             sandbox.hold(saved)
 
     async def _refresh_bubblewrap(self) -> None:
