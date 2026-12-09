@@ -30,6 +30,7 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolOutput,
+    ToolReturnPart,
     UploadedFile,
     UserPromptPart,
     VideoUrl,
@@ -60,18 +61,27 @@ with try_import() as openai_available:
 
     from .models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
 
-with try_import() as adapters_available:
+with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.models.cohere import CohereModel
-    from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as cohere_available:
+    from pydantic_ai.models.cohere import CohereModel
     from pydantic_ai.providers.cohere import CohereProvider
+
+with try_import() as mistral_available:
+    from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.mistral import MistralProvider
 
+with try_import() as bedrock_available:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
 needs_openai = pytest.mark.skipif(not openai_available(), reason='openai not installed')
-needs_adapters = pytest.mark.skipif(
-    not (openai_available() and adapters_available()), reason='openai, cohere, mistral or anthropic not installed'
-)
+needs_anthropic = pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+needs_cohere = pytest.mark.skipif(not cohere_available(), reason='cohere not installed')
+needs_mistral = pytest.mark.skipif(not mistral_available(), reason='mistral not installed')
+needs_bedrock = pytest.mark.skipif(not bedrock_available(), reason='boto3 not installed')
 
 # The forced `tool_choice` case sends to a mock OpenAI client, which never reaches the network.
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
@@ -418,7 +428,7 @@ async def test_model_fallback_moves_past_an_unsupported_file():
     _assert_skipped_openai_for_video(result, seen)
 
 
-@needs_adapters
+@needs_cohere
 @pytest.mark.parametrize(
     'item, feature',
     [
@@ -447,7 +457,7 @@ async def test_file_input_feature(
 DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
 
-@needs_adapters
+@needs_anthropic
 @pytest.mark.parametrize(
     'item, feature',
     [
@@ -469,10 +479,38 @@ async def test_anthropic_file_input_feature(
     assert exc_info.value.feature == feature
 
 
-@needs_adapters
+@needs_mistral
 async def test_mistral_document_url_file_input_feature():
     """Mistral takes only text-like and PDF documents, so a `.docx` reaches `.feature` through `agent.run`, before any request."""
     model = MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test'))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', DocumentUrl(url='https://example.com/report.docx')])
     assert exc_info.value.feature == 'document_input'
+
+
+@needs_bedrock
+async def test_bedrock_tool_return_audio_url_is_a_feature_error(bedrock_provider: BedrockProvider):
+    """An `AudioUrl` in a tool return raises `ModelFeatureUnsupportedError`, which fallbacks move past.
+
+    Unit test: an agent run's `prepare_messages` swaps tool-return files the profile can't read for a note, but a
+    direct `Model.request` doesn't, and it raises before any request is sent, so there is nothing to record.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Play it.')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='get_audio', args={}, tool_call_id='tool-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_audio',
+                    tool_call_id='tool-1',
+                    content=[AudioUrl(url='https://example.com/clip.mp3')],
+                )
+            ]
+        ),
+    ]
+
+    with pytest.raises(NotImplementedError, match='AudioUrl is not supported in Bedrock tool returns') as exc_info:
+        await model.request(messages, None, ModelRequestParameters())
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
