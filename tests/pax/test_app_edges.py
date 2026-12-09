@@ -1,7 +1,6 @@
 """Interactive application error, cancellation, and input boundaries."""
 
 import asyncio
-import inspect
 import io
 import signal
 import threading
@@ -384,24 +383,3 @@ async def test_banner_keeps_brand_colours_under_every_theme(
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
-
-
-async def test_agent_to_cli_opens_pax_chat(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`Agent.to_cli()` calls Pax's real `chat` signature."""
-    calls: list[inspect.BoundArguments] = []
-
-    async def recorded(*args: object, **kwargs: object) -> None:
-        calls.append(inspect.signature(chat).bind(*args, **kwargs))
-
-    monkeypatch.setattr('pydantic_ai_pax.chat', recorded)
-    agent = Agent(TestModel())
-    await agent.to_cli()
-    assert [call.arguments for call in calls] == [
-        {
-            'agent': agent,
-            'deps': None,
-            'usage_limits': None,
-            'settings': Settings(model=None, code_mode=False, session_namer=False),
-            'load_plugins': False,
-        }
-    ]

@@ -9,7 +9,11 @@ the terminal. This page is the reference: how to install and run it, every flag,
 servers from a configuration file, running a custom agent, and reusing message history.
 
 !!! warning "`clai` is deprecated in favour of Pax"
-    `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md) (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent or [agent spec](agent-spec.md) file with `pax --agent module:agent` (`--web` for your browser), and one prompt with `pax -p "..."`. [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not deprecated.
+    `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md)
+    (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent or [agent spec](agent-spec.md) file with
+    `pax --agent module:agent` (`--web` for your browser), and one prompt with `pax -p "..."`.
+    [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not
+    deprecated.
 
 ## Installation
 

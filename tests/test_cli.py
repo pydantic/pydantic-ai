@@ -2073,15 +2073,60 @@ def test_auto_suggest_falls_back_to_history_for_a_non_command():
 
 
 class _OpaqueAgent(AbstractAgent[None, str]):
-    """An agent that is neither `Agent` nor `WrapperAgent`."""
+    """An agent that is neither `Agent` nor `WrapperAgent`; `to_cli()` touches none of its members."""
 
+    @property
+    def model(self) -> Any:
+        raise NotImplementedError
 
-_OpaqueAgent.__abstractmethods__ = frozenset()
+    @property
+    def name(self) -> str | None:
+        raise NotImplementedError
+
+    @name.setter
+    def name(self, value: str | None) -> None:
+        raise NotImplementedError
+
+    @property
+    def description(self) -> str | None:
+        raise NotImplementedError
+
+    @description.setter
+    def description(self, value: Any) -> None:
+        raise NotImplementedError
+
+    @property
+    def deps_type(self) -> type:
+        raise NotImplementedError
+
+    @property
+    def output_type(self) -> Any:
+        raise NotImplementedError
+
+    @property
+    def event_stream_handler(self) -> Any:
+        raise NotImplementedError
+
+    @property
+    def toolsets(self) -> Any:
+        raise NotImplementedError
+
+    def iter(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def override(self, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def __aenter__(self) -> AbstractAgent[None, str]:
+        raise NotImplementedError
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        raise NotImplementedError
 
 
 @pytest.mark.parametrize(
     'agent',
-    [Agent(TestModel()), _OpaqueAgent()],  # pyright: ignore[reportAbstractUsage]
+    [Agent(TestModel()), _OpaqueAgent()],
     ids=['agent', 'opaque'],
 )
 async def test_agent_to_cli_opens_pax(
