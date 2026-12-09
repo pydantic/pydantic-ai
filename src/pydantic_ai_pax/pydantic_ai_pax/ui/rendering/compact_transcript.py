@@ -67,15 +67,6 @@ _MAX_PATH_CHARS = 512
 _MARKDOWN_PREFIX = re.compile(r'^(?:#+\s*|[-*+]\s+|>\s+)+')
 _PROVIDER_SUFFIX = re.compile(r'(?<!\s)\s+\([^()]+\)$')
 
-_FOLD_EXPLORE_NOUNS: dict[str, tuple[str, str]] = {
-    'read_file': ('read', 'reads'),
-    'file_info': ('read', 'reads'),
-    'list_directory': ('listing', 'listings'),
-    'list_files': ('listing', 'listings'),
-    'find_files': ('search', 'searches'),
-    'search_files': ('search', 'searches'),
-    'grep': ('search', 'searches'),
-}
 _FOLD_SIMPLE_NOUNS: dict[ActionKind, tuple[str, str]] = {
     'shell': ('command', 'commands'),
     'mcp': ('MCP tool', 'MCP tools'),
@@ -353,7 +344,8 @@ def _render_collapsed_row(row: _CollapsedRow) -> Text:
 
 def _fold_noun(call: _ToolEntry) -> tuple[str, str]:
     if call.kind == 'explore':
-        return _FOLD_EXPLORE_NOUNS[call.tool_name]
+        one, many = GATHERING_NOUNS[call.tool_name]
+        return ('read', 'reads') if one == 'file' else (one, many)
     if call.kind == 'file_change':
         return ('edit', 'edits') if call.file_op == 'edit' else ('write', 'writes')
     return _FOLD_SIMPLE_NOUNS[call.kind]
@@ -623,7 +615,7 @@ class CompactTranscript:
         started = self.clock() if self.measure_thinking else None
         text = self._bound_text(self._state, content)
         entry = _ThinkingEntry(text=text, started_at=started)
-        _update_thinking_preview(entry, text)
+        _update_thinking_preview(entry, content)
         self._thinking = entry
         self._thinking_attached = False
         if entry.preview_buf:
@@ -636,7 +628,7 @@ class CompactTranscript:
         assert self._thinking is not None
         added = self._bound_text(self._state, delta)
         self._thinking.text += added
-        preview_changed = _update_thinking_preview(self._thinking, added)
+        preview_changed = _update_thinking_preview(self._thinking, delta)
         newly_attached = False
         if not self._thinking_attached:
             if not self._thinking.preview_buf:
@@ -674,7 +666,8 @@ class CompactTranscript:
         """Hide the enclosing sandbox wrapper call so only its nested calls appear."""
         if parent := child_tool_call_id.rpartition('__')[0]:
             self._wrapped_run_codes.add(parent)
-            if (tracked := self._by_id.pop(parent, None)) is not None:
+            if (tracked := self._by_id.get(parent)) is not None and not tracked.entry.done:
+                self._by_id.pop(parent, None)
                 entry = tracked.entry
                 tracked.state.entries.remove(entry)
                 tracked.state.overhead_chars = max(
@@ -692,11 +685,11 @@ class CompactTranscript:
     def add_tool_result(self, event: FunctionToolResultEvent) -> None:
         """Update a tool call's status, failure reason, or captured masked output."""
         call_id = event.part.tool_call_id
-        if call_id in self._wrapped_run_codes and call_id not in self._by_id:
+        tracked = self._by_id.get(call_id)
+        if call_id in self._wrapped_run_codes and (tracked is None or tracked.entry.done):
             self._wrapped_run_codes.discard(call_id)
             self._finish_wrapped_run_code(event)
             return
-        tracked = self._by_id.get(call_id)
         change = self._file_changes.discard(call_id)
         reason = tool_failure_reason(event, change=change)
         if tracked is None:
@@ -752,6 +745,10 @@ class CompactTranscript:
             entry.native_summary = event.part.model_response_str().strip().split('\n', 1)[0][:_MAX_PREVIEW_CHARS]
             tracked.state.overhead_chars += len(entry.native_summary)
         self._touch_block(tracked.state)
+
+    def starts_action(self, event: CapabilityEvent) -> bool:
+        """Whether `event` starts a visible process action that should fold provisional assistant text."""
+        return isinstance(event, (CommandStartedEvent, FileEditedEvent, FileWrittenEvent))
 
     def handle_capability(self, event: CapabilityEvent) -> bool:
         """Capture shell status and file diffs for `Ctrl+O` without printing them inline."""

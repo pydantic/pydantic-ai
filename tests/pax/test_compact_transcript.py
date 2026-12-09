@@ -61,6 +61,7 @@ from pydantic_ai_pax.ui.menus.transcript_preview import transcript_preview
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import print_prompt, render_markdown
@@ -106,18 +107,17 @@ def _live(
     shell_lines: int = 20,
     renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
     clock_values: list[float] | None = None,
-) -> tuple[PromptSurface, StreamRenderer]:
+) -> tuple[PromptSurface, CompactStreamRenderer]:
     surface = PromptSurface(output=io.StringIO(), size=lambda: (width, 30))
     console = Console(file=surface, force_terminal=True, color_system='truecolor', width=width)
     ticks = iter(clock_values) if clock_values is not None else None
-    renderer = StreamRenderer(
+    renderer = CompactStreamRenderer(
         console,
         stop_loading=lambda: None,
         show_thinking=show_thinking,
         show_tool_output=show_tool_output,
         shell_lines=shell_lines,
         tool_calls='grouped' if tool_calls == 'grouped' else 'detailed',
-        transcript='compact',
         renderers=renderers,
         smooth=smooth,
         clock=(lambda: next(ticks)) if ticks is not None else (lambda: 0.0),
@@ -329,10 +329,9 @@ async def test_run_code_wrapper_noise_is_hidden_in_both_arrival_orders() -> None
 
     # Same sole-wrapper removal on non-TTY never creates a stray block or prints blank lines.
     del_out = io.StringIO()
-    del_non_tty = StreamRenderer(
+    del_non_tty = CompactStreamRenderer(
         Console(file=del_out, width=100, color_system=None),
         stop_loading=lambda: None,
-        transcript='compact',
         smooth=False,
     )
     await del_non_tty.on_stream_event(_call('run_code', 'rc-del-nt', code='await delegate()'))
@@ -616,7 +615,7 @@ async def test_width_resize_hint_truncation_and_theme_repaint() -> None:
 async def test_non_tty_buffers_turn_and_prints_compact_summary_before_final_reply() -> None:
     output = io.StringIO()
     console = Console(file=output, width=100, color_system=None)
-    renderer = StreamRenderer(console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    renderer = CompactStreamRenderer(console, stop_loading=lambda: None, smooth=False)
     await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Intermediate note.')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Intermediate note.')))
     await renderer.on_stream_event(_call('read_file', 'r1', path='src/a.py'))
@@ -634,10 +633,9 @@ async def test_non_tty_buffers_turn_and_prints_compact_summary_before_final_repl
 
     # Non-TTY abort with no open text block flushes accumulated process cleanly.
     abort_out = io.StringIO()
-    abort_renderer = StreamRenderer(
+    abort_renderer = CompactStreamRenderer(
         Console(file=abort_out, width=100, color_system=None),
         stop_loading=lambda: None,
-        transcript='compact',
         smooth=False,
     )
     await abort_renderer.on_stream_event(_call('shell', 's-empty', command=''))
@@ -927,10 +925,9 @@ async def test_steering_and_plugin_rendered_parts_in_compact_mode() -> None:
 
     # Mid-stream steering on a non-TTY console stays buffered cleanly.
     non_tty_out = io.StringIO()
-    non_tty = StreamRenderer(
+    non_tty = CompactStreamRenderer(
         Console(file=non_tty_out, width=100, color_system=None),
         stop_loading=lambda: None,
-        transcript='compact',
         smooth=False,
     )
     await non_tty.on_stream_event(PartStartEvent(index=0, part=TextPart('Part one.')))
@@ -962,10 +959,9 @@ async def test_steering_and_plugin_rendered_parts_in_compact_mode() -> None:
 
     # Plugin-rendered PartStartEvent(TextPart) on non-TTY and PartStartEvent(ThinkingPart) with show_thinking=False.
     non_tty_plugin_out = io.StringIO()
-    non_tty_plugin = StreamRenderer(
+    non_tty_plugin = CompactStreamRenderer(
         Console(file=non_tty_plugin_out, width=100, color_system=None),
         stop_loading=lambda: None,
-        transcript='compact',
         show_thinking=False,
         renderers=(render_part_start,),
         smooth=False,
@@ -1177,7 +1173,7 @@ async def test_active_thinking_surface_switches_in_flight_steering_and_off_surfa
     #    never creates an empty block or crashes, and off-surface provisional text flushes onto the attached surface.
     hidden_out = io.StringIO()
     hidden_console = Console(file=hidden_out, force_terminal=True, color_system=None, width=100)
-    hidden_renderer = StreamRenderer(hidden_console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    hidden_renderer = CompactStreamRenderer(hidden_console, stop_loading=lambda: None, smooth=False)
     await hidden_renderer.on_stream_event(_call('shell', 'off-1', command='echo bg'))
     await hidden_renderer.print_renderable(Text('Notice while hidden'))
     await hidden_renderer.on_stream_event(PartStartEvent(index=2, part=TextPart('Hidden reply.')))
@@ -1201,7 +1197,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     # 1. Hidden thinking + tool call -> attach PromptSurface -> TextPart -> finish():
     #    expandable process block appears above the reply with a blank line, and expands via Ctrl+O.
     console = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
-    renderer = StreamRenderer(console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    renderer = CompactStreamRenderer(console, stop_loading=lambda: None, smooth=False)
     await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Investigating')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Investigating')))
     await renderer.on_stream_event(_call('read_file', 'r1', path='src/app.py'))
@@ -1228,7 +1224,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
 
     # 2. Hidden tool call -> attach PromptSurface -> finish() directly materializes an expandable block.
     console2 = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
-    renderer2 = StreamRenderer(console2, stop_loading=lambda: None, transcript='compact', smooth=False)
+    renderer2 = CompactStreamRenderer(console2, stop_loading=lambda: None, smooth=False)
     await renderer2.on_stream_event(_call('shell', 's1', command='ls'))
     await renderer2.on_stream_event(CommandStartedEvent(tool_call_id='s1', command='ls', pid=31))
     await renderer2.on_stream_event(_result('shell', 's1', 'ok'))
@@ -1245,7 +1241,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     # 3. Hidden TextPart -> attach PromptSurface -> second TextPart -> finish() preserves chronological order;
     #    an empty off-surface TextPart emits nothing.
     console3 = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
-    renderer3 = StreamRenderer(console3, stop_loading=lambda: None, transcript='compact', smooth=False)
+    renderer3 = CompactStreamRenderer(console3, stop_loading=lambda: None, smooth=False)
     await renderer3.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
     await renderer3.on_stream_event(PartEndEvent(index=0, part=TextPart('')))
     await renderer3.on_stream_event(PartStartEvent(index=1, part=TextPart('First part.')))
@@ -1260,7 +1256,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
 
     # 4. Hidden in-flight call -> attach PromptSurface -> print_renderable() -> late failure updates earlier block.
     console4 = Console(file=io.StringIO(), force_terminal=True, color_system='truecolor', width=100)
-    renderer4 = StreamRenderer(console4, stop_loading=lambda: None, transcript='compact', smooth=False)
+    renderer4 = CompactStreamRenderer(console4, stop_loading=lambda: None, smooth=False)
     await renderer4.on_stream_event(_call('shell', 's-bg', command='pytest'))
     await renderer4.on_stream_event(CommandStartedEvent(tool_call_id='s-bg', command='pytest', pid=32))
     attached4 = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
@@ -1309,7 +1305,7 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     # 1. Buffered replies and expanded thinking/notes escape terminal control sequences and transcript marks.
     out = io.StringIO()
     console = Console(file=out, width=100, color_system=None)
-    renderer = StreamRenderer(console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    renderer = CompactStreamRenderer(console, stop_loading=lambda: None, smooth=False)
     await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('clean \x1b[2J\x07\ufdd2tail')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('clean \x1b[2J\x07\ufdd2tail')))
     await renderer.finish()
@@ -1334,11 +1330,10 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
 
     # 2. `display.tool_arg_chars = 0` hides expanded tool arguments (including `run_code`).
     surf_hide = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    rend_hide = StreamRenderer(
+    rend_hide = CompactStreamRenderer(
         Console(file=surf_hide, force_terminal=True, color_system=None, width=100),
         stop_loading=lambda: None,
         tool_arg_chars=0,
-        transcript='compact',
         smooth=False,
     )
     await rend_hide.on_stream_event(_call('run_code', 'rc0', code='secret = "token"\nprint(secret)'))
@@ -1348,11 +1343,19 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     surf_hide.transcript.toggle_details()
     assert 'secret' not in '\n'.join(_rows(surf_hide, width=100))
 
-    # 3. Exhausting `_max_expanded_chars` keeps distinct file paths separate (not collapsed by basename).
+    # 3. Exhausting `_max_expanded_chars` keeps distinct file paths separate and still attaches later thinking previews.
     surf_id = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     con_id = Console(file=surf_id, force_terminal=True, color_system=None, width=100)
-    compact_id = CompactTranscript(con_id, render_markdown=render_markdown, max_expanded_chars=4)
+    id_ticks = iter([1.0, 4.0, 5.0, 7.0])
+    compact_id = CompactTranscript(
+        con_id, render_markdown=render_markdown, max_expanded_chars=4, clock=lambda: next(id_ticks)
+    )
     compact_id.add_note('123456')  # Exhausts the 4-char expanded payload budget.
+    compact_id.start_thinking('Late start thought')
+    compact_id.end_thinking()
+    compact_id.start_thinking('')
+    compact_id.feed_thinking('Late streamed thought')
+    compact_id.end_thinking()
     compact_id.add_tool_call(_call('edit_file', 'e1', path='a/config.py'))
     compact_id.handle_capability(
         FileEditedEvent(
@@ -1368,7 +1371,11 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     )
     compact_id.add_tool_result(_result('edit_file', 'e2'))
     compact_id.close(trailing_blank=True)
-    assert _rows(surf_id, width=100) == ['● Edited 2 files (a/config.py, b/config.py) · ctrl+o to expand']
+    assert _rows(surf_id, width=100) == [
+        '○ Thought for 3s (Late start thought)',
+        '○ Thought for 2s (Late streamed thought)',
+        '● Edited 2 files (a/config.py, b/config.py) · ctrl+o to expand',
+    ]
     surf_id.transcript.toggle_details()
     expanded_id = '\n'.join(_rows(surf_id, width=100))
     assert 'edit_file a/config.py' in expanded_id and 'edit_file b/config.py' in expanded_id
@@ -1414,11 +1421,10 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
 
     # 2. `display.tool_arg_chars = 0` hides `search_files` patterns and `file_info` paths; small positive limits clip.
     surf_zero = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    rend_zero = StreamRenderer(
+    rend_zero = CompactStreamRenderer(
         Console(file=surf_zero, force_terminal=True, color_system=None, width=100),
         stop_loading=lambda: None,
         tool_arg_chars=0,
-        transcript='compact',
         smooth=False,
     )
     await rend_zero.on_stream_event(_call('file_info', 'fi0', path='secret/creds.json'))
@@ -1429,11 +1435,10 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     assert _rows(surf_zero, width=100) == ['● Explored 1 file, 1 search · ctrl+o to expand']
 
     surf_clip = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    rend_clip = StreamRenderer(
+    rend_clip = CompactStreamRenderer(
         Console(file=surf_clip, force_terminal=True, color_system=None, width=100),
         stop_loading=lambda: None,
         tool_arg_chars=6,
-        transcript='compact',
         smooth=False,
     )
     await rend_clip.on_stream_event(_call('search_files', 'sf1', pattern='very_long_pattern'))
@@ -1523,10 +1528,9 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
 
     # Streaming >256 consecutive TextParts merges past the staging part cap without losing ordering.
     out_many = io.StringIO()
-    rend_many = StreamRenderer(
+    rend_many = CompactStreamRenderer(
         Console(file=out_many, width=100, color_system=None),
         stop_loading=lambda: None,
-        transcript='compact',
         smooth=False,
     )
     for idx in range(260):
@@ -1666,10 +1670,9 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
 
     # 5. Non-TTY monochrome output includes `· 1 failed` in text when a tool fails.
     mono_out = io.StringIO()
-    mono_rend = StreamRenderer(
+    mono_rend = CompactStreamRenderer(
         Console(file=mono_out, width=100, color_system=None),
         stop_loading=lambda: None,
-        transcript='compact',
         smooth=False,
     )
     await mono_rend.on_stream_event(_call('write_file', 'w1', path='out.txt'))
@@ -1711,3 +1714,36 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
         '● Explored 1 file (a.py)',
         '● Wrote 1 file · 1 failed (out.py) · ctrl+o to expand',
     ]
+
+    # 7. A later eager `run_code` reusing a completed file write's ID never erases the completed write or its diff.
+    surf_keep, rend_keep = _live(width=100)
+    await rend_keep.on_stream_event(_call('write_file', 'reuse-write', path='kept.py'))
+    await rend_keep.on_stream_event(
+        FileChangeRequestedEvent(
+            path='kept.py',
+            root_dir='/tmp',
+            operation='write',
+            diff='+kept_line',
+            truncated=False,
+            tool_call_id='reuse-write',
+        )
+    )
+    await rend_keep.on_stream_event(
+        FileWrittenEvent(path='kept.py', root_dir='/tmp', content_hash='hk', tool_call_id='reuse-write')
+    )
+    await rend_keep.on_stream_event(_result('write_file', 'reuse-write'))
+    await rend_keep.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'b.py'}, tool_call_id='reuse-write__0'))
+    )
+    await rend_keep.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='reuse-write__0'))
+    )
+    await rend_keep.on_stream_event(_call('run_code', 'reuse-write', code='await read_file(path="b.py")'))
+    await rend_keep.on_stream_event(_result('run_code', 'reuse-write'))
+    await rend_keep.finish()
+    assert _rows(surf_keep, width=100) == [
+        '● Wrote 1 file (kept.py)',
+        '● Explored 1 file (b.py) · ctrl+o to expand',
+    ]
+    surf_keep.transcript.toggle_details()
+    assert '+ kept_line' in '\n'.join(_rows(surf_keep, width=100))
