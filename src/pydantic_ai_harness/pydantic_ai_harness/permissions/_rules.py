@@ -201,6 +201,15 @@ def _loose(words: Iterable[str]) -> list[str]:
     return [part for word in words for part in _LOOSE_SPLIT.split(word) if part]
 
 
+def _assigned(words: Iterable[str]) -> list[str]:
+    """`words` with each `name=value` split, its value at whitespace too, as `git -c alias.x=config x` runs the value."""
+    parts: list[str] = []
+    for word in words:
+        name, assigns, value = word.partition('=')
+        parts += [name, *_loose([value.lstrip('!')])] if assigns else [word]
+    return parts
+
+
 def _matches_word(word: str, expected: str) -> bool:
     """Whether `word` is `expected`, or a pattern with a literal character that could expand into it, such as `r[m]`.
 
@@ -255,6 +264,8 @@ def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment) -> Permissio
     # A number before a redirection may be its file descriptor or an argument, so either reading can match.
     readings = (segment.words, [word for index, word in enumerate(segment.words) if index not in segment.descriptors])
     quoted = [_loose([word]) for word in segment.words if _LOOSE_SPLIT.search(word)]
+    if any('=' in word for word in segment.words):
+        quoted.append(_assigned(segment.words))
     matched = (_match(parsed, segment, readings, quoted) for parsed in rules)
     return _strictest(rule for rule in matched if rule is not None)
 
@@ -314,7 +325,7 @@ def _unsplittable_rule(
     restrictive = [(rule, _loose(_words(fold(rule.command or '')))) for rule in rules if rule.verdict != 'allow']
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
-        words = _loose([fold(_REDIRECTION.sub(' ', text))])
+        words = _assigned(_loose([fold(_REDIRECTION.sub(' ', text))]))
         return _strictest(rule for rule, rule_words in restrictive if _contains(words, rule_words))
 
     everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)))

@@ -86,6 +86,9 @@ PROTECTED_COMMANDS = (
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
     'git config',
+    # They set config, such as an alias that runs `git config`, from an argument or the environment.
+    'git --config-env',
+    'GIT_CONFIG_COUNT',
     # With `--template`, it copies hooks into an existing repository's `.git/hooks` without naming it.
     'git init',
     # They change where a later push goes, in `.git/config`, without naming it.
