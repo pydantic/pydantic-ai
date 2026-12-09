@@ -244,7 +244,9 @@ references, durations a clock measured, like the evaluated call's in that dispat
 `DelegationFinishedEvent` reports, the time a streamed request's chat span records its first chunk took, the id a
 sub-agent's question to its parent gets, Temporal timers computed from a clock reading, and the `custom_id` of each batch
 request `InMemoryBatchModel` encodes, which hashes a random token, are normalized, so two runs of the same code compare
-equal. A version 5 UUID is normalized even where it hashes a fixed name, so a change to what it hashes doesn't show. A
+equal. A version 5 UUID is normalized even where it hashes a fixed name, so a change to what it hashes doesn't show. The
+pydantic minor version a `ValidationError`'s documentation link names is normalized too, so this module's own tests pass
+on each pydantic version the suite installs, the `test-lowest-versions` job's included. A
 step id a model echoes back isn't, in a tool call's arguments or where `Planning` renders it from them, as a subtask's
 parent or a dependency. Cassette playback hands a response's headers back in a different order each run, so the
 `HTTPHeaders` botocore copies into an error response's `ResponseMetadata` are sorted where an error message renders
