@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.code_mode import CodeModeToolset
-from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.repo_context import RepoContext, RepoContextToolset
 from pydantic_ai_harness.spend_limits import SpendLimits
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from tests.conftest import try_import
@@ -25,8 +26,8 @@ def _renamed(owner: str, old: str) -> str:
     return rf'`{owner}\({old}=\.\.\.\)` has been renamed to `{owner}\(tools=\.\.\.\)`'
 
 
-def _flag(owner: str, flag: str, tool: str) -> str:
-    return rf"`{owner}\({flag}=\.\.\.\)` is deprecated: name `'{tool}'`"
+def _flag(owner: str, flag: str, *tools: str) -> str:
+    return re.escape(f'`{owner}({flag}=...)` is deprecated: pass `{owner}(tools={tools!r})` instead.')
 
 
 def test_tool_output_limits_tool_filter_is_renamed() -> None:
@@ -70,7 +71,8 @@ def test_repo_context_expose_inventory_tool_names_the_tool(no_tools: Sequence[st
 
 
 def test_repo_context_names_the_inventory_tool_by_its_name() -> None:
-    assert RepoContext[None](inventory_tool_name='list_assets', tools=['list_assets']).get_toolset() is not None
+    toolset = RepoContext[None](inventory_tool_name='list_assets', tools=['list_assets']).get_toolset()
+    assert isinstance(toolset, RepoContextToolset) and list(toolset.tools) == ['list_assets']
     with pytest.raises(ValueError, match='Unknown RepoContext tools: inventory_agent_context'):
         RepoContext[None](inventory_tool_name='list_assets', tools=['inventory_agent_context'])
 
@@ -97,7 +99,10 @@ def test_spend_limits_expose_tools_names_the_tool() -> None:
 def test_exa_search_include_deep_search_names_the_tool() -> None:
     default = ('web_search', 'get_page')
     assert tuple(ExaSearch[None]().tools) == default
-    with pytest.warns(HarnessDeprecationWarning, match=_flag('ExaSearch', 'include_deep_search', 'deep_search')):
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=_flag('ExaSearch', 'include_deep_search', 'web_search', 'get_page', 'deep_search'),
+    ):
         assert tuple(ExaSearch[None](include_deep_search=True).tools) == (*default, 'deep_search')
     with pytest.warns(HarnessDeprecationWarning):
         assert tuple(ExaSearch[None](include_deep_search=False).tools) == default

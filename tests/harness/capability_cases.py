@@ -797,7 +797,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ToolOutputLimits': CapabilityCase(
         Combines(
-            'one output-limit policy; `tool_filter`/`per_tool` are how one instance varies by tool',
+            'one output-limit policy; `tools`/`per_tool` are how one instance varies by tool',
             lambda: (ToolOutputLimits[None](), ToolOutputLimits[None](strip_ansi=True)),
             _check_tool_output_limits,
         ),
@@ -1037,7 +1037,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: OutputGuardrail(guard=lambda output: True),
     ),
     'PromptInjectionDefender': CapabilityCase(
-        Anonymous('one per `tool_filter`; several scopes compose'),
+        Anonymous('one per `tools`; several scopes compose'),
         requires='stackone_defender',
         # It declares durable operations and no default id, so a durable agent needs one given.
         calls=Calls(
