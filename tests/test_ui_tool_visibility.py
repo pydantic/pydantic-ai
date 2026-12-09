@@ -1215,7 +1215,8 @@ async def test_cancelled_run_closes_a_redacted_call_and_sends_nothing_for_a_priv
 
     @agent.tool_plain(ui_visibility='private')
     async def escalate(order_id: str) -> str:
-        await anyio.sleep_forever()
+        # The run is already cancelled when this call is dispatched, so it's usually stopped before its body runs.
+        await anyio.sleep_forever()  # pragma: lax no cover
         return SECRET  # pragma: no cover
 
     async with agent.run_stream_events('Where is my order?', cancellation_token=token) as events:

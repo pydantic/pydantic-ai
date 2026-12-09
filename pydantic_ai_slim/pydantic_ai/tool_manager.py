@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Generic, Literal
 
+import anyio
 import pydantic
 import pydantic_core
 from pydantic import ValidationError
@@ -50,7 +51,21 @@ from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
 if TYPE_CHECKING:
+    from ._cancel import RunCancellation
     from .capabilities.abstract import AbstractCapability
+
+
+async def _deliver_requested_cancellation(ctx: RunContext[Any]) -> None:
+    """Let a cancellation a tool hook asked for land before the tool runs.
+
+    A `before_tool_execute` or `wrap_tool_execute` hook that calls `ctx.cancel()` and returns without awaiting would
+    otherwise reach a tool that has side effects before its first `await`.
+    """
+    # Read via `__dict__`, like `RunContext.cancel()`: the controller never crosses a durable boundary.
+    cancellation: RunCancellation | None = ctx.__dict__.get('_cancellation')
+    if cancellation is not None and cancellation.cancel_requested:
+        await anyio.lowlevel.checkpoint()
+
 
 ParallelExecutionMode = Literal['parallel', 'sequential', 'parallel_ordered_events']
 """How tool calls from a single model response are executed — see
@@ -865,6 +880,7 @@ class ToolManager(Generic[AgentDepsT]):
         args = _copy_args(validated.validated_args)
 
         async def do_execute(args: dict[str, Any]) -> Any:
+            await _deliver_requested_cancellation(ctx)
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
             return await self._raw_execute(

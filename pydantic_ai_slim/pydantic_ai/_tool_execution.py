@@ -28,6 +28,7 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
+from ._cancel import claim_run_work_task
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import within_ceiling
@@ -995,6 +996,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         tool_call_result: DeferredToolResult | None,
     ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
+        claim_run_work_task()
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
@@ -1184,7 +1186,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 except BaseException as e:
                     # Cancel any still-running sibling tasks so they don't become orphaned asyncio tasks
                     # when cancellation or an exception (e.g. RuntimeError) propagates out of `_settle_call`.
-                    await cancel_and_drain(*tasks_by_index.values(), msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks_by_index.values(),
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_calls(tasks_by_index, tool_calls, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks_by_index.clear()
@@ -1748,7 +1754,11 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                         elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
                             yield event
                 except BaseException as e:
-                    await cancel_and_drain(*tasks, msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks,
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_results(tasks, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks.clear()

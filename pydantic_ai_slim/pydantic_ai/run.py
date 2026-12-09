@@ -521,7 +521,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         try:
             task = [self._node_to_task(node)]
             try:
-                task = await self._graph_run.next(task)
+                # The node's task and the tool tasks it starts claim the step's run work (`claim_run_work()`), so
+                # a `RunContext.cancel()` from them lands at the caller's next `await`; other tasks they start are
+                # left alone.
+                with self.ctx.deps.cancellation.running_work():
+                    task = await self._graph_run.next(task)
             except StopAsyncIteration:
                 pass
             return self._task_to_node(task)

@@ -107,7 +107,7 @@ from . import (
     usage as _usage,
 )
 from ._appended_messages import AppendedMessages
-from ._cancel import RunCancellation
+from ._cancel import RunCancellation, claim_run_work
 from ._capability_loads import deferred_capability_ids, keep_loaded_state
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
@@ -1753,6 +1753,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         default_factory=dict[str, _system_prompt.SystemPromptRunner[DepsT]]
     )
 
+    # The graph runs this node in a task of its own: a `RunContext.cancel()` from it is delivered to it.
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | CallToolsNode[DepsT, NodeRunEndT]:
@@ -3216,6 +3218,16 @@ def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, 
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
 
+async def _deliver_requested_cancellation(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
+    """Let a cancellation a request hook asked for land before the attempt calls a model.
+
+    A `before_model_request` or `prepare_model_request` hook that calls `ctx.cancel()` and returns without awaiting
+    would otherwise reach a model that answers without suspending.
+    """
+    if ctx.deps.cancellation.cancel_requested:
+        await anyio.lowlevel.checkpoint()
+
+
 def _raise_if_output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
     if _output_submitted(ctx):
         raise _OutputSubmitted
@@ -3419,6 +3431,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     _recorded_for_other_model: bool = field(repr=False, init=False, default=False)
     """Whether the step's request currently records what an attempt at another model than the step's was sent."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
@@ -4898,6 +4911,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         the tracked resumed request that `_first_new_message_index` locates on later steps.
         """
         root_capability = ctx.deps.root_capability
+        # Before the `prepare_model_request` hooks, which may do I/O, and again after them, before compacting, counting
+        # tokens or sending the attempt, which may all call a model.
+        await _deliver_requested_cancellation(ctx)
         history = ctx.state.message_history
         resumed = ctx.deps.resumed_request
         position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
@@ -4917,6 +4933,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ):
                 ctx.deps.resumed_request = replacement
         _raise_if_output_submitted(ctx)
+        await _deliver_requested_cancellation(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
         request_context.model = attempt_model
@@ -5941,6 +5958,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
     this run made that attempt."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:
