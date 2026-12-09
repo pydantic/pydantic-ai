@@ -708,6 +708,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             validate_restriction(name, sub_agent.models, self._models)
         # Run-scoped delegation counts, keyed by run_id then sub-agent name, for a toolset used without `SubAgents`.
         self._call_counts = call_counts
+        if call_counts is None and not _charged_by_capability:
+            if limited := [name for name, sub_agent in self._agents.items() if sub_agent.max_calls is not None]:
+                raise UserError(
+                    f'`SubAgentToolset` needs `call_counts` to enforce `max_calls` on {limited}; '
+                    'use the `SubAgents` capability, or pass a dict to count in.'
+                )
         # `SubAgents` counts in its per-run instance instead, in `_run_charged`, and passes no `call_counts`. The delegate
         # tool then marks a call that never started in its result, which `_run_charged` refunds and unwraps.
         self._charged_by_capability = _charged_by_capability

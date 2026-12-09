@@ -99,6 +99,21 @@ async def test_workspace_free_temporal_delegate() -> None:
     assert result == 'worker'
 
 
+def test_toolset_without_call_counts_rejects_a_delegate_with_max_calls() -> None:
+    """A delegate with `max_calls` needs somewhere to count, or the limit would silently not apply."""
+    with pytest.raises(UserError, match='max_calls'):
+        SubAgentToolset[object](
+            agents={'worker': SubAgent(Agent[object, str](TestModel(), name='worker'), max_calls=1)},
+            forward_usage=False,
+            inherit_tools=False,
+            shared_capabilities=[],
+            event_stream_handler=None,
+            tool_name='delegate_task',
+            tool_retries=None,
+            contain_errors=False,
+        )
+
+
 async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_model() -> None:
     """A Temporal activity's context has no `model`; a delegate with a model of its own doesn't need it."""
     pytest.importorskip('temporalio')
