@@ -64,7 +64,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit, listing queued input and unread steering, which are not saved; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
+| `/exit` | Quit, listing queued input, which is not saved (unread steering is reported when its turn ends); see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/sandbox` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -834,8 +834,8 @@ Use Ctrl+J there, or a terminal that supports modified-key reporting, such as
 Kitty or xterm. Pax enables xterm and Kitty keyboard reporting only while the
 editor is active and releases it for menus and on exit.
 Ctrl+R searches history; Enter accepts a search
-result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, queued messages and steering the
-model has not read are not saved, and Pax lists them as it quits. Ctrl+C at
+result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, queued messages are not saved,
+and Pax lists them as it quits (steering the model never read is reported when the turn ends). Ctrl+C at
 input clears the line; during a run it cancels the turn and returns to input. No cancelled run is automatically retried.
 
 ## Models and accounts
@@ -3309,8 +3309,8 @@ opens, not historical branch names. Missing directories, non-Git workspaces, and
 unavailable Git fall back to directory labels. Separate repositories with the
 same name remain separate and use paths to distinguish them. Transcript previews
 keep the original saved path; resuming does not change directories or migrate
-saved data. Resuming does not bring back input that was still queued, or steering
-the model had not read, when the session closed; Pax listed it then.
+saved data. Resuming does not bring back input that was still queued when the
+session closed (Pax listed it then) or steering the model never read (reported when its turn ended).
 
 In the browser, <kbd>a</kbd> archives the selected session: it leaves the list and
 the web UI's sidebar, except its **Archived** view, and nothing is deleted.
