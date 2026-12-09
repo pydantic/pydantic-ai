@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.keenable import (
     HttpKeenableClient,
     KeenableSearch,
@@ -272,15 +271,6 @@ class TestKeenableSearch:
         assert capability.max_results == 2
         assert isinstance(capability.get_toolset(), KeenableSearchToolset)
 
-    def test_num_results_is_a_deprecated_alias(self):
-        with pytest.warns(HarnessDeprecationWarning, match=r'`KeenableSearch\(num_results=\.\.\.\)` has been renamed'):
-            capability = KeenableSearch[None](num_results=3)
-        assert (capability.max_results, capability.num_results) == (3, None)
-        with pytest.warns(HarnessDeprecationWarning, match=r'`KeenableSearch\(num_results=\.\.\.\)` has been renamed'):
-            assert KeenableSearch[None].from_spec(num_results=3).max_results == 3
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            KeenableSearch[None](max_results=4, num_results=3)
-
 
 class TestKeenableSearchToolset:
     """Unit tests over a fake client.
@@ -297,19 +287,6 @@ class TestKeenableSearchToolset:
 
         assert client.max_results == [3]
         assert len(returned.metadata['sources']) == 3
-
-    async def test_toolset_num_results_is_a_deprecated_alias(self):
-        client = FakeClient(results=[_result('https://example.com/one')])
-        with pytest.warns(HarnessDeprecationWarning, match=r'`KeenableSearchToolset\(num_results=\.\.\.\)`'):
-            toolset = KeenableSearchToolset[None](
-                client=client, num_results=2, max_snippet_chars=500, max_page_chars=10_000
-            )
-        await toolset.web_search('cats')
-        assert client.max_results == [2]
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            KeenableSearchToolset[None](
-                client=client, max_results=5, num_results=2, max_snippet_chars=500, max_page_chars=10_000
-            )
 
     async def test_toolset_max_results_defaults_to_five(self):
         client = FakeClient(results=[_result('https://example.com/one')])

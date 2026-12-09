@@ -228,7 +228,7 @@ from pydantic_ai_harness import KeenableSearch
 agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(max_results=5)])
 ```
 
-Fields: `max_results=5` (1 to 50; `num_results` is its deprecated name), `max_snippet_chars=500`
+Fields: `max_results=5` (1 to 50), `max_snippet_chars=500`
 (per-hit excerpt cap), `max_page_chars=10_000` (`get_page` cap; the truncation marker counts
 against it, and a budget too small to hold the marker ends the page with `…` instead),
 `guidance=None`, `client=None`.

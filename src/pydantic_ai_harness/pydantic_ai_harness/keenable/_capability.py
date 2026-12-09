@@ -13,7 +13,6 @@ from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
 from pydantic_ai_harness._output import validated_budget
-from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness.keenable._toolset import (
     KEENABLE_DEFAULT_MAX_RESULTS,
     KEENABLE_MAX_RESULTS,
@@ -102,16 +101,8 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
     id: str | None = 'keenable_search'
     """Stable identity for durable execution, which records each Keenable request under it."""
 
-    num_results: int | None = None
-    """Deprecated: renamed to `max_results`."""
-
     def __post_init__(self) -> None:
         """Validate the output budgets, so a bad one fails here and not mid-run."""
-        if self.num_results is not None:
-            if self.max_results != KEENABLE_DEFAULT_MAX_RESULTS:
-                raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
-            warn_argument_renamed('KeenableSearch', 'num_results', 'max_results', stacklevel=4)
-            self.max_results, self.num_results = self.num_results, None
         validated_budget('max_results', self.max_results, limit=KEENABLE_MAX_RESULTS)
         validated_budget('max_snippet_chars', self.max_snippet_chars)
         validated_budget('max_page_chars', self.max_page_chars)
@@ -181,7 +172,6 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
         id: str | None = 'keenable_search',
         description: str | None = None,
         defer_loading: bool = False,
-        num_results: int | None = None,
     ) -> KeenableSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
 
@@ -196,5 +186,4 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
             id=id,
             description=description,
             defer_loading=defer_loading,
-            num_results=num_results,
         )

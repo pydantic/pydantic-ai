@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Harness 1.0 removes the 0.x deprecation shims (#12997): `pydantic_ai_harness.boxd_sandbox._capability`, BoxdSandbox.__init__(auto_suspend_timeout): Parameter was removed. The removed name emitted a `HarnessDeprecationWarning` naming `BoxdSandbox(idle_timeout=)` during 0.x.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15602"
+}
