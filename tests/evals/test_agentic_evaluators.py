@@ -1034,6 +1034,16 @@ def test_max_model_requests_no_span_tree():
     assert 'logfire' in result.reason
 
 
+@pytest.mark.parametrize('requests,within_budget', [(2, True), (4, False)])
+def test_max_model_requests_metric_without_span_tree(requests: int, within_budget: bool):
+    ctx = _ctx(tree=SpanTreeRecordingError('x'), metrics={'requests': requests})
+    result = MaxModelRequests(max_requests=3).evaluate(ctx)
+
+    assert result.value is within_budget
+    assert result.reason is not None
+    assert 'from ctx.metrics' in result.reason
+
+
 # ---------------------------------------------------------------------------
 # evaluation_name
 # ---------------------------------------------------------------------------
