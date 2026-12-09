@@ -336,6 +336,13 @@ with extra steps; deploy under a new published version and let in-flight executi
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so executions already in flight that call `run_stream()` with such a capability
+resume with a different step sequence: deploy under a new published version and let in-flight
+executions drain on the previous one.
+
 A run started without `run_id=` gets a default built from a hash of the durable execution ARN, the
 agent's `name`, and how many runs that agent has started in the invocation so far, across all its
 `run_durable` calls. Its default `conversation_id` follows from it, so a resumed execution gives each

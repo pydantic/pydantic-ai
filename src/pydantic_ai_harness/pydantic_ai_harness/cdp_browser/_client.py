@@ -7,6 +7,8 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 - `--remote-debugging-port=0` makes Chrome pick a free port and write it, with the browser target's path, as the
   first two lines of `DevToolsActivePort` in the profile directory, which stays while that Chrome runs. A second
   Chrome started on the same profile hands its arguments to the first and exits.
+- Chrome reads the settings in `Default/Preferences` of a profile directory at startup. `chrome-headless-shell`
+  does not.
 - `Target.setAutoAttach` with `flatten: true` on the browser connection attaches to every top-level target (tabs,
   popups, service and shared workers), and on a page or worker session to its children (out-of-process iframes,
   dedicated workers). `waitForDebuggerOnStart` holds each new target until `Runtime.runIfWaitingForDebugger`.
@@ -53,7 +55,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -67,7 +69,7 @@ from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
     from websockets.asyncio.client import ClientConnection, connect
-    from websockets.exceptions import ConnectionClosed
+    from websockets.exceptions import ConnectionClosed, InvalidHandshake
 except ImportError as _import_error:
     raise ImportError(
         'websockets is required for CDPBrowser. Install it with: pip install "pydantic-ai-harness[cdp-browser]"'
@@ -107,12 +109,14 @@ STARTUP_STATE = (
     'Reporting and NEL',
     'Network/Reporting and NEL',
     'Network Action Predictor',
+    'Conversions',
     'Device Bound Sessions',
     'Network/Device Bound Sessions',
 )
 """Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
-guard: stored service workers and their Background Fetch jobs, pending downloads and reports, learned preconnects, and
-device-bound session refreshes. A best-effort reset of the stores known to send requests, not a complete list."""
+guard: stored service workers and their Background Fetch jobs, pending downloads, reports and attribution reports,
+learned preconnects, and device-bound session refreshes. A best-effort reset of the stores known to send requests, not a
+complete list."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""
@@ -132,10 +136,11 @@ class CDPError(RuntimeError):
 async def launch_chrome(
     *,
     extra_args: Sequence[str] = (),
+    preferences: Mapping[str, object],
     headless: bool = True,
     chrome_path: str | None = None,
     sandbox: bool = True,
-    user_data_dir: str | Path | None = None,
+    user_data_dir: Path | None = None,
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome and yield a `CDPClient` connected to it.
 
@@ -144,7 +149,8 @@ async def launch_chrome(
     a Chrome that did not exit cleanly is removed first, so the port read is this launch's, and its `SITE_STATE` and
     `STARTUP_STATE` are reset.
 
-    Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
+    Downloads are denied, since they would write to the host filesystem. If the DevTools connection is lost, Chrome is
+    killed at once, since its requests would no longer pass the egress guard. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
     still writing fails with "Directory not empty".
     """
@@ -153,13 +159,12 @@ async def launch_chrome(
     if user_data_dir is None:
         profile = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-')))
     else:
-        profile = Path(user_data_dir).expanduser()
-        # Only the user can read the sign-ins it will hold.
-        await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+        profile = user_data_dir
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
         await anyio.to_thread.run_sync(reset_site_state, profile)
     try:
+        await anyio.to_thread.run_sync(apply_preferences, profile, preferences)
         args = [
             executable,
             f'--user-data-dir={profile}',
@@ -174,6 +179,7 @@ async def launch_chrome(
         if not sandbox:
             args.insert(1, '--no-sandbox')
         process = await start_process(args)
+        watchdog: asyncio.Task[None] | None = None
         try:
             ws_url = await read_devtools_url(profile, process)
             async with connect_devtools(ws_url) as ws:
@@ -182,13 +188,19 @@ async def launch_chrome(
                     if user_data_dir is not None:
                         # Before the `try`, so a refused port is never sent `Browser.close`: it is another Chrome's.
                         await check_own_browser(client, process)
+                    watchdog = asyncio.create_task(kill_when_lost(client, process), name='cdp-watchdog')
                     try:
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
+                        watchdog.cancel()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.gather(watchdog, return_exceptions=True)
                         await close_browser(client, process)
         finally:
-            await kill_process_group(process)
+            # A watchdog that finished killed and reaped Chrome, whose PID another process may hold by now.
+            if watchdog is None or watchdog.cancelled() or watchdog.exception() is not None:
+                await kill_process_group(process)
     finally:
         if user_data_dir is None:
             await remove_profile(profile)
@@ -198,6 +210,7 @@ async def launch_chrome(
 async def connect_or_launch_chrome(
     *,
     extra_args: Sequence[str] = (),
+    preferences: Mapping[str, object],
     headless: bool = True,
     chrome_path: str | None = None,
     sandbox: bool = True,
@@ -217,7 +230,7 @@ async def connect_or_launch_chrome(
     """
     if user_data_dir is None:
         async with launch_chrome(
-            extra_args=extra_args, headless=headless, chrome_path=chrome_path, sandbox=sandbox
+            extra_args=extra_args, preferences=preferences, headless=headless, chrome_path=chrome_path, sandbox=sandbox
         ) as client:
             yield client, False
         return
@@ -236,6 +249,7 @@ async def connect_or_launch_chrome(
                 partial(
                     launch_chrome,
                     extra_args=extra_args,
+                    preferences=preferences,
                     headless=headless,
                     chrome_path=chrome_path,
                     sandbox=sandbox,
@@ -261,8 +275,8 @@ async def _attach_or_launch(
         attach = AsyncExitStack()
         try:
             client = await attach.enter_async_context(attach_chrome(ws_url))
-        except (OSError, *CLOSED_ERRORS):
-            # The port file outlived its Chrome: launch a new one, which writes its own.
+        except (OSError, InvalidHandshake, *CLOSED_ERRORS):
+            # The port file outlived its Chrome, and its port may be another server's now: launch a new Chrome.
             await attach.aclose()
         else:
             stack.push_async_exit(attach)
@@ -383,17 +397,39 @@ def remove(path: Path) -> None:
         path.unlink()
 
 
-def reset_prefs(path: Path) -> None:
-    """Drop `SITE_STATE` from a preferences file, if there is one."""
+def read_prefs(path: Path) -> object:
+    """A preferences file's JSON, or `{}` when there is no file."""
     try:
-        prefs: object = json.loads(path.read_text(encoding='utf-8'))
+        return json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
-        return
+        return {}
     except ValueError:
         raise RuntimeError(
-            f'{path} is not valid JSON, so CDPBrowser cannot reset its site settings: remove it, or use another '
+            f'{path} is not valid JSON, so CDPBrowser cannot update its settings: remove it, or use another '
             'user_data_dir.'
         ) from None
+
+
+def apply_preferences(profile: Path, preferences: Mapping[str, object]) -> None:
+    """Merge `preferences` into `Default/Preferences`, keeping the settings a kept profile already has."""
+    default = profile / 'Default'
+    refuse_link(default, profile)
+    default.mkdir(exist_ok=True)
+    path = default / 'Preferences'
+    write_replacing(path, json.dumps(merge_json(read_prefs(path), preferences)))
+
+
+def merge_json(base: object, update: Mapping[str, object]) -> dict[str, object]:
+    """`base` with `update` merged in, key by key through nested objects."""
+    merged = dict(base) if is_str_keyed_dict(base) else {}
+    for key, value in update.items():
+        merged[key] = merge_json(merged.get(key), value) if is_str_keyed_dict(value) else value
+    return merged
+
+
+def reset_prefs(path: Path) -> None:
+    """Drop `SITE_STATE` from a preferences file, if there is one."""
+    prefs = read_prefs(path)
     dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
     if any(value is not None for value in dropped):
         write_replacing(path, json.dumps(prefs))
@@ -432,7 +468,7 @@ async def _recorded_owner(profile: Path, ws_url: str) -> str | None:
         return None
     if not is_str_keyed_dict(record) or record.get('devtools') != ws_url:
         return None
-    # The Chrome's WebSocket proxy and download denial live in the launching process, so a Chrome that outlived it
+    # The Chrome's egress proxies and download denial live in the launching process, so a Chrome that outlived it
     # has neither.
     launcher = record.get('launcher')
     if not isinstance(launcher, int) or not process_alive(launcher):
@@ -531,6 +567,12 @@ async def read_devtools_url(profile: Path, process: Process) -> str:
         raise RuntimeError(f'Chrome did not open its DevTools port within {STARTUP_TIMEOUT_SECONDS:g}s') from None
 
 
+async def kill_when_lost(client: CDPClient, process: Process) -> None:
+    """Kill Chrome once its DevTools connection closes: Chrome resumes paused requests when the debugger detaches."""
+    await client.wait_closed()
+    await kill_process_group(process)
+
+
 async def close_browser(client: CDPClient, process: Process) -> None:
     """Ask Chrome to close, and give it `SHUTDOWN_GRACE_SECONDS` to exit, whatever cancellation is under way."""
     with anyio.CancelScope(shield=True), anyio.move_on_after(SHUTDOWN_GRACE_SECONDS):
@@ -580,11 +622,22 @@ class CDPClient:
         self._handlers: dict[str, EventHandler] = {}
         self._handler_tasks: set[asyncio.Task[None]] = set()
         self._session_futures: list[asyncio.Future[CDPSession]] = []
+        self._reader: asyncio.Task[None] | None = None
+
+    @property
+    def closed(self) -> bool:
+        """Whether the connection is gone, as when Chrome exited or its window was closed."""
+        return self._reader is not None and self._reader.done()
+
+    async def wait_closed(self) -> None:
+        """Wait until the connection is gone; call it inside `run()`."""
+        assert self._reader is not None
+        await asyncio.wait({self._reader})
 
     @asynccontextmanager
     async def run(self) -> AsyncGenerator[None]:
         """Read messages in the background for the lifetime of the block, and stop every handler at its end."""
-        reader = asyncio.create_task(self._read_loop(), name='cdp-read-loop')
+        reader = self._reader = asyncio.create_task(self._read_loop(), name='cdp-read-loop')
         try:
             yield
         finally:
