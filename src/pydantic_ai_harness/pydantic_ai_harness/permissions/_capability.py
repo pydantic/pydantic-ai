@@ -226,9 +226,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     everything in it, as in `.gitignore`. Case is ignored. Commands are checked best effort, by their words,
     split as the shell would: a path a command builds at run time, such as with `cd` first, is not seen.
 
-    A command that can't be checked asks: one over 64 KiB, one nesting `-c` or `eval` scripts more than three deep,
-    or one with a word holding more than 16 short options or 64 wildcards, or whose braces expand to more than 64
-    words.
+    A command that can't be checked asks, such as one over 64 KiB; the Protected paths section of the permissions
+    docs lists every case.
     """
 
     protected_commands: Sequence[str] = ()
