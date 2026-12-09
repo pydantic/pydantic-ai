@@ -22,7 +22,16 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import (
+    CONTROL_TIMEOUT,
+    POLL_MAX,
+    POLL_MIN,
+    Job,
+    past_secrets,
+    secret_spans,
+    settle_job,
+    track_job,
+)
 from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
 
 MAX_FOREGROUND_WAIT: float = 270.0
@@ -228,16 +237,15 @@ async def run_persistent_command(
     job = await Job.launch(
         ctx.workspace, command, base=base, cwd=cwd, env=env, combined=True, log_limit=log_limit, job_id=job_id
     )
+    command_id = ctx.workspace.paths.basename(job.directory)
     output = _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
 
     try:
+        track_job(ctx, command_id, command)
         if output.ctx is not None:
             await output.ctx.emit(CommandStartedEvent(tool_call_id=ctx.tool_call_id, command=command, pid=job.pid))
         if mode == 'foreground':
-            if (time_left := unit_time_left(ctx)) is None:
-                await _wait_counted(job, output, timeout)
-            else:
-                await _wait_on_clock(job, output, timeout, time_left)
+            await _wait_for_exit(ctx, job, output, timeout, command_id)
             await output.drain()
         await output.finish()
 
@@ -259,20 +267,34 @@ async def run_persistent_command(
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
         if not unit_abandoned(ctx):
             await _stop_failed_call(job, error)
+            settle_job(ctx, command_id)
         raise
     return result
 
 
-async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
-    """Wait for the job to exit for up to `timeout` seconds slept between polls."""
+async def _wait_for_exit(
+    ctx: RunContext[AgentDepsT], job: Job, output: _CommandOutput[AgentDepsT], timeout: float, command_id: str
+) -> None:
+    """Wait for the job to exit, within `timeout`, and settle its in-flight work if it did."""
+    if (time_left := unit_time_left(ctx)) is not None:
+        # A durable unit has no registry to settle on.
+        await _wait_on_clock(job, output, timeout, time_left)
+    elif not await _wait_counted(job, output, timeout):
+        settle_job(ctx, command_id)
+
+
+async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> bool:
+    """Wait for the job to exit for up to `timeout` seconds slept between polls; whether its last poll found it running."""
     interval = POLL_MIN
     waited = 0.0
-    while waited < timeout and (await job.status())[0]:
+    running = True
+    while waited < timeout and (running := (await job.status())[0]):
         emitted = await output.emit()
         pause = min(interval, timeout - waited)
         await anyio.sleep(pause)
         waited += pause
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+    return running
 
 
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
