@@ -927,6 +927,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per skill, with the skill name as its id; `Skills` rejects two with one name')
     ),
     'RequireWorkspace': CapabilityCase(Anonymous('the same run-start check; two check the same thing twice')),
+    'WorkingDirWorkspace': CapabilityCase(
+        Anonymous('one per capability given `working_dir`; the same directory is shared, another fails the run')
+    ),
     '_BoundToolOutputs': CapabilityCase(Anonymous('Coder-local truncation composes with standalone output policies')),
     '_CoderGuidance': CapabilityCase(
         Rejected(
@@ -968,6 +971,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -998,6 +1002,9 @@ CASES: dict[str, CapabilityCase] = {
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
+    ),
+    '_CompleteSummary': CapabilityCase(
+        Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),

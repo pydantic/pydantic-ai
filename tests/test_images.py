@@ -70,7 +70,18 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsInt, IsStr, RequestCapture, TestEnv, gave_up_on, google_user_agents, try_import
+from .conftest import (
+    IsDatetime,
+    IsInt,
+    IsStr,
+    RequestCapture,
+    TestEnv,
+    caller_client_api_version,
+    gave_up_on,
+    google_genai_merges_user_agent_spellings,
+    google_user_agents,
+    try_import,
+)
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -481,6 +492,8 @@ def test_known_google_image_generation_model_names():
         'google:gemini-3-pro-image',
         'google:gemini-3.1-flash-image',
         'google:gemini-3.1-flash-lite-image',
+        'google:gemini-nano-banana-2.1',
+        'google:gemini-nano-banana-3',
     }
 
 
@@ -492,6 +505,8 @@ def test_known_google_cloud_image_generation_model_names():
         'google-cloud:gemini-3-pro-image',
         'google-cloud:gemini-3.1-flash-image',
         'google-cloud:gemini-3.1-flash-lite-image',
+        'google-cloud:gemini-nano-banana-2.1',
+        'google-cloud:gemini-nano-banana-3',
     }
 
 
@@ -1156,10 +1171,12 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
 ):
     """A user-agent in `extra_headers` replaces the one the user set on their own client, in any spelling.
 
-    A client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which no per-request header
-    can remove, so the caller's value goes on both. Without google-genai's label in front, h11 rejects the
-    surrounding whitespace, so it's stripped.
+    Before google-genai 3.4, a client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which
+    no per-request header can remove, so the caller's value goes on both. Without google-genai's label in front, h11
+    rejects the surrounding whitespace, so it's stripped.
     """
+    if client_header == 'User-Agent' and google_genai_merges_user_agent_spellings():
+        expected = ['google-genai per-request-app']
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1179,6 +1196,31 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
         await model.generate('a robot', settings={'extra_headers': extra_headers})
 
     assert google_user_agents(requests[0]) == expected
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+async def test_google_image_generation_caller_built_client_api_version():
+    """A client the caller built without a version generates on `v1beta`, as the provider's own does.
+
+    Not recorded: the claim is about the request path. See `caller_client_api_version`.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GOOGLE_IMAGE_RESPONSE)
+
+    async with _mock_google_provider(
+        handle_request,
+        build_provider=lambda http_options: GoogleProvider(
+            client=GoogleClient(api_key='test-api-key', http_options=http_options)
+        ),
+    ) as provider:
+        await GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider).generate('a robot')
+
+    assert [request.url.path for request in requests] == [
+        f'/{caller_client_api_version()}/models/gemini-2.5-flash-image:generateContent'
+    ]
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
@@ -2388,6 +2430,101 @@ async def test_google_flash_21_9_512_dimensions_vcr(request_capture: RequestCapt
     generated_image = result.images[0].content
     assert generated_image.media_type == 'image/jpeg'
     assert _jpeg_dimensions(generated_image.data) == (784, 336)
+
+
+@pytest.mark.parametrize(
+    ('aspect_ratio', 'nano_banana_21', 'nano_banana_3'),
+    [
+        # 1K, 2K and 4K for Nano Banana 2.1; 1K, 2K, 4K and 8K for Nano Banana 3.
+        ('1:1', '1024x1024 2048x2048 4096x4096', '1024x1024 2048x2048 4096x4096 8192x8192'),
+        ('2:3', '848x1264 1696x2528 3392x5056', '832x1248 1664x2496 3328x4992 6656x9984'),
+        ('3:2', '1264x848 2528x1696 5056x3392', '1248x832 2496x1664 4992x3328 9984x6656'),
+        ('3:4', '896x1200 1792x2400 3584x4800', '864x1152 1752x2336 3504x4672 7008x9344'),
+        ('4:3', '1200x896 2400x1792 4800x3584', '1152x864 2336x1752 4672x3504 9344x7008'),
+        ('4:5', '928x1152 1856x2304 3712x4608', '895x1120 1817x2272 3634x4544 7268x9088'),
+        ('5:4', '1152x928 2304x1856 4608x3712', '1120x895 2272x1817 4544x3634 9088x7268'),
+        ('9:16', '768x1376 1536x2752 3072x5504', '756x1344 1530x2720 3060x5440 6120x10880'),
+        ('16:9', '1376x768 2752x1536 5504x3072', '1344x756 2720x1530 5440x3060 10880x6120'),
+        ('21:9', '1584x672 3168x1344 6336x2688', '1493x640 3061x1312 6122x2624 12244x5248'),
+        ('1:4', '512x2064 1024x4128 2048x8256', '512x2048 1024x4096 2048x8192 4096x16384'),
+        ('4:1', '2064x512 4128x1024 8256x2048', '2048x512 4096x1024 8192x2048 16384x4096'),
+        ('1:8', '352x2928 704x5856 1408x11712', '352x2816 704x5632 1408x11264 2816x22528'),
+        ('8:1', '2928x352 5856x704 11712x1408', '2816x352 5632x704 11264x1408 22528x2816'),
+    ],
+)
+def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, nano_banana_3: str):
+    """Every Nano Banana shape resolves back to the ratio and size tier the live API returned it for.
+
+    Not a VCR test: a recording per model, ratio and tier would be over a hundred live image requests.
+    `test_google_nano_banana_image_generation_vcr` records one shape per model.
+    """
+    for model_name, shapes in (('gemini-nano-banana-2.1', nano_banana_21), ('gemini-nano-banana-3', nano_banana_3)):
+        for image_size, shape in zip(('1K', '2K', '4K', '8K'), shapes.split()):
+            width, height = shape.split('x')
+            resolved = google_geometry.resolve_google_dimensions(model_name, (int(width), int(height)))
+            assert resolved == (aspect_ratio, image_size)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-3', 'gemini-custom-image'])
+async def test_google_8k_image_size_is_sent(allow_model_requests: None, model_name: str):
+    """A model with no geometry profile is left to the API. A mock transport: an 8K response is about 29 MB."""
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(400, json={'error': {'code': 400, 'message': 'stop here', 'status': 'INVALID_ARGUMENT'}})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleProvider(api_key='mock-api-key', http_client=http_client)
+        model = GoogleImageGenerationModel(model_name, provider=provider)
+        with pytest.raises(ModelHTTPError, match='stop here'):
+            await ImageGenerator(model).generate(
+                'A banana',
+                settings=GoogleImageGenerationSettings(aspect_ratio='1:1', google_image_config={'image_size': '8K'}),
+            )
+
+    assert bodies[0]['generationConfig'] == snapshot(
+        {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': '1:1', 'imageSize': '8K'}}
+    )
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image'])
+async def test_google_8k_image_size_raises_on_other_models(model_name: str, allow_model_requests: None):
+    """Not a VCR test: the error is raised before any request is sent."""
+    model = GoogleImageGenerationModel(model_name, provider=GoogleProvider(api_key='mock-api-key'))
+
+    with pytest.raises(UserError, match='does not support the 8K image size'):
+        await ImageGenerator(model).generate(
+            'A banana', settings=GoogleImageGenerationSettings(google_image_config={'image_size': '8K'})
+        )
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.vcr
+@pytest.mark.parametrize(
+    ('model_name', 'dimensions'),
+    [('gemini-nano-banana-2.1', (1376, 768)), ('gemini-nano-banana-3', (1344, 756))],
+)
+async def test_google_nano_banana_image_generation_vcr(
+    model_name: str, dimensions: tuple[int, int], request_capture: RequestCapture
+):
+    """The portable `dimensions` map onto each model's own `16:9` shape, which the model then returns."""
+    provider = GoogleProvider(
+        api_key=os.getenv('GOOGLE_API_KEY', os.getenv('GEMINI_API_KEY', 'mock-api-key')),
+        http_client=request_capture.http_client(timeout=120),
+    )
+    generator = ImageGenerator(GoogleImageGenerationModel(model_name, provider=provider))
+
+    result = await generator.generate(
+        'A watercolor of an otter juggling three teapots beside a lighthouse.', settings={'dimensions': dimensions}
+    )
+
+    assert [body['generationConfig'] for body in request_capture.bodies()] == snapshot(
+        [{'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': '16:9', 'imageSize': '1K'}}]
+    )
+    assert _jpeg_dimensions(result.images[0].content.data) == dimensions
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
