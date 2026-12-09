@@ -486,6 +486,13 @@ def test_idle_timeout_must_be_a_positive_integer_or_none(value: Any) -> None:
         ModalSandbox(idle_timeout=value)
 
 
+def test_allow_internet_access_must_be_a_bool() -> None:
+    with pytest.raises(UserError, match="allow_internet_access must be a bool, got 'false'"):
+        ModalSandbox(allow_internet_access='false')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match='allow_internet_access must be a bool'):
+        ModalSandboxBackend(allow_internet_access='false')  # pyright: ignore[reportArgumentType]
+
+
 @pytest.mark.parametrize('working_dir', ['relative/dir', '', 'C:\\work'])
 def test_working_dir_must_be_an_absolute_posix_path(working_dir: str) -> None:
     with pytest.raises(UserError, match='working_dir must be an absolute POSIX path or None'):
@@ -493,14 +500,23 @@ def test_working_dir_must_be_an_absolute_posix_path(working_dir: str) -> None:
 
 
 async def test_creation_settings_reach_the_sandbox(fake_modal: FakeModal) -> None:
-    capability = ModalSandbox(sandbox_timeout=10, idle_timeout=2, working_dir='/work', env={'A': '1'})
+    capability = ModalSandbox(
+        sandbox_timeout=10, idle_timeout=2, allow_internet_access=False, working_dir='/work', env={'A': '1'}
+    )
     backend = capability.get_workspace(RunContext(deps=None, model=TestModel(), usage=RunUsage()), ref=None)
     assert isinstance(backend, ModalSandboxBackend)
     await backend.get_sandbox()
     created = fake_modal.create_kwargs[-1]
-    assert (created['timeout'], created['idle_timeout'], created['workdir'], created['env']) == (
+    assert (
+        created['timeout'],
+        created['idle_timeout'],
+        created['block_network'],
+        created['workdir'],
+        created['env'],
+    ) == (
         10,
         2,
+        True,
         '/work',
         {'A': '1'},
     )
@@ -599,6 +615,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     """A `modal.Image` annotation must not erase the whole schema entry."""
     definitions = AgentSpec.model_json_schema_with_capabilities([ModalSandbox])['$defs']
     assert sorted(definitions['spec_params_ModalSandbox']['properties']) == [
+        'allow_internet_access',
         'app_name',
         'authority',
         'create_app_if_missing',
@@ -624,6 +641,7 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'create_app_if_missing': False,
         'sandbox_timeout': 600,
         'idle_timeout': 60,
+        'allow_internet_access': False,
         'working_dir': '/work',
         'env': {'A': '1'},
         'desktop': (1440, 900),

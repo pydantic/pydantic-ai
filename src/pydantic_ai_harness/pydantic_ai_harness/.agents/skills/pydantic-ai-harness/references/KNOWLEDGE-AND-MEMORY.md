@@ -238,9 +238,17 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
+
+To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
+`search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
+own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+(FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
+`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
+scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
 - `scope` defaults to `'conversation'`. There is no per-run store resolver or tenant

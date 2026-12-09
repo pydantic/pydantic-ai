@@ -156,7 +156,7 @@ def test_cache_notice_formatting_and_sanitization() -> None:
         model_name='claude-sonnet-4-5',
     )
     assert cache_footer_label(miss) == 'cache miss 0/166k'
-    assert cache_footer_label(miss, subagent=True) == 'sub-agent cache miss 0/166k'
+    assert cache_footer_label(miss, sub_agent=True) == 'sub-agent cache miss 0/166k'
     assert cache_notice_row(miss).plain == (
         'Prompt cache: request 2 reused 0 of ~166,000 previously cached tokens (anthropic/claude-sonnet-4-5).'
     )
@@ -173,8 +173,8 @@ def test_cache_notice_formatting_and_sanitization() -> None:
         model_name=None,
     )
     assert cache_footer_label(drop) == 'cache drop 41k/1.5m'
-    assert cache_footer_label(drop, subagent=True) == 'sub-agent cache drop 41k/1.5m'
-    assert cache_notice_row(drop, subagent='Explore [12345678]').plain == (
+    assert cache_footer_label(drop, sub_agent=True) == 'sub-agent cache drop 41k/1.5m'
+    assert cache_notice_row(drop, sub_agent='Explore [12345678]').plain == (
         'Prompt cache (Explore [12345678]): request 1 reused 41,000 of ~1,500,000 tokens cached in an earlier turn.'
     )
 

@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
+from typing import Any
 
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
-from pydantic_ai_harness._workspace import require_workspace
+from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.file_system._content import MAX_MEDIA_BYTES, require_pillow
 from pydantic_ai_harness.file_system._toolset import (
@@ -36,8 +38,8 @@ _DEFAULT_READ_ONLY: tuple[str, ...] = (
 class FileSystem(AbstractCapability[AgentDepsT]):
     """File system access to the run's workspace, scoped to a root directory.
 
-    Every operation goes through `ctx.workspace`, so attach a workspace to the
-    run: `LocalWorkspace(...)` for a local checkout, or a sandbox provider's
+    Every operation goes through `ctx.workspace`: pass `working_dir` for a local
+    directory, or attach a workspace to the run, such as a sandbox provider's
     capability. A run without one fails at its start. Relative paths resolve
     from the workspace's working directory.
 
@@ -64,6 +66,12 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """
 
     _: KW_ONLY
+    working_dir: str | Path | None = None
+    """A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace` on Windows) of its own.
+
+    For when the agent has no other workspace: a run that also has one fails at its start.
+    """
+
     allowed_patterns: Sequence[str] = field(default_factory=list[str])
     """If non-empty, only paths matching at least one glob pattern are accessible."""
 
@@ -159,8 +167,11 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     _toolset: FileSystemToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one toolset, built on first use; it resolves the boundary per workspace on its first operation there."""
 
+    _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         root_spelling(None if self.root_dir is None else Path(self.root_dir))
+        self._workspace, self.working_dir = working_dir_workspace('FileSystem', self.working_dir)
         # Runtime validation: dataclass field annotations are advisory, not enforced.
         # A config-driven caller could pass a string that would otherwise propagate.
         values: dict[str, object] = {
@@ -182,6 +193,10 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         retries: object = self.max_retries
         if retries is not None and (not isinstance(retries, int) or isinstance(retries, bool) or retries < 0):
             raise ValueError(f'max_retries must be a non-negative integer, got {self.max_retries!r}')
+
+    def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
+        """Bring the `working_dir` workspace along, if one was given."""
+        return self if self._workspace is None else CombinedCapability([self._workspace, self])
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, without touching it: the boundary waits for the first file operation."""

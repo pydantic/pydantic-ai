@@ -847,11 +847,6 @@ class TestSearchScope:
         assert ConversationSearch(source).scope == 'conversation'
         assert 'conversation' in (toolset.tools['search_conversation_history'].description or '')
 
-    async def test_a_scope_other_than_all_is_conversation_scoped(self) -> None:
-        """A `None` forwarded from optional configuration fails closed rather than searching every run."""
-        rendered = await _search(_StubSource({'r1': [_user('SECRET')]}), 'SECRET', scope=None)  # pyright: ignore[reportArgumentType]
-        assert 'SECRET' not in rendered
-
     async def test_explicit_all_scope_still_searches_store_wide(self) -> None:
         """The opt-out has to actually restore the old behavior, not just silence the warning."""
         store = await self._two_conversation_store()
@@ -1215,6 +1210,22 @@ class TestConfigValidation:
         await _seed_run(store, 'r1', [_user(f'needle entry {i} filler') for i in range(5)])
         with pytest.raises(ValueError, match='max_matches must be non-negative'):
             await _search(SnapshotHistorySource(store), 'needle', max_matches=-1)
+
+    def test_unknown_scope_is_rejected(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        message = re.escape("`scope` must be 'all' or 'conversation', got 'conversaton'.")
+        with pytest.raises(ValueError, match=message):
+            ConversationSearch(source, scope='conversaton')  # pyright: ignore[reportArgumentType]
+        with pytest.raises(ValueError, match=message):
+            ConversationSearchToolset[None](
+                source,
+                tool_id='t',
+                max_matches=10,
+                context_lines=5,
+                bm25_k1=1.5,
+                bm25_b=0.75,
+                scope='conversaton',  # pyright: ignore[reportArgumentType]
+            )
 
 
 def _tool_returns(messages: list[ModelMessage]) -> list[str]:

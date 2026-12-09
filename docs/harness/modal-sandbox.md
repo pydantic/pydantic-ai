@@ -66,7 +66,7 @@ result = agent.run_sync('Clone https://github.com/pydantic/pydantic-ai and summa
 - The first use can take several minutes while Modal builds or pulls the image.
 - Commands run as `root` in `/root`. Pass `working_dir='/root/project'` to keep the project out of the home directory. It is created on a new sandbox.
 - The default image has Python 3.12, `git` and `rg`, but not your project's dependencies. Bake them into a custom `image`, or install them [before the run](#prepare-a-sandbox-before-the-run).
-- It can reach the internet. For network restrictions such as Modal's `block_network`, create the `modal.Sandbox` yourself and [pass it to the run](#continue-in-the-same-sandbox). The model can read every `env` value you pass.
+- It can reach the internet. Pass `allow_internet_access=False` to block it (Modal's `block_network`); that applies to new sandboxes only, not one a run attaches to or resumes. The model can read every `env` value you pass.
 
 ## Continue in the same sandbox
 
@@ -202,7 +202,7 @@ Then terminate it: `await ModalSandbox().destroy(WorkspaceRef(provider='modal', 
 
 `ModalSandbox(client=modal.Client.from_credentials(token_id, token_secret))` sets one client for the capability. When each user has their own Modal account, supply the workspace from a capability of your own that takes the client from the run's `deps`:
 
-```python {test="skip"}
+```python {test="skip - needs a Modal account"}
 from dataclasses import dataclass
 
 import modal
@@ -242,6 +242,7 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersModal(
 | `create_app_if_missing` | Create that app if it doesn't exist. Default: `True`. |
 | `sandbox_timeout` | Seconds a new sandbox lives before Modal stops it, from 10 to 86,400. Default: `86_400`. |
 | `idle_timeout` | Seconds without activity before Modal stops a new sandbox. Default: `None`, no idle limit. |
+| `allow_internet_access` | Network access for newly created sandboxes. `False` sets Modal's `block_network` but doesn't change an existing sandbox, including one a run resumes from message history or a deprecated `sandbox_id=` pins. To continue a conversation in a new sandbox with networking off, remove any `sandbox_id=` and pass `workspace='new'` to the run. Default: `True`. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `/root` on the default image, otherwise the image's own. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `client` | A `modal.Client`, such as one from `modal.Client.from_credentials`. Default: `None`, Modal's client from the environment or config. |

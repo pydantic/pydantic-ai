@@ -157,7 +157,7 @@ with TemporaryDirectory() as workspace:
             LocalWorkspace(root),
             RepoContext(),
             Skills(root / 'skills'),
-            SubAgents(agents=[SubAgent(worker, max_calls=1)], agent_folders=None),
+            SubAgents(agents=[SubAgent(worker, max_calls=1)]),
             SlidingWindowCompaction(max_messages=20, keep_messages=10),
         ],
     )
