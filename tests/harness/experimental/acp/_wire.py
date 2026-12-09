@@ -187,25 +187,16 @@ class V2WireClient:
         )
 
 
-V2ClientT = TypeVar('V2ClientT', bound=V2WireClient)
-
-
-class wire_v2_agent(Generic[V2ClientT]):
+class wire_v2_agent:
     """Serve an ACP v2 agent over an in-memory socket pair through the real v2 SDK router and codec."""
 
-    @overload
-    def __init__(self: wire_v2_agent[V2WireClient], adapter: object, client: None = None) -> None: ...
-
-    @overload
-    def __init__(self, adapter: object, client: V2ClientT) -> None: ...
-
-    def __init__(self, adapter: object, client: V2ClientT | None = None) -> None:
+    def __init__(self, adapter: object, client: V2WireClient | None = None) -> None:
         self._adapter = adapter
-        self._client = client if client is not None else cast(V2ClientT, V2WireClient())
+        self._client = client if client is not None else V2WireClient()
         self._server: asyncio.Task[None] | None = None
         self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
 
-    async def __aenter__(self) -> tuple[V2ClientSideConnection, V2ClientT]:
+    async def __aenter__(self) -> tuple[V2ClientSideConnection, V2WireClient]:
         agent_sock, client_sock = socket.socketpair()
         agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
         client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
@@ -229,22 +220,16 @@ class wire_v2_agent(Generic[V2ClientT]):
                 await writer.wait_closed()
 
 
-class wire_router_v1(Generic[ClientT]):
+class wire_router_v1:
     """Connect a v1 client to a dual-stack `AgentProtocolRouter` over an in-memory socket pair."""
 
-    @overload
-    def __init__(self: wire_router_v1[WireClient], router: AgentProtocolRouter, client: None = None) -> None: ...
-
-    @overload
-    def __init__(self, router: AgentProtocolRouter, client: ClientT) -> None: ...
-
-    def __init__(self, router: AgentProtocolRouter, client: ClientT | None = None) -> None:
+    def __init__(self, router: AgentProtocolRouter, client: WireClient | None = None) -> None:
         self._router = router
-        self._client = client if client is not None else cast(ClientT, WireClient())
+        self._client = client if client is not None else WireClient()
         self._server: asyncio.Task[None] | None = None
         self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
 
-    async def __aenter__(self) -> tuple[ClientSideConnection, ClientT]:
+    async def __aenter__(self) -> tuple[ClientSideConnection, WireClient]:
         agent_sock, client_sock = socket.socketpair()
         agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
         client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
@@ -266,22 +251,16 @@ class wire_router_v1(Generic[ClientT]):
                 await writer.wait_closed()
 
 
-class wire_router_v2(Generic[V2ClientT]):
+class wire_router_v2:
     """Connect a v2 client to a dual-stack `AgentProtocolRouter` over an in-memory socket pair."""
 
-    @overload
-    def __init__(self: wire_router_v2[V2WireClient], router: AgentProtocolRouter, client: None = None) -> None: ...
-
-    @overload
-    def __init__(self, router: AgentProtocolRouter, client: V2ClientT) -> None: ...
-
-    def __init__(self, router: AgentProtocolRouter, client: V2ClientT | None = None) -> None:
+    def __init__(self, router: AgentProtocolRouter, client: V2WireClient | None = None) -> None:
         self._router = router
-        self._client = client if client is not None else cast(V2ClientT, V2WireClient())
+        self._client = client if client is not None else V2WireClient()
         self._server: asyncio.Task[None] | None = None
         self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
 
-    async def __aenter__(self) -> tuple[V2ClientSideConnection, V2ClientT]:
+    async def __aenter__(self) -> tuple[V2ClientSideConnection, V2WireClient]:
         agent_sock, client_sock = socket.socketpair()
         agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
         client_reader, client_writer = await asyncio.open_connection(sock=client_sock)

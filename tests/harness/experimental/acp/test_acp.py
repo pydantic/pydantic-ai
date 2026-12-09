@@ -25,6 +25,7 @@ import anyio
 import pytest
 from acp import RequestError, schema
 from acp.experimental.negotiation import AgentProtocolRouter
+from acp.experimental.v2 import schema as v2_schema
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, UsageLimitExceeded
@@ -94,7 +95,7 @@ from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
 )
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_agent, wire_router_v1, wire_router_v2
 
 # A decider maps a permission request (the tool call) to the option_id the client "clicks",
 # or to None to signal a cancelled permission outcome (the user dismissed the dialog).
@@ -2171,12 +2172,6 @@ class TestUnsupportedMethods:
             assert excinfo.value.code == -32601  # method_not_found for an unsupported method
 
 
-def _build_v1_from_router(router: AgentProtocolRouter) -> Any:
-    factory = router._v1  # pyright: ignore[reportPrivateUsage]
-    assert factory is not None
-    return factory(None)  # type: ignore[arg-type]
-
-
 class TestEntryPoints:
     async def test_run_acp_stdio_serves_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
@@ -2184,11 +2179,18 @@ class TestEntryPoints:
         async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
             served.append(router)
 
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        await run_acp_stdio(Agent(TestModel()))
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(Agent(TestModel()))
         assert len(served) == 1
-        assert isinstance(_build_v1_from_router(served[0]), PydanticAIACPAgent)
-        assert served[0]._v2 is not None  # pyright: ignore[reportPrivateUsage]
+        async with wire_router_v1(served[0]) as (conn1, _client1):
+            init1 = await conn1.initialize(protocol_version=1)
+            assert init1.protocol_version == 1
+        async with wire_router_v2(served[0]) as (conn2, _client2):
+            init2 = await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            assert init2.protocol_version == 2
 
     async def test_run_acp_stdio_forwards_session_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
@@ -2196,23 +2198,26 @@ class TestEntryPoints:
         async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
             served.append(router)
 
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        await run_acp_stdio(
-            _workspace_agent(),
-            deps=_Workspace(cwd='/fallback'),
-            session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
-            permission_policy=lambda call: call.tool_name,
-        )
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(
+                _workspace_agent(),
+                deps=_Workspace(cwd='/fallback'),
+                session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
+                permission_policy=lambda call: call.tool_name,
+            )
 
-        # The helper handed the workspace factory to the adapter: a run uses the per-session deps.
-        adapter: PydanticAIACPAgent[_Workspace, str] = _build_v1_from_router(served[0])
-        client = FakeClient()
-        adapter.on_connect(client)
-        await adapter.initialize(protocol_version=1)
-        session = await adapter.new_session(cwd='/wired')
-        await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session.session_id)
+        # The helper handed the workspace factory to the router: a wired run uses the per-session deps.
+        async with wire_router_v1(served[0]) as (conn, client):
+            await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd='/wired', mcp_servers=[])
+            await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='where')], session_id=session.session_id
+            )
 
-        assert [raw_output for _id, _status, raw_output in client.tool_completions()] == ['/wired']
+        assert [
+            u.raw_output for u in client.updates if isinstance(u, schema.ToolCallProgress) and u.status == 'completed'
+        ] == ['/wired']
 
     async def test_run_acp_stdio_forwards_usage_limits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
@@ -2229,15 +2234,17 @@ class TestEntryPoints:
         def spin() -> str:
             return 'again'
 
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        await run_acp_stdio(agent, usage_limits=UsageLimits(request_limit=2))
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(agent, usage_limits=UsageLimits(request_limit=2))
 
-        # The helper handed the limits to the adapter: an endlessly tool-calling run is cut off.
-        adapter: PydanticAIACPAgent[None, str] = _build_v1_from_router(served[0])
-        session_id = await _start(adapter, FakeClient())
-        response = await adapter.prompt(
-            prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id, message_id='m1'
-        )
+        # The helper handed the limits to the router: an endlessly tool-calling run is cut off.
+        async with wire_router_v1(served[0]) as (conn, _client):
+            await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd='/ws', mcp_servers=[])
+            response = await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id, message_id='m1'
+            )
         assert response.stop_reason == 'max_turn_requests'
 
     async def test_run_acp_stdio_forwards_model_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2255,14 +2262,18 @@ class TestEntryPoints:
             seen.append(model_id)
             return FunctionModel(stream_function=stream)
 
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        await run_acp_stdio(Agent(TestModel()), models=['test', 'host:custom'], model_resolver=resolve)
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            await run_acp_stdio(Agent(TestModel()), models=['test', 'host:custom'], model_resolver=resolve)
 
-        # The helper handed the resolver to the adapter: a selected model id goes through it.
-        adapter: PydanticAIACPAgent[None, str] = _build_v1_from_router(served[0])
-        session_id = await _start(adapter, FakeClient())
-        await adapter.set_config_option(config_id='model', value='host:custom', session_id=session_id)
-        response = await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session_id)
+        # The helper handed the resolver to the router: a selected model id goes through it.
+        async with wire_router_v1(served[0]) as (conn, _client):
+            await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd='/ws', mcp_servers=[])
+            await conn.set_config_option(config_id='model', value='host:custom', session_id=session.session_id)
+            response = await conn.prompt(
+                prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id
+            )
         assert response.stop_reason == 'end_turn'
         assert seen == ['host:custom']
 
@@ -2272,9 +2283,16 @@ class TestEntryPoints:
         async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
             served.append(router)
 
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        run_acp_stdio_sync(Agent(TestModel()))
-        assert isinstance(_build_v1_from_router(served[0]), PydanticAIACPAgent)
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            run_acp_stdio_sync(Agent(TestModel()))
+
+        async def check() -> int:
+            async with wire_router_v1(served[0]) as (conn, _client):
+                init = await conn.initialize(protocol_version=1)
+                return init.protocol_version
+
+        assert asyncio.run(check()) == 1
 
     def test_run_acp_stdio_sync_forwards_model_resolver_and_usage_limits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
@@ -2297,21 +2315,25 @@ class TestEntryPoints:
         def spin() -> str:
             return 'again'
 
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        run_acp_stdio_sync(
-            agent,
-            models=['test', 'host:custom'],
-            model_resolver=resolve,
-            usage_limits=UsageLimits(request_limit=2),
-        )
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', fake_run)
+            run_acp_stdio_sync(
+                agent,
+                models=['test', 'host:custom'],
+                model_resolver=resolve,
+                usage_limits=UsageLimits(request_limit=2),
+            )
 
         # One drive proves both: the selected id goes through the resolver, whose endlessly
         # tool-calling model is then cut off by the forwarded limits.
         async def drive() -> schema.PromptResponse:
-            adapter: PydanticAIACPAgent[None, str] = _build_v1_from_router(served[0])
-            session_id = await _start(adapter, FakeClient())
-            await adapter.set_config_option(config_id='model', value='host:custom', session_id=session_id)
-            return await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session_id)
+            async with wire_router_v1(served[0]) as (conn, _client):
+                await conn.initialize(protocol_version=1)
+                session = await conn.new_session(cwd='/ws', mcp_servers=[])
+                await conn.set_config_option(config_id='model', value='host:custom', session_id=session.session_id)
+                return await conn.prompt(
+                    prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id
+                )
 
         response = asyncio.run(drive())
         assert seen == ['host:custom']

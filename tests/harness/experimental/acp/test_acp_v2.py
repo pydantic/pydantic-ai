@@ -38,7 +38,7 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import (
     ACPSession,
@@ -724,7 +724,8 @@ class TestV2ApprovalsAndCancellation:
         def dynamic_tool() -> str:
             raise ApprovalRequired()
 
-        # Unknown/other permission outcome treated as rejection.
+        # Unknown/other permission outcome treated as rejection; static tool raising `ApprovalRequired`
+        # stays `in_progress` while asking and finishes `failed`.
         other_client = V2WireClient(
             decider=lambda _r: v2_schema.RequestPermissionResponse(
                 outcome=v2_schema.OtherPermissionOutcome(outcome='custom')
@@ -735,6 +736,9 @@ class TestV2ApprovalsAndCancellation:
         await adapter.prompt(session_id=sid, prompt=[_v2_text('go')])
         idle = await other_client.wait_for_idle()
         assert idle.stop_reason == 'end_turn'
+        assert len(other_client.permission_requests) == 1
+        other_statuses = [u.status for u in other_client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
+        assert other_statuses == ['in_progress', 'failed']
 
         # Cancelled permission outcome cancels the turn.
         cancel_client = V2WireClient(
@@ -746,7 +750,8 @@ class TestV2ApprovalsAndCancellation:
         idle2 = await cancel_client.wait_for_idle()
         assert idle2.stop_reason == 'cancelled'
 
-        # Dynamic tool from a per-run Toolset (scan-invisible) gets downgraded to `pending` before asking.
+        # Scan-invisible tool from a `DynamicToolset` starts `in_progress`, downgrades to `pending` before asking,
+        # promotes back to `in_progress` on approval, and completes.
         dyn_tools = FunctionToolset[None]()
 
         @dyn_tools.tool_plain(requires_approval=True)
@@ -755,13 +760,21 @@ class TestV2ApprovalsAndCancellation:
 
         adapter3 = PydanticAIACPv2Agent(
             Agent(TestModel()),
-            session_config=lambda _s: ACPSessionConfig(deps=None, capabilities=[Toolset(dyn_tools)]),
+            session_config=lambda _s: ACPSessionConfig(
+                deps=None, capabilities=[Toolset(DynamicToolset(lambda _ctx: dyn_tools))]
+            ),
         )
         approve_client = V2WireClient()
         sid3 = await _start_v2(adapter3, approve_client)
         await adapter3.prompt(session_id=sid3, prompt=[_v2_text('go')])
         idle3 = await approve_client.wait_for_idle()
         assert idle3.stop_reason == 'end_turn'
+        assert len(approve_client.permission_requests) == 1
+        assert isinstance(approve_client.permission_requests[0].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert approve_client.permission_requests[0].subject.tool_call.name == 'hidden'
+        dyn_statuses = [u.status for u in approve_client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
+        assert dyn_statuses == ['in_progress', 'pending', 'in_progress', 'completed']
+        assert 'ran' in approve_client.texts()
 
     async def test_cancel_session_and_close_session_and_aclose(self) -> None:
         started = asyncio.Event()
@@ -1103,12 +1116,17 @@ class TestDualStackRouterAndClientToolsetFallback:
             closed = True
             await orig_aclose(self)
 
-        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
-            v2_factory = router._v2  # pyright: ignore[reportPrivateUsage]
-            assert v2_factory is not None
-            v2_factory(None)  # type: ignore[arg-type]
+        served: list[AgentProtocolRouter] = []
+
+        async def capture_router(router: AgentProtocolRouter, **kwargs: object) -> None:
+            served.append(router)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(AgentProtocolRouter, 'run', capture_router)
+            await run_acp_stdio(Agent(TestModel()))
 
         monkeypatch.setattr(PydanticAIACPv2Agent, 'aclose', track_aclose)
-        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
-        await run_acp_stdio(Agent(TestModel()))
+        async with wire_router_v2(served[0]) as (conn, _client):
+            init = await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            assert init.protocol_version == 2
         assert closed
