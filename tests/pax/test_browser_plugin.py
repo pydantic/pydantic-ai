@@ -137,7 +137,8 @@ async def test_enabling_gives_the_model_a_browser_that_refuses_private_and_off_l
     allowed = EgressRequest(url='https://example.com/', kind='navigation')
     assert capability.policy.refuse(allowed) is None
     assert capability.policy.needs_resolution(allowed) is True
-    assert capability.policy.needs_resolution(EgressRequest(url='file:///etc/passwd', kind='navigation')) is False
+    for refused in ('file:///etc/passwd', 'file://localhost/etc/passwd', 'https://elsewhere.test/'):
+        assert capability.policy.needs_resolution(EgressRequest(url=refused, kind='navigation')) is False, refused
     assert output.getvalue() == '', 'enabling starts no driver and says nothing'
     agent = Agent(
         FunctionModel(browse),
