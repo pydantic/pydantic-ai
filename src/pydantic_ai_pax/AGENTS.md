@@ -563,6 +563,15 @@ PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run --no-sync pyright src/pydantic_ai_pax te
 uv run --no-sync pytest -p no:cacheprovider tests/pax
 ```
 
+## Screenshots in PRs
+
+A Pax PR that changes anything you can see shows it in a screenshot in the PR description. That covers the
+terminal UI, the web UI, a menu, a status or footer field, and a plugin's own panels, renderers, or messages.
+A plugin with any visual part counts too. Reviewers judge a UI change by looking at it, not by reading the diff.
+Show the change itself: the new field, the menu state, the before and after when the PR changes something
+existing. How to capture and publish it: `scripts/screenshots/README.md`. A PR with no visible change says so in
+one line instead ("No visible change.").
+
 ## Docs parity
 
 `README.md` is the product tour, `docs/reference.md` is the user reference,
