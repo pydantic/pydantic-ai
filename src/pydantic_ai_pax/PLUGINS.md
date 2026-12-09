@@ -821,6 +821,11 @@ from that key's project; write tokens cannot read variables. The key is used onl
 when something reads a variable. If it is missing, the plugin warns and the SDK
 reads `LOGFIRE_API_KEY` as if no key were chosen. The **Variables API key** row
 sets it. The stock agent is named `pax`, the name its run spans carry.
+Each model request span records only the messages of its own request; the run
+span keeps the stored history, not what compaction or history processors sent.
+At most 512 finished spans wait for export, so a stalled exporter drops the
+oldest spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` sets another
+size, and a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` raises it to that.
 Content flags do not suppress all metadata: tool names and definitions may still
 be recorded. Logfire's usual scrubbing is enabled. Set `httpx` to `true` to
 instrument `httpx` and `httpx2` requests process-wide while this plugin is loaded.
@@ -4623,10 +4628,14 @@ What changes for a process-scoped plugin:
   `idle`, `interrupt`, `full_screen`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
-  that session. Outside one, they act on the session that loaded the plugin, or the
-  oldest live session once that one has closed; a status segment, painted outside
-  any moment, sees that session too. Its other attributes, such as
-  `conversation`, `status`, and `console`, always belong to the session that loaded it
+  that session. Outside one, they act on the session that loaded the plugin; a status
+  segment, painted outside any moment, sees that session too. Its other attributes, such as
+  `conversation`, `status`, and `console`, belong to the session that loaded it. Once that one
+  closes, both move to the oldest live session holding the plugin, so a closed session is not kept.
+  While no live session holds it, `console`, `conversation`, `status`, `sessions`, and command
+  completion are detached: output to `console` is dropped, `conversation` is an empty `Transcript`,
+  and `sessions` is `None`. The routed attributes above and `default_model` then act on the oldest
+  live session outside a handled one. The next session to load the plugin takes them all back.
   (`TerminalAnswerer` follows the asking session's console automatically when given
   `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.

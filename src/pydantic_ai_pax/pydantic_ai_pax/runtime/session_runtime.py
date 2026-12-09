@@ -693,6 +693,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -1866,7 +1867,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
         configured = self._workspace_capabilities()
         try:
-            place = shell_line_workspace(configured, self.session.messages)
+            with self.session.shell_line_scope():
+                place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None

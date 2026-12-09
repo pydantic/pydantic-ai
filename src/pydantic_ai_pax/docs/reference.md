@@ -140,6 +140,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
 | `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | User-only JSON list of user-global instruction files or directories loaded before repository instructions when `repo_context` `global_files` is on. Use `[]` to turn them off. |
+| `workspace.untrusted_paths` | `[]` | User-only JSON list of paths, relative to the workspace, `~/...` or absolute, whose files have no authority even in a trusted folder, added to the ones Pax always lowers. See [Code in a trusted folder that is not yours](#code-in-a-trusted-folder-that-is-not-yours). |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
 
 ### Environment variables at a glance
@@ -329,7 +330,8 @@ a sandbox, and it does not approve anything else in the folder. Project settings
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
-`/clear` starts a new one when you want a clean break. The status row shows `trusted`, or
+`/clear` starts a new one when you want a clean break. A `/sandbox` conversation that has run a turn never
+takes a higher trust than it had, so `/trust yes` reaches only a new `/sandbox`. The status row shows `trusted`, or
 `untrusted` in the warning colour, beside the `workspace` directory.
 
 Where the decision is kept:
@@ -364,6 +366,30 @@ reads one with `load_skill`, as tool output. The read-only Review specialist kee
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
 cases. A `/sandbox` conversation works in the sandbox's own workspace, which does not take the
 decision yet.
+
+### Code in a trusted folder that is not yours
+
+Trusting a folder makes its files yours, but some of what it holds was written by someone else.
+In a trusted folder, Pax gives these paths no authority (`'none'`), so instruction files and
+skills in them reach the model as the repository's data, as in an untrusted folder:
+
+- `node_modules`, `vendor`, `third_party`, `.venv`, `venv`, and `site-packages`, at the top of the folder.
+- Every git submodule path listed in the folder's own `.gitmodules`. If git isn't installed or can't read
+  that file within 10 seconds, or the file or its submodule list is too large (over 1 MiB or 1,000
+  submodules), the whole folder gets no authority.
+- Your own entries in `workspace.untrusted_paths`, a JSON list that adds to those and never
+  replaces them, so removing every entry never raises a default path's authority:
+
+```
+/set workspace.untrusted_paths '["packages/forked", "~/code/shared"]'
+```
+
+Entries are relative to the workspace unless they are absolute or start with `~`. A path that
+does not exist is harmless, and a relative entry that is a link leaving the folder caps that link.
+Only the voice of the files changes: the agent still reads, edits, and runs code in these
+paths. Only you set `workspace.untrusted_paths`: like other user-only settings, a project file
+that sets it stops startup. The setting applies from the next prompt, and `pax acp` applies it
+to each session's folder.
 
 ### Startup
 
@@ -428,10 +454,12 @@ workflow publishes its own:
 PAX_BLEEDING_URL=https://github.com/<you>/pydantic-ai/releases/download/clai2-bleeding pax
 ```
 
-To try a local checkout, build the same files and serve them over HTTP:
+To try a local checkout, build the same files and serve them over HTTP. Set
+`PAX_BLEEDING_URL` for the build too: the `pydantic-clai2` sdist pins Pax's sdist
+at that address, and builds from before the rename install Pax through that pin.
 
 ```bash
-src/pydantic_ai_pax/scripts/build_bleeding.sh /tmp/clai2-bleeding
+PAX_BLEEDING_URL=http://localhost:8000 src/pydantic_ai_pax/scripts/build_bleeding.sh /tmp/clai2-bleeding
 python -m http.server --directory /tmp/clai2-bleeding 8000 &
 PAX_BLEEDING_URL=http://localhost:8000 pax
 ```
@@ -3850,6 +3878,13 @@ uncommitted files) into a new sandbox, saying which step it is on, and every com
 conversation runs there, `!` lines included. `/resume` and `/fork` reopen it, and `/sandbox delete` deletes it. `/sandbox` alone says where
 the conversation runs. To work on this machine again, run `/new`.
 
+The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/sandbox` from: in an
+untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
+its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/sandbox` if the
+repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
+rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/sandbox` picks up the
+new decision.
+
 A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes
 it. A fork or copy of the conversation uses the same sandbox, and stops working once it is deleted.
@@ -4499,6 +4534,12 @@ configured telemetry destination, so review that destination first. Settings sav
 before these options defaulted to off, and that never set them, now leave content
 out as well; turn them on again to keep it. Keep tokens out of plugin settings,
 which are saved as plaintext.
+
+Each model request span records only the messages of its own request; the run
+span keeps the stored history, not what compaction or history processors sent.
+At most 512 finished spans wait for export, so a stalled exporter drops the
+oldest spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` sets another
+size, and a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` raises it to that.
 
 ```text
 /plugins configure observability
