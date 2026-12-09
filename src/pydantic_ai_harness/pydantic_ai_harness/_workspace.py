@@ -218,16 +218,19 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
         if ctx.root_capability is not None:  # pragma: no branch
             ctx.root_capability.apply(leaves.append)
         own = self._workspace.get_workspace(ctx, ref=None)
+        assert own is not None  # a local workspace always has a backend
         for leaf in leaves:
             if isinstance(leaf, WorkingDirWorkspace):
                 if leaf.working_dir != self.working_dir:
                     return f'`{leaf.owner}(working_dir={str(leaf.working_dir)!r})`'
             elif (backend := leaf.get_workspace(ctx, ref=None)) is not None and not (
                 # A wrapper answers for what it wraps, which `apply` visits too.
-                isinstance(leaf, WrapperCapability) and own is not None and backend.ref == own.ref
+                isinstance(leaf, WrapperCapability) and backend.ref == own.ref
             ):
+                while isinstance(leaf, WrapperCapability):  # name what the user wrote, not its wrapper
+                    leaf = leaf.wrapped
                 return f'`{type(leaf).__name__}`'
-        if own is None or not self._takes(ctx.workspace.ref, own.ref):
+        if not self._takes(ctx.workspace.ref, own.ref):
             return f'the workspace passed with `workspace=` ({ctx.workspace.ref!r})'
         return None
 

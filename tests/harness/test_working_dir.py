@@ -98,6 +98,7 @@ class TestWorkingDir:
         other_dir.mkdir()
         others: list[tuple[AbstractCapability[object], str]] = [
             (LocalWorkspace[object](other_dir), '`LocalWorkspace`'),
+            (LocalWorkspace[object](other_dir).prefix_tools('x'), '`LocalWorkspace`'),
             (LocalWorkspace[object](tmp_path, read_only=True), '`LocalWorkspace`'),
             (_Sandbox(other_dir), '`_Sandbox`'),
         ]
