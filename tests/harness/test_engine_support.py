@@ -178,6 +178,30 @@ def test_measured_cells_only_go_up() -> None:
     )
 
 
+def test_pending_engines_keep_their_measured_scenarios() -> None:
+    """The scenarios each pending engine's table lists, which are the ones a test measures under it.
+
+    A scenario a pending engine's table doesn't list is untested, so its test skips: dropping a cell from the table
+    must fail here rather than turn a measured scenario into a skipped one.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    listed = {
+        engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
+    }
+    assert listed == snapshot(
+        {
+            'prefect': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
+            'aws_lambda': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
+            'absurd': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
+            'pgtask': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
+            'azure_durable_task': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
+            'render': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
+            'hatchet': [],
+        }
+    )
+
+
 def test_the_manifest_and_the_docs_name_every_engine() -> None:
     """Adding an engine touches the contract manifest's roots, the docs tables and the suites alike.
 
