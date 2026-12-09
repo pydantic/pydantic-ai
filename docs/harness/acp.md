@@ -45,12 +45,13 @@ flowchart TB
 
 ## What the adapter handles
 
-`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout so you do not have to implement the ACP server side yourself. The editor launches your script as a subprocess, and the adapter translates between ACP and the agent's run loop:
+`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout with dual-stack ACP v1/v2 negotiation (`AgentProtocolRouter`), so you do not have to implement the ACP server side yourself. Clients requesting protocol version 2 get the ACP v2 runtime (receipt-based turns, patch-based `tool_call_update`, first-class `terminal_update` / `terminal_output_chunk` streaming, and `session/resume` replay); v1 clients keep the ACP v1 runtime on the same endpoint:
 
 | ACP needs | The adapter provides |
 |---|---|
+| Dual-stack protocol negotiation | Serves ACP v1 and ACP v2 on one stdio endpoint via `create_acp_router` / `AgentProtocolRouter` |
 | Streamed assistant text and reasoning | Agent text/thinking deltas, chunked under the wire limit |
-| Rich tool calls (`kind`, file `locations`, diffs) | A presenter that recognizes `FileSystem`/`Shell` tool calls |
+| Rich tool calls (`kind`, file `locations`, diffs) | A presenter that recognizes `FileSystem`/`Shell` tool calls (with git patches and live terminal streaming on v2) |
 | Human-in-the-loop tool approval | Maps ACP permission requests to Pydantic AI's deferred-approval tools |
 | Per-workspace sessions | A `session_config` hook to root tools at the client's working directory |
 | Cancellation, multi-turn history, session close | Handled per session |
@@ -202,7 +203,7 @@ run_acp_stdio_sync(agent, prompt_capabilities=schema.PromptCapabilities(image=Tr
 
 ## Session persistence
 
-Pass a `session_store` to let a client reopen a past conversation with `session/load`. Each committed turn is persisted as two parts (the model's message history and the client-visible transcript). Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, `session/load` is advertised as unsupported.
+Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (v1 `updates` and v2 `v2_updates`). Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, `session/load` and `session/resume` are rejected as unsupported.
 
 ```python
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore
@@ -235,18 +236,19 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 ## API
 
 ```python {test="skip - signature listing, not a complete call"}
-run_acp_stdio(            # async; serve until the client disconnects
+run_acp_stdio(            # async; serve dual-stack v1/v2 until the client disconnects
     agent,
     *,
     deps=None,
     name=None,            # advertised name; defaults to the agent's name
     version='0.1.0',
-    session_config=None,  # per-session deps/capabilities/toolsets/workspace from the client's setup
+    session_config=None,  # per-session deps/capabilities/toolsets/workspace (shared across v1 and v2)
+    v2_session_config=None, # optional native ACPv2Session factory for v2 connections
     permission_policy=None,   # scope of remembered "always" approval decisions
     prompt_capabilities=None, # defaults to text-only
     mcp_capabilities=None,    # MCP transports to advertise; needs a session_config to connect them
     tool_presenter=None,      # defaults to the FileSystem/Shell presenter
-    session_store=None,       # enables session/load by persisting each session
+    session_store=None,       # enables session/load (v1) and session/resume (v2)
     models=None,              # models offered as the `model` config option ('all' for every `KnownModelName`)
     model_resolver=None,      # maps an advertised model id to the Model used for the run
     usage_limits=None,        # no request limit by default; pass UsageLimits(...) to set ceilings
@@ -254,10 +256,12 @@ run_acp_stdio(            # async; serve until the client disconnects
 
 run_acp_stdio_sync(...)   # synchronous wrapper, same arguments
 
-PydanticAIACPAgent(agent, *, ...)  # the ACP agent object, to embed in a custom server
+create_acp_router(agent, *, ...)     # dual-stack v1/v2 AgentProtocolRouter
+PydanticAIACPAgent(agent, *, ...)    # ACP v1 agent object, to embed in a custom server
+PydanticAIACPv2Agent(agent, *, ...)  # ACP v2 agent object, to embed in a custom server
 ```
 
-The module also exports the session types (`ACPSession`, `ACPSessionConfig`, `McpServer`), the store types (`SessionStore`, `StoredSession`, `InMemorySessionStore`), the client toolsets (`ACPFileSystemToolset`, `ACPTerminalToolset`, `acp_filesystem`, `acp_terminal`), the permission types (`ToolCallPermission`, `default_permission_scope`), and the presentation helpers (`ToolCallPresentation`, `chain_presenters`, `default_coding_presenter`).
+The module also exports the session types (`ACPSession`, `ACPSessionConfig`, `ACPv2Client`, `ACPv2Session`, `McpServer`, `V2McpServer`), the store types (`SessionStore`, `StoredSession`, `InMemorySessionStore`), the client toolsets (`ACPFileSystemToolset`, `ACPTerminalToolset`, `acp_filesystem`, `acp_terminal`), the permission types (`ToolCallPermission`, `default_permission_scope`), and the presentation helpers (`ToolCallPresentation`, `chain_presenters`, `default_coding_presenter`).
 
 Source: [`pydantic_ai_harness/experimental/acp/`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/).
 

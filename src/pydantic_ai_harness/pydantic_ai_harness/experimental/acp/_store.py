@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from acp.experimental.v2 import schema as v2_schema
+
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness.experimental.acp._session import SessionUpdate
 
@@ -27,6 +29,7 @@ class StoredSession:
 
     messages: list[ModelMessage] = field(default_factory=list[ModelMessage])
     updates: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
+    v2_updates: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
     # The model selected via the `model` config option, restored so a reopened session keeps it.
     model: str | None = None
 

@@ -7,6 +7,7 @@ import logging
 
 import acp
 import pytest
+from acp import schema
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
@@ -29,9 +30,15 @@ def test_stored_session_round_trips_through_pydantic() -> None:
             ModelResponse(parts=[TextPart(content='yo')]),
         ],
         updates=[
-            acp.update_user_message_text('hi'),
-            acp.update_agent_message_text('yo'),
-            acp.update_agent_thought_text('thinking'),
+            schema.UserMessageChunk(
+                session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
+            ),
+            schema.AgentMessageChunk(
+                session_update='agent_message_chunk', content=schema.TextContentBlock(type='text', text='yo')
+            ),
+            schema.AgentThoughtChunk(
+                session_update='agent_thought_chunk', content=schema.TextContentBlock(type='text', text='thinking')
+            ),
         ],
         model='openai:gpt-4o',
     )
@@ -64,14 +71,19 @@ async def test_turn_persists_history_and_transcript() -> None:
     adapter.on_connect(client)
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
-    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+    await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id)
 
     stored = await store.load(session.session_id)
     assert stored is not None
     assert len(stored.messages) > 0  # the model exchange was persisted
     # The transcript is the user's prompt (recorded for replay, never sent live -- the client
     # renders its own prompt) followed by exactly what the client was shown this turn.
-    assert stored.updates == [acp.update_user_message_text('hi'), *client.updates]
+    assert stored.updates == [
+        schema.UserMessageChunk(
+            session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
+        ),
+        *client.updates,
+    ]
 
 
 async def test_load_session_restores_history_and_replays_transcript() -> None:
@@ -81,7 +93,7 @@ async def test_load_session_restores_history_and_replays_transcript() -> None:
     adapter.on_connect(first)
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
-    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+    await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id)
     shown = list(first.updates)
 
     # Reopen the session on a fresh connection, as an editor would after a restart.
@@ -91,7 +103,12 @@ async def test_load_session_restores_history_and_replays_transcript() -> None:
 
     # The whole conversation is replayed to the new client: the user's turn (which the live
     # client rendered itself, so it was never sent as an update) followed by what was shown.
-    assert reopened.updates == [acp.update_user_message_text('hi'), *shown]
+    assert reopened.updates == [
+        schema.UserMessageChunk(
+            session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
+        ),
+        *shown,
+    ]
     # ...and the model history is restored so the next turn continues the conversation.
     stored = await store.load(session.session_id)
     assert stored is not None
@@ -118,7 +135,9 @@ async def test_load_over_an_active_session_cancels_the_in_flight_turn() -> None:
     adapter.on_connect(RecordingClient())
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
-    turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session.session_id))
+    turn = asyncio.ensure_future(
+        adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id)
+    )
     await asyncio.wait_for(started.wait(), timeout=5)
 
     # Reopen the still-open session; its in-flight turn must be torn down, not orphaned to later
@@ -150,10 +169,14 @@ async def test_queued_prompt_does_not_clobber_a_reloaded_session() -> None:
     session = await adapter.new_session(cwd='/ws')
     snapshot = await store.load(session.session_id)
 
-    first = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('one')], session_id=session.session_id))
+    first = asyncio.ensure_future(
+        adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='one')], session_id=session.session_id)
+    )
     await asyncio.wait_for(started.wait(), timeout=5)
     # A second prompt queues on the old state's turn lock; the load then replaces that state.
-    queued = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('two')], session_id=session.session_id))
+    queued = asyncio.ensure_future(
+        adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='two')], session_id=session.session_id)
+    )
     await asyncio.sleep(0)
     await adapter.load_session(cwd='/ws', session_id=session.session_id)
 
@@ -171,7 +194,7 @@ async def test_load_session_dropped_from_memory_restores_from_the_store() -> Non
     adapter.on_connect(RecordingClient())
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
-    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+    await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id)
 
     # Drop the live session (as a close, or a process restart, would) so only the stored copy
     # remains -- exercising the load path where no in-memory session is being replaced.
@@ -227,7 +250,9 @@ async def test_cancel_landing_in_the_post_commit_save_commits_but_answers_cancel
     store.block_next_save = True
 
     turn = asyncio.ensure_future(
-        adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id, message_id='m1')
+        adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id, message_id='m1'
+        )
     )
     await asyncio.wait_for(store.saving.wait(), timeout=5)
     # The turn is fully committed in memory and is suspended inside the store's save: a cancel
@@ -260,7 +285,9 @@ async def test_save_failure_is_logged_and_does_not_fail_the_turn(caplog: pytest.
     await adapter.initialize(protocol_version=1)
     with caplog.at_level(logging.ERROR):
         session = await adapter.new_session(cwd='/ws')  # persisting the empty session fails...
-        response = await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+        response = await adapter.prompt(
+            prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id
+        )
 
     # ...as does persisting the turn, yet the turn the user already saw stream still succeeds; the
     # durable-write failure is only logged.

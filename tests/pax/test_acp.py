@@ -15,19 +15,21 @@ from pathlib import Path
 import acp
 import pytest
 from acp import schema
+from acp.experimental.negotiation import AgentProtocolRouter
+from acp.experimental.v2 import schema as v2_schema
 from inline_snapshot import snapshot
 
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
-from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
+from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, open_acp_agent, open_acp_router
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
-from tests.harness.experimental.acp._wire import wire_agent
+from tests.harness.experimental.acp._wire import wire_agent, wire_router_v2
 from tests.pax.cli_runner import CliRunner
 
 
@@ -101,7 +103,9 @@ async def test_a_session_works_in_the_folder_the_client_opens(
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             server = schema.McpServerStdio(name='docs', command='docs-server', args=[], env=[])
             session = await conn.new_session(cwd=str(opened), mcp_servers=[server])
-            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+            response = await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='Where are you?')]
+            )
 
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['shell']
@@ -194,16 +198,15 @@ async def test_authenticate_needs_nothing_more(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def served(monkeypatch: pytest.MonkeyPatch) -> list[PaxACPAgent]:
-    """Each adapter `pax acp` would serve on stdio, captured instead of reading this process's stdin."""
-    adapters: list[PaxACPAgent] = []
+def served(monkeypatch: pytest.MonkeyPatch) -> list[AgentProtocolRouter]:
+    """Each dual-stack router `pax acp` would serve on stdio, captured instead of reading this process's stdin."""
+    routers: list[AgentProtocolRouter] = []
 
-    async def run_agent(agent: PaxACPAgent, **kwargs: object) -> None:
-        assert kwargs == {'use_unstable_protocol': True}
-        adapters.append(agent)
+    async def run_router(router: AgentProtocolRouter, **kwargs: object) -> None:
+        routers.append(router)
 
-    monkeypatch.setattr(acp, 'run_agent', run_agent)
-    return adapters
+    monkeypatch.setattr(AgentProtocolRouter, 'run', run_router)
+    return routers
 
 
 @pytest.fixture
@@ -220,7 +223,7 @@ def models(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return seen
 
 
-def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]) -> None:
+def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[AgentProtocolRouter], models: list[object]) -> None:
     result = run_cli('acp')
     assert (result.returncode, result.stdout) == (0, '')
     assert len(served) == 1
@@ -229,7 +232,7 @@ def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[PaxACPAgent]
 
 
 def test_the_model_follows_the_flag_then_the_environment_then_your_settings(
-    run_cli: CliRunner, served: list[PaxACPAgent], models: list[object], monkeypatch: pytest.MonkeyPatch
+    run_cli: CliRunner, served: list[AgentProtocolRouter], models: list[object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Saved in a session, as `pax config` refuses a model change: the agent can run `pax` too.
     SettingsStore().set('model', 'anthropic:claude-sonnet-4-6')
@@ -271,7 +274,7 @@ def logins(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     ],
 )
 def test_login_signs_in_and_exits(
-    run_cli: CliRunner, served: list[PaxACPAgent], logins: list[list[str]], args: list[str], target: list[str]
+    run_cli: CliRunner, served: list[AgentProtocolRouter], logins: list[list[str]], args: list[str], target: list[str]
 ) -> None:
     """Terminal Auth's `--login` works whether the client appends it to `pax acp` or replaces the arguments with it.
 
@@ -349,15 +352,15 @@ def test_options_login_cannot_take(run_cli: CliRunner, logins: list[list[str]], 
 def test_ctrl_c_ends_acp_with_status_130(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """A client, or you in the terminal it started, interrupting the server: `pax acp` exits 130, as `pax -p` does."""
 
-    async def run_agent(agent: PaxACPAgent, **kwargs: object) -> None:
+    async def run_router(router: AgentProtocolRouter, **kwargs: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(acp, 'run_agent', run_agent)
+    monkeypatch.setattr(AgentProtocolRouter, 'run', run_router)
     result = run_cli('acp', '-m', 'test')
     assert (result.returncode, result.stdout) == (130, '')
 
 
-def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: list[PaxACPAgent]) -> None:
+def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: list[AgentProtocolRouter]) -> None:
     SettingsStore().set('model', None)
     result = run_cli('acp')
     assert result.returncode == 2
@@ -367,7 +370,7 @@ def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: 
 
 @pytest.mark.parametrize('source', ['saved', 'flag', 'environment'])
 def test_a_fallback_chain_stops_acp_at_launch(
-    run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch, source: str
+    run_cli: CliRunner, served: list[AgentProtocolRouter], monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
     """Chains live in your settings database, which `open_stock_agent` does not read, so every prompt would fail."""
     args = ['acp']
@@ -401,7 +404,9 @@ def test_a_fallback_chain_stops_acp_at_launch(
         (['acp', '-x', 'sandbox'], '`acp` cannot be combined with --prompt'),
     ],
 )
-def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], args: list[str], error: str) -> None:
+def test_options_acp_cannot_take(
+    run_cli: CliRunner, served: list[AgentProtocolRouter], args: list[str], error: str
+) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
     assert error in result.stderr
@@ -521,7 +526,7 @@ async def test_new_session_advertises_configured_and_saved_models(
             [updated_option] = updated.config_options
             assert isinstance(updated_option, schema.SessionConfigOptionSelect)
             assert updated_option.current_value == 'openai@work:gpt-5.2'
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
 
     assert resolved == ['openai@work:gpt-5.2']
     assert client.text() == 'answered by openai@work:gpt-5.2'
@@ -541,7 +546,7 @@ async def test_model_instance_does_not_advertise_saved_models(tmp_path: Path) ->
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             assert session.config_options is None
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hi')])
     assert client.text() == 'from function model'
 
 
@@ -593,7 +598,9 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
         async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('inspect')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='inspect')]
+            )
 
     starts = {
         update.tool_call_id: (update.kind, [loc.path for loc in update.locations or ()])
@@ -634,7 +641,9 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
             async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
                 session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='hello')]
+                )
         return seen[0]
 
     store = SettingsStore(tmp_path / 'config.db')
@@ -694,3 +703,144 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     re_enabled_instructions = await prompt_acp(store)
     assert 'Global ACP rule.' in re_enabled_instructions
     assert 'Untrusted repo rule.' not in re_enabled_instructions
+
+
+@pytest.mark.parametrize(
+    'capabilities, terminal',
+    [
+        pytest.param(
+            v2_schema.ClientCapabilities(
+                auth=v2_schema.ClientAuthCapabilities(terminal=v2_schema.TerminalAuthCapabilities())
+            ),
+            True,
+            id='v2-auth-terminal',
+        ),
+        pytest.param(
+            v2_schema.ClientCapabilities(field_meta={'terminal-auth': True}),
+            True,
+            id='v2-meta-terminal-auth',
+        ),
+        pytest.param(v2_schema.ClientCapabilities(), False, id='v2-unsaid'),
+        pytest.param(None, False, id='v2-none'),
+    ],
+)
+async def test_v2_terminal_auth_is_offered_through_open_acp_router(
+    tmp_path: Path, capabilities: v2_schema.ClientCapabilities | None, terminal: bool
+) -> None:
+    """`open_acp_router` negotiates ACP v2 and offers v2 `TerminalAuthMethod` when the client supports it."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            response = await conn.initialize(
+                protocol_version=2,
+                info=v2_schema.Implementation(name='delta', version='1.0.0'),
+                capabilities=capabilities,
+            )
+            assert await conn.login(method_id=TERMINAL_AUTH_ID) == v2_schema.LoginAuthResponse()
+    assert response.protocol_version == 2
+    assert response.info.name == 'pax'
+    methods = [method.model_dump(exclude_none=True) for method in response.auth_methods or ()]
+    expected: list[dict[str, object]] = [
+        {
+            'method_id': TERMINAL_AUTH_ID,
+            'name': 'Sign in with pax',
+            'description': (
+                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
+            ),
+            'args': ['--login'],
+            'type': 'terminal',
+        }
+    ]
+    assert methods == (expected if terminal else [])
+
+
+@pytest.mark.subprocess(reason='verifies real dual-stack ACP v2 stdio negotiation end-to-end')
+async def test_pax_acp_speaks_v2_over_stdio(tmp_path: Path) -> None:
+    """`pax acp` negotiates ACP v2 over real stdio, returns a prompt receipt, and streams to idle."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
+    process = await asyncio.create_subprocess_exec(
+        *(sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test'),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert process.stdin is not None and process.stdout is not None
+
+    async def send(payload: dict[str, object]) -> None:
+        assert process.stdin is not None
+        process.stdin.write(json.dumps(payload).encode() + b'\n')
+        await process.stdin.drain()
+
+    async def read_msg() -> dict[str, object]:
+        assert process.stdout is not None
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            line = await process.stdout.readline()
+        return json.loads(line)
+
+    try:
+        await send(
+            {
+                'jsonrpc': '2.0',
+                'id': 1,
+                'method': 'initialize',
+                'params': {
+                    'protocolVersion': 2,
+                    'info': {'name': 'delta', 'version': '1.0.0'},
+                    'capabilities': {'auth': {'terminal': {}}},
+                },
+            }
+        )
+        init_resp = await read_msg()
+        assert init_resp['id'] == 1
+        init_result = init_resp['result']
+        assert isinstance(init_result, dict)
+        assert init_result['protocolVersion'] == 2
+        assert init_result['info'] == {'name': 'pax', 'version': IsStr()}
+        assert init_result['authMethods'][0]['methodId'] == TERMINAL_AUTH_ID
+
+        await send({'jsonrpc': '2.0', 'id': 2, 'method': 'session/new', 'params': {'cwd': str(tmp_path)}})
+        session_resp = await read_msg()
+        assert session_resp['id'] == 2
+        session_id = session_resp['result']['sessionId']  # type: ignore[index]
+
+        await send(
+            {
+                'jsonrpc': '2.0',
+                'id': 3,
+                'method': 'session/prompt',
+                'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'hello'}]},
+            }
+        )
+        notifications: list[dict[str, object]] = []
+        receipt_seen = False
+        idle_seen = False
+        while not (receipt_seen and idle_seen):
+            msg = await read_msg()
+            if msg.get('method') == 'session/request_permission':
+                await send(
+                    {
+                        'jsonrpc': '2.0',
+                        'id': msg['id'],
+                        'result': {'outcome': {'outcome': 'selected', 'optionId': 'reject_once'}},
+                    }
+                )
+            elif msg.get('method') == 'session/update':
+                params = msg.get('params')
+                assert isinstance(params, dict)
+                update = params.get('update')  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                assert isinstance(update, dict)
+                notifications.append(update)  # pyright: ignore[reportUnknownArgumentType]
+                if update.get('sessionUpdate') == 'state_update' and update.get('state') == 'idle':  # pyright: ignore[reportUnknownMemberType]
+                    idle_seen = True
+            elif msg.get('id') == 3:
+                assert 'messageId' in msg['result']  # type: ignore[operator]
+                receipt_seen = True
+        assert any(u.get('sessionUpdate') == 'state_update' and u.get('state') == 'running' for u in notifications)
+        assert any(u.get('sessionUpdate') == 'agent_message_chunk' for u in notifications)
+        assert notifications[-1].get('stopReason') == 'end_turn'
+    finally:
+        process.stdin.close()
+        await process.wait()

@@ -1,0 +1,1030 @@
+"""Tests for ACP v2 (`PydanticAIACPv2Agent`) and dual-stack v1/v2 routing (`create_acp_router`)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
+
+import pytest
+from acp import RequestError, schema as v1_schema
+from acp.experimental import v2
+from acp.experimental.v2 import schema as v2_schema
+from pydantic import AnyUrl, BaseModel, TypeAdapter
+
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
+from pydantic_ai.capabilities import AbstractCapability, Toolset
+from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.messages import (
+    BinaryContent,
+    ImageUrl,
+    ModelMessage,
+    ToolCallPart,
+    ToolReturnPart,
+    UserContent,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingCalls,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    ACPv2Session,
+    InMemorySessionStore,
+    PydanticAIACPv2Agent,
+    StoredSession,
+    ToolCallPresentation,
+    acp_filesystem,
+    acp_terminal,
+    create_acp_router,
+    run_acp_stdio,
+)
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from tests.harness.experimental.acp._wire import V2WireClient, wire_router_v1, wire_router_v2, wire_v2_agent
+
+_CLIENT_INFO = v2_schema.Implementation(name='test-client', version='1.0.0')
+
+
+@dataclass(frozen=True)
+class _SessionDeps:
+    cwd: str
+    mcp_names: tuple[str, ...]
+
+
+class _ToolCapability(AbstractCapability[None]):
+    def __init__(self, toolset: FunctionToolset[None]) -> None:
+        self._toolset = toolset
+
+    def get_toolset(self) -> AbstractToolset[None]:
+        return self._toolset
+
+
+def _v2_text(text: str) -> v2_schema.TextContentBlock:
+    return v2_schema.TextContentBlock(text=text)
+
+
+def _last_has_tool_return(messages: list[ModelMessage]) -> bool:
+    return bool(messages) and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
+
+
+def _select_option(
+    response: v2_schema.NewSessionResponse | v2_schema.ResumeSessionResponse | v2_schema.SetSessionConfigOptionResponse,
+) -> v2_schema.SelectSessionConfigOption:
+    assert response.config_options is not None
+    [option] = response.config_options
+    assert isinstance(option, v2_schema.SelectSessionConfigOption)
+    return option
+
+
+async def _start_v2(
+    adapter: PydanticAIACPv2Agent[None, object],
+    client: V2WireClient,
+    *,
+    cwd: str = '/ws',
+) -> str:
+    adapter.on_connect(client)
+    await adapter.initialize(protocol_version=v2.PROTOCOL_VERSION, info=_CLIENT_INFO)
+    return (await adapter.new_session(cwd=cwd)).session_id
+
+
+class TestV2LifecycleAndStreaming:
+    async def test_initialize_capabilities_and_login(self) -> None:
+        with pytest.raises(ValueError, match='mcp_capabilities requires a session_config'):
+            PydanticAIACPv2Agent(Agent(TestModel()), mcp_capabilities=v1_schema.McpCapabilities(http=True))
+
+        adapter = PydanticAIACPv2Agent(
+            Agent(TestModel()),
+            name='custom-v2',
+            version='2.3.4',
+            session_config=lambda _s: ACPSessionConfig(deps=None),
+            prompt_capabilities=v1_schema.PromptCapabilities(image=True, audio=True, embedded_context=True),
+            mcp_capabilities=v1_schema.McpCapabilities(http=True),
+        )
+        client = V2WireClient()
+        adapter.on_connect(client)
+        response = await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        assert response.protocol_version == v2.PROTOCOL_VERSION
+        assert response.info == v2_schema.Implementation(name='custom-v2', version='2.3.4')
+        assert response.capabilities is not None and response.capabilities.session is not None
+        prompt_caps = response.capabilities.session.prompt
+        assert prompt_caps is not None
+        assert prompt_caps.image is not None
+        assert prompt_caps.audio is not None
+        assert prompt_caps.embedded_context is not None
+        assert response.capabilities.session.mcp is not None
+        assert response.capabilities.session.mcp.http is not None
+        assert await adapter.login(method_id='none') == v2_schema.LoginAuthResponse()
+
+        # Also accepts v2 capability models directly and omits empty v1 capabilities.
+        v2_caps_adapter = PydanticAIACPv2Agent(
+            Agent(TestModel()),
+            session_config=lambda _s: ACPSessionConfig(deps=None),
+            prompt_capabilities=v2_schema.PromptCapabilities(image=v2_schema.PromptImageCapabilities()),
+            mcp_capabilities=v2_schema.McpCapabilities(stdio=v2_schema.McpStdioCapabilities()),
+        )
+        res2 = await v2_caps_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        assert res2.capabilities is not None and res2.capabilities.session is not None
+        assert res2.capabilities.session.prompt is not None and res2.capabilities.session.prompt.image is not None
+        assert res2.capabilities.session.mcp is not None and res2.capabilities.session.mcp.stdio is not None
+
+        empty_caps_adapter = PydanticAIACPv2Agent(
+            Agent(TestModel()),
+            session_config=lambda _s: ACPSessionConfig(deps=None),
+            prompt_capabilities=v1_schema.PromptCapabilities(),
+            mcp_capabilities=v1_schema.McpCapabilities(),
+        )
+        res3 = await empty_caps_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        assert res3.capabilities is not None and res3.capabilities.session is not None
+        assert res3.capabilities.session.prompt is None
+        assert res3.capabilities.session.mcp is None
+
+    async def test_prompt_receipt_streams_text_thinking_and_idle_usage(self) -> None:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaThinkingCalls]:
+            yield {0: DeltaThinkingPart(content='pondering ')}
+            yield {0: DeltaThinkingPart(content='deeply')}
+            yield 'hello '
+            yield 'world'
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        async with wire_v2_agent(adapter) as (conn, client):
+            init = await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            assert init.protocol_version == 2
+            session = await conn.new_session(cwd='/ws')
+            assert session.config_options is None
+            receipt = await conn.prompt(session_id=session.session_id, prompt=[_v2_text('hi')])
+            assert receipt.message_id
+            idle = await client.wait_for_idle()
+
+        assert idle.stop_reason == 'end_turn'
+        assert idle.usage is not None
+        assert isinstance(client.updates[0], v2_schema.RunningSessionStateUpdate)
+        assert client.thoughts() == 'pondering deeply'
+        assert client.texts() == 'hello world'
+
+    async def test_structured_output_emits_json_text(self) -> None:
+        class Answer(BaseModel):
+            value: int
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaThinkingCalls | DeltaToolCalls]:
+            yield {0: DeltaThinkingPart(content='think')}
+            yield {1: DeltaToolCall(name='final_result', json_args='{"value": 42}')}
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream), output_type=Answer))
+        client = V2WireClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        session = await adapter.new_session(cwd='/ws')
+        await adapter.prompt(session_id=session.session_id, prompt=[_v2_text('compute')])
+        idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'end_turn'
+        assert client.thoughts() == 'think'
+        assert '{"value": 42}' in client.texts()
+
+    async def test_idempotency_key_deduplicates_prompt(self) -> None:
+        calls = 0
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            nonlocal calls
+            calls += 1
+            yield 'once'
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        client = V2WireClient()
+        session_id = await _start_v2(adapter, client)
+        first = await adapter.prompt(session_id=session_id, prompt=[_v2_text('hi')], idempotency_key='k1')
+        second = await adapter.prompt(session_id=session_id, prompt=[_v2_text('hi')], idempotency_key='k1')
+        assert first.message_id == second.message_id
+        await client.wait_for_idle()
+        assert calls == 1
+
+    async def test_prompt_unknown_session_and_mcp_without_session_config(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = V2WireClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+
+        with pytest.raises(RequestError) as exc:
+            await adapter.prompt(session_id='missing', prompt=[_v2_text('hi')])
+        assert exc.value.code == -32002
+        assert exc.value.data == {'sessionId': 'missing'}
+
+        with pytest.raises(RequestError) as mcp_exc:
+            await adapter.new_session(
+                cwd='/ws',
+                mcp_servers=[v2_schema.StdioMcpServer(name='s', command='echo', args=[])],
+            )
+        assert mcp_exc.value.code == -32602
+
+    async def test_prompt_content_blocks_all_variants(self) -> None:
+        seen_prompts: list[str | Sequence[UserContent]] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            for msg in messages:
+                for part in msg.parts:
+                    if isinstance(part, UserPromptPart):
+                        seen_prompts.append(part.content)
+            yield 'ok'
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        client = V2WireClient()
+        session_id = await _start_v2(adapter, client)
+        raw_img = b'\x89PNG\r\n'
+        blocks: list[
+            v2_schema.TextContentBlock
+            | v2_schema.ImageContentBlock
+            | v2_schema.AudioContentBlock
+            | v2_schema.ResourceContentBlock
+            | v2_schema.EmbeddedResourceContentBlock
+            | v2_schema.SkillContentBlock
+            | v2_schema.OtherContentBlock
+        ] = [
+            _v2_text('hello'),
+            v2_schema.ImageContentBlock(data=base64.b64encode(raw_img).decode(), mime_type='image/png'),
+            v2_schema.ImageContentBlock(data='', mime_type='image/png', uri=AnyUrl('https://example.com/a.png')),
+            v2_schema.AudioContentBlock(data=base64.b64encode(b'snd').decode(), mime_type='audio/wav'),
+            v2_schema.EmbeddedResourceContentBlock(
+                resource=v2_schema.TextResourceContents(uri=AnyUrl('file:///a.txt'), text='file text')
+            ),
+            v2_schema.EmbeddedResourceContentBlock(
+                resource=v2_schema.BlobResourceContents(
+                    uri=AnyUrl('file:///a.bin'), blob=base64.b64encode(b'xx').decode()
+                )
+            ),
+            v2_schema.ResourceContentBlock(name='a.txt', uri=AnyUrl('file:///a.txt'), title='My File'),
+            v2_schema.ResourceContentBlock(name='', uri=AnyUrl('file:///b.txt')),
+            v2_schema.SkillContentBlock(name='review'),
+            v2_schema.OtherContentBlock(type='custom'),
+        ]
+        await adapter.prompt(session_id=session_id, prompt=blocks)
+        await client.wait_for_idle()
+        assert len(seen_prompts) == 1
+        items = seen_prompts[0]
+        assert isinstance(items, Sequence) and not isinstance(items, str)
+        assert items[0] == 'hello'
+        assert isinstance(items[1], BinaryContent) and items[1].data == raw_img
+        assert isinstance(items[2], ImageUrl) and items[2].url == 'https://example.com/a.png'
+        assert isinstance(items[3], BinaryContent) and items[3].media_type == 'audio/wav'
+        assert items[4] == 'file text'
+        assert isinstance(items[5], BinaryContent) and items[5].media_type == 'application/octet-stream'
+        assert items[6] == 'My File (file:///a.txt)'
+        assert items[7] == 'file:///b.txt'
+        assert items[8] == '/review'
+        assert json.loads(str(items[9])) == {'type': 'custom'}
+
+    async def test_large_non_ascii_output_chunks_over_v2_wire(self) -> None:
+        payload = '\U0001f600' * 20_000
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text=payload)))
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('go')])
+            idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'end_turn'
+        assert client.texts() == payload
+
+    async def test_usage_limit_commits_history_and_reports_stop_reason(self) -> None:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[dict[int, DeltaToolCall]]:
+            yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def spin() -> str:
+            return 'again'
+
+        store = InMemorySessionStore()
+        adapter = PydanticAIACPv2Agent(agent, usage_limits=UsageLimits(request_limit=2), session_store=store)
+        client = V2WireClient()
+        session_id = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=session_id, prompt=[_v2_text('loop')])
+        idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'max_turn_requests'
+        assert idle.usage is not None
+        assert adapter.session_history(session_id)
+
+    async def test_unhandled_error_and_request_error_emit_idle_error(self) -> None:
+        async def boom(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            raise RuntimeError('model exploded')
+            yield ''  # pragma: no cover
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=boom)))
+        client = V2WireClient()
+        session_id = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=session_id, prompt=[_v2_text('go')])
+        idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'error'
+        assert idle.error is not None
+        assert idle.error.code == -32603
+        assert 'model exploded' in idle.error.message
+
+        # Also cover RequestError conversion via unsupported external tool call (`DeferredToolRequests.calls`).
+        agent2 = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+        @agent2.tool_plain
+        def ext() -> str:
+            raise RequestError.invalid_params({'bad': True})
+
+        adapter2 = PydanticAIACPv2Agent(agent2)
+        client2 = V2WireClient()
+        sid2 = await _start_v2(adapter2, client2)
+        await adapter2.prompt(session_id=sid2, prompt=[_v2_text('go')])
+        idle2 = await client2.wait_for_idle()
+        assert idle2.stop_reason == 'error'
+        assert idle2.error is not None and idle2.error.code == -32602
+
+
+class TestV2ToolsAndTerminalStreaming:
+    async def test_patch_semantics_and_rich_diff_and_locations(self) -> None:
+        calls = [
+            DeltaToolCall(
+                name='edit_file',
+                json_args=json.dumps({'path': '/ws/src/a.py', 'old_text': 'a = 1\n', 'new_text': 'a = 2\n'}),
+                tool_call_id='c-edit',
+            ),
+            DeltaToolCall(
+                name='write_file',
+                json_args=json.dumps({'path': '/ws/src/new.py', 'content': 'x = 1\n'}),
+                tool_call_id='c-write',
+            ),
+            DeltaToolCall(
+                name='custom_rich',
+                json_args='not-json',
+                tool_call_id='c-custom',
+            ),
+            DeltaToolCall(
+                name='retry_tool',
+                json_args=json.dumps({'x': 'a' * 20_000}),
+                tool_call_id='c-retry',
+            ),
+        ]
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_has_tool_return(messages):
+                yield 'done'
+                return
+            yield dict(enumerate(calls))
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def edit_file(path: str, old_text: str, new_text: str) -> str:
+            return 'edited'
+
+        @agent.tool_plain
+        def write_file(path: str, content: str) -> str:
+            return 'written'
+
+        @agent.tool_plain
+        def custom_rich() -> str:
+            return 'c' * 20_000
+
+        @agent.tool_plain
+        def retry_tool(x: str) -> str:
+            raise ModelRetry('try again')
+
+        def presenter(call: ToolCallPart) -> ToolCallPresentation | None:
+            if call.tool_name == 'custom_rich':
+                return ToolCallPresentation(
+                    title='Custom Rich',
+                    kind='read',
+                    locations=(v1_schema.ToolCallLocation(path='/ws/f.py', line=7),),
+                    content=(
+                        v1_schema.ContentToolCallContent(
+                            type='content', content=v1_schema.TextContentBlock(type='text', text='note')
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.ImageContentBlock(
+                                type='image', data='', mime_type='image/png', uri='https://example.com/i.png'
+                            ),
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.ImageContentBlock(type='image', data='AA==', mime_type='image/png'),
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.AudioContentBlock(type='audio', data='AA==', mime_type='audio/wav'),
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.ResourceContentBlock(
+                                type='resource_link', name='r', uri='file:///r.txt', title='R'
+                            ),
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.ResourceContentBlock(
+                                type='resource_link', name='r2', uri='file:///r2.txt'
+                            ),
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.EmbeddedResourceContentBlock(
+                                type='resource',
+                                resource=v1_schema.TextResourceContents(uri='file:///t.txt', text='txt'),
+                            ),
+                        ),
+                        v1_schema.ContentToolCallContent(
+                            type='content',
+                            content=v1_schema.EmbeddedResourceContentBlock(
+                                type='resource',
+                                resource=v1_schema.BlobResourceContents(uri='file:///b.bin', blob='AA=='),
+                            ),
+                        ),
+                        v1_schema.TerminalToolCallContent(type='terminal', terminal_id='t-ref'),
+                        v1_schema.ToolCallContentSession(type='session', session_id='sub-1'),
+                    ),
+                )
+            return None
+
+        from pydantic_ai_harness.experimental.acp import chain_presenters, default_coding_presenter
+
+        adapter = PydanticAIACPv2Agent(agent, tool_presenter=chain_presenters(presenter, default_coding_presenter))
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('go')])
+            idle = await client.wait_for_idle()
+
+        assert idle.stop_reason == 'end_turn'
+        tool_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
+
+        # Edit diff has ModifyDiffChange + git_patch, and its completion patch omits `title` and `content`.
+        edit_updates = [u for u in tool_updates if u.tool_call_id == 'c-edit']
+        assert len(edit_updates) == 2
+        assert edit_updates[0].kind == 'edit'
+        assert edit_updates[0].content is not None
+        [diff] = edit_updates[0].content
+        assert isinstance(diff, v2_schema.DiffToolCallContent)
+        assert isinstance(diff.changes[0], v2_schema.ModifyDiffChange)
+        assert diff.patch is not None and diff.patch.format == 'git_patch'
+        assert '-a = 1' in diff.patch.text and '+a = 2' in diff.patch.text
+        # Completion patch must NOT set `title` or `content` (patch semantics).
+        assert 'title' not in edit_updates[1].model_fields_set
+        assert 'content' not in edit_updates[1].model_fields_set
+        assert edit_updates[1].status == 'completed'
+
+        # Write diff has AddDiffChange + new file mode header.
+        write_start = [u for u in tool_updates if u.tool_call_id == 'c-write'][0]
+        assert write_start.content is not None
+        assert isinstance(write_start.content[0], v2_schema.DiffToolCallContent)
+        assert isinstance(write_start.content[0].changes[0], v2_schema.AddDiffChange)
+        assert write_start.content[0].patch is not None
+        assert 'new file mode 100644' in write_start.content[0].patch.text
+
+        # Custom rich preserved locations with line number and all content variants.
+        custom_start = [u for u in tool_updates if u.tool_call_id == 'c-custom'][0]
+        assert custom_start.locations is not None and custom_start.locations[0].line == 7
+        assert custom_start.content is not None and len(custom_start.content) == 10
+
+        # Retried tool reports failed status with truncated output text content.
+        retry_done = [u for u in tool_updates if u.tool_call_id == 'c-retry'][-1]
+        assert retry_done.status == 'failed'
+        assert retry_done.content is not None
+
+    async def test_shell_events_stream_v2_terminal_updates_and_base64_chunks(self) -> None:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_has_tool_return(messages):
+                yield 'all done'
+                return
+            yield {
+                0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo hi'}), tool_call_id='c-stream'),
+                1: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'false'}), tool_call_id='c-run'),
+                2: DeltaToolCall(name='custom_exec', json_args=json.dumps({}), tool_call_id='c-lazy'),
+                3: DeltaToolCall(name='custom_out', json_args=json.dumps({}), tool_call_id='c-lazy-out'),
+            }
+
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool
+        async def shell(ctx: RunContext[None], command: str) -> str:
+            await ctx.emit(CommandStartedEvent(command=command, pid=123))
+            await ctx.emit(CommandOutputEvent(text=''))  # empty ignored
+            await ctx.emit(CommandOutputEvent(text='line 1\n'))
+            await ctx.emit(CommandOutputEvent(text='line 2\n'))
+            await ctx.emit(CommandFinishedEvent(pid=123, output_path='', status_path='', exit_code=7, truncated=False))
+            return 'PID: 123'
+
+        @toolset.tool_plain
+        def run_command(command: str) -> str:
+            return 'boom\n[exit code: 2]'
+
+        @toolset.tool
+        async def custom_exec(ctx: RunContext[None]) -> str:
+            await ctx.emit(CommandStartedEvent(command='custom', pid=1))
+            await ctx.emit(CommandFinishedEvent(pid=1, output_path='', status_path='', exit_code=0, truncated=False))
+            return ''
+
+        @toolset.tool
+        async def custom_out(ctx: RunContext[None]) -> str:
+            await ctx.emit(CommandOutputEvent(text='streamed'))
+            return 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[_ToolCapability(toolset)],
+        )
+
+        adapter = PydanticAIACPv2Agent(agent)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('run')])
+            idle = await client.wait_for_idle()
+
+        assert idle.stop_reason == 'end_turn'
+        term_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate)]
+        chunks = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalOutputChunk)]
+
+        stream_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-stream']
+        assert ''.join(stream_chunks) == 'line 1\nline 2\n'
+        stream_terms = [u for u in term_updates if u.terminal_id == 'c-stream']
+        assert stream_terms[0].command == 'echo hi' and stream_terms[0].cwd == '/ws'
+        assert stream_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=7)
+
+        run_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-run']
+        assert ''.join(run_chunks) == 'boom\n[exit code: 2]'
+        run_terms = [u for u in term_updates if u.terminal_id == 'c-run']
+        assert run_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=2)
+
+        lazy_terms = [u for u in term_updates if u.terminal_id == 'c-lazy']
+        assert lazy_terms[0].command == 'custom'
+        assert lazy_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=0)
+
+        lazy_out_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-lazy-out']
+        assert ''.join(lazy_out_chunks) == 'streamed'
+
+    async def test_command_events_without_tool_call_id_are_ignored(self) -> None:
+        # Exercise the `tool_call_id is None` guards by emitting synthetic capability events directly.
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = V2WireClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        session = await adapter.new_session(cwd='/ws')
+        from pydantic_ai_harness.experimental.acp._v2_adapter import _V2TurnState  # pyright: ignore[reportPrivateUsage]
+
+        turn = _V2TurnState(
+            conn=client,
+            session_id=session.session_id,
+            cwd='/ws',
+            agent_message_id='a',
+            thought_message_id='t',
+            approval_names=frozenset(),
+        )
+        await adapter._emit_event(turn, CommandStartedEvent(command='ls', pid=1))  # pyright: ignore[reportPrivateUsage]
+        await adapter._emit_event(turn, CommandOutputEvent(text='out'))  # pyright: ignore[reportPrivateUsage]
+        await adapter._emit_event(  # pyright: ignore[reportPrivateUsage]
+            turn, CommandFinishedEvent(pid=1, output_path='', status_path='', exit_code=0, truncated=False)
+        )
+        assert client.updates == []
+
+
+class TestV2ApprovalsAndCancellation:
+    async def test_command_and_tool_call_permission_subjects_and_always_policies(self) -> None:
+        executed: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_has_tool_return(messages):
+                yield 'finished'
+                return
+            yield {
+                0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c-sh'),
+                1: DeltaToolCall(name='delete_file', json_args=json.dumps({'path': 'a.txt'}), tool_call_id='c-del'),
+            }
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain(requires_approval=True)
+        def shell(command: str) -> str:
+            executed.append(f'shell:{command}')
+            return 'ok'
+
+        @agent.tool_plain(requires_approval=True)
+        def delete_file(path: str) -> str:
+            executed.append(f'del:{path}')
+            return 'deleted'
+
+        decisions = iter(['allow_always', 'reject_always'])
+
+        def decide(req: v2_schema.RequestPermissionRequest) -> v2_schema.RequestPermissionResponse:
+            return v2_schema.RequestPermissionResponse(
+                outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id=next(decisions))
+            )
+
+        client = V2WireClient(decider=decide)
+        adapter = PydanticAIACPv2Agent(agent)
+        async with wire_v2_agent(adapter, client) as (conn, _c):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('turn 1')])
+            idle1 = await client.wait_for_idle(count=1)
+            assert idle1.stop_reason == 'end_turn'
+
+            # Second turn uses remembered always_allow / always_reject without asking again.
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('turn 2')])
+            idle2 = await client.wait_for_idle(count=2)
+            assert idle2.stop_reason == 'end_turn'
+
+        assert len(client.permission_requests) == 2
+        assert isinstance(client.permission_requests[0].subject, v2_schema.CommandPermissionSubjectVariant)
+        assert client.permission_requests[0].subject.command == 'echo ok'
+        assert isinstance(client.permission_requests[1].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert client.permission_requests[1].subject.tool_call.name == 'delete_file'
+        assert executed == ['shell:echo ok', 'shell:echo ok']
+        assert any(isinstance(u, v2_schema.RequiresActionSessionStateUpdate) for u in client.updates)
+
+    async def test_permission_cancel_and_other_outcome_and_dynamic_approval(self) -> None:
+        agent = Agent(TestModel())
+
+        @agent.tool_plain
+        def dynamic_tool() -> str:
+            raise ApprovalRequired()
+
+        # Unknown/other permission outcome treated as rejection.
+        other_client = V2WireClient(
+            decider=lambda _r: v2_schema.RequestPermissionResponse(
+                outcome=v2_schema.OtherPermissionOutcome(outcome='custom')
+            )
+        )
+        adapter = PydanticAIACPv2Agent(agent)
+        sid = await _start_v2(adapter, other_client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('go')])
+        idle = await other_client.wait_for_idle()
+        assert idle.stop_reason == 'end_turn'
+
+        # Cancelled permission outcome cancels the turn.
+        cancel_client = V2WireClient(
+            decider=lambda _r: v2_schema.RequestPermissionResponse(outcome=v2_schema.CancelledPermissionOutcome())
+        )
+        adapter2 = PydanticAIACPv2Agent(agent)
+        sid2 = await _start_v2(adapter2, cancel_client)
+        await adapter2.prompt(session_id=sid2, prompt=[_v2_text('go')])
+        idle2 = await cancel_client.wait_for_idle()
+        assert idle2.stop_reason == 'cancelled'
+
+        # Dynamic tool from a per-run Toolset (scan-invisible) gets downgraded to `pending` before asking.
+        dyn_tools = FunctionToolset[None]()
+
+        @dyn_tools.tool_plain(requires_approval=True)
+        def hidden() -> str:
+            return 'ran'
+
+        adapter3 = PydanticAIACPv2Agent(
+            Agent(TestModel()),
+            session_config=lambda _s: ACPSessionConfig(deps=None, capabilities=[Toolset(dyn_tools)]),
+        )
+        approve_client = V2WireClient()
+        sid3 = await _start_v2(adapter3, approve_client)
+        await adapter3.prompt(session_id=sid3, prompt=[_v2_text('go')])
+        idle3 = await approve_client.wait_for_idle()
+        assert idle3.stop_reason == 'end_turn'
+
+    async def test_cancel_session_and_close_session_and_aclose(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        agent = Agent(TestModel())
+
+        @agent.tool_plain
+        async def shell(command: str) -> str:
+            started.set()
+            await release.wait()
+            return 'done'  # pragma: no cover
+
+        adapter = PydanticAIACPv2Agent(agent)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        # Unknown session cancel/close are no-ops.
+        await adapter.cancel_session(session_id='unknown')
+        await adapter.close_session(session_id='unknown')
+
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('queued')])
+        await adapter.cancel_session(session_id=sid)
+        idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'cancelled'
+
+        # Cancelled execute tool call gets terminal exit_code=None and status='cancelled'.
+        term_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate)]
+        assert term_updates[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
+        tool_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
+        assert tool_updates[-1].status == 'cancelled'
+
+        # Start another slow turn and tear down via close_session / aclose.
+        started.clear()
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await adapter.close_session(session_id=sid)
+        assert adapter.session_history(sid) is None
+
+        sid2 = (await adapter.new_session(cwd='/ws')).session_id
+        started.clear()
+        await adapter.prompt(session_id=sid2, prompt=[_v2_text('three')])
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await adapter.aclose()
+        assert adapter.session_history(sid2) is None
+
+
+class TestV2ModelsAndPersistence:
+    async def test_model_selection_and_resolver(self) -> None:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'from custom'
+
+        seen: list[str] = []
+
+        def resolve(model_id: str) -> FunctionModel:
+            seen.append(model_id)
+            return FunctionModel(stream_function=stream)
+
+        store = InMemorySessionStore()
+        adapter = PydanticAIACPv2Agent(
+            Agent(TestModel(custom_output_text='default')),
+            models=['test', 'custom:m'],
+            model_resolver=resolve,
+            session_store=store,
+        )
+        client = V2WireClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        session = await adapter.new_session(cwd='/ws')
+        assert _select_option(session).current_value == 'test'
+        assert adapter.session_model_option(session.session_id) is not None
+        assert adapter.session_model_option('missing') is None
+
+        updated = await adapter.set_config_option(
+            config_id='model', session_id=session.session_id, value='custom:m', type='id'
+        )
+        assert _select_option(updated).current_value == 'custom:m'
+
+        await adapter.prompt(session_id=session.session_id, prompt=[_v2_text('hi')])
+        await client.wait_for_idle()
+        assert seen == ['custom:m']
+        assert client.texts() == 'from custom'
+
+        # Validation error branches on set_config_option.
+        with pytest.raises(RequestError) as e_missing:
+            await adapter.set_config_option(config_id='model', session_id='nope', value='test')
+        assert e_missing.value.code == -32002
+        with pytest.raises(RequestError) as e_cfg:
+            await adapter.set_config_option(config_id='theme', session_id=session.session_id, value='dark')
+        assert e_cfg.value.code == -32602
+        with pytest.raises(RequestError) as e_type:
+            await adapter.set_config_option(
+                config_id='model', session_id=session.session_id, value=True, type='boolean'
+            )
+        assert e_type.value.code == -32602
+        with pytest.raises(RequestError) as e_val:
+            await adapter.set_config_option(config_id='model', session_id=session.session_id, value='unknown')
+        assert e_val.value.code == -32602
+
+    async def test_resume_session_replay_and_patch_sanitization(self) -> None:
+        # Round-trip StoredSession through JSON to mimic a durable store that dumps None fields.
+        class _JsonMemoryStore(InMemorySessionStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self._raw: dict[str, bytes] = {}
+                self._ta = TypeAdapter(StoredSession)
+
+            async def save(self, session_id: str, session: StoredSession) -> None:
+                self._raw[session_id] = self._ta.dump_json(session)
+
+            async def load(self, session_id: str) -> StoredSession | None:
+                raw = self._raw.get(session_id)
+                return None if raw is None else self._ta.validate_json(raw)
+
+        agent = Agent(TestModel(custom_output_text='remembered'))
+
+        @agent.tool_plain
+        def shell(command: str) -> str:
+            return 'out'
+
+        store = _JsonMemoryStore()
+        adapter = PydanticAIACPv2Agent(agent, models=['test'], session_store=store)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('hello')])
+            await client.wait_for_idle()
+
+        # Resume without replay_from restores history and model without sending replay updates.
+        reopened_no_replay = V2WireClient()
+        async with wire_v2_agent(adapter, reopened_no_replay) as (conn, _c):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            res = await conn.resume_session(session_id=session.session_id, cwd='/ws')
+            assert _select_option(res).current_value == 'test'
+        assert reopened_no_replay.updates == []
+
+        # Resume with replay_from=start replays sanitized updates followed by replay_complete.
+        reopened_replay = V2WireClient()
+        async with wire_v2_agent(adapter, reopened_replay) as (conn, _c):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            await conn.resume_session(
+                session_id=session.session_id,
+                cwd='/ws',
+                replay_from=v2_schema.ReplayFromStartVariant(),
+            )
+        assert isinstance(reopened_replay.updates[0], v2_schema.UserMessageChunk)
+        assert isinstance(reopened_replay.updates[-1], v2_schema.SessionReplayComplete)
+        assert reopened_replay.texts() == '{"shell":"out"}'
+        # Completion tool_call_update must not carry explicit None fields after sanitization.
+        tool_updates = [u for u in reopened_replay.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
+        assert len(tool_updates) >= 2
+        assert 'title' not in tool_updates[-1].model_fields_set
+
+    async def test_resume_session_error_cases_and_save_failures(self, caplog: pytest.LogCaptureFixture) -> None:
+        no_store = PydanticAIACPv2Agent(Agent(TestModel()))
+        no_store.on_connect(V2WireClient())
+        await no_store.initialize(protocol_version=2, info=_CLIENT_INFO)
+        with pytest.raises(RequestError) as e_nostore:
+            await no_store.resume_session(session_id='s', cwd='/ws')
+        assert e_nostore.value.code == -32601
+
+        store = InMemorySessionStore()
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()), session_store=store)
+        adapter.on_connect(V2WireClient())
+        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        with pytest.raises(RequestError) as e_cursor:
+            await adapter.resume_session(
+                session_id='s', cwd='/ws', replay_from=v2_schema.OtherReplayFrom(type='after_message')
+            )
+        assert e_cursor.value.code == -32602
+        with pytest.raises(RequestError) as e_missing:
+            await adapter.resume_session(session_id='missing', cwd='/ws')
+        assert e_missing.value.code == -32002
+
+        class _FailingStore:
+            async def save(self, session_id: str, session: StoredSession) -> None:
+                raise OSError('disk full')
+
+            async def load(self, session_id: str) -> StoredSession | None:
+                raise OSError('corrupt')
+
+        failing = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=_FailingStore())
+        client = V2WireClient()
+        failing.on_connect(client)
+        await failing.initialize(protocol_version=2, info=_CLIENT_INFO)
+        with caplog.at_level(logging.ERROR):
+            s = await failing.new_session(cwd='/ws')
+            await failing.prompt(session_id=s.session_id, prompt=[_v2_text('hi')])
+            idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'end_turn'
+        assert 'failed to persist ACP v2 session' in caplog.text
+        with pytest.raises(RequestError) as e_load:
+            await failing.resume_session(session_id=s.session_id, cwd='/ws')
+        assert e_load.value.code == -32603
+
+    async def test_cancel_during_post_commit_save_reports_cancelled_and_keeps_history(self) -> None:
+        saving = asyncio.Event()
+
+        class _BlockingStore(InMemorySessionStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = False
+
+            async def save(self, session_id: str, session: StoredSession) -> None:
+                if self.block:
+                    self.block = False
+                    saving.set()
+                    await asyncio.Event().wait()
+                await super().save(session_id, session)
+
+        store = _BlockingStore()
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=store)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        store.block = True
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
+        await asyncio.wait_for(saving.wait(), timeout=5)
+        await adapter.cancel_session(session_id=sid)
+        idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'cancelled'
+        assert idle.usage is not None
+        assert adapter.session_history(sid)
+
+
+class TestDualStackRouterAndClientToolsetFallback:
+    async def test_acp_client_toolsets_return_none_on_v2_session(self) -> None:
+        session = ACPv2Session(
+            cwd='/ws', mcp_servers=[], client_capabilities=None, client=V2WireClient(), session_id='s1'
+        )
+        assert acp_filesystem(session) is None
+        assert acp_terminal(session) is None
+
+    async def test_dual_stack_router_negotiates_both_v1_and_v2_with_shared_session_config(self) -> None:
+        agent = Agent(TestModel(), deps_type=_SessionDeps)
+
+        @agent.tool
+        def inspect_session(ctx: RunContext[_SessionDeps]) -> str:
+            return f'{ctx.deps.cwd}:{",".join(ctx.deps.mcp_names)}'
+
+        async def session_config(session: ACPSession) -> ACPSessionConfig[_SessionDeps]:
+            return ACPSessionConfig(
+                deps=_SessionDeps(cwd=session.cwd, mcp_names=tuple(s.name for s in session.mcp_servers))
+            )
+
+        with pytest.raises(ValueError, match='mcp_capabilities requires a session_config'):
+            create_acp_router(Agent(TestModel()), mcp_capabilities=v1_schema.McpCapabilities(http=True))
+
+        router = create_acp_router(
+            agent, deps=_SessionDeps(cwd='/fallback', mcp_names=()), session_config=session_config
+        )
+
+        # v1 client negotiates protocolVersion 1
+        async with wire_router_v1(router) as (conn1, client1):
+            init1 = await conn1.initialize(protocol_version=1)
+            assert init1.protocol_version == 1
+            s1 = await conn1.new_session(
+                cwd='/v1-ws',
+                mcp_servers=[v1_schema.McpServerStdio(name='m1', command='echo', args=[], env=[])],
+            )
+            res1 = await conn1.prompt(
+                session_id=s1.session_id,
+                prompt=[v1_schema.TextContentBlock(type='text', text='go')],
+            )
+            assert res1.stop_reason == 'end_turn'
+            assert '/v1-ws:m1' in client1.texts()
+
+        # v2 client negotiates protocolVersion 2 on the same router
+        async with wire_router_v2(router) as (conn2, client2):
+            init2 = await conn2.initialize(protocol_version=2, info=_CLIENT_INFO)
+            assert init2.protocol_version == 2
+            s2 = await conn2.new_session(
+                cwd='/v2-ws',
+                mcp_servers=[
+                    v2_schema.StdioMcpServer(name='m-stdio', command='echo', args=[]),
+                    v2_schema.HttpMcpServer(name='m-http', url=AnyUrl('https://example.com/mcp')),
+                    v2_schema.AcpMcpServer(name='m-acp', server_id='srv-1'),
+                ],
+            )
+            await conn2.prompt(session_id=s2.session_id, prompt=[_v2_text('go')])
+            idle2 = await client2.wait_for_idle()
+            assert idle2.stop_reason == 'end_turn'
+            assert '/v2-ws:m-stdio,m-http,m-acp' in client2.texts()
+
+            # Unsupported OtherMcpServer is rejected on bridged v1 session_config.
+            with pytest.raises(RequestError) as exc:
+                await conn2.new_session(cwd='/v2-ws', mcp_servers=[v2_schema.OtherMcpServer(type='custom')])
+            assert exc.value.code == -32602
+
+    async def test_bridged_v1_client_raises_on_direct_v1_rpc_and_v2_session_config_works(self) -> None:
+        captured: list[ACPSession] = []
+
+        def v1_cfg(session: ACPSession) -> ACPSessionConfig[None]:
+            captured.append(session)
+            return ACPSessionConfig(deps=None)
+
+        router = create_acp_router(Agent(TestModel(custom_output_text='ok')), session_config=v1_cfg)
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            await conn.new_session(cwd='/ws')
+        assert len(captured) == 1
+        with pytest.raises(RuntimeError, match='ACP v1 client methods are unavailable'):
+            await captured[0].client.read_text_file(session_id='s', path='/ws/a.py')
+
+        # Native v2_session_config receives ACPv2Session directly.
+        seen_v2: list[ACPv2Session] = []
+        router2 = create_acp_router(
+            Agent(TestModel(custom_output_text='ok')),
+            v2_session_config=lambda s: seen_v2.append(s) or ACPSessionConfig(deps=None),
+        )
+        async with wire_router_v2(router2) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            await conn.new_session(cwd='/v2')
+        assert len(seen_v2) == 1 and seen_v2[0].cwd == '/v2'
+
+    async def test_run_acp_stdio_closes_created_v2_adapters_on_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        closed = False
+        orig_aclose = PydanticAIACPv2Agent.aclose
+
+        async def track_aclose(self: PydanticAIACPv2Agent[object, str]) -> None:
+            nonlocal closed
+            closed = True
+            await orig_aclose(self)
+
+        from acp.experimental.negotiation import AgentProtocolRouter
+
+        async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
+            v2_factory = router._v2  # pyright: ignore[reportPrivateUsage]
+            assert v2_factory is not None
+            v2_factory(None)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(PydanticAIACPv2Agent, 'aclose', track_aclose)
+        monkeypatch.setattr(AgentProtocolRouter, 'run', fake_run)
+        await run_acp_stdio(Agent(TestModel()))
+        assert closed

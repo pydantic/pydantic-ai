@@ -18,14 +18,18 @@ import os.path
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
-import acp
 from acp import schema
 
 from pydantic_ai.messages import ToolCallPart
 
 # The tool-call content variants ACP accepts on a `session/update` (inline content, a file
-# diff, or a reference to a live terminal).
-ToolCallContent = schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent
+# diff, a reference to a live terminal, or a subagent session).
+ToolCallContent = (
+    schema.ContentToolCallContent
+    | schema.FileEditToolCallContent
+    | schema.TerminalToolCallContent
+    | schema.ToolCallContentSession
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,8 +38,8 @@ class ToolCallPresentation:
 
     Mirrors the rich fields of ACP's tool-call updates. Every field is optional: a presenter
     fills in only what it knows, and the adapter defaults the title to the tool name. Build
-    `content` with ACP's helpers, e.g. `acp.tool_diff_content(path, new_text, old_text)` for a
-    file edit. Paths may be workspace-relative; the adapter makes them absolute.
+    `content` with ACP's schema types, e.g. `schema.FileEditToolCallContent(type='diff', path=..., new_text=..., old_text=...)`
+    for a file edit. Paths may be workspace-relative; the adapter makes them absolute.
     """
 
     kind: schema.ToolKind | None = None
@@ -80,7 +84,7 @@ def _present_edit(args: Mapping[str, object]) -> ToolCallPresentation | None:
     new_text = _any_str(args, 'new_text')
     if path is None or old_text is None or new_text is None:
         return None
-    diff = acp.tool_diff_content(path=path, new_text=new_text, old_text=old_text)
+    diff = schema.FileEditToolCallContent(type='diff', path=path, new_text=new_text, old_text=old_text)
     return ToolCallPresentation(kind='edit', locations=(_location(path),), content=(diff,))
 
 
@@ -93,7 +97,7 @@ def _present_write(args: Mapping[str, object]) -> ToolCallPresentation | None:
     # file) is correct. On an overwrite the prior contents are unknown from the args alone, so
     # the diff understates what is replaced -- an accepted limitation until reads route through
     # the client.
-    diff = acp.tool_diff_content(path=path, new_text=content)
+    diff = schema.FileEditToolCallContent(type='diff', path=path, new_text=content)
     return ToolCallPresentation(kind='edit', locations=(_location(path),), content=(diff,))
 
 

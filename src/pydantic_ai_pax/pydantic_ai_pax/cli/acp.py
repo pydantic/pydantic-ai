@@ -8,8 +8,11 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import acp
 from acp import schema
+from acp.agent.connection import AgentSideConnection as V1AgentSideConnection
+from acp.experimental.negotiation import AgentProtocolRouter
+from acp.experimental.v2 import schema as v2_schema
+from acp.experimental.v2.agent import AgentSideConnection as V2AgentSideConnection
 from anyio import to_thread
 from pydantic import JsonValue
 
@@ -17,7 +20,13 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    ACPv2Session,
+    PydanticAIACPAgent,
+    PydanticAIACPv2Agent,
+)
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
@@ -38,8 +47,15 @@ arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 """
 
 
+def _terminal_auth_description(name: str) -> str:
+    return (
+        f'Runs {name} --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+        f'used as PROVIDER@PROFILE:MODEL, run {name} --login PROVIDER@PROFILE in a terminal.'
+    )
+
+
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
-    """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
+    """Harness's ACP v1 adapter, offering Terminal Auth to a client that supports it.
 
     The client runs `pax acp --login` (or `pax --login`) in a terminal: the sign-in picker, which exits when done.
     Only the sign-ins kept with your credentials reach `open_stock_agent`'s models: `openai-codex`,
@@ -63,17 +79,37 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             type='terminal',
             id=TERMINAL_AUTH_ID,
             name=f'Sign in with {name}',
-            description=(
-                f'Runs {name} --login to sign in to openai-codex or github-copilot, then exits. For an API key '
-                f'used as PROVIDER@PROFILE:MODEL, run {name} --login PROVIDER@PROFILE in a terminal.'
-            ),
+            description=_terminal_auth_description(name),
+            args=TERMINAL_AUTH_ARGS,
+        )
+        return response.model_copy(update={'auth_methods': [method]})
+
+
+class PaxACPv2Agent(PydanticAIACPv2Agent[None, str]):
+    """Harness's ACP v2 adapter, offering Terminal Auth to a v2 client that supports it."""
+
+    async def initialize(
+        self,
+        protocol_version: int,
+        info: v2_schema.Implementation,
+        capabilities: v2_schema.ClientCapabilities | None = None,
+        **kwargs: object,
+    ) -> v2_schema.InitializeResponse:
+        response = await super().initialize(protocol_version, info, capabilities, **kwargs)
+        if not _runs_terminal_auth_v2(capabilities):
+            return response
+        name = command_name()
+        method = v2_schema.TerminalAuthMethod(
+            method_id=TERMINAL_AUTH_ID,
+            name=f'Sign in with {name}',
+            description=_terminal_auth_description(name),
             args=TERMINAL_AUTH_ARGS,
         )
         return response.model_copy(update={'auth_methods': [method]})
 
 
 def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
-    """Whether the client can run a terminal authentication method, so the agent may offer one.
+    """Whether the v1 client can run a terminal authentication method, so the agent may offer one.
 
     ACP's `auth.terminal` says so; clients from before it, and the ACP Registry's validator, set
     `_meta['terminal-auth']` instead.
@@ -85,8 +121,17 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
+def _runs_terminal_auth_v2(capabilities: v2_schema.ClientCapabilities | None) -> bool:
+    """Whether the v2 client can run a terminal authentication method, so the agent may offer one."""
+    if capabilities is None:
+        return False
+    if capabilities.auth is not None and capabilities.auth.terminal is not None:
+        return True
+    return (capabilities.field_meta or {}).get('terminal-auth') is True
+
+
 async def _session_config(
-    session: ACPSession, *, store: SettingsStore, global_file_paths: Sequence[str]
+    session: ACPSession | ACPv2Session, *, store: SettingsStore, global_file_paths: Sequence[str]
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
@@ -101,7 +146,10 @@ async def _session_config(
     if (notice := undecided_notice(trust)) is not None:
         print(notice, file=sys.stderr)
     if session.mcp_servers:
-        names = ', '.join(server.name for server in session.mcp_servers)
+        names = ', '.join(
+            server.type if isinstance(server, v2_schema.OtherMcpServer) else server.name
+            for server in session.mcp_servers
+        )
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None]:
@@ -179,10 +227,63 @@ async def open_acp_agent(
         )
 
 
+@asynccontextmanager
+async def open_acp_router(
+    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
+) -> AsyncGenerator[AgentProtocolRouter]:
+    """Dual-stack ACP v1/v2 router over the stock agent, open until the context exits."""
+    models = await _advertised_models(model, store=store)
+    global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
+    acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
+    v2_adapters: list[PaxACPv2Agent] = []
+    async with open_configured_stock_agent(
+        workspace=workspace,
+        model=model,
+        capabilities=[Permissions[None]('read-only')],
+        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
+        setting=acp_settings.__getitem__,
+    ) as agent:
+        agent_id = agent_name()
+        agent_version = installed().version
+
+        def build_v1(_conn: V1AgentSideConnection) -> PaxACPAgent:
+            return PaxACPAgent(
+                agent,
+                name=agent_id,
+                version=agent_version,
+                session_config=lambda session: _session_config(
+                    session, store=store, global_file_paths=global_file_paths
+                ),
+                prompt_capabilities=_PROMPT_CAPABILITIES,
+                models=models,
+                usage_limits=usage_limits,
+            )
+
+        def build_v2(_conn: V2AgentSideConnection) -> PaxACPv2Agent:
+            adapter = PaxACPv2Agent(
+                agent,
+                name=agent_id,
+                version=agent_version,
+                session_config=lambda session: _session_config(
+                    session, store=store, global_file_paths=global_file_paths
+                ),
+                prompt_capabilities=_PROMPT_CAPABILITIES,
+                models=models,
+                usage_limits=usage_limits,
+            )
+            v2_adapters.append(adapter)
+            return adapter
+
+        try:
+            yield AgentProtocolRouter(v1=build_v1, v2=build_v2)
+        finally:
+            for adapter in v2_adapters:
+                await adapter.aclose()
+
+
 async def serve_acp(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
 ) -> None:
-    """Serve the stock agent over ACP on stdin and stdout until the client disconnects."""
-    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=usage_limits) as adapter:
-        # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
-        await acp.run_agent(adapter, use_unstable_protocol=True)
+    """Serve the stock agent over dual-stack ACP v1/v2 on stdin and stdout until the client disconnects."""
+    async with open_acp_router(workspace=workspace, model=model, store=store, usage_limits=usage_limits) as router:
+        await router.run()

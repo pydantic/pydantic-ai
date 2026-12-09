@@ -389,6 +389,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> schema.NewSessionResponse:
         """Start a new session with an empty conversation history.
@@ -418,6 +420,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         session_id: str,
         mcp_servers: McpServers = None,
         additional_directories: list[str] | None = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> schema.LoadSessionResponse | None:
         """Reopen a stored session: restore its model history and replay its transcript to the client.
@@ -693,7 +697,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         # the turn, but `session/load` must rebuild the user side of the conversation too.
         # Going through `turn.updates` keeps the cancel semantics: a rolled-back turn does not
         # persist its user message either.
-        turn.updates.extend(acp.update_user_message(block) for block in prompt)
+        turn.updates.extend(
+            schema.UserMessageChunk(session_update='user_message_chunk', content=block) for block in prompt
+        )
 
         # The messages of the pass in flight, kept when a usage limit ends it (see below).
         captured: list[ModelMessage] = []
@@ -802,7 +808,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         by a usage limit); a cancelled or failed turn's transcript is never persisted.
         """
         for tool_call_id in turn.started - turn.resulted:
-            update = acp.update_tool_call(tool_call_id=tool_call_id, status='failed')
+            update = schema.ToolCallProgress(
+                session_update='tool_call_update', tool_call_id=tool_call_id, status='failed'
+            )
             if record:
                 turn.updates.append(update)
             with contextlib.suppress(Exception):
@@ -816,7 +824,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
     async def _emit_text(self, turn: _TurnState, text: str, *, thought: bool) -> None:
         """Stream text to the client as one or more chunked `session/update` notifications."""
         for chunk in chunk_text(text):
-            update = acp.update_agent_thought_text(chunk) if thought else acp.update_agent_message_text(chunk)
+            block = schema.TextContentBlock(type='text', text=chunk)
+            update: SessionUpdate = (
+                schema.AgentThoughtChunk(session_update='agent_thought_chunk', content=block)
+                if thought
+                else schema.AgentMessageChunk(session_update='agent_message_chunk', content=block)
+            )
             await self._send_update(turn, update)
 
     def _tool_call_fields(
@@ -873,7 +886,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         turn.announced_status[call.tool_call_id] = status
         await self._send_update(
             turn,
-            acp.start_tool_call(
+            schema.ToolCallStart(
+                session_update='tool_call',
                 tool_call_id=call.tool_call_id,
                 title=fields.title,
                 kind=fields.kind,
@@ -897,7 +911,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         turn.resulted.add(part.tool_call_id)
         await self._send_update(
             turn,
-            acp.update_tool_call(
+            schema.ToolCallProgress(
+                session_update='tool_call_update',
                 tool_call_id=part.tool_call_id,
                 status=status,
                 raw_output=bounded_jsonable(raw_output),
@@ -962,7 +977,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         `pending` downgrades a call announced as running that paused for approval after all;
         `in_progress` promotes an approved call, just before it executes.
         """
-        await self._send_update(turn, acp.update_tool_call(tool_call_id=tool_call_id, status=status))
+        await self._send_update(
+            turn,
+            schema.ToolCallProgress(session_update='tool_call_update', tool_call_id=tool_call_id, status=status),
+        )
 
     def _static_toolsets(self, config: ACPSessionConfig[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
         """The toolsets visible without a live run context: agent, session, and statically-contributed.
@@ -1066,9 +1084,34 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self,
         cwd: str | None = None,
         cursor: str | None = None,
+        archived: Literal['exclude', 'include', 'only'] | str | None = None,
         **kwargs: object,
     ) -> schema.ListSessionsResponse:
         raise acp.RequestError.method_not_found('session/list')
+
+    async def delete_session(self, session_id: str, **kwargs: object) -> schema.DeleteSessionResponse:
+        raise acp.RequestError.method_not_found('session/delete')
+
+    async def archive_session(self, session_id: str, **kwargs: object) -> schema.ArchiveSessionResponse:
+        raise acp.RequestError.method_not_found('session/archive')
+
+    async def unarchive_session(self, session_id: str, **kwargs: object) -> schema.UnarchiveSessionResponse:
+        raise acp.RequestError.method_not_found('session/unarchive')
+
+    async def session_status(self, session_id: str, **kwargs: object) -> schema.SessionStatusResponse:
+        raise acp.RequestError.method_not_found('session/status')
+
+    async def session_options(
+        self,
+        cwd: str,
+        additional_directories: list[str] | None = None,
+        session_id: str | None = None,
+        **kwargs: object,
+    ) -> schema.SessionOptionsResponse:
+        raise acp.RequestError.method_not_found('session/options')
+
+    async def set_session_title(self, session_id: str, title: str, **kwargs: object) -> schema.SetSessionTitleResponse:
+        raise acp.RequestError.method_not_found('session/set_title')
 
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: object
@@ -1079,8 +1122,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> schema.ForkSessionResponse:
         raise acp.RequestError.method_not_found('session/fork')
@@ -1091,9 +1137,43 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> schema.ResumeSessionResponse:
         raise acp.RequestError.method_not_found('session/resume')
+
+    async def logout(self, **kwargs: object) -> schema.LogoutResponse:
+        raise acp.RequestError.method_not_found('logout')
+
+    async def auth_status(self, **kwargs: object) -> schema.AuthStatusResponse:
+        raise acp.RequestError.method_not_found('auth/status')
+
+    async def list_providers(self, **kwargs: object) -> schema.ListProvidersResponse:
+        raise acp.RequestError.method_not_found('providers/list')
+
+    async def set_provider(
+        self,
+        provider_id: str,
+        api_type: Literal['anthropic', 'openai', 'azure', 'vertex', 'bedrock'] | str,
+        base_url: str,
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> schema.SetProviderResponse:
+        raise acp.RequestError.method_not_found('providers/set')
+
+    async def disable_provider(self, provider_id: str, **kwargs: object) -> schema.DisableProviderResponse:
+        raise acp.RequestError.method_not_found('providers/disable')
+
+    async def notify_mcp(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, object] | None = None,
+        **kwargs: object,
+    ) -> None:
+        return None
 
     async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
         raise acp.RequestError.method_not_found(method)
