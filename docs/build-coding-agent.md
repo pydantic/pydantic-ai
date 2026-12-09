@@ -43,7 +43,7 @@ Give it a real task, such as "Find out why `tests/test_parser.py` fails, fix the
 - `shell` for commands. A command still running after 270 seconds keeps running in the background, so the agent can start a server or a long test run and check on it.
 - `delegate_task` to hand a self-contained sub-task to a fresh run of the same agent.
 
-It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions, clears old tool results as the context fills up, caps oversized tool output, repairs malformed tool arguments, steers the model out of loops, has it answer on the last request a usage limit allows, and turns on prompt caching. The [Coder page](harness/coder.md) documents every tool and default.
+It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions (with operator authority, so only point it at a checkout you trust; `LocalWorkspace('.', authority='none')` treats the files as plain data), clears old tool results as the context fills up, caps oversized tool output, repairs malformed tool arguments, steers the model out of loops, has it answer on the last request a usage limit allows, and turns on prompt caching. The [Coder page](harness/coder.md) documents every tool and default.
 
 ## Take it apart
 
@@ -102,19 +102,10 @@ Each change below works on the `Coder` agent and on the taken-apart one alike, b
 Capabilities compose, so adding behavior means adding entries to the list:
 
 ```python
-import asyncio
-
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai_harness import GuardrailResult, Planning, Skills, ToolGuardrail
+from pydantic_ai_harness import Permissions, Planning, Skills
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.guardrails import ToolCallInfo
-
-
-async def confirm_command(call: ToolCallInfo) -> GuardrailResult:
-    answer = await asyncio.to_thread(input, f'Run {call.args["command"]!a}? [y/N] ')
-    return GuardrailResult.allow() if answer == 'y' else GuardrailResult.block('The user declined this command.')
-
 
 agent = Agent(
     '{{ anthropic:large }}',
@@ -124,14 +115,14 @@ agent = Agent(
         Coder(),
         Planning(),  # a task plan the model keeps current
         Skills('.agents/skills'),  # SKILL.md procedures, loaded when relevant
-        ToolGuardrail(guard=confirm_command, tools=['shell']),  # ask before every command
+        Permissions('auto'),  # ask before risky commands like `git push` or `rm -rf`
     ],
 )
 ```
 
 - [Planning](harness/planning.md) gives the model a plan it writes and updates as it works, and reminds it of the plan as the conversation grows.
 - [Skills](harness/skills.md) reads [Agent Skills](https://agentskills.io/specification) (`SKILL.md` files) from a directory in the workspace, here `.agents/skills`, and loads each one only when the model asks for it. A missing directory is skipped by default, so the agent starts before you have written any skills. Install the `skills` extra.
-- [Guardrails](harness/guardrails.md) check tool calls before they run. This one asks you in the terminal before each call to the `shell` tool, including calls from the agent's delegates, which run with the same capabilities. File edits and other tools, like the `run_tests` tool below, need guardrails of their own if you want to approve them too. To decide on a server or in a queue instead, return `GuardrailResult.approve()` and the run ends with [deferred tool requests](deferred-tools.md#human-in-the-loop-tool-approval) you answer later. To let a second model approve the harmless calls first, add [Approval Reviewer](harness/approval-reviewer.md).
+- [Permissions](harness/permissions.md) holds risky commands for a person to approve; `'read-only'` asks before every file write and command. Pax and ACP editors show the approval prompts; from your own code, the run ends with [deferred tool requests](deferred-tools.md#human-in-the-loop-tool-approval) you answer, or add `approval_ask` to ask inside the run. For checks of your own, use a [ToolGuardrail](harness/guardrails.md) that returns `GuardrailResult.approve()`; to let a second model approve the harmless calls first, add [Approval Reviewer](harness/approval-reviewer.md).
 
 Other capabilities slot in the same way: [Memory](harness/memory.md) across sessions, [Web Search](capabilities/web-search.md) and [Web Fetch](capabilities/web-fetch.md) for documentation, [summarizing compaction](harness/compaction.md) for very long conversations (`Coder` alone only clears old tool results), and [Spend Limits](harness/spend.md). The [capability index](harness/index.md#capabilities) lists all of them.
 
@@ -168,7 +159,7 @@ from pydantic_ai_harness.modal_sandbox import ModalSandbox
 agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[ModalSandbox(), Coder()])
 ```
 
-A cloud sandbox starts empty: have the agent clone your repository, or bake your code into the sandbox image. Unlike the Docker example, `ModalSandbox()` can reach the internet; to keep your code from leaving, block the network as the [Modal page](harness/modal-sandbox.md) shows. Install the `modal` extra and set up Modal's credentials first; each sandbox page lists its own extra. [Workspaces](workspace.md) explains how a sandbox is created, reused across runs, shared with another agent, and cleaned up.
+A cloud sandbox starts empty: have the agent clone your repository, or bake your code into the sandbox image. Unlike the Docker example, `ModalSandbox()` can reach the internet; block its network as the [Modal page](harness/modal-sandbox.md) shows. That only stops the sandbox's own connections: file contents and command output still go to your model provider as tool results. Install the `modal` extra and set up Modal's credentials first; each sandbox page lists its own extra. [Workspaces](workspace.md) explains how a sandbox is created, reused across runs, shared with another agent, and cleaned up.
 
 ### Use a different model
 
@@ -182,7 +173,7 @@ from pydantic_ai_harness.coder import Coder
 agent = Agent('{{ openai:large }}', name='coder', capabilities=[LocalWorkspace('.'), Coder()])
 ```
 
-Models differ in how well they edit code and check their own work, so try a few on your own tasks. To pick the model per run, leave it off the agent and pass `model=` to `run()`, or let users choose one in the [CLI](cli.md) or [web UI](web.md). [Model Fallback](capabilities/model-fallback.md) moves to another model when a request fails.
+Models differ in how well they edit code and check their own work, so try a few on your own tasks. To pick the model per run, leave it off the agent and pass `model=` to `run()`, or let users choose one in [Pax](harness/pax.md) (`pax --agent coding_agent:agent --web` in the browser). [Model Fallback](capabilities/model-fallback.md) moves to another model when a request fails.
 
 ### Add your own tool
 
@@ -307,7 +298,7 @@ agent = Agent(
 )
 ```
 
-The capability alone does not make a run durable: the run has to execute inside a Temporal workflow your worker runs, as the [Temporal guide](durable_execution/temporal.md) shows. A resumed run picks up after its last completed step, so the workspace has to survive too, and commands that already ran are not undone. `Coder` also works under DBOS and Prefect; the [workspace guide](workspace.md#harness-workspace-capabilities) lists what each engine supports. Without a workflow engine, [Step Persistence](harness/step-persistence.md) saves a snapshot after every step, so you can resume or fork a run later.
+The capability alone does not make a run durable: the run has to execute inside a Temporal workflow your worker runs, as the [Temporal guide](durable_execution/temporal.md) shows. A resumed run picks up after its last completed step, so the workspace has to survive too, and commands that already ran are not undone. Workflow history keeps the model messages and tool results, including source the agent read and command output, so restrict who can read it and set an encrypting [payload codec](https://docs.temporal.io/payload-codec) for sensitive projects. `Coder` also works under DBOS and Prefect; the [workspace guide](workspace.md#harness-workspace-capabilities) lists what each engine supports. Without a workflow engine, [Step Persistence](harness/step-persistence.md) saves a snapshot after every step, so you can resume or fork a run later.
 
 ## See what it did
 
