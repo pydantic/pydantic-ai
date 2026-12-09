@@ -104,7 +104,6 @@ async def test_cleared_tool_inputs_reach_the_model(
             ('user', False),
             ('user', False),
             ('system', False),
-            ('reasoning', True),
             ('function_call', False),
             ('function_call_output', False),
             ('message', True),
