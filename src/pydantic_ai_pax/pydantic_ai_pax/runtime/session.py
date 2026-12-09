@@ -646,20 +646,21 @@ def personal_files_authority(
 
 
 def _reaches_into(path: str, folder: Path) -> bool:
-    """Whether `path`, as written or where its links lead, is in `folder`."""
-    expanded = Path(path).expanduser()
-    # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
-    with suppress(OSError, RuntimeError):
-        expanded = expanded.resolve()
-    return any(_within(candidate, folder) for candidate in (expanded, Path(path).expanduser()))
-
-
-def _within(path: Path, folder: Path) -> bool:
-    """Whether `path` is in `folder`, also when only their case differs, as it may not on a case-insensitive filesystem.
-
-    Conservative: a case-folded overlap counts, so a folder you rejected is never beaten by a longer spelling of it.
-    """
-    return path.is_relative_to(folder) or PurePath(str(path).casefold()).is_relative_to(str(folder).casefold())
+    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
+    written = Path(path).expanduser()
+    # The workspace collapses `..` before following links, while `resolve` follows them first: check both readings.
+    normalized = Path(os.path.normpath(written))
+    candidates = [written, normalized]
+    for candidate in (written, normalized):
+        # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
+        with suppress(OSError, RuntimeError):
+            candidates.append(candidate.resolve())
+    # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
+    # rejected is never beaten by a longer spelling of it.
+    return any(
+        candidate.is_relative_to(folder) or PurePath(str(candidate).casefold()).is_relative_to(str(folder).casefold())
+        for candidate in candidates
+    )
 
 
 _MAX_SUBMODULES = 1000

@@ -42,6 +42,22 @@ async def open_configured_stock_agent(
     setting: Callable[[str], JsonValue] | None = None,
 ) -> AsyncGenerator[Agent[None, str]]:
     """Open Pax's stock coding agent with an optional host-setting reader for internal callers such as `pax acp`."""
+    async with open_stock_agent_plugins(
+        workspace=workspace, model=model, capabilities=capabilities, plugin_settings=plugin_settings, setting=setting
+    ) as (agent, _):
+        yield agent
+
+
+@asynccontextmanager
+async def open_stock_agent_plugins(
+    *,
+    workspace: str | Path,
+    model: Model | str | None = None,
+    capabilities: Sequence[AgentCapability[None]] = (),
+    plugin_settings: Mapping[str, Mapping[str, JsonValue]] | None = None,
+    setting: Callable[[str], JsonValue] | None = None,
+) -> AsyncGenerator[tuple[Agent[None, str], SessionPlugins[None]]]:
+    """`open_configured_stock_agent`'s agent, with the plugins it loaded, for a caller that reads their settings."""
     from pydantic_ai_pax.models.model_settings import default_model_settings
 
     stock = {plugin.id: plugin for plugin in STOCK_PLUGINS if plugin.id in ('coder', 'repo_context', 'compaction')}
@@ -104,7 +120,7 @@ async def open_configured_stock_agent(
                     model=model if isinstance(model, str) else None,
                 )
                 async with agent:
-                    yield agent
+                    yield agent, loader
                 reason = 'exit'
             finally:
                 with CancelScope(shield=True):

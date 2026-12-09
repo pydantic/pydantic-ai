@@ -25,7 +25,7 @@ from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.runtime.session import local_workspace, set_folder_authority, workspace_path_authority
-from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
+from pydantic_ai_pax.runtime.stock_agent import open_stock_agent_plugins
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
@@ -87,7 +87,7 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
 
 
 async def _session_config(
-    session: ACPSession, *, store: SettingsStore, global_file_paths: Sequence[str]
+    session: ACPSession, *, store: SettingsStore, global_file_paths: Sequence[str], coder: CoderSettings
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
@@ -107,7 +107,7 @@ async def _session_config(
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None]:
         # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt. Your own files, from
-        # the stock `coder` settings `open_stock_agent` loads, stay `'operator'` in an untrusted folder unless one holds them.
+        # the settings of the `coder` plugin the agent loaded, stay `'operator'` in an untrusted folder unless one holds them.
         path_authority = await to_thread.run_sync(
             lambda: workspace_path_authority(
                 global_file_paths,
@@ -115,7 +115,7 @@ async def _session_config(
                 working_dir=folder,
                 authority=trust.authority,
                 trust=trust,
-                operator_paths=operator_paths(CoderSettings(), home=Path.home()),
+                operator_paths=operator_paths(coder, home=Path.home()),
             )
         )
         # For `folder_authority` and Review, as `Session` sets it in the terminal.
@@ -167,19 +167,22 @@ async def open_acp_agent(
     models = await _advertised_models(model, store=store)
     global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
-    async with open_configured_stock_agent(
+    async with open_stock_agent_plugins(
         workspace=workspace,
         model=model,
         capabilities=[Permissions[None]('read-only')],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
-    ) as agent:
+    ) as (agent, plugins):
+        coder = plugins.loaded_settings(CoderSettings) or CoderSettings()
         yield PaxACPAgent(
             agent,
             # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
             name=agent_name(),
             version=installed().version,
-            session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            session_config=lambda session: _session_config(
+                session, store=store, global_file_paths=global_file_paths, coder=coder
+            ),
             prompt_capabilities=_PROMPT_CAPABILITIES,
             models=models,
             usage_limits=usage_limits,

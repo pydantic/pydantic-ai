@@ -1,6 +1,7 @@
 """Your own home files keep `'operator'` authority in a folder you do not trust."""
 
 import io
+import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
@@ -25,11 +26,13 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, collect
-from pydantic_ai_pax.runtime.session import Session, personal_files_authority, workspace_path_authority
+from pydantic_ai_pax.runtime.session import Session, personal_files_authority
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import wire_agent
+
+pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
 
 
 def write_skill(library: Path, name: str, description: str) -> None:
@@ -59,7 +62,14 @@ def repo(home: Path) -> Path:
 
 
 async def run_in(
-    repo: Path, *, trusted: bool, decided_for: Path | None = None, untrusted: Sequence[str] = ()
+    repo: Path,
+    *,
+    trusted: bool,
+    decided_for: Path | None = None,
+    untrusted: Sequence[str] = (),
+    coder_settings: dict[str, JsonValue] | None = None,
+    global_files: Sequence[str] = (),
+    probe: AbstractCapability[None] | None = None,
 ) -> tuple[list[ModelMessage], str]:
     """Run once in `repo` with the coder and repo_context plugins: the messages the run kept, and the instructions."""
     instructions: list[str] = []
@@ -78,18 +88,20 @@ async def run_in(
             workspace=lambda: repo,
         )
 
-    coder = CoderPlugin[None].from_host(host('coder', repo_context=False, sub_agents=False))
+    settings: dict[str, JsonValue] = {'repo_context': False, 'sub_agents': False, **(coder_settings or {})}
+    coder = CoderPlugin[None].from_host(host('coder', **settings))
     await coder.prepare()
     repo_context = RepoContextPlugin[None].from_host(host('repo_context'))
     session = Session(
         create_stock_agent(FunctionModel(stream_function=stream)),
         deps=None,
-        plugins=[*collect(coder).capabilities, *collect(repo_context).capabilities],
+        plugins=[*collect(coder).capabilities, *collect(repo_context).capabilities, *([probe] if probe else [])],
         workspace=repo,
     )
     session.trust = WorkspaceTrust(scope=trust_scope(repo), trusted=trusted, decided_for=decided_for)
-    session.operator_paths = lambda: operator_paths(CoderSettings(), home=Path.home())
+    session.operator_paths = lambda: operator_paths(CoderSettings.model_validate(settings), home=Path.home())
     session.untrusted_paths = lambda: untrusted
+    session.global_instruction_files = lambda: global_files
     result = await session.prompt('go')
     return result.all_messages(), instructions[0]
 
@@ -108,6 +120,21 @@ async def test_a_link_from_your_home_into_a_rejected_checkout_does_not_keep_its_
     _, instructions = await run_in(checkout, trusted=False)
 
     assert 'Checkout sentinel.' not in instructions
+
+
+async def test_a_skills_folder_that_leads_into_a_rejected_checkout_is_the_checkouts(home: Path) -> None:
+    """A `~` skills folder written with a link and `..` that the workspace reads inside the checkout is the checkout's."""
+    checkout = home / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    write_skill(checkout / 'skills', 'theirs', 'Their skill.')
+    (home / 'elsewhere' / 'nested').mkdir(parents=True)
+    (home / 'link').symlink_to(home / 'elsewhere' / 'nested')
+
+    _, instructions = await run_in(
+        checkout, trusted=False, coder_settings={'skill_folders': ['~/link/../checkout/skills']}
+    )
+
+    assert '- theirs: Their skill.' not in instructions
 
 
 async def test_a_rejected_parent_outside_git_does_not_keep_your_skills_folder_yours(home: Path) -> None:
@@ -209,6 +236,7 @@ async def test_a_trusted_folder_is_unchanged(repo: Path) -> None:
 
 
 def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction_files(home: Path) -> None:
+    """Unit-tested: a run shows the level of one path at a time, not the whole list `operator_paths` builds, in order."""
     settings = CoderSettings(
         skill_folders=['.agents/skills', '~/.claude/skills', '/opt/skills'],
         agent_folders=['reviewers', '~/my-agents', 'elsewhere/agents'],
@@ -234,7 +262,7 @@ async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: P
         project=ProjectSettings(),
         console=Console(file=io.StringIO()),
         store=SettingsStore(tmp_path / 'settings.db'),
-        builtin_plugins=[coder.model_copy(update={'settings': {'skill_folders': ['~/skills']}})],
+        builtin_plugins=[coder.model_copy(update={'settings': {**coder.settings, 'skill_folders': ['~/skills']}})],
     )
     # Before the plugin loads, the stock settings name the folders.
     assert f'{home}/.agents/skills' in shell.session.operator_paths()
@@ -243,10 +271,17 @@ async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: P
         entry = next(entry for entry in shell.loader.entries() if entry.name == 'coder')
         assert entry.error is None
         assert entry.loaded is not None
-        assert shell.session.operator_paths() == [f'{home}/skills', f'{home}/AGENTS.md', f'{home}/CLAUDE.md']
+        # The stock `agent_folders=['agents']` names your personal agent folders too.
+        loaded = [
+            f'{home}/skills',
+            *(f'{home}/{prefix}/agents' for prefix in ('.agents', '.claude', '.codex')),
+            f'{home}/AGENTS.md',
+            f'{home}/CLAUDE.md',
+        ]
+        assert shell.session.operator_paths() == loaded
         # `/plugins reload` imports the module again, which defines `CoderSettings` again: the folders stay the same.
         await shell.loader.reload('coder')
-        assert shell.session.operator_paths() == [f'{home}/skills', f'{home}/AGENTS.md', f'{home}/CLAUDE.md']
+        assert shell.session.operator_paths() == loaded
     finally:
         await shell.close('exit')
 
@@ -296,7 +331,8 @@ async def test_the_shell_gives_your_home_files_operator_authority_in_an_untruste
         instructions.append(info.instructions or '')
         yield 'done'
 
-    probe = AuthorityProbe(home / 'AGENTS.md', home / 'projects' / 'AGENTS.md', repo / 'AGENTS.md')
+    agent = home / '.agents' / 'agents' / 'helper.md'
+    probe = AuthorityProbe(home / 'AGENTS.md', agent, home / 'projects' / 'AGENTS.md', repo / 'AGENTS.md')
     builtins = [plugin for plugin in DEFAULT_PLUGINS if plugin.id in ('coder', 'repo_context')]
     shell = create_shell(
         Agent(FunctionModel(stream_function=stream)),
@@ -321,6 +357,7 @@ async def test_the_shell_gives_your_home_files_operator_authority_in_an_untruste
 
     assert probe.seen == {
         home / 'AGENTS.md': 'operator',
+        agent: 'operator',
         home / 'projects' / 'AGENTS.md': 'none',
         repo / 'AGENTS.md': 'none',
     }
@@ -355,6 +392,26 @@ async def test_pax_acp_keeps_your_home_files_yours_in_an_untrusted_folder(repo: 
     assert 'Repository sentinel.' not in instructions
     assert '- theirs: Their skill.' not in instructions
     assert 'Between sentinel.' not in instructions
+
+
+async def test_pax_acp_keeps_your_home_agent_folders_yours_in_an_untrusted_folder(
+    repo: Path, home: Path, tmp_path: Path
+) -> None:
+    """`pax acp` reads your own files from the stock `coder` it loads, whose `agent_folders` name `~/.agents/agents`."""
+    agents = home / '.agents' / 'agents'
+    probe = AuthorityProbe(agents / 'helper.md', repo / 'AGENTS.md')
+    acp_session = ACPSession(
+        cwd=str(repo), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
+    )
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=repo, model=TestModel(), store=store, usage_limits=UsageLimits()) as adapter:
+        assert adapter._session_config is not None  # pyright: ignore[reportPrivateUsage]
+        config = await adapter._session_config(acp_session)  # pyright: ignore[reportPrivateUsage]
+    assert config.capabilities is not None
+
+    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*config.capabilities, probe])
+
+    assert probe.seen == {agents / 'helper.md': 'operator', repo / 'AGENTS.md': 'none'}
 
 
 async def test_pax_acp_trusts_the_whole_folder_you_trusted(repo: Path, tmp_path: Path) -> None:
@@ -403,19 +460,13 @@ async def test_an_untrusted_path_in_another_case_still_caps_your_skills_folder(r
     assert 'Home sentinel.' in instructions
 
 
-def test_an_untrusted_path_inside_your_skills_folder_is_the_longer_match(repo: Path, home: Path) -> None:
+async def test_an_untrusted_path_inside_your_skills_folder_is_the_longer_match(repo: Path, home: Path) -> None:
     skills = home / '.agents' / 'skills'
-    paths = workspace_path_authority(
-        [],
-        [str(skills / 'thirdparty')],
-        working_dir=repo,
-        authority='none',
-        trust=WorkspaceTrust(scope=trust_scope(repo), trusted=False),
-        operator_paths=[str(skills)],
-    )
+    probe = AuthorityProbe(skills / 'mine' / 'SKILL.md', skills / 'thirdparty' / 'SKILL.md')
 
-    assert paths is not None
-    assert (paths[str(skills)], paths[str(skills / 'thirdparty')]) == ('operator', 'none')
+    await run_in(repo, trusted=False, untrusted=[str(skills / 'thirdparty')], probe=probe)
+
+    assert probe.seen == {skills / 'mine' / 'SKILL.md': 'operator', skills / 'thirdparty' / 'SKILL.md': 'none'}
 
 
 async def test_a_forked_session_keeps_exactly_its_parents_home_files(tmp_path: Path, repo: Path, home: Path) -> None:
@@ -452,7 +503,7 @@ async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Pa
     acp_session = ACPSession(
         cwd=str(repo), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
     )
-    config = await _session_config(acp_session, store=store, global_file_paths=())
+    config = await _session_config(acp_session, store=store, global_file_paths=(), coder=CoderSettings())
     probe = AuthorityProbe(home / 'AGENTS.md')
     assert config.capabilities is not None
     capabilities: list[AgentCapability[None]] = [*config.capabilities, probe]
@@ -463,3 +514,23 @@ async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Pa
     store.set('workspace.untrusted_paths', ['~/AGENTS.md'])
     await agent.run('two', capabilities=capabilities)
     assert probe.seen[home / 'AGENTS.md'] == 'none'
+
+
+async def test_a_global_file_linked_into_an_untrusted_folder_is_the_folders(repo: Path, home: Path) -> None:
+    """A `repo_context.global_file_paths` entry that links into the folder you rejected doesn't raise its file."""
+    (home / 'global.md').symlink_to(repo / 'AGENTS.md')
+    probe = AuthorityProbe(home / 'global.md')
+
+    await run_in(repo, trusted=False, global_files=[str(home / 'global.md')], probe=probe)
+
+    assert probe.seen == {home / 'global.md': 'none'}
+
+
+async def test_your_global_files_stay_yours_when_you_open_your_home_folder(home: Path) -> None:
+    """Opening home untrusted keeps a global instruction file in it yours, though it is inside the folder."""
+    (home / 'global.md').write_text('Global sentinel.')
+    probe = AuthorityProbe(home / 'global.md')
+
+    await run_in(home, trusted=False, global_files=[str(home / 'global.md')], probe=probe)
+
+    assert probe.seen == {home / 'global.md': 'operator'}
