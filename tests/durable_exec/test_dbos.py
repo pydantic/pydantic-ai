@@ -228,6 +228,7 @@ from .preamble_text import (
     run_and_stream,
 )
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
+from .withdrawn_tool import spent_returns, withdrawn_tool_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -1158,6 +1159,73 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert handled.count('model_response_rejected') == 1
     # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
     assert [event.event_kind for event in _rejection_events] == handled
+
+
+_withdrawn_tool_agent = withdrawn_tool_agent('withdrawn_tool_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker refuses a call to a tool a `before_model_request` hook left out.
+
+    A workflow recorded before ran that call, so recovering it under this code must run it too. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe another
+    step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def withdrawn_tool_workflow() -> list[str]:
+        return await spent_returns(_withdrawn_tool_agent)
+
+    with SetWorkflowID(workflow_id):
+        returns = await withdrawn_tool_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert returns == ['used up', "Tool 'spent' is no longer available, so it wasn't run."]
+        assert steps == snapshot(
+            [
+                'withdrawn_tool_agent__model.request',
+                'withdrawn_tool_agent__model.request',
+                'DBOS.patch-pydantic_ai:refuse_calls_to_withdrawn_tools',
+                'withdrawn_tool_agent__model.request',
+            ]
+        )
+    else:
+        assert returns == ['used up', 'used up']
+        assert steps == snapshot(
+            [
+                'withdrawn_tool_agent__model.request',
+                'withdrawn_tool_agent__model.request',
+                'withdrawn_tool_agent__model.request',
+            ]
+        )
+
+
+async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """Outside a workflow nothing was recorded, so the call is refused without a patch probe."""
+    assert await spent_returns(_withdrawn_tool_agent) == [
+        'used up',
+        "Tool 'spent' is no longer available, so it wasn't run.",
+    ]
 
 
 _streamed_deferred_call_agent = streamed_deferred_call_agent('streamed_deferred_call_agent', DBOSDurability())

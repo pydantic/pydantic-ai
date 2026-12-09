@@ -252,6 +252,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_calls_to_withdrawn_tools(ctx)
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (

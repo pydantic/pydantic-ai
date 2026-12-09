@@ -572,6 +572,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return True
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a call to a tool history records as withdrawn is refused even though the tool is still defined.
+
+        Asked only for such a tool, like one a `before_model_request` hook left out of the request. A durability
+        capability answers `False` for a run its engine recorded running that call, so the run replays as recorded.
+        """
+        return True
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         """Whether this capability (or any sub-capability) overrides wrap_run_event_stream."""

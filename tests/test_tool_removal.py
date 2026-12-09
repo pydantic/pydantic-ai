@@ -261,6 +261,37 @@ async def test_refusals_of_a_withdrawn_tool_count_against_its_retries_after_the_
         await _prepare_tools_agent(FunctionModel(Script(['spent'] * 4)), UsedUp()).run('go')
 
 
+@dataclass
+class _ReplayGate(AbstractCapability[None]):
+    """Answers for a durable engine whether to refuse a call to a still-defined withdrawn tool, and counts the asks."""
+
+    refuses: bool
+    asked: int = 0
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[None]) -> bool:
+        self.asked += 1
+        return self.refuses
+
+
+@pytest.mark.parametrize('refuses', [True, False], ids=['patched', 'recorded before the patch'])
+@pytest.mark.parametrize('make_agent', CAUSES)
+async def test_a_durable_replay_gates_only_the_refusal_of_a_still_defined_tool(
+    make_agent: Callable[[Any, UsedUp], Agent[None, str]], refuses: bool
+):
+    """Only a call to a tool that's still defined asks the gate, and it runs where the gate says it was recorded running.
+
+    Only a `before_model_request` hook leaves a still-defined tool out: a call to it used to run, so a durable
+    history recorded then has the tool's unit, and the engine's patch marker keeps it replaying that way. A tool
+    the other causes withdrew is gone, so a call to it was never run and nothing is asked.
+    """
+    gate = _ReplayGate(refuses)
+    result = await make_agent(FunctionModel(Script(['spent', 'spent'])), UsedUp()).run('go', capabilities=[gate])
+    still_defined = make_agent is _request_hook_agent
+    assert gate.asked == (1 if still_defined else 0)
+    second = _REFUSAL if refuses or not still_defined else 'used up'
+    assert _returns(result.all_messages(), 'spent') == ['used up', second]
+
+
 async def test_removal_is_streamed_as_an_event():
     """A UI that rebuilds history from the event stream gets the removal too."""
 

@@ -417,6 +417,14 @@ class _ToolUnavailable(ModelRetry):
         self.tool = tool
 
 
+class _ToolWithdrawn(_ToolUnavailable):
+    """A `_ToolUnavailable` refusing a call to a tool that history records as withdrawn.
+
+    Distinct so `validate_tool_call` can let a durable engine run the call as it recorded it before the refusal existed,
+    when the tool is still defined (`AbstractCapability._refuses_calls_to_withdrawn_tools`).
+    """
+
+
 class _ValidationDeferral(Exception):
     """Internal signal that validation requested approval for or deferred the tool call.
 
@@ -966,7 +974,7 @@ class ToolManager(Generic[AgentDepsT]):
         # Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it
         # is refused even where a `before_model_request` hook only left it out of the request.
         if name in removed_tool_names(self.ctx.messages):
-            raise _ToolUnavailable(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
+            raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
@@ -980,6 +988,19 @@ class ToolManager(Generic[AgentDepsT]):
                 msg = 'No tools available.'
             raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}')
         return name, tool
+
+    async def _resolve_called_tool(self, call: ToolCallPart) -> tuple[str, ToolsetTool[AgentDepsT]]:
+        """`_resolve_tool`, except that a still-defined withdrawn tool resolves where the root capability says the run recorded calling it."""
+        try:
+            return self._resolve_tool(call)
+        except _ToolWithdrawn as e:
+            # Asked only for a tool that's still defined, so a durable engine probes its patch marker only where the
+            # refusal is new: a call to a tool that's gone was never run.
+            if e.tool is None or self.root_capability is None or self.ctx is None:
+                raise
+            if await self.root_capability._refuses_calls_to_withdrawn_tools(self.ctx):  # pyright: ignore[reportPrivateUsage]
+                raise
+            return call.tool_name, e.tool
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:
         """Why this tool cannot be called yet, or `None` when it is available.
@@ -1133,7 +1154,7 @@ class ToolManager(Generic[AgentDepsT]):
         call = self._with_tool_kind_and_visibility(call, approved=approved)
 
         try:
-            _name, tool = self._resolve_tool(call)
+            _name, tool = await self._resolve_called_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
             validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
             return self._make_validation_success(call, tool, ctx, validated_args)

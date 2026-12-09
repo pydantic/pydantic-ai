@@ -58,6 +58,7 @@ from ._external_events import DBOSExternalEventWaiter
 from ._function_toolset import (
     ToolInstanceDefaultsGateToolset,
     patch_child_workflow_usage,
+    refuses_calls_to_withdrawn_tools,
     rolls_up_child_workflow_usage,
 )
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
@@ -283,6 +284,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe
             # finds that step at this position, so it takes the same branch.
             return False
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or await refuses_calls_to_withdrawn_tools()
 
     @property
     def in_durable_unit(self) -> bool:

@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 from dbos import DBOS
 from dbos._error import DBOSPatchNondeterminismError
 
-from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH
+from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH, REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
@@ -106,3 +106,17 @@ def workflow_context() -> DBOSContext:
     context = get_local_dbos_context()
     assert context is not None
     return context
+
+
+_withdrawn_tool_refusal_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = WeakKeyDictionary()
+"""Each workflow execution's `DBOS.patch_async()` result for refusing a call to a still-defined withdrawn tool."""
+
+
+async def refuses_calls_to_withdrawn_tools() -> bool:
+    """Probe the marker for refusing a call to a still-defined tool history records as withdrawn, once per workflow execution.
+
+    Probed when the refusal would first apply, while a response's calls are validated before any of them runs. A
+    probe another step interrupts records nothing, so the workflow runs the call as it did before the patch.
+    """
+    await _patch_once(_withdrawn_tool_refusal_patched, REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH)
+    return _withdrawn_tool_refusal_patched.get(workflow_context()) is True
