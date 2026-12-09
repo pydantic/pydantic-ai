@@ -96,6 +96,34 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Results come back whole. Under Code Mode they stay in the script; without it, add
   [Tool Output Limits](tool-output-limits.md) to cap what reaches the model.
 
+To allow uploads only from a workspace, refuse other files in a `before_tool_execute` hook (or raise
+`ApprovalRequired` instead, to let a person decide):
+
+```python {title="cdp_browser_uploads.py"}
+from pathlib import Path
+
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness import CDPBrowser
+from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, uploads_outside
+
+hooks = Hooks()
+
+
+@hooks.on.before_tool_execute(tools=['browser_cdp'])
+async def workspace_uploads_only(
+    ctx: RunContext, *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+) -> ValidatedToolArgs:
+    if outside := await uploads_outside(str(args.get('method')), args.get('params'), root=Path('workspace')):
+        raise ModelRetry(f'Upload only files from the workspace, not {", ".join(u.written for u in outside)}')
+    return args
+
+
+browser = CDPBrowser(allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS))
+agent = Agent('{{ anthropic:medium }}', capabilities=[browser, hooks])
+```
+
 The tool allows three retries in a row, since CDP mistakes are common and the model corrects them from the message.
 
 ## Options

@@ -1266,19 +1266,22 @@ class TestDeferredLoading:
 
 
 @pytest.mark.parametrize(
-    ('method', 'params', 'files'),
+    ('method', 'params', 'outside'),
     [
-        pytest.param('Runtime.evaluate', {'files': ['/x']}, [], id='not_an_upload'),
-        pytest.param('DOM.setFileInputFiles', None, [], id='no_params'),
-        pytest.param('DOM.setFileInputFiles', {'files': '/x'}, [], id='files_not_a_list'),
-        pytest.param('Input.dispatchDragEvent', {'data': None}, [], id='no_drag_data'),
-        pytest.param('Input.dispatchDragEvent', None, [], id='no_drag_params'),
-        pytest.param('Input.dispatchDragEvent', {'data': {'files': ['/x']}}, ['/x'], id='drop'),
-        pytest.param('DOM.setFileInputFiles', {'files': ['/x', 2]}, ['/x', '2'], id='file_input'),
+        pytest.param('Runtime.evaluate', {'files': ['/x']}, False, id='not_an_upload'),
+        pytest.param('DOM.setFileInputFiles', None, False, id='no_params'),
+        pytest.param('DOM.setFileInputFiles', {'files': '/x'}, False, id='files_not_a_list'),
+        pytest.param('Input.dispatchDragEvent', {'data': None}, False, id='no_drag_data'),
+        pytest.param('Input.dispatchDragEvent', None, False, id='no_drag_params'),
+        pytest.param('Input.dispatchDragEvent', {'data': {'files': ['/x']}}, True, id='drop'),
+        pytest.param('Page.setInterceptFileChooserDialog', {'files': ['/x']}, True, id='chooser'),
     ],
 )
-def test_upload_paths(method: str, params: JsonValue, files: list[str]):
-    assert toolset_module._upload_paths(method, params) == files  # pyright: ignore[reportPrivateUsage]
+async def test_uploads_outside_params(tmp_path: Path, method: str, params: JsonValue, outside: bool):
+    secret = str(tmp_path / 'x')
+    params = json.loads(json.dumps(params).replace('"/x"', json.dumps(secret)))
+    result = await uploads_outside(method, params, root=tmp_path / 'root')
+    assert [u.written for u in result] == ([secret] if outside else [])
 
 
 async def test_uploads_outside(tmp_path: Path):
