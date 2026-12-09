@@ -397,5 +397,11 @@ async def test_agent_to_cli_opens_pax_chat(monkeypatch: pytest.MonkeyPatch) -> N
     agent = Agent(TestModel())
     await agent.to_cli()
     assert [call.arguments for call in calls] == [
-        {'agent': agent, 'deps': None, 'usage_limits': None, 'load_plugins': False}
+        {
+            'agent': agent,
+            'deps': None,
+            'usage_limits': None,
+            'settings': Settings(model=None, code_mode=False),
+            'load_plugins': False,
+        }
     ]

@@ -499,7 +499,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
     def _overridden(self) -> bool:
         """Whether an `override` is active, which the agent's own attributes (`model`, `root_capability`) don't reflect."""
-        return False  # pragma: no cover
+        return False
 
     def _get_validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
         """Return the agent's private validation-context specification."""
@@ -2511,8 +2511,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Run the agent in a CLI chat interface.
 
         With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent, with no Pax
-        plugins, and the session follows Pax's own behaviour: its workspace trust prompt, saved sessions, `!` shell
-        lines and session naming. `prog_name`, `message_history`, `model_settings`, `model` and an active `override()` have no Pax
+        plugins and code mode off, as `pax --agent` opens it, and the session follows Pax's own behaviour: its workspace
+        trust prompt, saved sessions, `!` shell lines and session naming. `prog_name`, `message_history`, `model_settings`, `model` and an active `override()` have no Pax
         equivalent: any of them, or not having Pax, opens the deprecated `clai` chat instead.
 
         Args:
@@ -2542,10 +2542,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         ):
             try:
                 from pydantic_ai_pax import chat
+                from pydantic_ai_pax.config import Settings
             except ImportError:
                 pass
             else:
-                return await chat(self, deps=deps, usage_limits=usage_limits, load_plugins=False)
+                settings = Settings(model=None, code_mode=False)
+                return await chat(self, deps=deps, usage_limits=usage_limits, settings=settings, load_plugins=False)
 
         from rich.console import Console
 

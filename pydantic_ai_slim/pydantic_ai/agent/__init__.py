@@ -1281,6 +1281,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._override_root_capability: ContextVar[
             _utils.Option[tuple[CombinedCapability[AgentDepsT], frozenset[int]]]
         ] = ContextVar('_override_root_capability', default=None)
+        self._override_active: ContextVar[bool] = ContextVar('_override_active', default=False)
         self._entered_count = 0
         self._exit_stack = None
         self._entered_model_ids: set[int] = set()
@@ -3066,9 +3067,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._set_override(self._override_tool_retries, override_tool_retries),
             self._set_override(self._override_root_capability, root_capability),
         )
+        active = self._override_active.set(True)
         try:
             yield
         finally:
+            self._override_active.reset(active)
             for reset in resets:
                 reset()
 
@@ -4540,24 +4543,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return self._root_capability
 
     def _overridden(self) -> bool:
-        return any(
-            var.get() is not None
-            for var in (
-                self._override_name,
-                self._override_deps,
-                self._override_model,
-                self._override_toolsets,
-                self._override_tools,
-                self._override_native_tools,
-                self._override_instructions,
-                self._override_metadata,
-                self._override_model_settings,
-                self._override_output_retries,
-                self._override_tool_retries,
-                self._override_workspace,
-                self._override_root_capability,
-            )
-        )
+        return self._override_active.get()
 
     @property
     def toolsets(self) -> Sequence[AbstractToolset[AgentDepsT]]:

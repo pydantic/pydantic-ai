@@ -20,7 +20,7 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, ModelRetry, TextPart, ToolCallPart, __version__, _display
-from pydantic_ai.agent import WrapperAgent
+from pydantic_ai.agent import AbstractAgent, WrapperAgent
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ToolReturnPart
@@ -2011,12 +2011,33 @@ def test_auto_suggest_falls_back_to_history_for_a_non_command():
     assert CustomAutoSuggest(['/exit']).get_suggestion(Buffer(), Document('hello')) is None
 
 
-async def test_agent_to_cli_opens_pax(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
-    agent = Agent(TestModel())
+class _OpaqueAgent(AbstractAgent[None, str]):
+    """An agent that is neither `Agent` nor `WrapperAgent`."""
+
+
+_OpaqueAgent.__abstractmethods__ = frozenset()
+
+
+@pytest.mark.parametrize(
+    'agent',
+    [Agent(TestModel()), _OpaqueAgent()],  # pyright: ignore[reportAbstractUsage]
+    ids=['agent', 'opaque'],
+)
+async def test_agent_to_cli_opens_pax(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, agent: AbstractAgent[None, str]
+):
+    """Pax opens the agent as `pax --agent` does: no plugins, code mode off."""
     pax_chat = mocker.AsyncMock()
     monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=pax_chat))
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax.config', types.SimpleNamespace(Settings=dict))
     await agent.to_cli(usage_limits=UsageLimits(request_limit=3))
-    pax_chat.assert_awaited_once_with(agent, deps=None, usage_limits=UsageLimits(request_limit=3), load_plugins=False)
+    pax_chat.assert_awaited_once_with(
+        agent,
+        deps=None,
+        usage_limits=UsageLimits(request_limit=3),
+        settings={'model': None, 'code_mode': False},
+        load_plugins=False,
+    )
 
 
 def _pax_unused(name: str) -> Never:
