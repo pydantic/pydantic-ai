@@ -163,8 +163,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
     In `'run'` scope each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred
-    `CDPBrowser`, on the first tool call) and closed when it ends. In `'agent'` scope every run shares one Chrome until
-    `aclose()`, which closes the toolset for good. Every request any of its targets makes is paused until `policy` allows or refuses it.
+    `CDPBrowser`, on the first tool call) and closed when it ends. In `'agent'` scope every run shares one Chrome, one
+    command at a time, until `aclose()`, which closes the toolset for good. Every request any of its targets makes is
+    paused until `policy` allows or refuses it.
     """
 
     def __init__(
@@ -279,15 +280,16 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     @asynccontextmanager
     async def _using_tab(self) -> AsyncGenerator[CDPSession]:
-        """The tab, counted as in use until the block ends, so `aclose()` waits for the call."""
-        tab = await self._ensure_tab()
+        """The tab, counted as in use from before it starts, so `aclose()` waits for the call."""
         self._calls += 1
         try:
-            yield tab
+            yield await self._ensure_tab()
         finally:
             self._calls -= 1
             if self._calls == 0:
+                # Wake every waiting `aclose()`, and give later waits a fresh event.
                 self._idle.set()
+                self._idle = anyio.Event()
 
     async def __aenter__(self) -> Self:
         # Under the lock, so concurrent runs of an `'agent'`-scoped toolset start one Chrome.
@@ -304,10 +306,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return None
 
     async def aclose(self) -> None:
-        """Close the toolset for good, once its in-flight calls finish: a later call raises instead of starting Chrome."""
+        """Close the toolset for good, once its in-flight calls finish.
+
+        A later call raises instead of starting Chrome.
+        """
         self._closed = True
         while self._calls:
-            self._idle = anyio.Event()
             await self._idle.wait()
         async with self._start_lock:
             await self._close_browser()
@@ -424,8 +428,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
-        # Only `browser_drive` needs the tab to itself, so without a driver concurrent calls go through as before.
-        async with self._using_tab() as tab, self._tab_lock if self.driver is not None else nullcontext():
+        # `browser_drive` needs the tab to itself, and runs sharing an `'agent'` tab must not interleave commands.
+        serial = self.driver is not None or self.session_scope == 'agent'
+        async with self._using_tab() as tab, self._tab_lock if serial else nullcontext():
             result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
         if method == 'Page.captureScreenshot':
             return screenshot_return(result, params)

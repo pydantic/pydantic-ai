@@ -229,10 +229,10 @@ capability start no browser, and a launch failure is returned to the model as a 
 both modes, when the run ends, Chrome is asked to close, its process group is killed, and its profile directory is
 removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
-With `session_scope='agent'`, every run of the agent, concurrent ones included, shares one Chrome and its tab,
-sign-ins and page state, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits
-between runs, such as a window someone closed, is relaunched by the next call. `aclose()` waits for in-flight calls,
-then closes the capability for good, like `BrowserUse`'s: a later browser call raises.
+With `session_scope='agent'`, every run of the agent, concurrent ones included, shares one Chrome and its tab, sign-ins
+and page state, one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome
+that exits between runs, such as a window someone closed, is relaunched by the next call. `aclose()` waits for in-flight
+calls, then closes the capability for good, like `BrowserUse`'s: a later browser call raises, even before any run.
 
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.

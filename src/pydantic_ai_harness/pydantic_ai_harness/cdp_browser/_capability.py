@@ -119,11 +119,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     session_scope: Literal['run', 'agent'] = 'run'
     """How long a Chrome lives.
 
-    `'run'` (the default) launches one per run and closes it when the run ends. `'agent'` keeps one Chrome, and its
-    tab, signed-in sites and page state, across every run of the agent, concurrent ones included, until `aclose()` is
-    called (or the capability's `async with` block ends). A Chrome that exits between runs, such as a window someone
-    closed, is replaced by the next call. After `aclose()` the capability is closed for good, as `BrowserUse`'s is: a
-    later browser call raises rather than start a Chrome nothing would close.
+    `'run'` (the default) launches one per run and closes it when the run ends. `'agent'` keeps one Chrome, and its tab,
+    signed-in sites and page state, across every run of the agent, concurrent ones included (their commands run one at a
+    time), until `aclose()` is called (or the capability's `async with` block ends). A Chrome that exits between runs,
+    such as a window someone closed, is replaced by the next call. After `aclose()` the capability is closed for good,
+    as `BrowserUse`'s is: a later browser call raises rather than start a Chrome nothing would close.
     """
 
     id: str | None = 'cdp_browser'
@@ -194,12 +194,12 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return toolset
 
     async def aclose(self) -> None:
-        """Close an `'agent'`-scoped capability's Chrome for good, once in-flight calls finish; a no-op in `'run'` scope.
+        """Close an `'agent'`-scoped capability for good, once in-flight calls finish; a no-op in `'run'` scope.
 
-        A later browser call raises. Before any run, there is no Chrome to close, but the capability still closes.
+        A later browser call raises, even if no run had started Chrome yet.
         """
-        if self._shared is not None:
-            await self._shared.aclose()
+        if self.session_scope == 'agent':
+            await self.get_toolset().aclose()
 
     async def __aenter__(self) -> Self:
         return self

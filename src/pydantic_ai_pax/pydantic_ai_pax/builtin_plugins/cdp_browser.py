@@ -107,7 +107,8 @@ def _check_chrome_available(chrome_path: str | None) -> None:
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check.
 
-    One Chrome serves every prompt of the session, and closes when the session ends or the plugin unloads.
+    One Chrome serves every prompt of the session, delegated tasks included, one command at a time, and closes when
+    the session ends or the plugin unloads.
     """
 
     def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:

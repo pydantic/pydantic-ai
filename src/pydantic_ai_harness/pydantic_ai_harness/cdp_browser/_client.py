@@ -87,8 +87,8 @@ async def launch_chrome(
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome with a throwaway profile and yield a `CDPClient` connected to it.
 
-    Downloads are denied, since they would write to the host filesystem. If the DevTools connection is lost, Chrome
-    is killed at once, since its requests would no longer pass the egress guard. On exit Chrome is asked to close, then its
+    Downloads are denied, since they would write to the host filesystem. If the DevTools connection is lost, Chrome is
+    killed at once, since its requests would no longer pass the egress guard. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is the profile removed: removing it while a child process is still
     writing fails with "Directory not empty".
     """

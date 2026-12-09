@@ -4430,7 +4430,8 @@ see [Questions from the model](#questions-from-the-model). The built-in
 you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
 it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
 (`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
-it is used, keeps that one browser for every prompt of the session (closing it
+it is used, keeps that one browser for every prompt of the session, delegated
+and background tasks included, which share its tab one command at a time (closing it
 when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
 load if unavailable), and can be configured with `/plugins configure cdp_browser`.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`

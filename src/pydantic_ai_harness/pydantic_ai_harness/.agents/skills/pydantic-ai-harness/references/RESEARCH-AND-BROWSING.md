@@ -481,7 +481,8 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
-- `session_scope='agent'` shares one Chrome (tab, sign-ins, page state) across all the agent's runs, relaunching one
+- `session_scope='agent'` shares one Chrome (tab, sign-ins, page state) across all the agent's runs, concurrent ones
+  sending one command at a time, relaunching one
   that exited between runs, until `aclose()` or the end of `async with CDPBrowser(...)`. `aclose()` waits for
   in-flight calls and closes the capability for good: a later browser call raises. A lost DevTools connection kills
   Chrome at once in either scope.
