@@ -1370,7 +1370,7 @@ class Session(Generic[DepsT, OutputT]):
         """What `resolve_model_name` makes of `model_id`, built once and kept open while it would build the same.
 
         A change to the model, `resolve_model` or `models_revision` retires the models built before it, which
-        the next prompt closes, or `close_models` when delegated tasks may still run on them.
+        the next prompt closes once no delegated task is running, else `close_models` does.
         """
         async with self._models_lock:
             await self._retire_stale_models()
@@ -1388,6 +1388,13 @@ class Session(Generic[DepsT, OutputT]):
     def _retire_models(self) -> None:
         self._retired_models.append(self._models_stack)
         self._models_stack, self._resolved = AsyncExitStack(), {}
+
+    async def _refresh_models(self) -> None:
+        """Retire stale models, closing the retired ones once no delegated task can still run on them."""
+        async with self._models_lock:
+            await self._retire_stale_models()
+        if self.delegations is None or not any(r.status == 'running' for r in self.delegations.records.values()):
+            await self._close_retired_models()
 
     async def _close_retired_models(self) -> None:
         async with self._models_lock:
@@ -1567,10 +1574,7 @@ class Session(Generic[DepsT, OutputT]):
                         # The first save titles a new conversation. Inside the handlers below, so a
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
-                        async with self._models_lock:
-                            await self._retire_stale_models()
-                        if self.delegations is None:
-                            await self._close_retired_models()
+                        await self._refresh_models()
                         models = await self._models()
                         run_model, capabilities, workspace = self._bind_prompt(text, previous, models)
                         result = await self.agent.run(

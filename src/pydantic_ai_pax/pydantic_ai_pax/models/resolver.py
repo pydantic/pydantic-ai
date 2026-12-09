@@ -85,8 +85,9 @@ class ModelResolver:
         return self._auth
 
     async def revision(self) -> object:
-        """Changes when a name may build differently: saved settings or credentials changed, here or in another process."""
-        return await to_thread.run_sync(self._revision, abandon_on_cancel=True)
+        """Changes when a name may build differently: plugin providers, settings or saved credentials changed."""
+        live = tuple(self.plugins().items()), repr(self.settings())
+        return live, await to_thread.run_sync(self._revision, abandon_on_cancel=True)
 
     def _revision(self) -> object:
         from pydantic_ai_pax.config.credential_store import credentials_path

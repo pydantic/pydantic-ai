@@ -5,18 +5,22 @@ Not VCR tests: a cassette records the requests sent, not how many models were en
 
 import io
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.sub_agents import DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.plugins import ModelProvider
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -99,25 +103,37 @@ async def test_session_reuses_and_closes_the_models_it_resolves() -> None:
     assert other.entries == [0]
 
 
-async def test_models_retired_while_tasks_may_run_close_with_the_session() -> None:
+async def test_models_retired_while_a_task_runs_close_once_none_does() -> None:
     build = _Builder()
     session = _session(build)
     async with DelegationTasks().opened() as session.delegations:
         await session.prompt('hello')
         session.model = 'a:y'
         await session.prompt('hello')
-        assert build.entries == [1, 1]  # A delegated task may still run on the first.
+        assert build.entries == [0, 1]  # No task was running, so nothing could still use the first.
+
+        session.delegations.records['task'] = cast(
+            DelegationTask, SimpleNamespace(id='task', conversation_id='another', status='running')
+        )
+        session.model = 'a:x'
+        await session.prompt('hello')
+        assert build.entries == [0, 1, 1]  # The task may still run on the second.
+
+        del session.delegations.records['task']
+        await session.prompt('hello')
+        assert build.entries == [0, 0, 1]
     await session.close_models()
-    assert build.entries == [0, 0]
+    assert build.entries == [0, 0, 0]
 
 
-async def test_saved_settings_keys_and_environment_rebuild_the_model(
+async def test_plugins_settings_keys_and_environment_rebuild_the_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     build = _Builder()
     session = _session(build)
     store = SettingsStore(tmp_path / 'config.db')
-    session.models_revision = ModelResolver(console=Console(file=io.StringIO()), store=store).revision
+    resolver = ModelResolver(console=Console(file=io.StringIO()), store=store)
+    session.models_revision = resolver.revision
     await session.prompt('hello')
     await session.prompt('hello')
     assert build.entries == [1]
@@ -134,6 +150,13 @@ async def test_saved_settings_keys_and_environment_rebuild_the_model(
     monkeypatch.setenv('KEY', 'from-environment')
     await session.prompt('hello')
     assert build.entries == [0, 0, 0, 0, 1]
+
+    # A plugin reload replacing a provider, and `/set` changing a setting.
+    resolver.plugins = lambda: {'a': ModelProvider(prefix='a', resolve=build)}
+    await session.prompt('hello')
+    resolver.settings = lambda: Settings(model='a:x')
+    await session.prompt('hello')
+    assert build.entries == [0, 0, 0, 0, 0, 0, 1]
 
 
 async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
