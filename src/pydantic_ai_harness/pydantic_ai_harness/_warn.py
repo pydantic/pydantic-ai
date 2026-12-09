@@ -206,6 +206,8 @@ def tools_from_flag(
             stacklevel=stacklevel_past_positional_shim(stacklevel),
         )
         tools = (*default, tool) if value else tuple(default)
+    if not isinstance(tools, Sequence) or isinstance(tools, str):
+        raise TypeError(f'`{owner}.tools` must be a sequence of tool names, got {type(tools).__name__}.')
     if unknown := sorted(set(tools) - set(available)):
         raise ValueError(f'Unknown {owner} tools: {", ".join(unknown)}. Available: {", ".join(available)}.')
     return tools

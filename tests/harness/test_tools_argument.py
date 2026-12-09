@@ -85,6 +85,8 @@ def test_spend_limits_expose_tools_names_the_tool() -> None:
         SpendLimits[None](expose_tools=True, tools=[])
     with pytest.raises(ValueError, match=r'Unknown SpendLimits tools: nope. Available: get_spend'):
         SpendLimits[None](tools=['nope'])
+    with pytest.raises(TypeError, match=r'`SpendLimits.tools` must be a sequence of tool names, got dict'):
+        SpendLimits[None](tools={'get_spend': False})  # pyright: ignore[reportArgumentType]
     assert SpendLimits[None].from_spec(tools=['get_spend']).tools == ['get_spend']
 
 
