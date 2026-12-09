@@ -18,7 +18,7 @@ call is held for approval (`require_tool_approval`), ahead of any `Permissions` 
 
 import asyncio
 from collections.abc import Callable
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -63,20 +63,22 @@ class _Owned(Generic[DepsT]):
                 ready.set_result(entered)
                 await stop.wait()
 
-        task = asyncio.create_task(hold())
+        task = asyncio.create_task(hold(), name='pax-plugin-toolset')
+        error: asyncio.CancelledError | None = None
         try:
             await asyncio.wait([ready, task], return_when=asyncio.FIRST_COMPLETED)
-        except BaseException:
+        except asyncio.CancelledError as exc:
+            error = exc
+        if error is not None:
             # Cancelled: close what started, or stop the start, before giving up.
-            stop.set()
-            if not ready.done():
-                task.cancel()
             try:
+                stop.set()
+                if not ready.done():
+                    task.cancel()
                 await _settled(task)
+                raise error
             finally:
-                if not task.cancelled():
-                    task.exception()  # Retrieved, so asyncio doesn't log it: the caller's own error wins.
-            raise
+                del error
         if not ready.done():
             task.result()  # Raises what failed the start.
         return cls(ready.result(), stop, task)
@@ -98,6 +100,9 @@ async def _settled(task: asyncio.Task[None]) -> None:
                     await asyncio.wait([task])
             except asyncio.CancelledError as exc:
                 cancelled = exc
+        # Read the outcome so asyncio logs nothing and the task drops its traceback; `close` re-raises it.
+        with suppress(asyncio.CancelledError):
+            task.exception()
         if cancelled is not None:
             raise cancelled
     finally:

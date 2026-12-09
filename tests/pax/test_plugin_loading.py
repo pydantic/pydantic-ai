@@ -61,6 +61,7 @@ from pydantic_ai_pax.runtime.plugin_loading import (
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.conftest import no_leaked_tasks
 
 GREETER = '''
 from pydantic_ai.capabilities import Capability
@@ -381,6 +382,9 @@ async def test_a_load_after_plugin_loading_is_disabled_is_refused(tmp_path: Path
     await loader.close('exit')
 
 
+@pytest.mark.moves_cache_prefix(
+    reason="a served toolset's instructions join the system instructions on the next prompt"
+)
 async def test_a_served_toolsets_instructions_wait_for_the_next_prompt(tmp_path: Path) -> None:
     script, _, loader = await converse(tmp_path, source=TOOLSET_INSTRUCTIONS)
     assert returns(script.requests[3]) == ['Hello, Douwe!']
@@ -893,7 +897,7 @@ async def test_a_cancelled_start_leaves_no_toolset_open(started: bool) -> None:
         async def __aexit__(self, *args: Any) -> None:
             events.append('closed')
 
-    with pytest.raises(asyncio.CancelledError):
+    with no_leaked_tasks(), pytest.raises(asyncio.CancelledError):
         await _Owned[None].enter(Starting(), RunContext(deps=None, model=TestModel(), usage=RunUsage()))
     starting.uncancel()
     assert events == (['closed'] if started else ['start cancelled'])
