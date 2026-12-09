@@ -1346,7 +1346,9 @@ class TestSpeculationInFlight:
             yield {1: DeltaToolCall(json_args='raise ValueError(\\"boom\\")"}')}
 
         capability = CodeMode[None](speculate=['search'])
-        agent = Agent(FunctionModel(stream_function=stream), tools=[Tool(search)], capabilities=[capability])
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream), deps_type=type(None), tools=[Tool(search)], capabilities=[capability]
+        )
 
         result = await agent.run('go')
 
@@ -1450,7 +1452,13 @@ class TestSpeculationInFlight:
             async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
                 yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
 
-            return Agent(FunctionModel(stream_function=stream), tools=[Tool(search)], capabilities=[capability])
+            agent: Agent[None, str] = Agent(
+                FunctionModel(stream_function=stream),
+                deps_type=type(None),
+                tools=[Tool(search)],
+                capabilities=[capability],
+            )
+            return agent
 
         # A variable argument keeps the call from launching early, so it runs cold.
         cold = CodeMode[None](speculate=['search'])
@@ -1483,7 +1491,10 @@ def failed_attempt_agent(tool: Tool[None], capability: CodeMode[None], started: 
         code = 'a = await search(query="x")\nb = ('
         yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
 
-    return Agent(FunctionModel(stream_function=stream), tools=[tool], capabilities=[capability])
+    agent: Agent[None, str] = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), tools=[tool], capabilities=[capability]
+    )
+    return agent
 
 
 def event_collector(events: list[CapabilityEvent]):
