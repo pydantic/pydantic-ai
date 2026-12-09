@@ -20,7 +20,6 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
     InstructionDeltaPart,
-    ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
     ToolsetInstructionSource,
@@ -205,9 +204,6 @@ Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind
 _MODEL_RESPONSE_EXCLUDED_FIELDS = frozenset({'request_timestamp', 'duration'})
 """A [`ModelResponse`][pydantic_ai.messages.ModelResponse]'s request timing, which varies per run like its `timestamp`."""
 
-_MODEL_REQUEST_ATTEMPT_EXCLUDED_FIELDS = frozenset({'duration'})
-"""A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt]'s timing, measured again when a retried flow repeats it."""
-
 _INSTRUCTION_SOURCE_EXCLUDED_FIELDS = frozenset({'kind'})
 """An instruction source's type tag, left out so the keys of instruction ids stay what they were before it was added."""
 
@@ -223,31 +219,6 @@ _OPERATOR_AUTHORITY_EXCLUDED_FIELDS = frozenset({'authority'})
 
 _SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
 """The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
-
-
-def _is_framework_class(cls: type) -> bool:
-    module = cls.__module__
-    return module == 'pydantic_ai' or module.startswith('pydantic_ai.')
-
-
-def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
-    """The dataclass fields of `cls` that a `pydantic_ai` class introduces.
-
-    All of them for a `pydantic_ai` class. For a class defined elsewhere, those it inherits unchanged from a message
-    dataclass, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or redeclares
-    itself: a dataclass reuses the field objects it inherits, so a redeclared one is a different object. Only message
-    bases count: an application's subclass of another `pydantic_ai` class, such as a `Conversation` passed as `deps`,
-    keeps its identifiers in the key, since a tool may load data by them.
-    """
-    if _is_framework_class(cls):
-        return frozenset(f.name for f in fields(cls))
-    cls_fields = fields(cls)
-    framework_names: set[str] = set()
-    for base in cls.__mro__:
-        if base.__module__ == 'pydantic_ai.messages':
-            base_fields = base.__dict__.get('__dataclass_fields__', {})
-            framework_names.update(f.name for f in cls_fields if base_fields.get(f.name) is f)
-    return frozenset(framework_names)
 
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:
@@ -267,15 +238,28 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
-def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozenset[str]:
+def _is_framework_field(obj: object, name: str) -> bool:
+    """Whether the dataclass field `name` on `obj` is declared by a `pydantic_ai` class.
+
+    Decided by the declaring class, not the instance's class: a part subclassed outside
+    `pydantic_ai` (the harness's `ReadFileReturnPart`, say) still inherits the framework's
+    per-run `timestamp`, while a field the subclass declares itself is its own data.
+    """
+    for cls in type(obj).__mro__:
+        if name in cls.__dict__.get('__annotations__', {}):
+            module = cls.__module__
+            return module == 'pydantic_ai' or module.startswith('pydantic_ai.')
+    module = type(obj).__module__
+    return module == 'pydantic_ai' or module.startswith('pydantic_ai.')
+
+
+def _excluded_fields(obj: object) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
-    excluded_fields = _CACHE_EXCLUDED_FIELDS & framework_fields
+    excluded_fields = frozenset(name for name in _CACHE_EXCLUDED_FIELDS if _is_framework_field(obj, name))
     if isinstance(obj, CapabilityPart):
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
     elif isinstance(obj, ModelResponse):
         excluded_fields |= _MODEL_RESPONSE_EXCLUDED_FIELDS
-    elif isinstance(obj, ModelRequestAttempt):
-        excluded_fields |= _MODEL_REQUEST_ATTEMPT_EXCLUDED_FIELDS
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
@@ -299,9 +283,10 @@ def _strip_cache_excluded_fields(
 ) -> Any:
     """Recursively convert dataclasses to dicts, excluding cache-irrelevant fields.
 
-    Only fields a framework (`pydantic_ai.*`) dataclass introduces are excluded, including those a class
-    defined elsewhere inherits from one. Fields a user-provided dataclass adds and plain dict keys are
-    meaningful input data and must fork the key even when they share a name with a per-run framework field.
+    Only fields a framework (`pydantic_ai.*`) class declares are excluded, including ones a
+    subclass outside `pydantic_ai` inherits. Fields a user-provided dataclass declares itself
+    and plain dict keys are meaningful input data and must fork the key even when they share a
+    name with a per-run framework field.
     """
     if is_dataclass(obj) and not isinstance(obj, type):
         return _strip_dataclass_fields(obj)
@@ -317,10 +302,10 @@ def _strip_cache_excluded_fields(
 def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
     """A dataclass instance's fields, each stripped, without those a framework class varies per run."""
     result: dict[str, Any] = {}
-    is_framework = _is_framework_class(type(obj))
-    excluded_fields = _excluded_fields(obj, framework_fields=_framework_field_names(type(obj)))
+    excluded_fields = _excluded_fields(obj)
     for f in fields(obj):
         if f.name not in excluded_fields:
+            is_framework = f.name == 'tool_call_id' and _is_framework_field(obj, f.name)
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
             result[f.name] = _strip_cache_excluded_fields(value)
     return _project_dict(result, lambda item: item)
