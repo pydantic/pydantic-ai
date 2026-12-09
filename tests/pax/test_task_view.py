@@ -8,6 +8,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai.messages import (
@@ -220,6 +221,18 @@ def test_transcript_blocks_escape_terminal_control_and_show_the_directory() -> N
     record.working_directory = '/policy'
     record.messages = [ModelResponse(parts=[TextPart('safe\x1b[2Jtext')])]
     assert transcript_blocks(record) == ['*Directory: /policy*', '> inspect a', 'safe\\x1b[2Jtext']
+
+
+def test_tool_call_arguments_stay_literal_in_the_transcript() -> None:
+    record = task()
+    record.messages = [
+        ModelResponse(parts=[ToolCallPart('shell', {'command': 'a && b`\n&grave;&NewLine;- forged'}, 'c')])
+    ]
+    assert transcript_blocks(record)[-1] == snapshot(
+        '- `shell {"command":"a &amp;&amp; b\'\\n&amp;grave;&amp;NewLine;- forged"}`'
+    )
+    screen = Driver(record).screen()
+    assert 'shell {"command":"a && b\'\\n&grave;&NewLine;- forged"}' in screen, 'one literal row, no forged one'
 
 
 def test_enter_steers_a_running_task_and_prompts_a_finished_one() -> None:

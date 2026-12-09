@@ -48,6 +48,12 @@ together when it changed. Pinned in the `[playwright]` extra as
   `CRBrowserContext.initialize`). Source:
   <https://playwright.dev/python/docs/api/class-browsertype#browser-type-connect-over-cdp>.
   Re-check: `inspect.signature(BrowserType.connect_over_cdp)` lists `no_defaults`.
+- `Target.setAutoAttach` with `flatten: False` still attaches a page's child targets, and
+  `Target.sendMessageToTarget`, which CDP marks deprecated, still reaches them. Playwright's
+  `CDPSession` cannot address a flattened child session. Verified 2026-12-07 against
+  Chromium 159 with 1.65.2. Source:
+  <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-sendMessageToTarget>.
+  Re-check: run `test_a_frame_inside_an_embedded_frame_is_checked`.
 - `new_context` accepts downloads by default; `accept_downloads=False` refuses
   them, so a page cannot write attachments to the host's temporary storage.
   Verified 2026-08-18 (parameter documented as "Defaults to `true` where all the
@@ -132,11 +138,28 @@ together when it changed. Pinned in the `[playwright]` extra as
   Verified 2026-12-04 against 1.65.2 (`_impl/frame.py`, `_impl/page.py`,
   `frameAbortedNavigation` in `coreBundle.js`). Re-check: grep those for
   `FrameNavigated`.
+- Browser-target `Fetch.enable` pauses redirect hops and dedicated/nested worker
+  HTTP requests that Playwright's `BrowserContext.route` misses, for documents
+  loaded after `Fetch.enable`. Verified 2026-12-08 against Chromium 159 with
+  1.65.2. Source:
+  <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable>.
+  Re-check: run `test_navigate_applies_policy_to_each_url` and
+  `test_page_requests_apply_policy_to_each_url` in
+  `tests/harness/playwright/test_playwright_chromium.py`.
+- Chromium's speculative prefetch and prerender loader bypasses DevTools `Fetch`
+  interception, which is why the session strips `Speculation-Rules` response
+  headers and removes `<script type="speculationrules">` elements separately.
+  Verified 2026-12-08 against Chromium 159 with 1.65.2. Source:
+  <https://developer.mozilla.org/en-US/docs/Web/API/Speculation_Rules_API>.
+  Re-check: run `test_page_content_loads_no_refused_url` and
+  `test_another_contexts_document_is_passed_on_unchanged` in
+  `tests/harness/playwright/test_playwright_chromium.py`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import sys
@@ -145,9 +168,10 @@ from collections import deque
 from collections.abc import Awaitable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
+from enum import Enum
 from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING, Literal, Protocol, Self, TypeVar
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
 
 import anyio
@@ -169,6 +193,7 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
     # `TargetClosedError` is not re-exported from `playwright.async_api`; see the module docstring.
@@ -295,8 +320,82 @@ delete self.RTCPeerConnection;
 delete self.webkitRTCPeerConnection;
 delete self.WebTransport;
 delete self.WebSocketStream;
+delete self.SharedWorker;
 delete self.IdentityCredential;
 delete self.IdentityProvider;
+(() => {
+  const selector = 'script[type="speculationrules" i]';
+  const apply = Reflect.apply;
+  const matches = Element.prototype.matches;
+  const querySelectorAll = Element.prototype.querySelectorAll;
+  const remove = Element.prototype.remove;
+  const setAttribute = Element.prototype.setAttribute;
+  const observe = MutationObserver.prototype.observe;
+  const attach = Element.prototype.attachShadow;
+  const getShadowRoot = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')?.get;
+  const getNodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType')?.get;
+  const getAddedNodes = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'addedNodes')?.get;
+  const getTarget = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target')?.get;
+  const getNodeListLength = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')?.get;
+  const stepDone = { __proto__: null, done: true };
+  const stepType = { __proto__: null, value: 'type', done: false };
+  const attributeFilter = {
+    __proto__: null,
+    [Symbol.iterator]() {
+      let sent = false;
+      return {
+        __proto__: null,
+        next() {
+          if (sent) return stepDone;
+          sent = true;
+          return stepType;
+        },
+      };
+    },
+  };
+  const observeOptions = {
+    __proto__: null,
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter,
+  };
+  const disable = (script) => {
+    apply(setAttribute, script, ['type', 'text/plain']);
+    apply(remove, script, []);
+  };
+  const observer = new MutationObserver((records) => {
+    for (let i = 0; i < records.length; i++) {
+      const target = getTarget ? apply(getTarget, records[i], []) : records[i].target;
+      if (target && (getNodeType ? apply(getNodeType, target, []) : target.nodeType) === 1 && apply(matches, target, [selector])) {
+        disable(target);
+      }
+      const added = getAddedNodes ? apply(getAddedNodes, records[i], []) : records[i].addedNodes;
+      const addedLen = getNodeListLength ? apply(getNodeListLength, added, []) : added.length;
+      for (let j = 0; j < addedLen; j++) {
+        const node = added[j];
+        const nodeType = getNodeType ? apply(getNodeType, node, []) : node.nodeType;
+        if (nodeType !== 1) continue;
+        if (apply(matches, node, [selector])) {
+          disable(node);
+        } else {
+          const found = apply(querySelectorAll, node, [selector]);
+          const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
+          for (let k = 0; k < foundLen; k++) disable(found[k]);
+        }
+        const shadow = getShadowRoot ? apply(getShadowRoot, node, []) : null;
+        if (shadow) watch(shadow);
+      }
+    }
+  });
+  const watch = (root) => apply(observe, observer, [root, observeOptions]);
+  watch(document);
+  Element.prototype.attachShadow = function (options) {
+    const root = apply(attach, this, [options]);
+    watch(root);
+    return root;
+  };
+})();
 (() => {
   const container = self.CredentialsContainer;
   if (!container) return;
@@ -323,11 +422,29 @@ and hands the original only that copy. Like the original, it reports an error as
 promise.
 """
 
-_ENFORCED_POLICY_LAUNCH_ARGS = ('--disable-blink-features=FedCm,WebSocketStream',)
+_ENFORCED_POLICY_LAUNCH_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
 """Chromium switches a browser the session launches gets under an enforced policy.
 
 Not `--disable-features`: Playwright passes its own list under that switch, and Chromium
 keeps only the last one, so a second list would replace Playwright's.
+"""
+
+_ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
+"""Run in each dedicated script context, nested ones included, under an enforced policy.
+
+A page's init script and socket guard do not reach these contexts.
+"""
+
+_MAX_CHILD_DEPTH = 10
+"""How many targets deep the session sends setup to a child target."""
+
+_MAX_CACHED_TARGETS = 512
+"""Maximum CDP target metadata entries retained per session so churned workers cannot grow memory without bound."""
+
+_AUTO_ATTACH: dict[str, object] = {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': False}
+"""Ask Chromium to pause each new child target until the session has set it up.
+
+Not flattened, because Playwright's `CDPSession` cannot address a flattened child session.
 """
 
 _MAX_TABS = 8
@@ -353,6 +470,13 @@ _WaitState = Literal['attached', 'detached', 'hidden', 'visible']
 
 _VisibilityState = Literal['hidden', 'visible']
 """The `wait_for_selector` states `wait_for` asks for."""
+
+
+class _CDPSession(Protocol):
+    """The part of Playwright's `CDPSession` the request check uses."""
+
+    def on(self, event: str, f: Callable[..., Awaitable[None] | None]) -> None: ...  # pragma: no cover
+    async def send(self, method: str, params: dict[str, object] | None = None) -> object: ...  # pragma: no cover
 
 
 class _Locator(Protocol):
@@ -620,6 +744,25 @@ def _url_origin(url: str) -> str:
     host, or, for a `data:` URL, the document itself.
     """
     return _without_credentials(_URL_ORIGIN.sub(r'\1', url, count=1))
+
+
+_PENDING_URL_SCHEME = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.\-]*:')
+
+
+def _sanitize_tab_title(title: str, *, enforced: bool) -> str:
+    """Suppress Playwright's provisional `Loading <pending URL>` fallback title.
+
+    While a navigation is in flight, `page.title()` falls back to
+    `Loading <pending request URL>` before `page.url` updates. Under an enforced
+    policy keep only the URL's origin so neither a disallowed path nor a query
+    credential leaks; otherwise strip credentials as for the tab's own URL.
+    """
+    if title.startswith('Loading '):
+        pending = title.removeprefix('Loading ')
+        if _PENDING_URL_SCHEME.match(pending):
+            cleaned = _url_origin(pending) if enforced else _without_credentials(pending)
+            return f'Loading {cleaned}'
+    return title
 
 
 _URL_IN_TEXT = re.compile(r'[a-zA-Z][\w+.\-]{0,31}://\S+')
@@ -893,6 +1036,27 @@ class _FailedRequest(Protocol):
     def frame(self) -> _RequestFrame: ...  # pragma: no cover
 
 
+class _PausedOutcome(Enum):
+    """Non-refusal outcomes of deciding a CDP `Fetch.requestPaused` event."""
+
+    CONTINUE = 'continue'
+    STRIP_SPECULATION_RULES = 'strip_speculation_rules'
+
+
+class _TargetInfo(NamedTuple):
+    """Cached CDP target metadata used for request ownership and document classification."""
+
+    browser_context_id: str | None
+    type: str
+
+
+@dataclass(frozen=True)
+class _Blocked:
+    """Policy refusal error returned by `_capture_checked`."""
+
+    error: str
+
+
 CdpContextMode = Literal['new', 'default']
 """Whether a CDP-attached session creates an isolated context or uses the browser's default one."""
 
@@ -966,6 +1130,11 @@ class PlaywrightBrowserSession:
         self._driver: PlaywrightDriver | None = None
         self._driver_entered = False
         self._browser: PlaywrightBrowserHandle | None = None
+        self._browser_context_id: str | None = None
+        self._frame_ids: set[str] = set()
+        self._targets: dict[str, _TargetInfo] = {}
+        self._pending_child_replies: dict[int, anyio.Event] = {}
+        self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
@@ -1238,6 +1407,10 @@ class PlaywrightBrowserSession:
             stale = self._browser
             await self._bounded(stale.close())
             self._browser = None
+        self._browser_context_id = None
+        self._frame_ids.clear()
+        self._targets.clear()
+        self._pending_child_replies.clear()
         browser = await self._connect(self._driver)
         if browser is None:
             return
@@ -1260,9 +1433,10 @@ class PlaywrightBrowserSession:
                 raise BrowserUnavailableError(
                     f'The default CDP context has more than {_MAX_TABS} tabs. Close some first.'
                 )
-            await self._validate_default_context_pages(pages)
             if not pages:
                 pages = [await self._bounded(context.new_page())]
+            await self._check_every_request(pages)
+            await self._validate_default_context_pages(pages)
         else:
             # Blocked workers stay off the request path even with Playwright's worker routing
             # off; downloads have no tool-level contract.
@@ -1275,7 +1449,10 @@ class PlaywrightBrowserSession:
             )
             self._context = context
             await self._install_guards(context)
+            # On before the page exists, so the page's own requests are paused from the start.
+            await self._check_every_request([])
             pages = [await self._bounded(context.new_page())]
+            await self._track_pages(pages)
         for page in pages:
             self._wire_page(page)
             self.pages.append(page)
@@ -1396,6 +1573,274 @@ class PlaywrightBrowserSession:
         await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
         await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
 
+    async def _check_every_request(self, pages: Sequence[PlaywrightPage]) -> None:
+        """Ask the policy about HTTP requests at the browser target, alongside the route guard.
+
+        The route handler covers only what Playwright asks it about, while interception at the
+        browser target pauses each URL Chromium loads through it. `pages`, the ones already open, are
+        tracked first, so the session can tell which paused requests are its own from the first one.
+        """
+        if not self.policy.enforced():
+            return
+        await self._track_pages(pages)
+        assert self._browser is not None
+        cdp = await self._open_cdp_session(self._browser.new_browser_cdp_session())
+        cdp.on('Fetch.requestPaused', partial(self._on_paused_request, cdp))
+        patterns = [
+            {'urlPattern': '*'},
+            {'urlPattern': '*', 'resourceType': 'Document', 'requestStage': 'Response'},
+        ]
+        await self._bounded(cdp.send('Fetch.enable', {'patterns': patterns}))
+
+    def _on_paused_request(self, cdp: _CDPSession, event: dict[str, object]) -> None:
+        self._spawn(self._settle_paused_request(cdp, event))
+
+    async def _settle_paused_request(self, cdp: _CDPSession, event: dict[str, object]) -> None:
+        """Check a paused request, and fail it when the check raises, so none stays paused."""
+        try:
+            verdict = await self._decide_paused_event(cdp, event)
+        except Exception as exc:
+            request = event['request']
+            assert is_str_keyed_dict(request)
+            url = str(request['url'])
+            # The URL is recorded only for a request known to be the session's.
+            owned = self._cdp_url is None or str(event.get('frameId')) in self._frame_ids
+            recorded = None if not owned else _url_origin(url) if self._cdp_context == 'default' else url
+            message = f'the egress policy check raised {type(exc).__name__}'
+            self.record(BrowserEvent(kind='request_blocked', level='error', message=message, url=recorded))
+            await cdp.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'Failed'})
+            return
+        if verdict is _PausedOutcome.CONTINUE:
+            await cdp.send('Fetch.continueRequest', {'requestId': event['requestId']})
+        elif verdict is _PausedOutcome.STRIP_SPECULATION_RULES:
+            await self._continue_response(cdp, event)
+        else:
+            request = event['request']
+            assert is_str_keyed_dict(request)
+            self._record_refusal(str(request['url']), verdict, tracked=str(event['frameId']) in self._frame_ids)
+            # `Failed` reads as `_ABORTED_FAILURE`, so the refusal is not recorded a second time.
+            await cdp.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'Failed'})
+
+    async def _open_cdp_session(self, opening: Awaitable[_CDPSession]) -> _CDPSession:
+        """Narrow Playwright's untyped `CDPSession` to what the session uses, under `launch_timeout_ms`."""
+        return await self._bounded(opening)
+
+    async def _track_pages(self, pages: Sequence[PlaywrightPage]) -> None:
+        if self.policy.enforced():
+            for page in pages:
+                await self._track_frames(page)
+
+    async def _track_frames(self, page: PlaywrightPage) -> None:
+        """Learn the session's browser context and the frames of `page`.
+
+        A browser reached over `cdp_url` can hold other contexts, whose requests are left alone.
+        """
+        assert self._context is not None
+        cdp = await self._open_cdp_session(self._context.new_cdp_session(page))
+        cdp.on('Page.frameAttached', self._on_frame_attached)
+        cdp.on('Target.attachedToTarget', partial(self._on_child_target, cdp, ()))
+        cdp.on('Target.receivedMessageFromTarget', partial(self._on_child_message, cdp, ()))
+        await self._bounded(cdp.send('Target.setAutoAttach', _AUTO_ATTACH))
+        await self._bounded(cdp.send('Page.enable'))
+        info = await self._bounded(cdp.send('Target.getTargetInfo'))
+        assert is_str_keyed_dict(info)
+        target = info['targetInfo']
+        assert is_str_keyed_dict(target)
+        self._browser_context_id = str(target['browserContextId'])
+        self._remember_target(target)
+        tree = await self._bounded(cdp.send('Page.getFrameTree'))
+        assert is_str_keyed_dict(tree)
+        self._add_frame_tree(tree['frameTree'])
+
+    def _remember_target(self, target: dict[str, object]) -> str | None:
+        if (target_id := target.get('targetId')) is None:
+            return None
+        key = str(target_id)
+        if key not in self._targets and len(self._targets) >= _MAX_CACHED_TARGETS:
+            del self._targets[next(iter(self._targets))]
+        raw_context_id = target.get('browserContextId')
+        context_id = raw_context_id if isinstance(raw_context_id, str) else None
+        self._targets[key] = _TargetInfo(context_id, str(target.get('type', '')))
+        return key
+
+    def _on_child_target(self, cdp: _CDPSession, parents: tuple[str, ...], event: dict[str, object]) -> None:
+        info = event['targetInfo']
+        assert is_str_keyed_dict(info)
+        self._remember_target(info)
+        path = (*parents, str(event['sessionId']))
+        # Each level wraps the whole message again, so setup stops at this depth.
+        if len(path) <= _MAX_CHILD_DEPTH:
+            self._spawn(self._set_up_child_target(cdp, path, str(info['type'])))
+
+    def _on_child_message(self, cdp: _CDPSession, parents: tuple[str, ...], event: dict[str, object]) -> None:
+        """Follow the targets a child attaches, which arrive wrapped in a message from that child."""
+        message: object = json.loads(str(event['message']))
+        assert is_str_keyed_dict(message)
+        method, params = message.get('method'), message.get('params')
+        path = (*parents, str(event['sessionId']))
+        if method == 'Target.attachedToTarget':
+            assert is_str_keyed_dict(params)
+            self._on_child_target(cdp, path, params)
+        elif method == 'Target.receivedMessageFromTarget':
+            assert is_str_keyed_dict(params)
+            self._on_child_message(cdp, path, params)
+        elif method == 'Page.frameAttached':
+            assert is_str_keyed_dict(params)
+            self._on_frame_attached(params)
+        elif isinstance(message_id := message.get('id'), int):
+            if is_str_keyed_dict(result := message.get('result')) and 'frameTree' in result:
+                self._add_frame_tree(result['frameTree'])
+            if (reply := self._pending_child_replies.get(message_id)) is not None:
+                reply.set()
+
+    async def _set_up_child_target(self, cdp: _CDPSession, path: tuple[str, ...], target_type: str) -> None:
+        """Apply the context script and watch for further children, then let the target run."""
+        if target_type == 'worker':
+            await self._send_to_child(cdp, path, 'Runtime.evaluate', {'expression': _ENFORCED_POLICY_CHILD_SCRIPT})
+        elif target_type == 'iframe':
+            # A frame in the same process as its parent has no target, so its id is learned here
+            # before the iframe is resumed and its scripts can start making requests.
+            await self._send_to_child(cdp, path, 'Page.enable', {})
+            reply_id = next(self._message_ids)
+            replied = anyio.Event()
+            self._pending_child_replies[reply_id] = replied
+            try:
+                await self._send_to_child(cdp, path, 'Page.getFrameTree', {}, message_id=reply_id)
+                await self._bounded(replied.wait())
+            finally:
+                self._pending_child_replies.pop(reply_id, None)
+        await self._send_to_child(cdp, path, 'Target.setAutoAttach', _AUTO_ATTACH)
+        await self._send_to_child(cdp, path, 'Runtime.runIfWaitingForDebugger', {})
+
+    async def _send_to_child(
+        self,
+        cdp: _CDPSession,
+        path: tuple[str, ...],
+        method: str,
+        params: dict[str, object],
+        *,
+        message_id: int | None = None,
+    ) -> None:
+        # Chromium rejects a message whose id is still in flight, so each gets its own.
+        for index, session_id in enumerate(reversed(path)):
+            msg_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
+            message = json.dumps({'id': msg_id, 'method': method, 'params': params})
+            method, params = 'Target.sendMessageToTarget', {'sessionId': session_id, 'message': message}
+        await cdp.send(method, params)
+
+    def _on_frame_attached(self, event: dict[str, object]) -> None:
+        self._frame_ids.add(str(event['frameId']))
+
+    def _add_frame_tree(self, tree: object) -> None:
+        assert is_str_keyed_dict(tree)
+        frame = tree['frame']
+        assert is_str_keyed_dict(frame)
+        self._frame_ids.add(str(frame['id']))
+        children = tree.get('childFrames', [])
+        assert is_object_list(children)
+        for child in children:
+            self._add_frame_tree(child)
+
+    def _owns_request(self, frame_id: str, target: _TargetInfo | None) -> bool:
+        """Whether a paused request is the session's to decide."""
+        # A launched browser holds nothing but the session's own context.
+        if self._cdp_url is None:
+            return True
+        if target is None:
+            return frame_id in self._frame_ids
+        return target.browser_context_id == self._browser_context_id
+
+    async def _decide_paused_event(self, cdp: _CDPSession, event: dict[str, object]) -> _PausedOutcome | str:
+        """Return whether to continue, strip response headers, or fail (with a refusal reason)."""
+        frame_id = str(event['frameId'])
+        if 'responseStatusCode' in event:
+            owned = (
+                self._cdp_url is None
+                or frame_id in self._frame_ids
+                or self._owns_request(frame_id, await self._target(cdp, frame_id))
+            )
+            return _PausedOutcome.STRIP_SPECULATION_RULES if owned else _PausedOutcome.CONTINUE
+        request = event['request']
+        assert is_str_keyed_dict(request)
+        url = str(request['url'])
+        if not url.startswith(_WEB_URL_PREFIXES):
+            return _PausedOutcome.CONTINUE
+        resource_type = str(event['resourceType']).lower()
+        is_document = resource_type == 'document'
+        if not is_document and (self._cdp_url is None or frame_id in self._frame_ids):
+            owned, top_level = True, False
+        else:
+            target = await self._target(cdp, frame_id)
+            owned = self._owns_request(frame_id, target)
+            top_level = is_document and target is not None and target.type == 'page'
+        if not owned:
+            return _PausedOutcome.CONTINUE
+        kind = request_kind(resource_type, is_navigation=is_document, top_level=top_level)
+        reason = await self._decide_paused(
+            EgressRequest(
+                url=url, kind=kind, resource_type=resource_type, method=str(request['method']), top_level=top_level
+            )
+        )
+        return _PausedOutcome.CONTINUE if reason is None else reason
+
+    async def _decide_paused(self, request: EgressRequest) -> str | None:
+        """Why the policy refuses a paused request, or `None` to allow it."""
+        reason = await self.decide(request)
+        if reason is None and request.resource_type == 'xhr':
+            # Chromium reports both as XHR, so the policy is asked about each.
+            return await self.decide(replace(request, resource_type='fetch'))
+        return reason
+
+    def _record_refusal(self, url: str, reason: str, *, tracked: bool) -> None:
+        """Record a refused request, with less detail in the default context."""
+        if self._cdp_context == 'default':
+            # The URL can belong to a tab the agent does not see, so only its origin is recorded,
+            # and the reason, which can quote the URL, is kept only for the session's own tabs.
+            url = _url_origin(url)
+            if not tracked:
+                reason = 'refused by the egress policy'
+        self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=url))
+
+    async def _continue_response(self, cdp: _CDPSession, event: dict[str, object]) -> None:
+        """Pass a document on without the response header that asks Chromium to load other URLs itself."""
+        headers = event.get('responseHeaders', [])
+        assert is_object_list(headers)
+        kept = [h for h in headers if is_str_keyed_dict(h) and str(h['name']).lower() != 'speculation-rules']
+        if len(kept) == len(headers):
+            await cdp.send('Fetch.continueRequest', {'requestId': event['requestId']})
+            return
+        try:
+            await cdp.send(
+                'Fetch.continueResponse',
+                {
+                    'requestId': event['requestId'],
+                    'responseCode': event['responseStatusCode'],
+                    'responsePhrase': str(event.get('responseStatusText') or 'OK'),
+                    'responseHeaders': kept,
+                },
+            )
+        except Exception:
+            # Fail closed so a rejected rewrite never leaves the response paused to resume with
+            # `Speculation-Rules` intact on disconnect, without recording a policy error.
+            await cdp.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'Failed'})
+
+    async def _target(self, cdp: _CDPSession, frame_id: str) -> _TargetInfo | None:
+        """The `(browserContextId, type)` for the target whose id is `frame_id`, which a main frame shares with its page."""
+        if (cached := self._targets.get(frame_id)) is not None:
+            return cached
+        result = await cdp.send('Target.getTargets', {'filter': [{}]})
+        assert is_str_keyed_dict(result)
+        targets = result['targetInfos']
+        assert is_object_list(targets)
+        matched: dict[str, object] | None = None
+        for target in targets:
+            assert is_str_keyed_dict(target)
+            if self._remember_target(target) == frame_id:
+                matched = target
+        if matched is not None:
+            self._remember_target(matched)
+        return self._targets.get(frame_id)
+
     async def _bounded(self, awaitable: Awaitable[_T]) -> _T:
         """Run a setup step that has no `timeout` parameter under `launch_timeout_ms`.
 
@@ -1405,7 +1850,8 @@ class PlaywrightBrowserSession:
         if self._launch_timeout_ms == 0:
             return await awaitable
         try:
-            return await asyncio.wait_for(awaitable, self._launch_timeout_ms / 1000)  # noqa: TID251  (not converted to anyio yet)
+            async with asyncio.timeout(self._launch_timeout_ms / 1000):  # noqa: TID251  (not converted to anyio yet)
+                return await awaitable
         except TimeoutError as exc:
             # Raised as a Playwright timeout so the tools map it like any other
             # deadline they already handle.
@@ -1531,7 +1977,9 @@ class PlaywrightBrowserSession:
             EgressRequest(url=websocket.url, kind='data', resource_type='websocket', top_level=False)
         )
         if reason is not None:
-            self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=websocket.url))
+            # `WebSocketRoute` does not expose its owning page or frame, so in the default
+            # context refusals cannot be attributed to a tracked tab.
+            self._record_refusal(websocket.url, reason, tracked=False)
             await websocket.close()
             return
         websocket.connect_to_server()
@@ -1539,7 +1987,13 @@ class PlaywrightBrowserSession:
     async def _abort(self, route: PlaywrightRoute, request: PlaywrightRequest, reason: str) -> None:
         """Refuse a request and record why, so a blocked page is diagnosable."""
         if not self._withholds_request(request):
-            self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=request.url))
+            tracked = False
+            if self._cdp_context == 'default':
+                try:
+                    tracked = request.frame.page in self.pages
+                except PlaywrightError:
+                    tracked = False
+            self._record_refusal(request.url, reason, tracked=tracked)
         await route.abort()
 
     def _wire_page(self, page: PlaywrightPage) -> None:
@@ -1604,6 +2058,8 @@ class PlaywrightBrowserSession:
         self.record(BrowserEvent(kind='popup_opened', level='info', message='opened by the page', url=popup.url))
         self._wire_page(popup)
         self.pages.append(popup)
+        if self.policy.enforced():
+            self._spawn(self._track_frames(popup))
 
     def _on_page_closed(self, closed: object) -> None:
         """Drop a tab that has closed, and move the active pointer off it."""
@@ -1669,6 +2125,8 @@ class PlaywrightBrowserSession:
         page = await self._context.new_page()
         self._wire_page(page)
         self.pages.append(page)
+        if self.policy.enforced():
+            await self._track_frames(page)
         self.page = page
         return page
 
@@ -1748,6 +2206,13 @@ class PlaywrightBrowserSession:
                     try:
                         await browser.close()
                     finally:
+                        # Cleared only after `browser.close()` disconnects CDP so any late
+                        # `Fetch.requestPaused` event arriving during teardown still sees
+                        # accurate ownership state.
+                        self._browser_context_id = None
+                        self._frame_ids.clear()
+                        self._targets.clear()
+                        self._pending_child_replies.clear()
                         await driver_cm.__aexit__(None, None, None)
                 elif self._driver_entered:
                     await driver_cm.__aexit__(None, None, None)
@@ -2044,6 +2509,33 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         await page.goto(_BLANK_PAGE, timeout=timeout)
         return self._error(f'Error: {action} reached a {reason}: {blocked}')
 
+    @property
+    def _policy_enforced(self) -> bool:
+        return self._session.policy.enforced()
+
+    async def _enforce_before_read(self, page: _Page, action: str, timeout: int) -> str | None:
+        """`_enforce_navigation_policy` for a tool that only reads, when there is a policy to enforce."""
+        if not self._policy_enforced:
+            return None
+        return await self._enforce_navigation_policy(page, action, timeout)
+
+    async def _capture_checked(
+        self,
+        page: _Page,
+        action: str,
+        deadlines: _Deadlines,
+        capture: Callable[[], Awaitable[_T]],
+        *,
+        precheck: bool = True,
+    ) -> _T | _Blocked:
+        """Run `capture` and re-check the page URL afterwards (and beforehand when `precheck` is true)."""
+        if precheck and (blocked := await self._enforce_before_read(page, action, deadlines.navigation)) is not None:
+            return _Blocked(blocked)
+        captured = await capture()
+        if (blocked := await self._enforce_before_read(page, action, deadlines.navigation)) is not None:
+            return _Blocked(blocked)
+        return captured
+
     async def _in_operation(
         self,
         action: str,
@@ -2173,11 +2665,19 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             # Everything past the load runs on the navigation budget: the action one
             # is already spent by any page that took more than a moment to arrive.
             title = await self._await_with_timeout(page.title(), deadlines.navigation)
-            text = await self._page_text(page, deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'navigate', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
+            if isinstance(text, _Blocked):
+                return text.error
             result = self._truncate_output(f'URL: {_without_credentials(page.url)}\nTitle: {title}\n\n{text}')
             if not self._screenshot_on_navigate:
                 return result
-            png = await page.screenshot(timeout=deadlines.navigation)
+            png = await self._capture_checked(
+                page, 'navigate', deadlines, lambda: page.screenshot(timeout=deadlines.navigation), precheck=False
+            )
+            if isinstance(png, _Blocked):
+                return png.error
             if (oversized := self._oversized_screenshot_error(png)) is not None:
                 return self._truncate_output_keeping(result, oversized)
             return ToolReturn(result, content=[BinaryContent(data=png, media_type='image/png')])
@@ -2219,7 +2719,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return blocked
             # The read follows a navigation the click may have triggered, so it takes
             # the budget that allowed for it rather than what is left of the action's.
-            text = await self._page_text(page, deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'click', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
+            if isinstance(text, _Blocked):
+                return text.error
             return self._truncate_output(f"Clicked '{selector}'. URL: {_without_credentials(page.url)}\n\n{text}")
 
         return await self._in_operation('click', timeout_ms, _click)
@@ -2256,7 +2760,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 await page.locator(selector).press_sequentially(text, timeout=deadlines.action)
             else:
                 await page.fill(selector, text, timeout=deadlines.action)
-            return self._truncate_output(f"Typed into '{selector}'.\n\n{await self._page_text(page, deadlines.action)}")
+            page_text = await self._capture_checked(
+                page, 'type_text', deadlines, lambda: self._page_text(page, deadlines.action)
+            )
+            if isinstance(page_text, _Blocked):
+                return page_text.error
+            return self._truncate_output(f"Typed into '{selector}'.\n\n{page_text}")
 
         return await self._in_operation('type_text', timeout_ms, _type_text)
 
@@ -2289,7 +2798,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             # box), so the result is settled and re-checked like a click.
             if (blocked := await self._settle(page, 'press_key', deadlines)) is not None:
                 return blocked
-            return self._truncate_output(f"Pressed '{key}'.\n\n{await self._page_text(page, deadlines.navigation)}")
+            text = await self._capture_checked(
+                page, 'press_key', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
+            if isinstance(text, _Blocked):
+                return text.error
+            return self._truncate_output(f"Pressed '{key}'.\n\n{text}")
 
         return await self._in_operation('press_key', timeout_ms, _press_key)
 
@@ -2317,7 +2831,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             selected = await page.select_option(selector, values, timeout=deadlines.action)
             if (blocked := await self._settle(page, 'select_option', deadlines)) is not None:
                 return blocked
-            text = await self._page_text(page, deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'select_option', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
+            if isinstance(text, _Blocked):
+                return text.error
             return self._truncate_output(f"Selected {selected} in '{selector}'.\n\n{text}")
 
         return await self._in_operation('select_option', timeout_ms, _select_option)
@@ -2339,7 +2857,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
         async def _hover(page: _Page, deadlines: _Deadlines) -> str:
             await page.hover(selector, timeout=deadlines.action)
-            return self._truncate_output(f"Hovered '{selector}'.\n\n{await self._page_text(page, deadlines.action)}")
+            page_text = await self._capture_checked(
+                page, 'hover', deadlines, lambda: self._page_text(page, deadlines.action)
+            )
+            if isinstance(page_text, _Blocked):
+                return page_text.error
+            return self._truncate_output(f"Hovered '{selector}'.\n\n{page_text}")
 
         return await self._in_operation('hover', timeout_ms, _hover)
 
@@ -2358,7 +2881,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
 
         async def _screenshot(page: _Page, deadlines: _Deadlines) -> str | ToolReturn[str]:
-            png = await page.screenshot(full_page=full_page, timeout=deadlines.action)
+            png = await self._capture_checked(
+                page, 'screenshot', deadlines, lambda: page.screenshot(full_page=full_page, timeout=deadlines.action)
+            )
+            if isinstance(png, _Blocked):
+                return png.error
             if (oversized := self._oversized_screenshot_error(png)) is not None:
                 return self._error(oversized)
             return ToolReturn(
@@ -2388,13 +2915,20 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
         async def _get_text(page: _Page, deadlines: _Deadlines) -> str:
             if not selector:
-                return await self._page_text(page, deadlines.action)
+                captured = await self._capture_checked(
+                    page, 'get_text', deadlines, lambda: self._page_text(page, deadlines.action)
+                )
+                return captured.error if isinstance(captured, _Blocked) else captured
+            if (blocked := await self._enforce_before_read(page, 'get_text', deadlines.navigation)) is not None:
+                return blocked
             try:
                 text = await page.inner_text(selector, timeout=deadlines.action)
             except Exception as exc:
                 # Named after the selector rather than the action: which selector failed
                 # is the part the model needs to act on.
                 return self._error(f"Error getting text from '{selector}': {_without_credentials(str(exc))}")
+            if (blocked := await self._enforce_before_read(page, 'get_text', deadlines.navigation)) is not None:
+                return blocked
             return self._truncate_output(text)
 
         return await self._in_operation('get_text', timeout_ms, _get_text)
@@ -2448,14 +2982,18 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 # hold the operation lock for the rest of the run.
                 await self._await_with_timeout(page.mouse.move(x, y), deadlines.action)
                 await self._await_with_timeout(page.mouse.wheel(*delta), deadlines.action)
+                done = f'Scrolled {direction}.'
             else:
                 # `evaluate` has no `timeout` parameter and hangs if the page's
                 # main thread is blocked, so it is bounded externally.
                 reported = await self._await_with_timeout(page.evaluate(_scroll_script(move)), deadlines.action)
-                return self._truncate_output(
-                    f'Scrolled {direction}. {_scroll_position(reported)}\n\n{await self._page_text(page, deadlines.action)}'
-                )
-            return self._truncate_output(f'Scrolled {direction}.\n\n{await self._page_text(page, deadlines.action)}')
+                done = f'Scrolled {direction}. {_scroll_position(reported)}'
+            page_text = await self._capture_checked(
+                page, 'scroll', deadlines, lambda: self._page_text(page, deadlines.action)
+            )
+            if isinstance(page_text, _Blocked):
+                return page_text.error
+            return self._truncate_output(f'{done}\n\n{page_text}')
 
         return await self._in_operation('scroll', timeout_ms, _scroll)
 
@@ -2476,7 +3014,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return self._truncate_output('No previous page in browser history.')
             if (blocked := await self._settle(page, 'go_back', deadlines)) is not None:
                 return blocked
-            text = await self._page_text(page, deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'go_back', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
+            if isinstance(text, _Blocked):
+                return text.error
             return self._truncate_output(f'Went back. URL: {_without_credentials(page.url)}\n\n{text}')
 
         return await self._in_operation('go_back', timeout_ms, _go_back, governed_by_navigation=True)
@@ -2498,7 +3040,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return self._truncate_output('No next page in browser history.')
             if (blocked := await self._settle(page, 'go_forward', deadlines)) is not None:
                 return blocked
-            text = await self._page_text(page, deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'go_forward', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
+            if isinstance(text, _Blocked):
+                return text.error
             return self._truncate_output(f'Went forward. URL: {_without_credentials(page.url)}\n\n{text}')
 
         return await self._in_operation('go_forward', timeout_ms, _go_forward, governed_by_navigation=True)
@@ -2598,7 +3144,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         async def _wait_for(page: _Page, deadlines: _Deadlines) -> str:
             await self._wait_in_any_frame(page, query, deadlines.action, gone=gone)
             settled = 'Gone' if gone else 'Found'
-            return self._truncate_output(f"{settled} '{label}'.\n\n{await self._page_text(page, deadlines.action)}")
+            page_text = await self._capture_checked(
+                page, 'wait_for', deadlines, lambda: self._page_text(page, deadlines.action)
+            )
+            if isinstance(page_text, _Blocked):
+                return page_text.error
+            return self._truncate_output(f"{settled} '{label}'.\n\n{page_text}")
 
         return await self._in_operation('wait_for', timeout_ms, _wait_for)
 
@@ -2699,7 +3250,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
 
         async def _snapshot(page: _Page, deadlines: _Deadlines) -> str:
-            return self._truncate_output(await page.aria_snapshot(mode='ai', timeout=deadlines.action))
+            tree = await self._capture_checked(
+                page, 'snapshot', deadlines, lambda: page.aria_snapshot(mode='ai', timeout=deadlines.action)
+            )
+            if isinstance(tree, _Blocked):
+                return tree.error
+            return self._truncate_output(tree)
 
         return await self._in_operation('snapshot', timeout_ms, _snapshot)
 
@@ -2762,7 +3318,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         selected = await self._await_with_timeout(session.activate(session.pages[target]), deadlines.action)
         if (blocked := await self._enforce_navigation_policy(selected, 'tabs', deadlines.navigation)) is not None:
             return blocked
-        text = await self._page_text(selected, deadlines.action)
+        text = await self._capture_checked(
+            selected, 'tabs', deadlines, lambda: self._page_text(selected, deadlines.action), precheck=False
+        )
+        if isinstance(text, _Blocked):
+            return text.error
         url = _without_credentials(selected.url)
         return self._truncate_output(f'Selected tab {target}. URL: {url}\n\n{text}')
 
@@ -2770,19 +3330,50 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """Render one line per open tab, marking the active one.
 
         A title that cannot be read does not fail the listing: the reason to list
-        tabs is often that one of them is misbehaving.
+        tabs is often that one of them is misbehaving. Under an enforced policy,
+        each tab's URL is checked before and after reading its title so a
+        background tab that moved to a disallowed URL does not expose its title
+        or full URL; listing stays read-only and leaves bouncing to `tabs('select')`
+        and the other tools.
         """
         if not pages:
             return 'No tabs open.'
+        enforced = self._policy_enforced
+        # Under `cdp_context='default'`, `ensure_page()` just validated every open tab;
+        # snapshot those URLs so we skip redundant lookups unless a tab navigates during listing.
+        admitted_urls = {p.url for p in pages} if self._session.cdp_context == 'default' else set[str]()
         lines: list[str] = []
         for position, page in enumerate(pages):
+            marker = ' (active)' if page is active else ''
+            checked_url = page.url
+            if (
+                enforced
+                and checked_url not in admitted_urls
+                and (blocked := await self._tab_list_block(checked_url)) is not None
+            ):
+                lines.append(f'{position}{marker}: {blocked}')
+                continue
             try:
                 title = await self._await_with_timeout(page.title(), deadlines.action)
             except PlaywrightError:
                 title = '<title unavailable>'
-            marker = ' (active)' if page is active else ''
-            lines.append(f'{position}{marker}: {title} -- {_without_credentials(page.url)}')
+            after_url = page.url
+            if enforced and after_url != checked_url and (blocked := await self._tab_list_block(after_url)) is not None:
+                lines.append(f'{position}{marker}: {blocked}')
+                continue
+            lines.append(
+                f'{position}{marker}: {_sanitize_tab_title(title, enforced=enforced)} -- {_without_credentials(after_url)}'
+            )
         return '\n'.join(lines)
+
+    async def _tab_list_block(self, url: str) -> str | None:
+        """Return a redacted tab-list entry if `url` is refused by the policy."""
+        if url.startswith(_ERROR_PAGE_SCHEME):
+            return None
+        reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
+        if reason is None:
+            return None
+        return f'<blocked ({_without_credentials(reason)})> -- {_url_origin(url)}'
 
     async def handle_next_dialog(self, accept: bool, prompt_text: str | None = None) -> str:
         """Decide how the next `alert`, `confirm` or `prompt` dialog is answered.
