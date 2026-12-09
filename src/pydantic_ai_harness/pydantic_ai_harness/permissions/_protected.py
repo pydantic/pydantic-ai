@@ -560,8 +560,10 @@ def _is_integer(text: str) -> bool:
 def _names_a_dot(location: str, *, posix: bool) -> bool:
     """Whether a name in `location` is a pattern that could expand to `.` or `..`, as `.*` can in some shells.
 
-    It moves where the rest of `location` leads, so where it leads isn't known.
+    It moves where the rest of `location` leads, so where it leads isn't known, nor is it for one too long to read.
     """
+    if _too_long(location, pattern=True):
+        return True
     parts = _shell_pattern(location, posix=posix)
     if parts is None:
         # A pattern that can't be read: `matches` counts it as protected.

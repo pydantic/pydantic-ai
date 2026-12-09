@@ -388,11 +388,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], mode: PermissionMode, *, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> _Decision:
         """Whether the rules, protected paths or mode allow, ask about or deny this call, before approvals and memory."""
-        command = shell_command(tool_def, args)
-        rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
-        posix = ctx.workspace.platform != 'windows'
-        rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
-        subject = _subject(tool_def, args, command)
+        rule, command, subject, posix = await self._rule(ctx, tool_def=tool_def, args=args)
         if rule is not None and rule.verdict == 'deny':
             return _Decision('deny', 'rule', reason=rule.reason, action=None if subject is None else subject[0])
         if mode != 'full' and (protected := await self._protected(ctx, subject, posix=posix)) is not None:
@@ -410,14 +406,21 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """What to ask a person about a call that changes a protected path, unless a rule denies the call."""
         if not (self.protected_paths or self.protected_commands) or self.mode_for(ctx) == 'full':
             return None
+        rule, _, subject, posix = await self._rule(ctx, tool_def=tool_def, args=args)
+        if rule is not None and rule.verdict == 'deny':
+            # Left to `before_tool_execute`, which refuses it.
+            return None
+        return await self._protected(ctx, subject, posix=posix)
+
+    async def _rule(
+        self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> tuple[PermissionRule[Any] | None, str | None, tuple[PermissionAction, str] | None, bool]:
+        """The rule deciding this call, its shell command, its subject, and whether the workspace is POSIX."""
         command = shell_command(tool_def, args)
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
         rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
-        if rule is not None and rule.verdict == 'deny':
-            # Left to `before_tool_execute`, which refuses it.
-            return None
-        return await self._protected(ctx, _subject(tool_def, args, command), posix=posix)
+        return rule, command, _subject(tool_def, args, command), posix
 
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool

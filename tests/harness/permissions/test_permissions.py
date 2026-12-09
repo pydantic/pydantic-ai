@@ -1844,6 +1844,10 @@ class TestProtectedCommandWords:
         commands = ['echo x > a' + '[' * 65 + 'a', 'echo x > a' + '[' * 64 + 'a']
         assert await _held(*map(_command, commands)) == commands[:1]
 
+    async def test_a_command_with_many_unclosed_bracket_words_counts_as_protected_quickly(self) -> None:
+        command = 'cp ' + ' '.join(['a' + '[' * 4000] * 15) + ' out'
+        assert await _held(_command(command)) == [command]
+
     async def test_a_command_with_long_wildcard_words_counts_as_protected_quickly(self) -> None:
         long = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(3))
         short = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(2))
