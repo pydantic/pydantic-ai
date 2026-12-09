@@ -190,10 +190,10 @@ service workers. A target whose requests cannot be intercepted is never resumed,
 Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
 the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
 Logging, Web Payments, and network prediction, which covers prefetch, prerender and preconnect. A
-`<link rel="prefetch">` still loads, and the egress policy applies to it as to other requests. Pages that rely on
-them, such as a FedCM sign-in or a `PaymentRequest` checkout, do not work. Network prediction is turned off by a
-profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can reach a
-host the policy refuses. Use Chrome or Chromium.
+`<link rel="prefetch">` still loads, and the egress policy applies to it as to other requests. Pages that rely on the
+turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do not work. Network prediction is turned
+off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
+reach a host the policy refuses. Use Chrome or Chromium.
 
 What the guard does not cover:
 
