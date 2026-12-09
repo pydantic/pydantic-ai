@@ -58,9 +58,11 @@ from .abstract import (
     WrapOutputProcessHandler,
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
+    _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
     _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
@@ -806,7 +808,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
         for capability in self._dispatch:
             if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                messages = await capability.process_history(cap_ctx, messages)
+                messages = await _process_history_held(capability, cap_ctx, messages)
         return messages
 
     async def _before_model_request_step(
@@ -891,7 +893,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 cap_ctx = _ctx_for_active_cap(capability, ctx)
                 if cap_ctx is None or not capability._handles_model_request_error(cap_ctx, request_context):
                     continue
-                held = _held_to_ceiling(cap_ctx)
+                held = _held_to_ceiling(cap_ctx, 'on_model_request_error')
                 said = _what_it_says(error, copy=True) if held is not None else None
                 try:
                     recovered = await capability.on_model_request_error(
@@ -1239,7 +1241,7 @@ def _make_model_request_wrap(
 ) -> Callable[[ModelRequestContext], Awaitable[ModelResponse]]:
     async def wrapped(request_context: ModelRequestContext) -> ModelResponse:
         cap_ctx = _ctx_for_cap(cap, ctx)
-        held = _held_to_ceiling(cap_ctx)
+        held = _held_to_ceiling(cap_ctx, 'wrap_model_request')
         if held is None:
             return await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=inner)
         handler = _HeldHandler(held, inner, request_context)
@@ -1561,7 +1563,7 @@ async def _request_hook_held(
     It can't write the model's turn with `SkipModelRequest` or change the instructions, its `ModelRetry` feedback is
     its own text, and what it adds to the request's messages is held as if it had enqueued it.
     """
-    held = _held_to_ceiling(cap_ctx)
+    held = _held_to_ceiling(cap_ctx, hook)
     if hook == 'prepare_model_request':
         run_hook = capability.prepare_model_request
     elif with_processing:
@@ -1629,7 +1631,7 @@ async def _after_model_request_held(
     It can't replace the response, change its parts in place or skip with a response of its own, and its `ModelRetry`
     feedback is its own text.
     """
-    held = _held_to_ceiling(cap_ctx)
+    held = _held_to_ceiling(cap_ctx, 'after_model_request')
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
@@ -1685,22 +1687,6 @@ def _hold_raised_from_error_hook(
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from raised
     if isinstance(raised, ModelRetry):
         hold_feedback(raised, held)
-
-
-def _held_to_ceiling(cap_ctx: RunContext[Any]) -> tuple[str, Authority] | None:
-    """The capability running a hook with `cap_ctx` and its authority, when that's below `'operator'`.
-
-    `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
-    functions are the application's own.
-    """
-    capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
-    if capability is None or capability._emits_app_events:  # pyright: ignore[reportPrivateUsage]
-        return None
-    ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-    if ceiling == 'operator':
-        return None
-    capability_id = cap_ctx._calling_capability_id() or type(capability).__name__  # pyright: ignore[reportPrivateUsage]
-    return capability_id, ceiling
 
 
 def _writes_model_turn(held: tuple[str, Authority], what: str) -> UserError:
