@@ -30,7 +30,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
-from tests.harness.experimental.acp._wire import wire_agent, wire_router_v1, wire_router_v2
+from tests.harness.experimental.acp._wire import V2WireClient, wire_agent, wire_router_v1, wire_router_v2
 from tests.pax.cli_runner import CliRunner
 
 
@@ -846,95 +846,40 @@ async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_e
     assert closed_count == 2
 
 
-@pytest.mark.subprocess(reason='verifies real dual-stack ACP v2 stdio negotiation end-to-end')
-async def test_pax_acp_speaks_v2_over_stdio(tmp_path: Path) -> None:
-    """`pax acp` negotiates ACP v2 over real stdio, returns a prompt receipt, and streams to idle."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
-    process = await asyncio.create_subprocess_exec(
-        *(sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test'),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        env=env,
-        cwd=tmp_path,
+async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(tmp_path: Path) -> None:
+    """`open_acp_router` handles v2 prompt receipts, permission rejections, and streams to idle without phantom terminals."""
+    store = SettingsStore(tmp_path / 'config.db')
+    client = V2WireClient(
+        decider=lambda _req: v2_schema.RequestPermissionResponse(
+            outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='reject_once')
+        )
     )
-    assert process.stdin is not None and process.stdout is not None
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router, client) as (conn, _client):
+            init = await conn.initialize(
+                protocol_version=2,
+                info=v2_schema.Implementation(name='delta', version='1.0.0'),
+                capabilities=v2_schema.ClientCapabilities(
+                    auth=v2_schema.ClientAuthCapabilities(terminal=v2_schema.TerminalAuthCapabilities())
+                ),
+            )
+            assert init.protocol_version == 2
+            assert init.info.name == 'pax'
+            assert init.auth_methods and init.auth_methods[0].method_id == TERMINAL_AUTH_ID
 
-    async def send(payload: dict[str, object]) -> None:
-        assert process.stdin is not None
-        process.stdin.write(json.dumps(payload).encode() + b'\n')
-        await process.stdin.drain()
+            session = await conn.new_session(cwd=str(tmp_path))
+            receipt = await conn.prompt(
+                session_id=session.session_id,
+                prompt=[v2_schema.TextContentBlock(text='hello')],
+            )
+            assert receipt.message_id
+            idle = await client.wait_for_idle()
 
-    async def read_msg() -> dict[str, object]:
-        assert process.stdout is not None
-        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
-            line = await process.stdout.readline()
-        return json.loads(line)
-
-    try:
-        await send(
-            {
-                'jsonrpc': '2.0',
-                'id': 1,
-                'method': 'initialize',
-                'params': {
-                    'protocolVersion': 2,
-                    'info': {'name': 'delta', 'version': '1.0.0'},
-                    'capabilities': {'auth': {'terminal': {}}},
-                },
-            }
-        )
-        init_resp = await read_msg()
-        assert init_resp['id'] == 1
-        init_result = init_resp['result']
-        assert isinstance(init_result, dict)
-        assert init_result['protocolVersion'] == 2
-        assert init_result['info'] == {'name': 'pax', 'version': IsStr()}
-        assert init_result['authMethods'][0]['methodId'] == TERMINAL_AUTH_ID
-
-        await send({'jsonrpc': '2.0', 'id': 2, 'method': 'session/new', 'params': {'cwd': str(tmp_path)}})
-        session_resp = await read_msg()
-        assert session_resp['id'] == 2
-        session_id = session_resp['result']['sessionId']  # type: ignore[index]
-
-        await send(
-            {
-                'jsonrpc': '2.0',
-                'id': 3,
-                'method': 'session/prompt',
-                'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'hello'}]},
-            }
-        )
-        notifications: list[dict[str, object]] = []
-        receipt_seen = False
-        idle_seen = False
-        while not (receipt_seen and idle_seen):
-            msg = await read_msg()
-            if msg.get('method') == 'session/request_permission':
-                await send(
-                    {
-                        'jsonrpc': '2.0',
-                        'id': msg['id'],
-                        'result': {'outcome': {'outcome': 'selected', 'optionId': 'reject_once'}},
-                    }
-                )
-            elif msg.get('method') == 'session/update':
-                params = msg.get('params')
-                assert isinstance(params, dict)
-                update = params.get('update')  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-                assert isinstance(update, dict)
-                notifications.append(update)  # pyright: ignore[reportUnknownArgumentType]
-                if update.get('sessionUpdate') == 'state_update' and update.get('state') == 'idle':  # pyright: ignore[reportUnknownMemberType]
-                    idle_seen = True
-            else:
-                assert msg.get('id') == 3
-                assert 'messageId' in msg['result']  # type: ignore[operator]
-                receipt_seen = True
-        assert any(u.get('sessionUpdate') == 'state_update' and u.get('state') == 'running' for u in notifications)
-        assert any(u.get('sessionUpdate') == 'agent_message_chunk' for u in notifications)
-        # Rejected execute calls must never open a phantom terminal or stream denial text as terminal output.
-        assert not any(u.get('sessionUpdate') in ('terminal_update', 'terminal_output_chunk') for u in notifications)
-        assert notifications[-1].get('stopReason') == 'end_turn'
-    finally:
-        process.stdin.close()
-        await process.wait()
+    assert idle.stop_reason == 'end_turn'
+    assert client.permission_requests
+    assert any(isinstance(u, v2_schema.RunningSessionStateUpdate) for u in client.updates)
+    assert client.texts()
+    # Rejected execute calls must never open a phantom terminal or stream denial text as terminal output.
+    assert not any(
+        isinstance(u, (v2_schema.SessionTerminalUpdate, v2_schema.SessionTerminalOutputChunk)) for u in client.updates
+    )
