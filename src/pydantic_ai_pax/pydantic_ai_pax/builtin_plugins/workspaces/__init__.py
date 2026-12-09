@@ -76,6 +76,8 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
                 description='List workspaces; create KIND [REPO [REF]] or destroy ID',
                 handler=self.command,
                 complete=self.complete,
+                during_turn=True,
+                during_turn_subcommands=('list',),
                 live=True,
             ),
         )
