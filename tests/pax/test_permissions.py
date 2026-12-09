@@ -397,6 +397,7 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
 
 
 def test_auto_holds_the_chromium_installer() -> None:
+    """Reads configured command patterns and a command string, not a model request, so no VCR."""
     [permissions, _, _] = session_permissions(lambda: 'auto')
     assert any(re.search(pattern, install_chromium_command()) for pattern in permissions.ask_commands)
 

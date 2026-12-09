@@ -129,11 +129,12 @@ async def test_enabling_gives_the_model_a_browser_that_refuses_private_and_off_l
     ]
     [capability] = browsers
     assert capability.policy is not None
-    assert (capability.headless, capability.policy.block_private_addresses, capability.policy.allowed_domains) == (
-        True,
-        True,
-        ['example.com'],
-    )
+    assert (
+        capability.headless,
+        capability.chromium_sandbox,
+        capability.policy.block_private_addresses,
+        capability.policy.allowed_domains,
+    ) == (True, True, True, ['example.com'])
     allowed = EgressRequest(url='https://example.com/', kind='navigation')
     assert capability.policy.refuse(allowed) is None
     assert capability.policy.needs_resolution(allowed) is True
