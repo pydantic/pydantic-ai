@@ -120,8 +120,10 @@ async def uploads_outside(method: str, params: object, *, root: Path) -> list[Ou
     if any('\x00' in file for file in files):
         raise ModelRetry('Upload paths must not contain NUL characters')
     # Either separator, as Windows reads `/\server`, and on every OS, so no host resolves one.
-    network = [file for file in files if file[:2].replace('/', '\\') == '\\\\']
-    local = [file for file in files if file not in network]
+    network: list[str] = []
+    local: list[str] = []
+    for file in files:
+        (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
     if relative := [file for file in local if not Path(file).is_absolute()]:
         raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
     workspace = await anyio.Path(root).resolve()
