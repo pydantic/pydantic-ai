@@ -4679,3 +4679,51 @@ async def test_a_deferred_group_member_does_not_gate_an_always_on_instance_of_it
 
     assert 'ALWAYS-ON-INSTRUCTION' in seen[0]
     assert 'GATED-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_always_on_block():
+    """A `before_model_request` hook that loads a deferred group and redacts an always-on block's text keeps the redaction.
+
+    Only the blocks the load changes are resolved again, so the always-on one stays as the hook left it.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'ALWAYS-ON secret'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    result = await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'ALWAYS-ON [redacted]' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
