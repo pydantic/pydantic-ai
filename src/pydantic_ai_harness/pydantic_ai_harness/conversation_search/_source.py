@@ -17,13 +17,16 @@ also repeats the exchange that ends the accumulated history. A substrate that ke
 entry log (the session-tree direction of pydantic/pydantic-ai#9001) can implement
 `HistorySource` directly via replay and replace the adapter without touching the
 search layer.
+
+A `SearchableHistorySource` is the alternative: it searches its own index and returns
+`HistoryMatch`es, so the search layer loads and ranks nothing.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from pydantic_ai.messages import (
@@ -77,6 +80,61 @@ class HistorySource(Protocol):
         The record contains the original messages, including any that compaction
         later dropped from the live context, and excludes derived compaction
         artifacts (e.g. summary messages). An unknown `run_id` yields `[]`.
+        """
+        ...  # pragma: no cover
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryMatch:
+    """One result of `SearchableHistorySource.search`: a match and the messages around it."""
+
+    messages: Sequence[ModelMessage]
+    """The matching message with its surrounding messages, in message order."""
+
+    conversation_id: str | None
+    """The conversation the match was found in.
+
+    Under `scope='conversation'` the search drops a match whose value is not the calling run's
+    conversation. For history that two conversations share, such as a fork's, use the conversation being searched.
+    """
+
+    run_id: str | None = None
+    """The run that persisted the match, if the source knows it. The model can pass it back as `run_id`."""
+
+    first_index: int | None = None
+    """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
+
+
+@runtime_checkable
+class SearchableHistorySource(Protocol):
+    """A history source that searches and ranks its own index.
+
+    Pass one where a `HistorySource` goes: the search then calls `search` instead of loading and ranking
+    every run. A source counts as searchable when it has a `search` method, even if it also implements
+    `HistorySource`.
+
+    The source is what keeps conversations apart: search only the history `conversation_id` and `run_id`
+    allow, surrounding messages included. Like `HistorySource.run_history`, match the original messages, not compaction summaries.
+    `search` is awaited on the event loop, so run blocking index queries in a thread.
+    """
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Sequence[HistoryMatch]:
+        """Return up to `limit` matches for `query`, best first, without repeating a message across matches.
+
+        Args:
+            query: The model's query, at most 1,000 characters and 32 unique terms.
+            conversation_id: Search only this conversation. `None` only under `scope='all'`.
+            run_id: Search only this run, when not `None`.
+            limit: The most matches to return.
+            context_lines: How many messages to include before and after each matching message.
         """
         ...  # pragma: no cover
 

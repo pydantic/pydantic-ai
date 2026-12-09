@@ -73,7 +73,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/(_ssrf\.py|common_tools/web_fetch\.py'
             r'|capabilities/(web_fetch|file_understanding)\.py)'
-            r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_egress\.py|(playwright|browser_use|cdp_browser|firecrawl)/.*)'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_(egress|proxy)\.py|(playwright|browser_use|cdp_browser|firecrawl)/.*)'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/cdp_browser\.py'
             r'|tests/test_(ssrf|web_fetch)\.py'
         ),
@@ -105,9 +105,9 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(
         name='telemetry',
         title='Telemetry',
-        scope='instrumentation, spans, logs and the content controls on them',
+        scope='instrumentation, spans, logs and the content controls on them, and the version check',
         paths=re.compile(
-            r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|capabilities/instrumentation'
+            r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|_version_check|capabilities/instrumentation'
             r'|models/instrumented|embeddings/instrumented|images/instrumented|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/runtime/agent_instrumentation\.py'

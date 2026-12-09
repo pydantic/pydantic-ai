@@ -328,6 +328,8 @@ class MarkdownBlock(io.StringIO):
         self._rows: tuple[object, tuple[str, ...]] = ((), ())
         self._continued: tuple[bool, ...] = ()
         """Per cached row, whether it wraps on from the row above."""
+        self._revision = 0
+        self._extra_chars = 0
 
     @classmethod
     def rebind(cls, block: 'MarkdownBlock') -> 'MarkdownBlock':
@@ -340,6 +342,8 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('_resized_while_streaming', False)
         vars(block).setdefault('expanded', None)
         vars(block).setdefault('details', False)
+        vars(block).setdefault('_revision', 0)
+        vars(block).setdefault('_extra_chars', 0)
         # Blocks from before a reload have no wrap flags, so render their rows again.
         block._rows, block._continued = ((), ()), ()
         return block
@@ -361,7 +365,7 @@ class MarkdownBlock(io.StringIO):
     def chars(self) -> int:
         """Retained source plus visible output, for the transcript memory limit."""
         # A preview is left out: it lasts until its closing fence, and its own limits bound it.
-        return len(self.source or '') + self._stream.chars + len(self._stream.pending)
+        return len(self.source or '') + self._stream.chars + len(self._stream.pending) + self._extra_chars
 
     def write(self, text: str) -> int:
         """Receive the stream's rendered ANSI."""
@@ -389,6 +393,24 @@ class MarkdownBlock(io.StringIO):
         self._stream.keep_preview()
         self.freeze()
 
+    def invalidate(self, *, extra_chars: int | None = None) -> None:
+        """Mark a renderer-backed block dirty so the next frame renders it again without growing `source`."""
+        if extra_chars is not None:
+            self._extra_chars = min(extra_chars, max(0, self._stream.max_chars - 1))
+        self._revision += 1
+        self.changed()
+
+    def clear(self) -> None:
+        """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
+        self.source = None
+        self._stream = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
+        self.streaming = False
+        self._resized_while_streaming = False
+        self.expanded = None
+        self._extra_chars = 0
+        self._rows, self._continued = ((), ()), ()
+        self.changed()
+
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())
         render = self.expanded if self.details and self.expanded is not None else self._render
@@ -407,7 +429,7 @@ class MarkdownBlock(io.StringIO):
         """Rows at `width`; the cache follows theme, source, and `details`, not just width."""
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
-        key = (width, theme.name(), source, self._stream.revision, self.streaming, expanded)
+        key = (width, theme.name(), source, self._stream.revision, self._revision, self.streaming, expanded)
         if self._rows[0] != key:
             lines = self._lines(width=width)
             self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))
