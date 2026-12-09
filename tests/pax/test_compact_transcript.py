@@ -60,7 +60,7 @@ from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from pydantic_ai_pax.ui.menus.transcript_preview import transcript_preview
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering import compact_renderer, theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.history import render_history
@@ -1570,7 +1570,9 @@ async def test_shell_finish_matches_by_call_id_or_pid_without_clobbering() -> No
     assert 'exit 2' in expanded_pid and 'echo one' in expanded_pid
 
 
-async def test_evicted_provisional_blocks_release_weakrefs_and_merge_buffered_parts() -> None:
+async def test_evicted_provisional_blocks_release_weakrefs_and_merge_buffered_parts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     surf_prov, rend_prov = _live(width=100)
     await rend_prov.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
     await rend_prov.on_stream_event(PartEndEvent(index=0, part=TextPart('')))
@@ -1594,6 +1596,20 @@ async def test_evicted_provisional_blocks_release_weakrefs_and_merge_buffered_pa
         await rend_many.on_stream_event(PartEndEvent(index=idx, part=TextPart(f'p{idx} ')))
     await rend_many.finish()
     assert 'p0' in out_many.getvalue() and 'p259' in out_many.getvalue()
+
+    # Once the off-surface character budget is exhausted, further deltas are discarded without growing chunks.
+    monkeypatch.setattr(compact_renderer, '_MAX_PROVISIONAL_CHARS', 4)
+    out_cap = io.StringIO()
+    rend_cap = CompactStreamRenderer(
+        Console(file=out_cap, width=100, color_system=None),
+        stop_loading=lambda: None,
+        smooth=False,
+    )
+    await rend_cap.on_stream_event(PartStartEvent(index=0, part=TextPart('abcd')))
+    await rend_cap.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='efgh')))
+    await rend_cap.on_stream_event(PartEndEvent(index=0, part=TextPart('abcdefgh')))
+    await rend_cap.finish()
+    assert out_cap.getvalue() == 'abcd\n\n'
 
 
 async def test_entry_cap_retains_head_and_tail_with_omission_notice() -> None:

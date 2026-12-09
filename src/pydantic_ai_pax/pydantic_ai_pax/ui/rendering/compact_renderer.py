@@ -49,6 +49,10 @@ class _ProvisionalText:
     def text(self) -> str:
         return ''.join(self.chunks)
 
+    def append(self, text: str) -> None:
+        if text:
+            self.chunks.append(text)
+
 
 class CompactStreamRenderer(StreamRenderer):
     """Stream a turn in compact mode: bounded process block between prompt and final reply, expanded by Ctrl+O."""
@@ -295,7 +299,7 @@ class CompactStreamRenderer(StreamRenderer):
             and len(self._provisional_texts) >= _MAX_PROVISIONAL_PARTS
             and self._provisional_texts[-1].block_ref is None
         ):
-            self._provisional_texts[-1].chunks.append(kept)
+            self._provisional_texts[-1].append(kept)
             self._provisional_texts[-1].has_text = self._provisional_texts[-1].has_text or bool(text)
             return
         self._provisional_texts.append(
@@ -316,7 +320,7 @@ class CompactStreamRenderer(StreamRenderer):
             item = self._provisional_texts[-1]
             item.has_text = True
             kept = self._bound_provisional(delta, live=item.block_ref is not None)
-            item.chunks.append(kept)
+            item.append(kept)
             if item.block_ref is None and kept:
                 self._has_buffered_text = True
             self.rendered_text = True
