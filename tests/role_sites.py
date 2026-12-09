@@ -4,7 +4,8 @@
 The scan only parses source files, so it imports no provider SDK. It finds a `SystemPromptPart(...)` call, an SDK
 system or developer message constructor, a `role` keyword or `'role'` dict key whose value is `'system'` or
 `'developer'` or is not a string literal at all (a variable could hold either; `'user'` is not a site), the
-`system=` and `system_instruction` channels, and the `<system>` frame primitives.
+`system=` and `system_instruction` channels, the ElevenLabs `('agent', 'prompt', 'prompt')` override path, and the
+`<system>` frame primitives.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ _SDK_MESSAGE = re.compile(r'(System|Developer)\w*Message|Message\w*(System|Devel
 _SYSTEM_CHANNEL_NAMES = frozenset({'system', 'system_instruction'})
 _NOT_A_PROMPT = frozenset({'self.system', 'self.canonical_system', 'provider_name', 'OMIT'})
 """The exact `system=` values that hold the provider's own name, or an `OMIT` reset, rather than a prompt."""
+_SYSTEM_CHANNEL_PATHS = frozenset({('agent', 'prompt', 'prompt')})
+"""Tuple paths that address a system prompt: ElevenLabs' `conversation_config_override.agent.prompt.prompt`."""
 _FRAME_FUNCTIONS = frozenset({'frame', 'wrap', 'open_tag', 'frame_tags'})
 
 
@@ -133,6 +136,11 @@ class _Visitor(ast.NodeVisitor):
                 self._add(ROLE_LITERAL, value)
             if _is_const(key, _SYSTEM_CHANNEL_NAMES):
                 self._add(SYSTEM_CHANNEL, node)
+        self.generic_visit(node)
+
+    def visit_Tuple(self, node: ast.Tuple) -> None:
+        if tuple(e.value if isinstance(e, ast.Constant) else None for e in node.elts) in _SYSTEM_CHANNEL_PATHS:
+            self._add(SYSTEM_CHANNEL, node)
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:

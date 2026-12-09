@@ -176,6 +176,11 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'realtime/google.py', 'GoogleRealtimeModel._config', SYSTEM_CHANNEL): (
         "the session's instructions, resolved from the agent and left without capabilities below 'operator'"
     ),
+    (CORE + 'realtime/elevenlabs_agents.py', 'ElevenLabsAgentsRealtimeModel._requested_overrides', SYSTEM_CHANNEL): (
+        "the `conversation_config_override.agent.prompt.prompt` override: the session's instructions, resolved from "
+        "the agent (`session_instructions`) and left without capabilities below 'operator', like the other realtime "
+        "providers'; the override only applies when the operator enabled it on the ElevenLabs agent"
+    ),
     # Provider adapters.
     (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._append_model_request_turns', ROLE_LITERAL): (
         'the mid-conversation `system` entries, built from `SystemPromptPart`s, request-scoped prompts and an '
@@ -378,6 +383,8 @@ def test_every_role_site_has_a_reason():
         ('def f(system):\n    return client.create(system=system)', {('m.py', 'f', SYSTEM_CHANNEL)}),
         ("def f():\n    return {'system_instruction': x}", {('m.py', 'f', SYSTEM_CHANNEL)}),
         ('def f():\n    config.system_instruction = x', {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ("def f(x):\n    return [(('agent', 'prompt', 'prompt'), x)]", {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ("def f(x):\n    return [(('agent', 'prompt', 'llm'), x)]", set[Site]()),
         ('def f():\n    return _FrameworkNote(content=x)', {('m.py', 'f', SYSTEM_PART)}),
         ('def f(role):\n    return system_prompt_message(role, x)', {('m.py', 'f', ROLE_LITERAL)}),
         ('def f():\n    return system_frame(x, sealed=False)', {('m.py', 'f', SYSTEM_FRAME)}),
