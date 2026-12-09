@@ -347,9 +347,10 @@ def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() ->
     assert isinstance(Coder[None].from_spec(task_control=TaskControl()), Coder)
 
 
-def test_spec_refuses_a_non_bool_unrestricted_filesystem() -> None:
-    with pytest.raises(TypeError, match="`unrestricted_filesystem` must be a bool, got 'false'"):
-        Coder[None].from_spec(unrestricted_filesystem='false')  # pyright: ignore[reportArgumentType]
+@pytest.mark.parametrize('flag', ['unrestricted_filesystem', 'caching'])
+def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
+    with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
+        Coder[None].from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
 
 
 def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:

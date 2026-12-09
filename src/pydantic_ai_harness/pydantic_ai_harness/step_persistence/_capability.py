@@ -21,7 +21,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai_harness._from_spec import use_default_from_spec
+from pydantic_ai_harness._from_spec import check_spec_bools, use_default_from_spec
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.step_persistence._context import (
     current_run_id,
@@ -192,6 +192,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
         """
+        check_spec_bools(capture_frontier=capture_frontier)
         return cls._from_store_spec(
             backend=backend,
             directory=directory,
