@@ -14,7 +14,7 @@ from contextlib import (
     nullcontext,
 )
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Generic, TypeVar, cast
 
@@ -135,7 +135,13 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, folder_pax_picked, needs_folder_trust, trust_folder
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    folder_pax_picked,
+    needs_folder_trust,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -299,7 +305,17 @@ def _attach_trust(
         trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder),
         initial=trust,
     )
-    status.trust = lambda: None if session.trust is None else session.trust.level
+
+    # Shown only beside a folder the decision covers, as a resumed session can work outside the agent's workspace.
+    @cache
+    def scope_key(workspace: str) -> Path:
+        return trust_scope(Path(workspace)).key
+
+    status.trust = lambda: (
+        None
+        if session.trust is None or scope_key(session.workspace) != session.trust.scope.key
+        else session.trust.level
+    )
     commands.register(
         Command(
             name='trust',

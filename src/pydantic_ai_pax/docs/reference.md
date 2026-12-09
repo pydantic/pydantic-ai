@@ -321,16 +321,18 @@ Where the decision is kept:
 With your own agent (`pax -a`), Pax asks only about a folder it picked:
 
 - When the agent brings no workspace, Pax gives it one in the launch directory, so it asks.
-- When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`) and leaves its
-  `authority` alone, Pax asks. Your answer doesn't change that workspace's authority yet; set `authority=` on it
+- When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
+  through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Your answer doesn't change that workspace's authority yet; set `authority=` on it
   to lower what its files may say.
-- A `LocalWorkspace` with any other root, such as `LocalWorkspace(ROOT)`, is a folder your agent's code chose.
-  Pax does not ask, shows no `trusted` or `untrusted` marker, and `/trust` does not exist for that session. The
+- A `LocalWorkspace` with any other root named directly, such as `LocalWorkspace(ROOT)`, is a folder your
+  agent's code chose. Pax does not ask, shows no `trusted` or `untrusted` marker, and `/trust` does not exist for
+  that session. The
   workspace keeps the `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your
   saved decision for the launch directory never lowers it.
 - A `LocalWorkspace` on the launch directory with a lower `authority`, such as `'none'`, is also your agent's
   choice: Pax does not ask, and it keeps that authority.
-- With several `LocalWorkspace`s, Pax asks if any of them is on the launch directory.
+- With several `LocalWorkspace`s, Pax asks if any of them is one it asks about above: on the launch directory
+  with its `authority` left alone. Of those sharing an `id`, only the last counts, as only it runs.
 
 To be asked about the folder, use `LocalWorkspace('.')`; to lower what a workspace's files may say, set
 `authority=` on the `LocalWorkspace`.
@@ -4562,8 +4564,8 @@ tools scoped to `root`.
 
 Pax asks "Trust this folder?" for your own agent only about a folder it picked:
 
-- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`) and leaves `authority` at
-  its default.
+- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`, or a link leading into it)
+  and leaves `authority` at its default.
 - A workspace whose root your agent's code names is yours, and keeps the authority it declares.
 
 See [Folder trust](#folder-trust).

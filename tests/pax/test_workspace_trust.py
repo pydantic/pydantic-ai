@@ -271,6 +271,7 @@ async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned
     shell, _ = agent_shell(imported, store, LocalWorkspace('.'), agent_folder=imported.resolve())
     try:
         assert shell.session.trust is not None and not shell.session.trust.trusted
+        assert shell.status.trust() == 'untrusted'
         workspace = SessionWorkspace(
             session=shell.session,
             context=shell.context,
@@ -281,6 +282,7 @@ async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned
         await workspace.move(str(destination))
 
         assert not shell.session.trust.trusted, 'the destination is trusted, but the agent still works in the checkout'
+        assert shell.status.trust() is None, "the footer doesn't put the checkout's decision beside the destination"
     finally:
         await shell.close('exit')
 
@@ -363,6 +365,11 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     current.symlink_to(launch / 'docs')
     assert needs_folder_trust([LocalWorkspace(current)], launch)
     assert not needs_folder_trust([LocalWorkspace(launch / 'docs')], launch)
+    # A link above the checkout leads elsewhere, so a folder named through it is still named directly.
+    alias = tmp_path / 'alias'
+    alias.symlink_to(tmp_path)
+    assert not needs_folder_trust([LocalWorkspace(alias / 'launch' / 'docs')], launch)
+    assert needs_folder_trust([LocalWorkspace(alias / 'launch')], launch)
     assert not needs_folder_trust([LocalWorkspace(pinned)], launch)
     # A plain wrapper stands in for the workspace it wraps, so it is read through.
     assert not needs_folder_trust([WrapperCapability(LocalWorkspace(pinned))], launch)
@@ -372,6 +379,8 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert not needs_folder_trust([LocalWorkspace('.', authority='user')], launch)
     # Several workspaces: asked if any of them is Pax's pick.
     assert needs_folder_trust([LocalWorkspace(pinned, id='a'), LocalWorkspace('.', id='b')], launch)
+    # Sharing an `id`, the last replaces the others, as core runs only it.
+    assert not needs_folder_trust([LocalWorkspace('.'), LocalWorkspace(pinned)], launch)
     assert not needs_folder_trust(
         [LocalWorkspace(pinned, id='a'), LocalWorkspace(launch, authority='none', id='b')], launch
     )

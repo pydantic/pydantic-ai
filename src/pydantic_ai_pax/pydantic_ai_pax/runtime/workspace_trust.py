@@ -61,32 +61,36 @@ def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Pat
 
 
 def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
-    """Each `LocalWorkspace` `capabilities` register, read through plain wrappers."""
+    """Each `LocalWorkspace` a run with `capabilities` keeps, read through plain wrappers: the last one per `id`, as in core."""
     registered: list[AbstractCapability[DepsT]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    found: list[LocalWorkspace[DepsT]] = []
+    found: dict[object, LocalWorkspace[DepsT]] = {}
     for inner in registered:
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
         if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
-            found.append(inner)
-    return found
+            found[inner if inner.id is None else inner.id] = inner
+    return list(found.values())
 
 
 def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
-    """Whether `workspace`, at the default `'operator'` authority, is the launch directory, or a link into it.
+    """Whether `workspace`, at the default `'operator'` authority, is the launch directory, or reached through a link into it.
 
-    A root through a link is looked at where it leads now, so retargeting the link to a folder in the checkout
-    doesn't skip the question. A root named directly, other than the launch directory, is the agent code's choice.
+    A root through a link into the checkout is looked at where it leads now, so retargeting the link to a folder in
+    the checkout doesn't skip the question. Links that lead elsewhere, such as a symlinked ancestor of the checkout,
+    don't count. A root named directly, other than the launch directory, is the agent code's choice.
     """
     if workspace.authority != 'operator':
         return False
-    root = Path(workspace.working_dir)
+    root = Path(os.path.normpath(workspace.working_dir))
     launch, target = launch_directory.resolve(), root.resolve()
-    through_link = Path(os.path.normpath(root)) != target
-    return target == launch or (through_link and target.is_relative_to(launch))
+    if target == launch:
+        return True
+    return target.is_relative_to(launch) and any(
+        folder.is_symlink() and folder.resolve().is_relative_to(launch) for folder in (root, *root.parents)
+    )
 
 
 def needs_folder_trust(capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path) -> bool:
@@ -95,10 +99,9 @@ def needs_folder_trust(capabilities: Sequence[AgentCapability[DepsT]], launch_di
     Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
     root is the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
     `LocalWorkspace` at all, as with the stock agent (today's question, also when another capability supplies the
-    workspace). A
-    `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is the agent
-    code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root other
-    than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
+    workspace). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is
+    the agent code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root
+    other than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
     told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
     """
     local = _local_workspaces(capabilities)
