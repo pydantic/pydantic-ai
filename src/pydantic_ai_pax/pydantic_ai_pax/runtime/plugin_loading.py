@@ -24,7 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Generic
 
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 
 from pydantic_ai import AgentRunResult, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
@@ -66,10 +66,14 @@ class _Owned(Generic[DepsT]):
         task = asyncio.create_task(hold())
         try:
             await asyncio.wait([ready, task], return_when=asyncio.FIRST_COMPLETED)
-        finally:
+        except BaseException:
+            # Cancelled: close what started, or stop the start, before giving up.
+            stop.set()
             if not ready.done():
-                # The start failed, or this call was cancelled: either way the task holds nothing.
                 task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.wait([task])
+            raise
         if not ready.done():
             task.result()  # Raises what failed the start.
         return cls(ready.result(), stop, task)

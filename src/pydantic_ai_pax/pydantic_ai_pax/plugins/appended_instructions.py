@@ -6,6 +6,7 @@ in `AppendedInstructions`, each block is an addressable `on_change='append'` blo
 earlier requests' instructions as the prefix and appends the new block where it first applies.
 """
 
+import inspect
 from dataclasses import dataclass, field, replace
 from typing import cast
 
@@ -22,24 +23,22 @@ from pydantic_ai.messages import CapabilityInstructionSource, InstructionId, Ins
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.compatibility import parts
 
+PLAIN = frozenset(
+    {'get_toolset', 'get_instructions', 'get_description', 'get_ordering', 'get_serialization_name', 'from_spec'}
+)
+"""The `AbstractCapability` methods a plain capability may override."""
+
 HOOKS = frozenset(
     name
     for name in dir(AbstractCapability)
-    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name
-    in (
-        'for_agent',
-        'for_run',
-        'get_model',
-        'get_model_settings',
-        'get_native_tools',
-        'get_workspace',
-        'resolve_model_id',
-        'process_history',
-        'compact_history',
+    if not name.startswith('_')
+    and name not in PLAIN
+    and (
+        inspect.isfunction(member := inspect.getattr_static(AbstractCapability, name))
+        or isinstance(member, (classmethod, property))
     )
 )
-"""The `AbstractCapability` methods that see or change a run, or build what it binds; `@on_event` listeners count too."""
+"""Every other public `AbstractCapability` method, so one core adds counts as a hook until listed in `PLAIN`."""
 
 
 def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[DepsT]]:
@@ -54,7 +53,9 @@ def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[De
         base = next(
             (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
         )
-        if part.has_on_event or any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
+        if part.has_on_event or any(
+            inspect.getattr_static(type(part), hook) is not inspect.getattr_static(base, hook) for hook in HOOKS
+        ):
             return False
     return True
 

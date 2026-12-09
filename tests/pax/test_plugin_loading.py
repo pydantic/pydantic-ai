@@ -55,6 +55,7 @@ from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED
 from pydantic_ai_pax.runtime.plugin_loading import (
     LOAD_TOOL,
     LoadAuthoredPlugin,
+    _Owned,  # pyright: ignore[reportPrivateUsage]
     _Served,  # pyright: ignore[reportPrivateUsage]
     is_plain,
 )
@@ -551,6 +552,13 @@ def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
             return []  # pragma: no cover
 
     assert not is_plain(Searching())
+
+    class Clocked(Capability[None]):
+        def get_run_clock(self) -> None:
+            return None  # pragma: no cover
+
+    # Any method not listed as plain counts as a hook, so one core adds later does too.
+    assert not is_plain(Clocked())
     assert is_plain(Capability[None]())
 
 
@@ -862,6 +870,32 @@ Fix the file and call load_plugin again.\
         ]
     )
     await loader.close('exit')
+
+
+@pytest.mark.parametrize('started', [True, False])
+async def test_a_cancelled_start_leaves_no_toolset_open(started: bool) -> None:
+    events: list[str] = []
+    starting = asyncio.current_task()
+    assert starting is not None
+
+    class Starting(FunctionToolset[None]):
+        async def __aenter__(self) -> 'Starting':
+            starting.cancel()
+            if not started:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    events.append('start cancelled')
+                    raise
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            events.append('closed')
+
+    with pytest.raises(asyncio.CancelledError):
+        await _Owned[None].enter(Starting(), RunContext(deps=None, model=TestModel(), usage=RunUsage()))
+    starting.uncancel()
+    assert events == (['closed'] if started else ['start cancelled'])
 
 
 async def test_a_toolset_owning_a_task_group_closes_when_the_run_ends(
