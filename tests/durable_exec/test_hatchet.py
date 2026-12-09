@@ -1485,7 +1485,7 @@ async def test_retry_on_model_errors_replaces_task_retries(app: App):
 
 
 async def test_non_durable_tool_runs_in_the_durable_task(app: App):
-    """A tool with `durable=False` runs in the durable task's own code, not in a child task."""
+    """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
     # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
