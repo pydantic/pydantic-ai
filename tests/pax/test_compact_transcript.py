@@ -865,6 +865,19 @@ async def test_anonymous_file_change_dedup_refusal_and_orphan_results() -> None:
         FileWrittenEvent(path='denied.py', root_dir='/tmp', content_hash='h', tool_call_id='w-denied')
     )
     await renderer.on_stream_event(_result('write_file', 'w-denied'))
+    # `create_directory` FileChangeRequestedEvent stays a generic tool call rather than reporting `Edited 1 file`.
+    await renderer.on_stream_event(_call('create_directory', 'dir-1', path='src/new_dir'))
+    await renderer.on_stream_event(
+        FileChangeRequestedEvent(
+            path='src/new_dir',
+            root_dir='/tmp',
+            operation='create_directory',
+            diff='',
+            truncated=False,
+            tool_call_id='dir-1',
+        )
+    )
+    await renderer.on_stream_event(_result('create_directory', 'dir-1'))
     await renderer.on_stream_event(_result('ghost_tool', 'orphan-ok'))  # Ignored on success.
     await renderer.on_stream_event(
         _result('ghost_tool', 'orphan-err', 'invalid', outcome='retried', retry=RetryInfo(cause='validation_error'))
@@ -879,6 +892,10 @@ async def test_anonymous_file_change_dedup_refusal_and_orphan_results() -> None:
     await renderer.on_stream_event(PartStartEvent(index=8, part=TextPart('')))
     await renderer.on_stream_event(PartEndEvent(index=8, part=TextPart('')))
     await renderer.finish()
+
+    collapsed = '\n'.join(_rows(surface, width=100))
+    assert '● Modified 2 files · 1 failed (edited.py, denied.py)' in collapsed
+    assert '● Called 2 tools · 1 failed (create_directory, ghost_tool)' in collapsed
 
     surface.transcript.toggle_details()
     expanded = '\n'.join(_rows(surface, width=100))

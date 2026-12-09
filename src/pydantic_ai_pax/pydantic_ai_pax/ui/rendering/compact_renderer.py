@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import weakref
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import anyio
 from rich.console import Console, RenderableType
@@ -41,9 +41,13 @@ _MAX_PROVISIONAL_PARTS = 256
 class _ProvisionalText:
     """Assistant text streamed or buffered before we know whether another tool call will fold it."""
 
-    text: str = ''
+    chunks: list[str] = field(default_factory=list[str])
     has_text: bool = False
     block_ref: weakref.ref[MarkdownBlock] | None = None
+
+    @property
+    def text(self) -> str:
+        return ''.join(self.chunks)
 
 
 class CompactStreamRenderer(StreamRenderer):
@@ -91,6 +95,7 @@ class CompactStreamRenderer(StreamRenderer):
         self._steered_thinking: int | None = None
         self._provisional_texts: list[_ProvisionalText] = []
         self._provisional_chars = 0
+        self._has_buffered_text = False
 
     def _before_event(self) -> None:
         self._compact.follow_console()
@@ -210,8 +215,8 @@ class CompactStreamRenderer(StreamRenderer):
         self._buffer = ''
         await self._drain()
         self._index, self._thinking = index, thinking
-        if buffer and self._provisional_texts and self._provisional_texts[-1].text.endswith(buffer):
-            self._provisional_texts[-1].text = self._provisional_texts[-1].text.removesuffix(buffer)
+        if buffer and self._provisional_texts and (tail := self._provisional_texts[-1].text).endswith(buffer):
+            self._provisional_texts[-1].chunks = [tail.removesuffix(buffer)]
             self._provisional_chars = max(0, self._provisional_chars - len(buffer))
         if self._can_stream_compact_text():
             self._start_part(continuation)
@@ -271,11 +276,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     def _can_stream_compact_text(self) -> bool:
         """Whether a live text block can append directly without jumping ahead of buffered off-surface text."""
-        return (
-            self.console.is_terminal
-            and isinstance(self.console.file, PromptSurface)
-            and not any(item.block_ref is None and item.text for item in self._provisional_texts)
-        )
+        return self.console.is_terminal and isinstance(self.console.file, PromptSurface) and not self._has_buffered_text
 
     def _bound_provisional(self, text: str, *, live: bool) -> str:
         """Bound provisional text to the fold budget while live, or the transcript cap while buffered off-surface."""
@@ -287,17 +288,19 @@ class CompactStreamRenderer(StreamRenderer):
 
     def _append_provisional(self, text: str, *, block: MarkdownBlock | None = None) -> None:
         kept = self._bound_provisional(text, live=block is not None)
+        if block is None and kept:
+            self._has_buffered_text = True
         if (
             block is None
             and len(self._provisional_texts) >= _MAX_PROVISIONAL_PARTS
             and self._provisional_texts[-1].block_ref is None
         ):
-            self._provisional_texts[-1].text += kept
+            self._provisional_texts[-1].chunks.append(kept)
             self._provisional_texts[-1].has_text = self._provisional_texts[-1].has_text or bool(text)
             return
         self._provisional_texts.append(
             _ProvisionalText(
-                text=kept,
+                chunks=[kept] if kept else [],
                 has_text=bool(text),
                 block_ref=weakref.ref(block) if block is not None else None,
             )
@@ -306,12 +309,16 @@ class CompactStreamRenderer(StreamRenderer):
     def _clear_provisional(self) -> None:
         self._provisional_texts.clear()
         self._provisional_chars = 0
+        self._has_buffered_text = False
 
     def _feed_compact_text(self, delta: str) -> None:
         if delta:
             item = self._provisional_texts[-1]
             item.has_text = True
-            item.text += self._bound_provisional(delta, live=item.block_ref is not None)
+            kept = self._bound_provisional(delta, live=item.block_ref is not None)
+            item.chunks.append(kept)
+            if item.block_ref is None and kept:
+                self._has_buffered_text = True
             self.rendered_text = True
             if self._markdown is not None:
                 if self._compact.has_entries:

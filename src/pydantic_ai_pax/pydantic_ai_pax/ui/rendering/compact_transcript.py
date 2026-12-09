@@ -745,6 +745,8 @@ class CompactTranscript:
             entry.native_summary = event.part.model_response_str().strip().split('\n', 1)[0][:_MAX_PREVIEW_CHARS]
             tracked.state.overhead_chars += len(entry.native_summary)
         self._touch_block(tracked.state)
+        if tracked.state is not self._state:
+            self._by_id.pop(event.part.tool_call_id, None)
 
     def starts_action(self, event: CapabilityEvent) -> bool:
         """Whether `event` starts a visible process action that should fold provisional assistant text."""
@@ -761,9 +763,9 @@ class CompactTranscript:
                 self._shell_finished(event)
             case FileChangeRequestedEvent():
                 self._file_changes.record(event)
-                op: Literal['edit', 'write'] = 'write' if event.operation == 'write' else 'edit'
-                tracked = self._ensure_file_entry(event.tool_call_id, op=op, path=event.path)
-                self._touch_block(tracked.state)
+                if event.operation in ('edit', 'write'):
+                    tracked = self._ensure_file_entry(event.tool_call_id, op=event.operation, path=event.path)
+                    self._touch_block(tracked.state)
             case FileEditedEvent():
                 self._file_edited(event)
             case FileWrittenEvent():
@@ -783,6 +785,7 @@ class CompactTranscript:
         """Close the current visual block while keeping in-flight call correlation intact."""
         self.end_thinking()
         self._flush_visual(trailing_blank=trailing_blank)
+        self._by_id = {call_id: tracked for call_id, tracked in self._by_id.items() if not tracked.entry.done}
         self._state = _ProcessState()
         self._block = None
         self._surface = None
