@@ -1609,7 +1609,7 @@ LOGO_MARKER = _display._LOGO_LINES[-1]  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.fixture
-def terminal_clai(env: TestEnv) -> Iterator[None]:
+def terminal_clai(env: TestEnv, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A `clai` session that believes it owns a terminal, and starts with the banner unclaimed."""
     env.set('FORCE_COLOR', '1')
     # Rich ignores an explicit width on a dumb terminal, so the suite owns this signal too.
@@ -1617,7 +1617,8 @@ def terminal_clai(env: TestEnv) -> Iterator[None]:
     env.remove('CI')
     env.remove('COLUMNS')
     env.remove('PYDANTIC_AI_NO_BANNER')
-    env.set('PYDANTIC_AI_NO_VERSION_CHECK', '1')
+    # `monkeypatch`, so a test's own `monkeypatch.delenv` is undone before this.
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
     # The suite that asserts on the banner is the one place a test run is allowed to show one.
     env.remove('PYTEST_VERSION')
     _display._banner_displayed = False  # pyright: ignore[reportPrivateUsage]
@@ -1628,13 +1629,13 @@ def terminal_clai(env: TestEnv) -> Iterator[None]:
 
 
 @pytest.fixture
-def agent_clai(env: TestEnv) -> Iterator[None]:
+def agent_clai(env: TestEnv, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A `clai` a coding agent started, whose output is a pipe it reads back rather than a terminal."""
     env.set('AI_AGENT', 'some-harness')
     env.remove('CI')
     env.remove('COLUMNS')
     env.remove('PYDANTIC_AI_NO_BANNER')
-    env.set('PYDANTIC_AI_NO_VERSION_CHECK', '1')
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
     env.remove('PYTEST_VERSION')
     _display._banner_displayed = False  # pyright: ignore[reportPrivateUsage]
     try:
@@ -1690,7 +1691,6 @@ def test_clai_intro_shows_cached_updates_then_starts_the_check(
     env: TestEnv,
     terminal_clai: None,
 ):
-    # `monkeypatch` rather than `env`, which would restore the value `terminal_clai` set on teardown.
     monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
     monkeypatch.delenv('DO_NOT_TRACK', raising=False)
     env.set('OPENAI_API_KEY', 'test')
