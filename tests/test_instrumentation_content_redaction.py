@@ -941,8 +941,16 @@ async def test_no_content_reaches_telemetry_from_an_unexpected_tool_argument_key
         return query
 
     await agent.run(SECRETS['user_prompt'])
-    # The call has to have failed validation, or the key sentinel proves nothing.
-    assert requests == 2
+
+    # The call has to have failed validation, or the key sentinel proves nothing about the attribute.
+    [failure_span] = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('pydantic_ai.tool.failure_stage') == 'validation'
+    ]
+    assert failure_span.attributes is not None
+    unknown_keys = failure_span.attributes.get('pydantic_ai.tool.validation_failure.unknown_keys')
+    assert unknown_keys == ((SECRETS['unknown_arg_key'],) if include_content else None)
 
     check(exporter, include_content, {'user_prompt', 'model_text', 'unknown_arg_key'})
 
