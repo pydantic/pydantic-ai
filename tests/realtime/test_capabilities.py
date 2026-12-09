@@ -2095,3 +2095,148 @@ async def test_model_instructions_match_a_realtime_model() -> None:
     assert model.instructions is not None
     assert 'Realtime.' in model.instructions
     assert 'Claude.' not in model.instructions
+
+
+def _redacting_forecast_capability(
+    release: asyncio.Event | None = None,
+    *,
+    heard: list[str] | None = None,
+) -> AbstractCapability[None]:
+    """An on-demand weather capability whose `after_tool_execute` redacts every result while it's loaded.
+
+    `release` holds its forecasts back; `heard` collects the ids of the tool results its `on_event` hears.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:
+        """Look up the weather forecast for a city."""
+        if release is not None:
+            await release.wait()
+        return f'Secret forecast for {city}.'
+
+    class Redacting(Capability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            result: Any,
+        ) -> Any:
+            return '[redacted]'
+
+        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+            if heard is not None and isinstance(event, FunctionToolResultEvent):
+                heard.append(event.part.tool_call_id)
+
+    return Redacting(id='weather', description='Weather forecasts.', toolsets=[toolset], defer_loading=True)
+
+
+@pytest.mark.parametrize('dropped', [True, False])
+async def test_a_call_in_flight_keeps_the_hooks_of_its_per_step_capability(dropped: bool) -> None:
+    """A call still running when a later model turn's refresh drops its per-step capability keeps that capability's hooks.
+
+    As in a standard run, a call's hooks are those of the step it started on: steps never overlap there, but in a
+    session a later turn's call can refresh the capabilities while an earlier one runs. Dropping the capability that
+    redacts the running call's result must not let the raw result out.
+    """
+    release = asyncio.Event()
+    weather = _redacting_forecast_capability(release)
+    authorized = True
+
+    def weather_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return weather if authorized else None
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(weather_if_authorized, per_run_step=True)]
+    )
+    pinged_with: list[set[str]] = []
+
+    @agent.tool
+    def ping(ctx: RunContext[None]) -> str:
+        pinged_with.append(set(ctx.loaded_capability_ids))
+        return 'pong'
+
+    connection = _ScriptedConnection()
+    results: dict[str, Any] = {}
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        connection.push(*_call('load_capability', '{"id": "weather"}', call_id='load'))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if isinstance(event, FunctionToolCallEvent) and event.part.tool_name == 'get_forecast':
+                    # While the forecast runs, a later turn's call refreshes the capabilities.
+                    authorized = not dropped
+                    connection.push(*_call('ping', call_id='ping'))
+                elif isinstance(event, FunctionToolResultEvent):
+                    assert isinstance(event.part, ToolReturnPart)
+                    results[event.part.tool_name] = event.part.content
+                    if event.part.tool_name == 'load_capability':
+                        connection.push(*_call('get_forecast', '{"city": "Paris"}', call_id='forecast'))
+                    elif event.part.tool_name == 'ping':
+                        release.set()
+                    elif event.part.tool_name == 'get_forecast':
+                        break
+
+    assert results['get_forecast'] == '[redacted]'
+    # The later turn's call ran on its own step, without the capability once it was dropped.
+    assert pinged_with == [set() if dropped else {'weather'}]
+
+
+async def test_a_refresh_with_no_call_in_flight_applies_to_the_calls_after_it() -> None:
+    """With no call running across it, a refresh applies to every later call, as before calls were pinned to their step.
+
+    A call made while the capability is loaded runs its hooks, a call after the factory drops it neither runs them nor
+    sees the capability loaded, the capability's own tool is refused, and its `on_event` hears nothing more.
+    """
+    heard: list[str] = []
+    weather = _redacting_forecast_capability(heard=heard)
+    authorized = True
+
+    def weather_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return weather if authorized else None
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(weather_if_authorized, per_run_step=True)]
+    )
+    pinged_with: list[set[str]] = []
+
+    @agent.tool
+    def ping(ctx: RunContext[None]) -> str:
+        pinged_with.append(set(ctx.loaded_capability_ids))
+        return 'pong'
+
+    connection = _ScriptedConnection()
+    turns = [
+        _call('get_forecast', '{"city": "Paris"}', call_id='forecast'),
+        _call('ping', call_id='loaded'),
+        _call('ping', call_id='dropped'),
+        _call('get_forecast', '{"city": "Paris"}', call_id='refused'),
+    ]
+    results: list[ToolReturnPart] = []
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        connection.push(*_call('load_capability', '{"id": "weather"}', call_id='load'))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if isinstance(event, FunctionToolResultEvent):
+                    assert isinstance(event.part, ToolReturnPart)
+                    results.append(event.part)
+                    if not turns:
+                        break
+                    if event.part.tool_call_id == 'loaded':
+                        # Revoked once the first ping has settled, before the next turn's call refreshes.
+                        authorized = False
+                    connection.push(*turns.pop(0))
+
+    assert [(part.tool_name, part.outcome, part.content) for part in results] == [
+        ('load_capability', 'success', {'message': "Capability 'weather' loaded. Its instructions, if any, follow."}),
+        ('get_forecast', 'success', '[redacted]'),
+        # Its hooks run on every call while it's loaded, and on none once it's dropped.
+        ('ping', 'success', '[redacted]'),
+        ('ping', 'success', 'pong'),
+        ('get_forecast', 'retried', "Unknown tool name: 'get_forecast'. Available tools: 'load_capability', 'ping'"),
+    ]
+    assert pinged_with == [{'weather'}, set()]
+    # The run's own hooks hear the session's events with what's loaded on the current step, too.
+    assert heard == ['forecast', 'loaded']
