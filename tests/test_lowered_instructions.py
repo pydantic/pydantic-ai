@@ -382,7 +382,7 @@ async def test_a_statement_round_trips_and_older_history_loads_unchanged():
 def test_instruction_delta_authority_and_source_are_one_fact():
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
     with pytest.warns(PydanticAIDeprecationWarning, match='`authority=` on `InstructionDeltaPart` is deprecated'):
-        lowered = InstructionDeltaPart(id=instruction_id, content='Note.', authority='user')  # pyright: ignore[reportCallIssue]
+        lowered = InstructionDeltaPart(id=instruction_id, content='Note.', authority='user')  # pyright: ignore[reportDeprecated]
     assert lowered.source == CapabilitySource(capability_id='mcp', authority='user')
     assert lowered.authority == 'user'
     assert replace(lowered, content='Other.').source == lowered.source
@@ -394,8 +394,9 @@ def test_instruction_delta_authority_and_source_are_one_fact():
         lowered.authority = 'operator'  # pyright: ignore[reportAttributeAccessIssue]
     # An explicit `None` (an unset trust setting) is refused rather than falling back to the operator's source.
     for not_a_level in (None, 'admin'):
+        untyped: dict[str, Any] = {'authority': not_a_level}  # as a caller without type checking passes it
         with pytest.raises(UserError, match='`authority` must be one of'):
-            InstructionDeltaPart(id=instruction_id, content='Note.', authority=not_a_level)  # pyright: ignore[reportCallIssue]
+            InstructionDeltaPart(id=instruction_id, content='Note.', **untyped)
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
@@ -462,7 +463,7 @@ def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     source: Authority, legacy: Authority, expected: Authority
 ):
     """A stored level only goes down: a doctored or mismatched pair is never raised."""
-    stored: dict[str, Any] = {
+    stored: dict[str, object] = {
         'part_kind': 'instruction-delta',
         'id': 'capability:mcp',
         'content': 'Note.',
@@ -478,26 +479,30 @@ def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     assert in_union.authority == expected
 
 
-@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
-def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(authority: Authority):
-    """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`."""
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none', None])
+def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(authority: Authority | None):
+    """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`.
+
+    One pickled before `authority` existed either (`None` here) has neither, and is the operator's.
+    """
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
     old = object.__new__(InstructionDeltaPart)
-    old.__dict__.update(
-        {
-            'id': instruction_id,
-            'content': 'Note.',
-            'base_hash': None,
-            'authority': authority,
-            'part_kind': 'instruction-delta',
-        }
-    )
+    state: dict[str, object] = {
+        'id': instruction_id,
+        'content': 'Note.',
+        'base_hash': None,
+        'part_kind': 'instruction-delta',
+    }
+    if authority is not None:
+        state['authority'] = authority
+    old.__dict__.update(state)
 
     loaded = pickle.loads(pickle.dumps(old))
 
-    assert loaded.authority == authority
+    expected = authority or 'operator'
+    assert loaded.authority == expected
     assert loaded.source == (
-        OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+        OperatorSource() if expected == 'operator' else CapabilitySource(capability_id='mcp', authority=expected)
     )
     assert 'authority' not in loaded.__dict__
     dumped = TypeAdapter(ModelRequestPart).dump_json(loaded)

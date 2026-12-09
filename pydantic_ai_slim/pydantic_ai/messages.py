@@ -3693,12 +3693,51 @@ class InstructionDeltaPart(_SerializesItself):
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] at that authority is, never in the application's voice.
     A compaction ends it.
 
-    The constructor also takes `authority=`, which stands for the matching source; a history stored before `source`
-    existed, with `authority` in place of it, loads the same way.
+    The constructor also takes the deprecated `authority=`, which stands for the matching source; a history stored
+    before `source` existed, with `authority` in place of it, loads the same way.
     """
 
     part_kind: Literal['instruction-delta'] = 'instruction-delta'
     """Part type identifier, used as a discriminator for deserialization."""
+
+    if TYPE_CHECKING:
+        # The dataclass's own `__init__`, plus the deprecated `authority=` that `_init_instruction_delta` accepts.
+        @overload
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            source: CapabilityPartSource = ...,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
+
+        # TODO(v3): remove `authority=`
+        @overload
+        @deprecated(
+            '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead.'
+        )
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            authority: Authority,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
+
+        def __init__(
+            self,
+            *,
+            id: SerializedInstructionId,
+            content: str | None,
+            base_hash: str | None = None,
+            source: CapabilityPartSource | _utils.Unset = _utils.UNSET,
+            authority: Authority | _utils.Unset = _utils.UNSET,
+            part_kind: Literal['instruction-delta'] = 'instruction-delta',
+        ) -> None: ...
 
     def render(self, *, inline_system: bool = True, previous: str | None = None) -> str:
         """Render this change as a `<pyai:context>` element that replaces the block's earlier one.
@@ -3757,9 +3796,10 @@ class InstructionDeltaPart(_SerializesItself):
     def __setstate__(self, state: dict[str, Any]) -> None:
         # A part pickled before `source` existed, as a durable engine's codec or a stored workflow input holds it, has
         # `authority` in its state instead: it loads as the matching source, as a stored history does.
+        # One pickled before `authority` existed either has neither, and is the operator's, as `authority`'s default was.
         state = dict(state)
-        if 'authority' in state and 'source' not in state:
-            state['source'] = _delta_source_for_authority(state.get('id'), state.pop('authority'))
+        if 'source' not in state:
+            state['source'] = _delta_source_for_authority(state.get('id'), state.pop('authority', 'operator'))
         self.__dict__.update(state)
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -3771,11 +3811,13 @@ def _delta_source_for_authority(
     """The `source` a stored `authority` stands for: the operator's, or the capability whose block `instruction_id` is."""
     if authority == 'operator':
         return OperatorSource()
+    return CapabilitySource(capability_id=_lowered_capability_id(instruction_id), authority=authority)
+
+
+def _lowered_capability_id(instruction_id: InstructionId | str | None) -> str:
+    """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none."""
     id_text = str(instruction_id) if instruction_id is not None else ''
-    return CapabilitySource(
-        capability_id=id_text.removeprefix('capability:') if id_text.startswith('capability:') else '',
-        authority=authority,
-    )
+    return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
 
 
 _instruction_delta_init = InstructionDeltaPart.__init__
@@ -3822,10 +3864,9 @@ def _translate_stored_instruction_delta(part: Any) -> Any:
         return stored
     authority = stored.pop('authority')
     if authority != 'operator':
-        id_text = str(_deserialize_instruction_id(stored.get('id')) or '')
         stored['source'] = {
             'source_kind': 'capability',
-            'capability_id': id_text.removeprefix('capability:') if id_text.startswith('capability:') else '',
+            'capability_id': _lowered_capability_id(_deserialize_instruction_id(stored.get('id'))),
             'authority': authority,
         }
     return stored
