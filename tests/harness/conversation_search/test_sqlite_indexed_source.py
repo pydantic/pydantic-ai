@@ -244,28 +244,28 @@ class TestSqliteIndexedHistorySource:
 
         assert matches == []
 
-    async def test_other_conversations_neither_appear_nor_move_the_scores(self, tmp_path: Path) -> None:
+    async def test_other_conversations_neither_appear_nor_move_the_ranking(self, tmp_path: Path) -> None:
         """FTS5's own `bm25()` would take statistics from every conversation in the table."""
-        alone = SqliteStepStore(database=tmp_path / 'alone.db')
-        shared = SqliteStepStore(database=tmp_path / 'shared.db')
-        for store in (alone, shared):
-            await _seed_run(store, 'mine', [_user('the HERON plan'), _reply('noted')], conversation_id='c1', minute=1)
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        # Within `c1` the short message ranks first. Counted with `c2`'s long messages, whose length
+        # makes the average long, the longer message with the repeated term would rank first.
+        long_repeat = _user('heron heron ' + 'filler ' * 28)
+        await _seed_run(store, 'mine', [long_repeat, _user('lone heron')], conversation_id='c1', minute=1)
         await _seed_run(
-            shared,
+            store,
             'theirs',
-            [_user('heron heron SECRET'), *[_user(f'heron note {i}') for i in range(20)]],
+            [_user('heron SECRET'), *[_user('word ' * 150) for _ in range(20)]],
             conversation_id='c2',
             minute=2,
         )
 
-        expected = await _search(_toolset(alone, scope='conversation'), 'heron secret', conversation_id='c1')
-        actual = await _search(_toolset(shared, scope='conversation'), 'heron secret', conversation_id='c1')
+        actual = await _search(_toolset(store, scope='conversation', context_lines=0), 'heron', conversation_id='c1')
 
-        assert actual == expected
+        assert actual.index('lone heron') < actual.index('heron heron')
         assert 'SECRET' not in actual
         assert 'theirs' not in actual
         out_of_scope = await _search(
-            _toolset(shared, scope='conversation'), 'heron', conversation_id='c1', run_id='theirs'
+            _toolset(store, scope='conversation'), 'heron', conversation_id='c1', run_id='theirs'
         )
         assert out_of_scope == "No matches for 'heron' in persisted history."
 
