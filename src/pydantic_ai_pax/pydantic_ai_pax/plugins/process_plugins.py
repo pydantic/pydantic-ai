@@ -429,6 +429,7 @@ class HostBinding(Generic[DepsT]):
     """The session a process-scoped plugin's host acts for outside a handled one; `leave` and `claim` move it."""
 
     session: 'SessionPlugins[DepsT]'
+    holding: bool = True
 
 
 class ProcessPlugins(Generic[DepsT]):
@@ -468,7 +469,7 @@ class ProcessPlugins(Generic[DepsT]):
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
         # The session each process-scoped plugin's host acts for outside a handled one: the loading session,
-        # then, once that one leaves, the oldest live session that holds the plugin.
+        # then, once that one leaves, the oldest live session that holds the plugin, else a detached stand-in.
         self._bound: dict[str, HostBinding[DepsT]] = {}
         self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
@@ -684,25 +685,22 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions = [joined for joined in self._sessions if joined is not session]
         if self._sessions:
             for name, binding in self._bound.items():
-                if binding.session is session:
-                    self._hand_on(name, binding)
+                # A plugin still starting stays with its loading session, which finishes or drops it.
+                if binding.session is session and (loaded := self._shared.get(name)) is not None:
+                    self._hand_on(name, binding, loaded)
         self.live.changed(session.live_session)
 
-    def _hand_on(self, name: str, binding: HostBinding[DepsT]) -> None:
+    def _hand_on(self, name: str, binding: HostBinding[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
         """Bind `name` to the oldest live session holding it, else the oldest live one, and move its host there."""
-        loaded = self._shared.get(name)
-        if loaded is None:
-            binding.session = self._sessions[0]
-            return
         holder = next((joined for joined in self._sessions if joined.holds(name, loaded)), None)
-        binding.session = holder or self._sessions[0]
-        binding.session.adopt(loaded, holding=holder is not None)
+        binding.session, binding.holding = holder or self._sessions[0], holder is not None
+        binding.session.adopt(loaded, holding=binding.holding)
 
     def claim(self, name: str, session: 'SessionPlugins[DepsT]') -> None:
         """Move `name`'s host to `session`, which now holds it, if it is bound to a session that doesn't."""
         binding, loaded = self._bound.get(name), self._shared.get(name)
         if binding is not None and loaded is not None and not binding.session.holds(name, loaded):
-            binding.session = session
+            binding.session, binding.holding = session, True
             session.adopt(loaded, holding=True)
 
     def loading(self, name: str) -> Lock:

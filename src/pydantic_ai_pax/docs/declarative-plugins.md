@@ -142,7 +142,8 @@ a plugin once, by the first session that loads it, and joins it to every live se
   `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
   `submit_prompt`, and `interrupt` resolve to `host.live.current()`, else to the
   loading session. `conversation`, `status`, and `console` are the loading session's. Once it closes, both
-  move to the oldest live session holding the plugin, else the oldest live one;
+  move to the oldest live session holding the plugin; while none does, they are detached
+  (output dropped, an empty `Transcript`) until a session loads the plugin again;
   `host.live` reaches the others. A second, per-session host object would have been an
   alternative, but the existing `PluginHost` attributes already read lazily, so
   following the handled session kept one host and one plugin contract.

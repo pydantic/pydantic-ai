@@ -1214,8 +1214,9 @@ class PluginHost(Generic[DepsT]):
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `interrupt`,
         `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
         else the session that loaded it. Its other attributes, such as `conversation`, `status` and `console`, name
-        the session that loaded it. Once that one has closed, both follow the oldest live session holding the plugin,
-        else the oldest live one.
+        the session that loaded it. Once that one has closed, both follow the oldest live session holding the plugin.
+        While none holds it, they are detached: `console` output is dropped, `conversation` is an empty `Transcript`,
+        and `complete` and `command_menu` offer nothing. The next session to load the plugin takes them back.
         """
 
     def warn(self, message: str) -> None:

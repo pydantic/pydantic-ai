@@ -1318,11 +1318,13 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     host.console.print('fallback')
     assert (off.text, off2.text) == ('', ''), 'no holder left: a session not holding the plugin lends nothing'
     assert host.conversation is not off.conversation and host.status is not off.loader.live_session.host.status
+    assert (await host.complete('/'), host.command_menu('help')) == ([], None), 'nor its commands'
     e = Harness(tmp_path, process=process, name='e')
     await e.loader.load_all()
     host.console.print('back')
     assert (e.text, off.text) == ('back\n', ''), 'a session that loads it takes the host back'
     assert host.conversation is e.conversation
+    assert [completion.text for completion in await host.complete('/he')] == ['help']
     closed = tuple(weakref.ref(s.loader) for s in (c, d, off2, off, e))
     for s in (off2, off, e):
         await s.loader.close('eof')

@@ -4583,8 +4583,9 @@ What changes for a process-scoped plugin:
   that session. Outside one, they act on the session that loaded the plugin; a status
   segment, painted outside any moment, sees that session too. Its other attributes, such as
   `conversation`, `status`, and `console`, belong to the session that loaded it. Once that one
-  closes, both move to the oldest live session holding the plugin (else the oldest live one),
-  so a closed session is not kept
+  closes, both move to the oldest live session holding the plugin, so a closed session is not kept.
+  While no live session holds it, they are detached: output to `console` is dropped and
+  `conversation` is an empty `Transcript`. The next session to load the plugin takes them back.
   (`TerminalAnswerer` follows the asking session's console automatically when given
   `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.
