@@ -867,7 +867,7 @@ def _long_combining_runs() -> re.Pattern[str]:
         elif not combining and start is not None:
             ranges.append(f'{re.escape(chr(start))}-{re.escape(chr(code_point - 1))}')
             start = None
-    return re.compile(f'[{"".join(ranges)}]{{{_MAX_COMBINING_RUN + 1},}}')
+    return re.compile(f'[{"".join(ranges)}]{{{_MAX_COMBINING_RUN + 1:d},}}')
 
 
 def _comparable(text: str) -> str:
