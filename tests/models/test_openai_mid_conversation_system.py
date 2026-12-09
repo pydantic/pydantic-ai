@@ -251,6 +251,7 @@ async def test_gpt_oss_responses_announcement_opens_the_instructions_field(allow
 
 
 def chat_completion(request: httpx2.Request) -> httpx2.Response:
+    """A canned reply for either API: a chat completion for Chat Completions, otherwise a Responses `response` object."""
     if request.url.path.endswith('/chat/completions'):
         return httpx2.Response(
             200,
