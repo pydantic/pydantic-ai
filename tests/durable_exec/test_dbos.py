@@ -217,6 +217,7 @@ from ..rejected_response_utils import (
     announce_then_answer,
     reject_announcements,
 )
+from . import queued_output
 from .child_usage_scenarios import PARALLEL_OUTCOME, ROLL_UP_CASES, run_lead, usage_agents
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
 from .preamble_text import (
@@ -227,7 +228,7 @@ from .preamble_text import (
     preamble_text_before_output_tool,
     run_and_stream,
 )
-from .queued_output import output_outcomes, queued_output_agent
+from .queued_output import output_outcomes, queued_output_agent, queued_submission_agent, submission_outcomes
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
@@ -1210,6 +1211,48 @@ async def test_dbos_refuses_an_output_with_queued_content_behind_a_patch(
     else:
         assert outcomes == ['success', 'success']
         assert steps == snapshot(['queued_output_agent__model.request', 'queued_output_agent__model.request'])
+
+
+_queued_submission_agent = queued_submission_agent('queued_submission_agent', DBOSDurability())
+
+
+async def test_dbos_probes_the_refusal_patch_after_the_tool_steps_for_a_submission(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool's `submit_output` while content is queued doesn't probe the patch from inside the tool.
+
+    Its sibling tool steps may be starting then, which would make the probe's result depend on timing. The check after
+    the response's tool steps probes it and refuses the submission instead.
+    """
+    workflow_id = str(uuid.uuid4())
+    events: list[str] = []
+    monkeypatch.setattr(queued_output, 'SUBMITTED', events)
+    patch_async = DBOS.patch_async
+
+    async def recording_patch(patch_name: str) -> bool:
+        events.append('probe')
+        return await patch_async(patch_name)
+
+    monkeypatch.setattr(DBOS, 'patch_async', recording_patch)
+
+    @DBOS.workflow()
+    async def queued_submission_workflow() -> list[str]:
+        return await submission_outcomes(_queued_submission_agent)
+
+    with SetWorkflowID(workflow_id):
+        outcomes = await queued_submission_workflow()
+
+    assert outcomes == ['refused', 'submitted']
+    # Probed once the first `finish` returned, not while it submitted.
+    assert events == ['first', 'probe', 'second']
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == snapshot(
+        [
+            'queued_submission_agent__model.request',
+            'DBOS.patch-pydantic_ai:refuse_output_while_pending',
+            'queued_submission_agent__model.request',
+        ]
+    )
 
 
 async def test_dbos_refuses_an_output_with_queued_content_outside_a_workflow(

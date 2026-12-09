@@ -787,7 +787,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         rather than raised inline so the caller can decide whether to re-raise (no other output
         produced a valid result) or absorb it as a skip.
         """
-        if (pending := await self._pending()) is not None:
+        if (pending := await self._pending(call)) is not None:
             # Refused before it runs, so an output function with side effects doesn't run for an output not used.
             refusal = _output.build_retried_tool_return(
                 exceptions.ModelRetry(pending.refusal(call.tool_name)),
@@ -1426,12 +1426,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
-    async def _pending(self) -> PendingOutput | None:
-        """What an output can't be used without right now; `None` for an output `run_stream()` already committed."""
+    async def _pending(self, call: _messages.ToolCallPart | None = None) -> PendingOutput | None:
+        """What an output can't be used without right now; `None` for an output `run_stream()` already committed.
+
+        With `call`, checked for that output tool call as it runs, so alongside its siblings: the context carries its
+        `tool_call_id`, which tells a durable engine that its tool steps may still be starting.
+        """
         if self.final_result_was_set_externally:
             return None
         run_context = self.tool_manager.ctx
         assert run_context is not None  # A step's tool manager is always bound to the run.
+        if call is not None:
+            run_context = dataclasses.replace(run_context, tool_call_id=call.tool_call_id)
         pending = await pending_output(self.ctx.deps, run_context)
         if pending is not None and pending.refused_for is not None:
             self.refused_for = pending.refused_for

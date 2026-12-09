@@ -286,7 +286,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             return False
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
-        return not self.in_durable_context or await refuses_output_while_pending()
+        return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
 
     @property
     def in_durable_unit(self) -> bool:
