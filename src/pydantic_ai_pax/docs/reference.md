@@ -120,7 +120,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
 | `display.transcript` | `full` | How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as they arrive; compact folds a turn into a bounded process summary between the prompt and final reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and display.grep_lines while clipping expanded shell output to display.shell_lines. |
 | `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
-| `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
+| `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown, except that display.transcript compact folds them under Ctrl+O. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
 | `display.tool_arg_chars` | `40` | Characters shown per tool argument value; 0 hides arguments. |

@@ -348,7 +348,11 @@ class Settings(BaseModel):
         ),
     )
     tool_output: bool = Field(
-        default=False, description='Show shell and grep output below tool summaries. File diffs are always shown.'
+        default=False,
+        description=(
+            'Show shell and grep output below tool summaries. File diffs are always shown, except that '
+            'display.transcript compact folds them under Ctrl+O.'
+        ),
     )
     shell_lines: int = Field(
         default=20, ge=0, le=1000, description='Shell preview lines when display.tool_output is enabled.'

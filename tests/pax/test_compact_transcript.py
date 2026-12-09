@@ -250,12 +250,14 @@ async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_d
 
 async def test_run_code_wrapper_noise_is_hidden_in_both_arrival_orders() -> None:
     surface, renderer = _live(width=100)
-    # Order A: slow stream where `run_code` arrives BEFORE its nested sandbox calls.
+    # Order A: slow stream where `run_code` arrives BEFORE its nested sandbox calls;
+    # once the nested sandbox call arrives, the wrapper entry disappears.
     await renderer.on_stream_event(_call('run_code', 'rc1', code='print(await shell(command="git status"))'))
-    assert _rows(surface) == []
+    assert _rows(surface) == ['● Called 1 tool (run_code) · ctrl+o to expand']
     await renderer.on_stream_event(
         SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'git status'}, tool_call_id='rc1__0'))
     )
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='rc1__0', command='git status', pid=1))
     await renderer.on_stream_event(
         SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'clean', tool_call_id='rc1__0'))
     )
@@ -271,7 +273,7 @@ async def test_run_code_wrapper_noise_is_hidden_in_both_arrival_orders() -> None
     await renderer.on_stream_event(_call('run_code', 'rc2', code='print(await read_file(path="src/app.py"))'))
     await renderer.on_stream_event(_result('run_code', 'rc2'))
 
-    # Pure Python `run_code` with no nested calls surfaces as `Ran 1 script`.
+    # Pure Python `run_code` with no nested calls surfaces as a generic tool call.
     await renderer.on_stream_event(_call('run_code', 'rc3', code='total = 2 + 2\nprint(total)'))
     await renderer.on_stream_event(_result('run_code', 'rc3', '4'))
 
@@ -299,11 +301,47 @@ async def test_run_code_wrapper_noise_is_hidden_in_both_arrival_orders() -> None
     assert _rows(surface, width=100) == [
         '● Ran 1 command (git status)',
         '● Explored 1 file (app.py)',
-        '● Ran 1 script (total = 2 + 2)',
+        '● Called 1 tool (run_code)',
         '● Explored 1 file (a.py)',
-        '● Ran 1 script · 1 failed (run_code)',
+        '● Called 1 tool · 1 failed (run_code)',
         '● Explored 1 file · 1 failed (missing.py) · ctrl+o to expand',
     ]
+
+    # Custom user tools named `shell` or `edit_file` without capability events stay generic tools.
+    custom_surface, custom_renderer = _live(width=100)
+    await custom_renderer.on_stream_event(_call('shell', 'u1', command='not-harness'))
+    await custom_renderer.on_stream_event(_result('shell', 'u1'))
+    await custom_renderer.on_stream_event(_call('edit_file', 'u2', path='not-harness.py'))
+    await custom_renderer.on_stream_event(_result('edit_file', 'u2'))
+    await custom_renderer.finish()
+    assert _rows(custom_surface, width=100) == ['● Called 2 tools (shell, edit_file) · ctrl+o to expand']
+
+    # Removing the sole wrapper entry when only a delegation runs inside `run_code` leaves the block empty cleanly.
+    del_surface, del_renderer = _live(width=100)
+    await del_renderer.on_stream_event(_call('run_code', 'rc-del', code='await delegate()'))
+    await del_renderer.on_stream_event(
+        DelegationCallStartedEvent(call=ToolCallPart('delegate', {}, tool_call_id='rc-del__0'))
+    )
+    assert _rows(del_surface, width=100) == []
+    await del_renderer.on_stream_event(_result('run_code', 'rc-del'))
+    await del_renderer.finish()
+    assert _rows(del_surface, width=100) == []
+
+    # Same sole-wrapper removal on non-TTY never creates a stray block or prints blank lines.
+    del_out = io.StringIO()
+    del_non_tty = StreamRenderer(
+        Console(file=del_out, width=100, color_system=None),
+        stop_loading=lambda: None,
+        transcript='compact',
+        smooth=False,
+    )
+    await del_non_tty.on_stream_event(_call('run_code', 'rc-del-nt', code='await delegate()'))
+    await del_non_tty.on_stream_event(
+        DelegationCallStartedEvent(call=ToolCallPart('delegate', {}, tool_call_id='rc-del-nt__0'))
+    )
+    await del_non_tty.on_stream_event(_result('run_code', 'rc-del-nt'))
+    await del_non_tty.finish()
+    assert del_out.getvalue() == ''
 
 
 async def test_thinking_collapses_with_duration_or_without_and_respects_show_thinking() -> None:
@@ -375,6 +413,11 @@ async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_exp
 
     # Second edit to the same file keeps unique file count = 1; write to a second file -> Modified 2 files.
     await renderer.on_stream_event(_call('edit_file', 'e2', path='src/app.py'))
+    await renderer.on_stream_event(
+        FileEditedEvent(
+            path='src/app.py', root_dir='/tmp', content_hash='h1b', diff='', truncated=False, tool_call_id='e2'
+        )
+    )
     await renderer.on_stream_event(_result('edit_file', 'e2'))
     await renderer.on_stream_event(_call('write_file', 'w1', path='src/new.py'))
     await renderer.on_stream_event(
@@ -455,19 +498,24 @@ async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_exp
 
 async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> None:
     surface, renderer = _live(width=100)
-    # Create 13 alternating groups -> head 3 + fold (7 groups) + tail 3 = 7 rows.
+    # Create 12 alternating groups -> head 3 + fold (6 groups) + tail 3 = 7 rows.
     await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Initial plan')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Initial plan')))
     await renderer.on_stream_event(_call('read_file', 'c1', path='a.py'))
     await renderer.on_stream_event(_result('read_file', 'c1'))
     await renderer.on_stream_event(_call('shell', 'c2', command='echo 1'))
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='c2', command='echo 1', pid=2))
     await renderer.on_stream_event(_result('shell', 'c2'))
-    # Folded middle groups covering every fold noun (read, command, edit, mcp, script, tool, thought) + failure:
+    # Folded middle groups covering every fold noun (read, command, edit, mcp, tool, thought) + failure:
     await renderer.on_stream_event(_call('read_file', 'c3', path='b.py'))
     await renderer.on_stream_event(_result('read_file', 'c3'))
     await renderer.on_stream_event(_call('shell', 'c4', command='false'))
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='c4', command='false', pid=4))
     await renderer.on_stream_event(_result('shell', 'c4', 'boom', outcome='failed'))
     await renderer.on_stream_event(_call('edit_file', 'c5', path='b.py'))
+    await renderer.on_stream_event(
+        FileEditedEvent(path='b.py', root_dir='/tmp', content_hash='h5', diff='', truncated=False, tool_call_id='c5')
+    )
     await renderer.on_stream_event(_result('edit_file', 'c5'))
     await renderer.on_stream_event(
         PartEndEvent(
@@ -491,16 +539,16 @@ async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> 
             ),
         )
     )
-    await renderer.on_stream_event(_call('run_code', 'c5s', code='1 + 1'))
-    await renderer.on_stream_event(_result('run_code', 'c5s'))
     await renderer.on_stream_event(_call('custom_lookup', 'c5t'))
     await renderer.on_stream_event(_result('custom_lookup', 'c5t'))
     await renderer.on_stream_event(PartStartEvent(index=6, part=ThinkingPart('Mid thought')))
     await renderer.on_stream_event(PartEndEvent(index=6, part=ThinkingPart('Mid thought')))
     # Tail 3 groups:
     await renderer.on_stream_event(_call('write_file', 'c6', path='c.py'))
+    await renderer.on_stream_event(FileWrittenEvent(path='c.py', root_dir='/tmp', content_hash='h6', tool_call_id='c6'))
     await renderer.on_stream_event(_result('write_file', 'c6'))
     await renderer.on_stream_event(_call('shell', 'c7', command='pytest'))
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='c7', command='pytest', pid=7))
     await renderer.on_stream_event(_result('shell', 'c7'))
     await renderer.on_stream_event(PartStartEvent(index=9, part=ThinkingPart('Final wrap up')))
     await renderer.on_stream_event(PartEndEvent(index=9, part=ThinkingPart('Final wrap up')))
@@ -512,7 +560,7 @@ async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> 
         '○ Thought (Initial plan)',
         '● Explored 1 file (a.py)',
         '● Ran 1 command (echo 1)',
-        '… 7 more actions (1 read, 1 command, 1 edit, 1 MCP tool, 1 script, 1 tool, 1 thought, 1 failed) …',
+        '… 6 more actions (1 read, 1 command, 1 edit, 1 MCP tool, 1 tool, 1 thought, 1 failed) …',
         '● Wrote 1 file (c.py)',
         '● Ran 1 command (pytest)',
         '○ Thought (Final wrap up) · ctrl+o to expand',
@@ -521,10 +569,15 @@ async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> 
     # A long turn with zero folded failures omits the `, N failed` suffix.
     clean_surface, clean = _live(width=100)
     for index in range(8):
-        name = 'read_file' if index % 2 == 0 else 'shell'
-        arg = {'path': f'f{index}.py'} if name == 'read_file' else {'command': f'cmd {index}'}
-        await clean.on_stream_event(_call(name, f'ok-{index}', **arg))
-        await clean.on_stream_event(_result(name, f'ok-{index}'))
+        if index % 2 == 0:
+            await clean.on_stream_event(_call('read_file', f'ok-{index}', path=f'f{index}.py'))
+            await clean.on_stream_event(_result('read_file', f'ok-{index}'))
+        else:
+            await clean.on_stream_event(_call('shell', f'ok-{index}', command=f'cmd {index}'))
+            await clean.on_stream_event(
+                CommandStartedEvent(tool_call_id=f'ok-{index}', command=f'cmd {index}', pid=index)
+            )
+            await clean.on_stream_event(_result('shell', f'ok-{index}'))
     await clean.finish()
     clean_lines = _rows(clean_surface, width=100)
     assert len(clean_lines) == 7
@@ -534,6 +587,9 @@ async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> 
 async def test_width_resize_hint_truncation_and_theme_repaint() -> None:
     surface, renderer = _live(width=100)
     await renderer.on_stream_event(_call('shell', 's1', command='a_very_long_command_name_that_exceeds_fifty_columns'))
+    await renderer.on_stream_event(
+        CommandStartedEvent(tool_call_id='s1', command='a_very_long_command_name_that_exceeds_fifty_columns', pid=1)
+    )
     await renderer.on_stream_event(_result('shell', 's1'))
     await renderer.finish()
 
@@ -585,6 +641,7 @@ async def test_non_tty_buffers_turn_and_prints_compact_summary_before_final_repl
         smooth=False,
     )
     await abort_renderer.on_stream_event(_call('shell', 's-empty', command=''))
+    await abort_renderer.on_stream_event(CommandStartedEvent(tool_call_id='s-empty', command='', pid=1))
     await abort_renderer.abort()
     assert abort_out.getvalue() == '● Ran 1 command\n\n'
 
@@ -687,6 +744,11 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
     await renderer.on_stream_event(DelegationToolCallEvent(part=ToolCallPart('delegate', {}, tool_call_id='d1')))
     await renderer.on_stream_event(_result('delegate', 'd1'))
     await renderer.on_stream_event(_UnrelatedEvent())
+    assert _rows(surface, width=100) == [
+        '○ 1 intermediate note (About to ask you.) · ctrl+o to expand',
+        '',
+        'Question shown',
+    ]
 
     # Standalone CommandFinishedEvent before any shell call is ignored.
     await renderer.on_stream_event(
@@ -962,6 +1024,7 @@ async def test_pause_and_mid_turn_plugin_renderables_preserve_in_flight_correlat
 
     mid_surface, mid_renderer = _live(width=100, renderers=(render_notice,))
     await mid_renderer.on_stream_event(_call('shell', 's-late', command='pytest'))
+    await mid_renderer.on_stream_event(CommandStartedEvent(tool_call_id='s-late', command='pytest', pid=12))
     await mid_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Intermediate note.')))
     await mid_renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Intermediate note.')))
     await mid_renderer.on_stream_event(_UnrelatedEvent())
@@ -996,8 +1059,18 @@ async def test_distinct_files_with_same_basename_empty_thinking_order_and_memory
     await renderer.on_stream_event(PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='After note.')))
     await renderer.on_stream_event(PartEndEvent(index=1, part=ThinkingPart('After note.')))
     await renderer.on_stream_event(_call('edit_file', 'e1', path='src/a/__init__.py'))
+    await renderer.on_stream_event(
+        FileEditedEvent(
+            path='src/a/__init__.py', root_dir='/tmp', content_hash='h1', diff='', truncated=False, tool_call_id='e1'
+        )
+    )
     await renderer.on_stream_event(_result('edit_file', 'e1'))
     await renderer.on_stream_event(_call('edit_file', 'e2', path='src/b/__init__.py'))
+    await renderer.on_stream_event(
+        FileEditedEvent(
+            path='src/b/__init__.py', root_dir='/tmp', content_hash='h2', diff='', truncated=False, tool_call_id='e2'
+        )
+    )
     await renderer.on_stream_event(_result('edit_file', 'e2'))
     await renderer.finish()
 
@@ -1036,8 +1109,18 @@ async def test_distinct_files_with_same_basename_empty_thinking_order_and_memory
     # Root-level paths disambiguate cleanly without double leading slashes.
     root_surface, root_renderer = _live(width=100)
     await root_renderer.on_stream_event(_call('edit_file', 'e-root', path='/foo.py'))
+    await root_renderer.on_stream_event(
+        FileEditedEvent(
+            path='/foo.py', root_dir='/', content_hash='hr', diff='', truncated=False, tool_call_id='e-root'
+        )
+    )
     await root_renderer.on_stream_event(_result('edit_file', 'e-root'))
     await root_renderer.on_stream_event(_call('edit_file', 'e-sub', path='src/foo.py'))
+    await root_renderer.on_stream_event(
+        FileEditedEvent(
+            path='src/foo.py', root_dir='/', content_hash='hs', diff='', truncated=False, tool_call_id='e-sub'
+        )
+    )
     await root_renderer.on_stream_event(_result('edit_file', 'e-sub'))
     await root_renderer.finish()
     assert _rows(root_surface, width=100) == ['● Edited 2 files (/foo.py, src/foo.py) · ctrl+o to expand']
@@ -1070,6 +1153,7 @@ async def test_active_thinking_surface_switches_in_flight_steering_and_off_surfa
     await steer_renderer.on_stream_event(
         SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'echo run'}, tool_call_id='rc-steer__0'))
     )
+    await steer_renderer.on_stream_event(CommandStartedEvent(tool_call_id='rc-steer__0', command='echo run', pid=21))
     await steer_renderer.echo_prompt('follow up')
     await steer_renderer.on_stream_event(
         SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'done', tool_call_id='rc-steer__0'))
@@ -1146,6 +1230,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     console2 = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
     renderer2 = StreamRenderer(console2, stop_loading=lambda: None, transcript='compact', smooth=False)
     await renderer2.on_stream_event(_call('shell', 's1', command='ls'))
+    await renderer2.on_stream_event(CommandStartedEvent(tool_call_id='s1', command='ls', pid=31))
     await renderer2.on_stream_event(_result('shell', 's1', 'ok'))
     attached2 = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     console2.file = attached2
@@ -1177,6 +1262,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     console4 = Console(file=io.StringIO(), force_terminal=True, color_system='truecolor', width=100)
     renderer4 = StreamRenderer(console4, stop_loading=lambda: None, transcript='compact', smooth=False)
     await renderer4.on_stream_event(_call('shell', 's-bg', command='pytest'))
+    await renderer4.on_stream_event(CommandStartedEvent(tool_call_id='s-bg', command='pytest', pid=32))
     attached4 = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     console4.file = attached4
     await renderer4.print_renderable(Text('Attached notice'))
@@ -1246,7 +1332,7 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     assert '\\x1b[31m' in expanded_ansi
     assert '\\x1b[2J' in expanded_ansi
 
-    # 2. `display.tool_arg_chars = 0` hides `run_code` script previews and expanded arguments.
+    # 2. `display.tool_arg_chars = 0` hides expanded tool arguments (including `run_code`).
     surf_hide = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     rend_hide = StreamRenderer(
         Console(file=surf_hide, force_terminal=True, color_system=None, width=100),
@@ -1258,7 +1344,7 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     await rend_hide.on_stream_event(_call('run_code', 'rc0', code='secret = "token"\nprint(secret)'))
     await rend_hide.on_stream_event(_result('run_code', 'rc0', 'ok'))
     await rend_hide.finish()
-    assert _rows(surf_hide, width=100) == ['● Ran 1 script · ctrl+o to expand']
+    assert _rows(surf_hide, width=100) == ['● Called 1 tool (run_code) · ctrl+o to expand']
     surf_hide.transcript.toggle_details()
     assert 'secret' not in '\n'.join(_rows(surf_hide, width=100))
 
@@ -1268,8 +1354,18 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     compact_id = CompactTranscript(con_id, render_markdown=render_markdown, max_expanded_chars=4)
     compact_id.add_note('123456')  # Exhausts the 4-char expanded payload budget.
     compact_id.add_tool_call(_call('edit_file', 'e1', path='a/config.py'))
+    compact_id.handle_capability(
+        FileEditedEvent(
+            path='a/config.py', root_dir='/tmp', content_hash='h1', diff='', truncated=False, tool_call_id='e1'
+        )
+    )
     compact_id.add_tool_result(_result('edit_file', 'e1'))
     compact_id.add_tool_call(_call('edit_file', 'e2', path='b/config.py'))
+    compact_id.handle_capability(
+        FileEditedEvent(
+            path='b/config.py', root_dir='/tmp', content_hash='h2', diff='', truncated=False, tool_call_id='e2'
+        )
+    )
     compact_id.add_tool_result(_result('edit_file', 'e2'))
     compact_id.close(trailing_blank=True)
     assert _rows(surf_id, width=100) == ['● Edited 2 files (a/config.py, b/config.py) · ctrl+o to expand']
@@ -1314,7 +1410,7 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     await rend_ws.on_stream_event(_result('search (anthropic)', 'ws2'))
     await rend_ws.finish()
     rows_ws = _rows(surf_ws, width=100)
-    assert len(rows_ws) == 1 and 'search' in rows_ws[0]
+    assert rows_ws == ['● Called 2 tools (tool, search) · ctrl+o to expand']
 
     # 2. `display.tool_arg_chars = 0` hides `search_files` patterns and `file_info` paths; small positive limits clip.
     surf_zero = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
@@ -1454,6 +1550,16 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     compact_cap.add_tool_call(_call('read_file', 'r-4', path='f4.py'))
     compact_cap.add_tool_result(_result('read_file', 'r-4'))
     compact_cap.add_tool_call(_call('edit_file', 'late-edit', path='src/late.py'))
+    compact_cap.handle_capability(
+        FileEditedEvent(
+            path='src/late.py',
+            root_dir='/tmp',
+            content_hash='hl',
+            diff='',
+            truncated=False,
+            tool_call_id='late-edit',
+        )
+    )
     compact_cap.add_tool_result(_result('edit_file', 'late-edit'))
     compact_cap.close(trailing_blank=True)
     collapsed_cap = _rows(surf_cap, width=100)
@@ -1477,6 +1583,9 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
             compact_fold.add_tool_result(_result('read_file', f'fr-{idx}'))
         else:
             compact_fold.add_tool_call(_call('shell', f'fs-{idx}', command=f'echo {idx}'))
+            compact_fold.handle_capability(
+                CommandStartedEvent(tool_call_id=f'fs-{idx}', command=f'echo {idx}', pid=idx)
+            )
             compact_fold.add_tool_result(_result('shell', f'fs-{idx}'))
     compact_fold.close(trailing_blank=True)
     assert any('2 omitted' in row for row in _rows(surf_fold, width=100))
@@ -1484,27 +1593,34 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     # 2. Incremental O(1) thinking preview handles leading blank lines, latches after line 1 (or max preview len),
     #    does not invalidate while collapsed, and expanded view caches finished entries across frames.
     render_calls = 0
+    invalidations = 0
 
     def counting_render(*, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str:
         nonlocal render_calls
         render_calls += 1
         return render_markdown(source=source, width=width, thinking=thinking, colors=colors)
 
+    def note_change() -> None:
+        nonlocal invalidations
+        invalidations += 1
+
     surf_cache = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    surf_cache.transcript.changed = note_change
     con_cache = Console(file=surf_cache, force_terminal=True, color_system=None, width=100)
     compact_cache = CompactTranscript(con_cache, render_markdown=counting_render, shell_lines=2)
     compact_cache.start_thinking('\n   \n')
     compact_cache.feed_thinking('Line ')
     compact_cache.feed_thinking('one\n')
-    block = compact_cache._block  # pyright: ignore[reportPrivateUsage]
-    assert block is not None
-    rev_after_line_one = block._revision  # pyright: ignore[reportPrivateUsage]
+    changes_after_line_one = invalidations
     compact_cache.feed_thinking('Line two still collapsed')
-    assert block._revision == rev_after_line_one  # pyright: ignore[reportPrivateUsage]
+    assert invalidations == changes_after_line_one
     compact_cache.end_thinking()
-    # Long single-line thinking latches `preview_done` once `_MAX_PREVIEW_CHARS` is reached.
+    # Long single-line thinking latches its preview once the preview cap is reached.
     compact_cache.start_thinking('a' * 300)
-    assert compact_cache._thinking is not None and compact_cache._thinking.preview_done  # pyright: ignore[reportPrivateUsage]
+    changes_after_long = invalidations
+    compact_cache.feed_thinking('TAIL_AFTER_CAP')
+    assert invalidations == changes_after_long
+    assert 'TAIL_AFTER_CAP' not in '\n'.join(_rows(surf_cache, width=100))
     compact_cache.end_thinking()
     compact_cache.add_note('Finished note.')
     # Expand mid-turn and stream another thinking block; finished entries hit cache on subsequent frames.
@@ -1557,6 +1673,11 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
         smooth=False,
     )
     await mono_rend.on_stream_event(_call('write_file', 'w1', path='out.txt'))
+    await mono_rend.on_stream_event(
+        FileChangeRequestedEvent(
+            path='out.txt', root_dir='/tmp', operation='write', diff='+x', truncated=False, tool_call_id='w1'
+        )
+    )
     await mono_rend.on_stream_event(_result('write_file', 'w1', 'permission denied', outcome='failed'))
     await mono_rend.finish()
     assert '● Wrote 1 file · 1 failed (out.txt)' in mono_out.getvalue()
