@@ -23,6 +23,7 @@ from pydantic_ai import (
     ModelResponse,
     RunContext,
     TextPart,
+    ToolAnnotations,
     ToolApproved,
     ToolCallPart,
     ToolReturnPart,
@@ -598,6 +599,8 @@ The `computer` tool shows and controls this computer's screen.
         # The call's work on the screen is its own durable step with its own retry policy, so no engine wraps the
         # whole tool.
         assert tool.durable is False
+        # The model has to see the screenshot itself, so code that calls tools (Code Mode) leaves it to the model.
+        assert tool.annotations == ToolAnnotations(model_facing=True)
         # A native computer tool is sized to the latest screenshot, which positions are given on, even after the
         # display changed size.
         assert natives == ([ComputerTool(display_size=(1920, 1080), optional=True)] if native else [])
