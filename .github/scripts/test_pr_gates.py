@@ -723,6 +723,7 @@ class ReviewGitHub:
     durable_error: Exception | None = None
     durable_calls: list[str] = field(default_factory=list[str])
     descriptions: list[str] = field(default_factory=list[str])
+    base_ref: str = 'main'
 
     def pull_request(self) -> review_gates.ReviewPullRequest:
         return review_gates.ReviewPullRequest.model_validate(
@@ -733,7 +734,7 @@ class ReviewGitHub:
                 'html_url': 'https://github.com/o/r/pull/7',
                 'user': {'id': 5, 'login': self.author[0], 'type': self.author[1]},
                 'head': {'sha': self.head, 'ref': 'feature', 'repo': {'id': self.repository, 'full_name': 'head/r'}},
-                'base': {'sha': OLD_HEAD, 'ref': 'main', 'repo': {'id': 888, 'full_name': 'o/r'}},
+                'base': {'sha': OLD_HEAD, 'ref': self.base_ref, 'repo': {'id': 888, 'full_name': 'o/r'}},
                 'changed_files': 1,
                 'labels': [{'name': label} for label in self.labels if label]
                 if self.labels is not None
@@ -2897,6 +2898,40 @@ def test_durable_exec_not_touched_is_a_success():
     assert github.statuses[-1] == (HEAD, 'durable-exec', 'success')
     assert github.descriptions[-1] == 'Not touched.'
     assert github.durable_calls == [HEAD]
+
+
+def test_an_area_status_for_another_base_branch_stays_pending():
+    github = ReviewGitHub(base_ref='v1', durable=review_gates.DurableExecSignoff(2, True, 'signed'))
+    assert review_gates.reconcile_areas(github, ENV) == 0
+    assert github.statuses == [(HEAD, 'durable-exec', 'pending')]
+    assert 'runs against main' in github.descriptions[-1]
+    assert github.durable_calls == []
+
+
+MANIFEST = 'scripts/durable_exec_contract.json'
+
+
+@pytest.mark.parametrize('signed_off', [True, False])
+def test_a_manifest_change_is_touched_whatever_the_classifier_lists(signed_off: bool):
+    github = ReviewGitHub(
+        files=[ChangedFile(filename=MANIFEST)], durable=review_gates.DurableExecSignoff(0, signed_off, '')
+    )
+    verdict = lane_verdict(github)
+    assert verdict.description != 'Not touched.'
+    assert verdict.failures
+    assert 'changes the durable-exec contract manifest' in verdict.failures[0]
+
+
+def test_a_renamed_away_manifest_is_touched():
+    files = [ChangedFile(filename='scripts/moved.json', previous_filename=MANIFEST)]
+    assert lane_verdict(ReviewGitHub(files=files)).failures
+
+
+def test_a_manifest_change_with_a_sign_off_on_its_entries_passes():
+    github = ReviewGitHub(
+        files=[ChangedFile(filename=MANIFEST)], durable=review_gates.DurableExecSignoff(2, True, 'signed')
+    )
+    assert not lane_verdict(github).failures
 
 
 def test_durable_exec_signed_off_is_a_success_with_the_scripts_words_in_the_summary():

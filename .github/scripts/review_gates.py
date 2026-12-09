@@ -342,6 +342,9 @@ class DurableExecClassification(BaseModel):
     detail: str
 
 
+_DURABLE_EXEC_MANIFEST_PATH = 'scripts/durable_exec_contract.json'
+
+
 def area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> Verdict:
     """The lane's status: a pull request that touches the lane needs a sign-off that covers its changes.
 
@@ -349,6 +352,13 @@ def area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) 
     covers them; it is the only lane so far.
     """
     result = github.durable_exec_signoff(pull)
+    # The manifest decides what `--touched` finds, so a change to it can drop entries and with them the review that
+    # covered them. The lane counts it as touched whatever the classifier lists.
+    if any(_DURABLE_EXEC_MANIFEST_PATH in (file.filename, file.previous_filename) for file in github.changed_files()):
+        detail = 'changes the durable-exec contract manifest'
+        result = DurableExecSignoff(
+            max(result.touched, 1), result.signed_off and result.touched > 0, f'{detail}. {result.detail}'.strip()
+        )
     if not result.touched:
         return Verdict(description='Not touched.')
     if result.signed_off:
@@ -358,7 +368,10 @@ def area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) 
     next_step = (
         f'A reviewer with write access comments the `--signoff-marker` line, then removes `{DURABLE_EXEC_LABEL}`.'
     )
-    return Verdict(failures=[f'{lane.id} lacks a sign-off. {next_step}'])
+    reason = (
+        'changes the durable-exec contract manifest' if result.detail.startswith('changes the') else 'lacks a sign-off'
+    )
+    return Verdict(failures=[f'{lane.id} {reason}. {next_step}'])
 
 
 def _area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> tuple[Verdict, bool]:
@@ -790,6 +803,14 @@ def reconcile_areas(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             print('Observed PR head is no longer open/current; no new statuses written.')
             return 0
         head = pull.head.sha
+        if pull.base.ref != QUEUE_BASE:
+            # Commit statuses belong to the commit, not the target branch, so a success here could satisfy the
+            # required check for the same commit on a PR into `main`. The classifier judges against `main` only.
+            for lane in AREA_LANES:
+                github.status(
+                    head, lane.id, 'pending', f'The {area_context(lane)} check runs against {QUEUE_BASE}.', url
+                )
+            return 0
         # Commit statuses belong to the head commit, so open PRs at one head share every area status too.
         if shared := github.pulls_sharing_head(pull):
             others = ', '.join(f'#{number}' for number in shared)

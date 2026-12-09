@@ -322,7 +322,16 @@ Otherwise the status fails until a sign-off covers the fingerprint of the pull r
 pull request in it, and the reviewer comments the `--signoff-marker` line and removes `needs-durable-exec-review`,
 which re-runs the gate. The classifier decides what the status requires, so the `.github` gate guards it; its
 generated manifest stays open, because ordinary durable-exec pull requests regenerate it. Area statuses are judged at admission only, like the
-douwebot and disposition statuses, and block a merge once they are required checks.
+douwebot and disposition statuses, and block a merge once they are required checks. To require an `area: <id>`
+check, add its context to the `main` ruleset with the `pydantic-ai-review-gates` app as its source, as for the other
+gates, so another integration with status-write access cannot satisfy it. A sign-off marker on a `>` quoted line is
+ignored, but a marker inside a fenced code block still counts until the classifier strips fences (tracked in #16560).
+The lane publishes `success` only for a pull request whose base branch is `main`, because a commit status belongs to
+the commit and would otherwise satisfy the check for the same commit on a PR into `main`; any other base stays
+`pending` with a description saying the check runs against `main`. `area-statuses` also posts `pending` on the head
+before it reads the classification, so an earlier success on the same commit cannot stand meanwhile. A pull request
+that changes `scripts/durable_exec_contract.json` counts as touching `durable-exec` and needs a sign-off, whatever
+`--touched` lists, because editing the manifest can drop the entries that would have required review.
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
