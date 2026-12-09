@@ -93,7 +93,7 @@ This document is the technical report introducing Gemini 1.5, Google's latest la
 """
 ```
 
-Which document formats are supported varies by model. Pydantic AI sends a document of any media type that Python's `mimetypes` knows a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`), and a model that can't read a format rejects it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
+Which document formats are supported varies by model. Pydantic AI sends a document of any `application/*` media type, or any other media type its own media type table has a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`, or `bin` for an `application/*` type the table doesn't list), and a model that can't read a format rejects it. This includes an `application/*` type no MIME database lists, such as `application/x-foo` on a [`BinaryContent`][pydantic_ai.messages.BinaryContent]: it's sent to the model as a `bin` document rather than refused before the request, so the request goes out and the model decides whether it can read it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
 
 You can also use [`BinaryContent`][pydantic_ai.BinaryContent] to pass document data directly:
 
@@ -252,9 +252,11 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 !!! warning "Trust model for file URLs"
     When URLs are forwarded to the provider, the provider fetches them under its own credentials. For cloud-storage schemes like `s3://` (Bedrock) and `gs://` (Google Cloud), those credentials are your server's IAM role or service account, so whoever controls the URL effectively controls what the provider can read on your behalf.
 
-    Don't construct [`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] from untrusted user input without validating the scheme and scope. For frontend-initiated uploads to cloud storage, convert references like `s3://bucket/key` into pre-signed `https://` URLs server-side before constructing the file URL part. `force_download=True` only works for `http(s)://` URLs (it routes through the library's HTTP client and applies SSRF protection); cloud-storage schemes like `s3://` and `gs://` aren't supported by the local download path and are forwarded to the provider as-is. Only use `force_download='allow-local'` for server-authored URLs, since it allows local network access.
+    Don't construct [`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] from untrusted user input without validating the scheme and scope. For frontend-initiated uploads to cloud storage, convert references like `s3://bucket/key` into pre-signed `https://` URLs server-side before constructing the file URL part. A pre-signed Cloud Storage URL is still on `storage.googleapis.com`, so it counts as a provider file URL below and is dropped from client-submitted messages. Don't turn on [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] for untrusted history to keep it: that also accepts any other provider file reference the client sends. Instead, have the client send an upload ID, check that the current user can access that upload, and add its file part to `message_history` on the server. `force_download=True` only works for `http(s)://` URLs (it routes through the library's HTTP client and applies SSRF protection); cloud-storage schemes like `s3://` and `gs://` aren't supported by the local download path and are forwarded to the provider as-is. Only use `force_download='allow-local'` for server-authored URLs, since it allows local network access.
 
-    The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] and [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download]. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
+    The same holds for `https://` URLs that name a file in the provider's own storage, such as a Gemini Files API URL or a Cloud Storage URL on `storage.googleapis.com`, which [`GoogleModel`][pydantic_ai.models.google.GoogleModel] and [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] pass on for Google to resolve with your credentials.
+
+    The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes], [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download] and [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files], which also covers file URLs that name a file in the provider's storage. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
 
 ### Blocked addresses
 
@@ -263,6 +265,25 @@ When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves t
 The private-address block covers the special-purpose ranges that IANA's [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml) registries list as not globally reachable, such as the loopback, private-use and link-local ranges, plus the multicast ranges. The IPv6 forms that embed an IPv4 address are decoded instead, and an address in one is blocked when the IPv4 address it embeds is. The forms are IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under the well-known prefix `64:ff9b::/96` or the local-use prefix `64:ff9b:1::/48`.
 
 A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
+
+### Downloading a URL in your own code {#safe-download}
+
+[`safe_download`][pydantic_ai.models.safe_download] is the function Pydantic AI downloads file URLs with. Use it when your own code fetches a URL your application doesn't control, such as one a user entered or a model passed to a tool. It accepts `http://` and `https://` URLs, applies the checks under [Blocked addresses](#blocked-addresses) to the URL and to every redirect, and returns an `httpx2.Response` with the body already read.
+
+```py {title="safe_download.py"}
+from pydantic_ai.models import safe_download
+
+
+async def fetch_robots_txt(site: str) -> str:
+    response = await safe_download(
+        f'https://{site}/robots.txt',
+        headers={'User-Agent': 'MyBot/1.0'},
+        max_bytes=1_000_000,
+    )
+    return response.text
+```
+
+A refused URL raises a `ValueError`, as does a body larger than `max_bytes`, which defaults to the same 50 MiB that file URL downloads are limited to. While `max_bytes` is set, `safe_download` sends `Accept-Encoding: identity, gzip` (unless overridden in `headers`) and raises a `ValueError` if the server returns any encoding other than `identity`, `gzip`, or `x-gzip`, since other encodings cannot be size-bounded while streaming. Keep `max_bytes` bounded for untrusted URLs; pass `max_bytes=None` to read any encoding without a size limit only when buffering an arbitrary response from the destination (and its redirects) is safe. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked.
 
 ## Uploaded Files
 
@@ -296,6 +317,8 @@ When using [`UploadedFile`][pydantic_ai.messages.UploadedFile] you must set the 
 If you want to introduce portability into your agent logic to allow the same prompt history to work with different provider backends, you can use a [history processor](message-history.md#processing-message-history) to remove or rewrite `UploadedFile` parts from messages before sending them to a provider that does not support them. Be aware that stripping out `UploadedFile` instances might confuse the model, especially if references to those files remain in the text.
 
 ### Media Type Inference
+
+For [`FileUrl`][pydantic_ai.messages.FileUrl] subclasses, [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path] and [`UploadedFile`][pydantic_ai.messages.UploadedFile], the media type is inferred from the file extension using a table that ships with Pydantic AI. It doesn't read the operating system's MIME database (such as `/etc/mime.types` or the Windows registry) or depend on the Python version, so the same URL gets the same media type on every machine. For an extension the table doesn't have, pass `media_type` explicitly. A `BinaryContent` with an explicit `application/*` media type outside the known document types is sent as a document either way, with the table's extension where it has one and `bin` otherwise.
 
 The `media_type` parameter is optional for [`UploadedFile`][pydantic_ai.messages.UploadedFile]. If not specified, Pydantic AI will attempt to infer it from the `file_id`:
 
