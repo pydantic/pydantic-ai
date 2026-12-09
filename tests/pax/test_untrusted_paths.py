@@ -2,19 +2,23 @@
 
 import io
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 
+import acp
 import pytest
+from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import Authority
+from pydantic_ai.messages import Authority, ModelMessage
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import AuthorityWorkspace
-from pydantic_ai_harness.experimental.acp import ACPSession
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
-from pydantic_ai_pax.cli.acp import _session_config  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -22,7 +26,8 @@ from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
-from tests.harness.experimental.acp._acp_clients import RecordingClientBase
+from tests.harness.experimental.acp._wire import wire_agent
+from tests.pax.test_acp import ApprovingClient
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
 
@@ -100,35 +105,25 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
 
 async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
     folder, store = _folder(tmp_path, trusted=True)
-    (folder / 'src').mkdir()
-    store.set('workspace.untrusted_paths', ['extra'])
-    session = ACPSession(
-        cwd=str(folder), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='s'
-    )
-    config = await _session_config(session, store=store, global_file_paths=())
-    probe, review = AuthorityProbe(), ReviewProbe()
-    agent = Agent(
-        TestModel(call_tools=[]), deps_type=type(None), capabilities=[*(config.capabilities or ()), probe, review]
-    )
-    await agent.run('one')
-    assert probe.seen == {
-        'AGENTS.md': 'operator',
-        'src/AGENTS.md': 'operator',
-        'vendor/x/AGENTS.md': 'none',
-        'node_modules/pkg/SKILL.md': 'none',
-        'libs/sub/AGENTS.md': 'none',
-        'extra/AGENTS.md': 'none',
-        'missing/AGENTS.md': 'operator',
-    }
-    # An open session picks up a change from its next prompt.
-    store.set('workspace.untrusted_paths', ['missing'])
-    await agent.run('two')
-    assert (probe.seen['extra/AGENTS.md'], probe.seen['missing/AGENTS.md']) == ('operator', 'none')
-    # Review, rooted at a subfolder, keeps a root `AGENTS.md` the folder lowers lowered, as in the terminal.
-    assert review.seen == 'operator'
-    store.set('workspace.untrusted_paths', ['AGENTS.md'])
-    await agent.run('three')
-    assert review.seen == 'none'
+    (folder / 'AGENTS.md').write_text('Root rule.\n')
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(info.instructions or '')
+        yield 'done'
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            untrusted_lists: list[JsonValue] = [[], ['AGENTS.md']]
+            for untrusted in untrusted_lists:
+                # A session's instructions are fixed at its first prompt, so each change gets a new session.
+                store.set('workspace.untrusted_paths', untrusted)
+                session = await conn.new_session(cwd=str(folder), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+    assert ['Root rule.' in instructions for instructions in seen] == [True, False]
 
 
 class ReviewProbe(AbstractCapability[None]):
@@ -169,7 +164,19 @@ async def test_an_untrusted_folder_has_no_authority_anywhere(tmp_path: Path) -> 
         await shell.close('exit')
 
 
-def test_untrusted_paths_authority(tmp_path: Path) -> None:
+async def test_a_gitmodules_git_cannot_read_lowers_the_whole_folder(tmp_path: Path) -> None:
+    probe = AuthorityProbe()
+    shell = _shell(tmp_path, probe, trusted=True)
+    (tmp_path / 'repo' / '.gitmodules').write_text('not a config')
+    try:
+        await shell.session.prompt('one')
+        assert set(probe.seen.values()) == {'none'}
+    finally:
+        await shell.close('exit')
+
+
+def test_untrusted_paths_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit-tested: a session can't build an unknown `~user`, a link out of the folder, or each way git reads `.gitmodules`."""
     outside = tmp_path / 'outside'
     outside.mkdir()
     folder = tmp_path / 'repo'
@@ -190,7 +197,7 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
     assert not any(key.startswith('~') for key in paths), 'an unknown `~user` is skipped'
     assert untrusted_paths_authority([], working_dir=folder, authority='none') is None
 
-    # An unreadable or malformed `.gitmodules`, or other sections in it, add no submodules.
+    # Other sections in `.gitmodules` add no submodules.
     # A submodule path is relative to the folder: `~` and absolute paths there name nothing outside it.
     (folder / '.gitmodules').write_text('[submodule "a"]\n\tpath = ~/.claude\n[submodule "b"]\n\tpath = /etc\n')
     assert (
@@ -202,13 +209,22 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
     assert 'dep #1' in (untrusted_paths_authority([], working_dir=folder) or {})
     (folder / '.gitmodules').write_text('[core]\n\tpath = other\n')
     assert 'other' not in (untrusted_paths_authority([], working_dir=folder) or {})
-    (folder / '.gitmodules').write_text('not a config')
-    assert 'real' not in (untrusted_paths_authority([], working_dir=folder) or {})
+    assert '.' not in (untrusted_paths_authority([], working_dir=folder) or {})
     (folder / '.gitmodules').unlink()
     assert 'real' not in (untrusted_paths_authority([], working_dir=folder) or {})
 
+    # A `.gitmodules` git can't read, too many submodules, or no git: the whole folder gets no authority.
+    (folder / '.gitmodules').write_text('not a config')
+    assert (untrusted_paths_authority([], working_dir=folder) or {}).get('.') == 'none'
+    (folder / '.gitmodules').write_text(''.join(f'[submodule "{n}"]\n\tpath = s{n}\n' for n in range(1001)))
+    assert (untrusted_paths_authority([], working_dir=folder) or {}).get('.') == 'none'
+    monkeypatch.setattr('pydantic_ai_pax.runtime.session.git_executable', lambda: str(tmp_path / 'no-git'))
+    (folder / '.gitmodules').write_text('[submodule "b"]\n\tpath = real\n')
+    assert (untrusted_paths_authority([], working_dir=folder) or {}).get('.') == 'none'
+
 
 def test_a_global_file_inside_an_untrusted_path_loses_its_grant(tmp_path: Path) -> None:
+    """Unit-tested: a session reads its global files from your home, which a test can't point outside its folder."""
     folder = tmp_path / 'repo'
     folder.mkdir()
     shared = tmp_path / 'shared'

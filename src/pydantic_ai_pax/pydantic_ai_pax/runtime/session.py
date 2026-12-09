@@ -598,10 +598,15 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
     return authority or None
 
 
+_MAX_SUBMODULES = 1000
+"""More submodules than this lower the whole folder rather than add a rule each."""
+
+
 def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
-    Empty when there is no `.gitmodules`, git can't read it, or git isn't installed.
+    Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
+    lists more than `_MAX_SUBMODULES`: a submodule Pax can't place gets no authority, nor does anything beside it.
     """
     if not (gitmodules := working_dir / '.gitmodules').is_file():
         return []
@@ -616,11 +621,14 @@ def _submodule_paths(working_dir: Path) -> list[str]:
             '--get-regexp',
             r'^submodule\..*\.path$',
         ]
-        output = subprocess.run(command, capture_output=True, check=True, timeout=10).stdout
+        result = subprocess.run(command, capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
+        return ['.']
+    if result.returncode == 1 and not result.stdout:  # No submodule has a path.
         return []
-    entries = output.decode('utf-8', errors='replace').split('\0')
-    return [path for entry in entries if (path := entry.partition('\n')[2])]
+    entries = result.stdout.decode('utf-8', errors='replace').split('\0')
+    paths = [path for entry in entries if (path := entry.partition('\n')[2])]
+    return ['.'] if result.returncode or len(paths) > _MAX_SUBMODULES else paths
 
 
 def _resolved(path: Path) -> Path | None:

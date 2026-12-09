@@ -312,6 +312,8 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
     assert store.load().repo_context_global_file_paths == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
+    # Databases from before `workspace.untrusted_paths` lower only the defaults and submodules.
+    assert store.load().workspace_untrusted_paths == []
     assert store.overrides() == {'model': 'test', 'display.thinking': False}
     assert store.plugins() == [PluginSettings(id='notify', factory='notify', enabled=False, settings={'sound': False})]
     assert store.models() == []
@@ -696,6 +698,8 @@ def test_unknown_saved_settings_survive_edits(tmp_path: Path, key: str, value_js
         ('accounts.pool', '"off"'),
         ('repo_context.walk_up_roots', '["relative"]'),
         ('repo_context.autoload_symlink_roots', '["~other-user/shared"]'),
+        ('workspace.untrusted_paths', '[""]'),
+        ('workspace.untrusted_paths', '["bad\\u0000path"]'),
     ],
 )
 def test_invalid_known_settings_fail_without_data_loss(tmp_path: Path, key: str, value_json: str) -> None:
@@ -2014,6 +2018,7 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
         'repo_context.walk_up_roots': ['~', '/offline mount/projects'],
         'repo_context.autoload_symlink_roots': ['~/shared tooling', '/offline mount/instructions'],
         'repo_context.global_file_paths': ['~/.claude/CLAUDE.md', '/offline mount/global.md'],
+        'workspace.untrusted_paths': ['vendor-local', '~/code/shared'],
     }
     for key, value in saved.items():
         store.set(key, value)
@@ -2071,6 +2076,8 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
         ('repo_context.global_file_paths', ['relative/CLAUDE.md']),
         ('repo_context.global_file_paths', ['~another-user/CLAUDE.md']),
         ('repo_context.global_file_paths', ['/bad\x00path']),
+        ('workspace.untrusted_paths', ['   ']),
+        ('workspace.untrusted_paths', ['bad\x00path']),
     ],
 )
 def test_invalid_repo_context_boundary_writes_preserve_data(tmp_path: Path, key: str, value: JsonValue) -> None:
