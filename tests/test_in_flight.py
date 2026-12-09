@@ -328,7 +328,7 @@ async def test_an_output_while_work_runs_is_refused_and_waits_for_the_work(
         None,
     )
     assert refused.content == (
-        'Output not used as the final result - work this run started is still running (work). '
+        'Output not used as the final result - work this run started is still running. '
         'Call `final_result` again with your final result once you have read what follows.'
     )
     assert accepted.outcome == 'success'
@@ -436,6 +436,115 @@ async def test_work_the_run_doesnt_wait_for_doesnt_block_the_output(on_end: Lite
     release.set()
 
 
+async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emitted):
+    """An output refused for work an earlier step started is refused before its output function runs."""
+    saved: list[str] = []
+
+    def save(response: str) -> str:
+        saved.append(response)
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='final_result', args={'response': f'answer {len(saved)}'})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(save))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert (result.output, saved) == ('answer 0', ['answer 0'])
+
+
+async def test_a_refused_output_leaves_a_call_needing_approval_pending(emitted: _Emitted):
+    """A call needing approval alongside a refused output isn't closed for the output: the run asks for it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='start', args={}),
+                ToolCallPart(tool_name='delete', args={}),
+                *_answer(1).parts,
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), output_type=[ToolOutput(str), DeferredToolRequests])
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool(requires_approval=True)
+    async def delete(ctx: RunContext) -> str:  # pragma: no cover
+        return 'deleted'
+
+    result = await agent.run('go')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_name for call in result.output.approvals] == ['delete']
+
+
+async def test_a_when_idle_result_arrives_with_the_request_after_the_hold(emitted: _Emitted):
+    """`'when_idle'` content the work queues while the request is held goes out with that request."""
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result', priority='when_idle')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+
+
+def test_a_refusal_for_work_still_pending_from_the_last_one_holds_the_request():
+    """The hold applies while any work the previous refusal was for is pending, even if other work changed."""
+    registry = InFlightRegistry([])
+    record = registry._record_refusal  # pyright: ignore[reportPrivateUsage]
+
+    def held() -> bool:
+        return registry._hold_next_request  # pyright: ignore[reportPrivateUsage]
+
+    record(frozenset({'a', 'b'}))
+    assert not held()
+    record(frozenset({'a', 'c'}))
+    assert held()
+    record(frozenset({'d'}))
+    assert not held()
+    record(None)
+    assert not held()
+    record(frozenset({'d'}))
+    assert not held()
+
+
 async def test_a_capability_that_recorded_the_run_before_the_refusal_keeps_the_output():
     """A durability capability can keep an output its engine recorded as accepted, even behind a wrapper."""
 
@@ -495,6 +604,30 @@ async def test_run_stream_doesnt_commit_an_output_while_work_runs(emitted: _Emit
         assert await result.get_output() == 'answer 4'
 
     assert 'result' in _user_texts(result.all_messages())
+
+
+async def test_run_stream_doesnt_commit_an_output_while_content_is_queued():
+    """`run_stream()` doesn't commit a streamed output while content is queued for the model, `'when_idle'` included."""
+    seen: list[list[str]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            yield {0: DeltaToolCall(name='note', json_args='{}')}
+        else:
+            yield {0: DeltaToolCall(name='final_result', json_args=f'{{"response": "answer {len(seen)}"}}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x', priority='when_idle')
+        return 'noted'
+
+    async with agent.run_stream('go') as result:
+        assert await result.get_output() == 'answer 3'
+
+    assert seen == [['go'], ['go'], ['go', 'please also check x']]
 
 
 async def test_run_stream_waits_for_work_but_doesnt_deliver_its_result(emitted: _Emitted):

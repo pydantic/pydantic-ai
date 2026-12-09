@@ -584,7 +584,7 @@ class TestSubAgentsTaskControl:
 
         assert result.output.startswith('done after: ') and 'child done' in result.output
         refusal = tool_returns(result.all_messages())[1]
-        assert 'Output not used as the final result - work this run started is still running (researcher).' in refusal
+        assert 'Output not used as the final result - work this run started is still running.' in refusal
 
     async def test_cancel_task_stops_a_running_task(self) -> None:
         gate = Gate()

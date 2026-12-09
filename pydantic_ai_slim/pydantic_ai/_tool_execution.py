@@ -30,7 +30,7 @@ from pydantic_graph.basenode import NodeRunEndT
 from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
-from ._enqueue import run_queue, within_ceiling
+from ._enqueue import PendingMessageQueue, run_queue, within_ceiling
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -581,6 +581,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # `submission_exhausted`: the first `RunContext.submit_output` (by emission order) that ran out of
     # output retries, raised once the strategy has run if no output became the final result.
     submission_exhausted: exceptions.UnexpectedModelBehavior | None = dataclasses.field(default=None, init=False)
+    # `refused_for`: the work an output was refused for in this step with nothing queued, for the registry's hold
+    # (`InFlightRegistry._record_refusal`); `None` if no output was refused, or one was for queued content.
+    refused_for: frozenset[str] | None = dataclasses.field(default=None, init=False)
     deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = dataclasses.field(init=False)
     deferred_metadata: dict[str, dict[str, Any]] = dataclasses.field(init=False)
     deferred_validated_args: dict[str, dict[str, Any]] = dataclasses.field(init=False)
@@ -682,6 +685,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             self._raise_if_submission_exhausted()
 
             self._apply_retry_wins()
+            # Before the deferred calls are closed for the final result, so a refused output leaves them pending.
+            await self._refuse_output_while_pending()
             async with aclosing(self._finalize_deferred()) as events:
                 async for event in events:
                     yield event
@@ -690,7 +695,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if self.final_result is not None and not isinstance(self.final_result.output, DeferredToolRequests):
                 self._apply_retry_wins()
             self._raise_if_submission_exhausted()
-            self.ctx.deps.in_flight._record_refusal(await self._refuse_output_while_pending())  # pyright: ignore[reportPrivateUsage]
+            await self._refuse_output_while_pending()
+            self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:
             # Each submission is taken by the call that made it. Drop any a call made without settling
             # (it raised, or a sibling did), so a later step can't mistake them for its own. Not done
@@ -742,6 +748,17 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         rather than raised inline so the caller can decide whether to re-raise (no other output
         produced a valid result) or absorb it as a skip.
         """
+        if (pending := await self._pending()) is not None:
+            # Refused before it runs, so an output function with side effects doesn't run for an output not used.
+            refusal = _output.build_retried_tool_return(
+                exceptions.ModelRetry(self._refusal_message(*pending, tool_name=call.tool_name)),
+                tool_name=call.tool_name,
+                tool_call_id=call.tool_call_id,
+                tool_kind=call.tool_kind,
+                ui_visibility=call.ui_visibility,
+                cause='unavailable_tool',
+            )
+            return _OutputCallResult(call=call, retry_part=refusal)
         max_output_retries = self.ctx.deps.max_output_retries
         try:
             validated = await self.tool_manager.validate_output_tool_call(call, schema=self.schema)
@@ -1363,53 +1380,70 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
-    async def _refuse_output_while_pending(self) -> frozenset[str] | None:
-        """Refuse the winning output while work the run waits for is running or content is queued for the model.
+    async def _pending(self) -> tuple[int, PendingMessageQueue] | None:
+        """The work the run waits for and the content queued for the model, if an output can't be used now.
 
-        The output was made without that work's result or that content, so it's not used, under every `end_strategy`,
-        as a sibling's retry isn't (retry-wins): work a sibling in this response started counts, and so does work from
-        an earlier step. The model gets a free `'unavailable_tool'` retry naming what's pending, and the queued content
-        reaches it with the next request: `'when_idle'` content too, since the run would otherwise have ended here.
-
-        Returns the IDs of the work it was refused for when nothing was queued, so the registry can hold the request
-        after a second refusal in a row for the same work (`InFlightRegistry._record_refusal`): the first goes back at
-        once, so the model can do something else meanwhile, but refusals are free, so repeating it would be an
-        unbounded retry loop.
-        Doesn't apply to an output `run_stream()` already committed, which checks before committing.
+        An output made while `'drain'` work runs or content is queued is made without that work's result or that
+        content, so it isn't used, under every `end_strategy`. `None` when nothing is pending, or when a durable
+        engine that recorded this run accepting the output replays it that way.
         """
-        if (
-            self.final_result is None
-            or self.final_result_was_set_externally
-            or isinstance(self.final_result.output, DeferredToolRequests)
-        ):
+        if self.final_result_was_set_externally:
             return None
         run_context = self.tool_manager.ctx
         assert run_context is not None  # A step's tool manager is always bound to the run.
-        in_flight = self.ctx.deps.in_flight
-        draining = in_flight._draining()  # pyright: ignore[reportPrivateUsage]
+        draining = self.ctx.deps.in_flight._draining()  # pyright: ignore[reportPrivateUsage]
         queue = run_queue(run_context)
         if not draining and not queue:
             return None
-        # A durable engine that recorded this run accepting the output replays it that way.
         if not await self.ctx.deps.root_capability._refuses_output_while_pending(run_context):  # pyright: ignore[reportPrivateUsage]
             return None
-        assert self.winning_output_part is not None
-        message = pending_output_refusal(
-            [work.name for work in draining], queued=bool(queue), tool_name=self.winning_output_part.tool_name
+        if not queue:
+            self.refused_for = frozenset(work.id for work in draining)
+        # Queued content reaches the model with the next request: `'when_idle'` content too, since the run would
+        # otherwise have ended here.
+        queue.release_when_idle()
+        return len(draining), queue
+
+    def _refusal_message(self, work: int, queue: PendingMessageQueue, *, tool_name: str | None) -> str:
+        return pending_output_refusal(work, queued=bool(queue), tool_name=tool_name)
+
+    async def _refuse_output_while_pending(self) -> None:
+        """Refuse the winning output if work the run waits for was started, or content queued, after it was made.
+
+        An output tool call is refused before it runs when that's already the case (`_run_output_tool_call`). This
+        catches the rest: work a sibling call in the same response started, and an output a function tool submitted
+        with `RunContext.submit_output`. The model gets a free `'unavailable_tool'` retry, as a sibling's retry wins
+        over the output (retry-wins). A submitting function's return is kept, with its content replaced as
+        retry-wins does, so it isn't presented as a call to make again.
+
+        The first refusal goes back at once, so the model can do something else meanwhile. The registry holds the
+        request after a second refusal in a row for work still pending (`InFlightRegistry._record_refusal`), as
+        refusals are free and repeating them would be an unbounded retry loop.
+        Doesn't apply to an output `run_stream()` already committed, which checks before committing.
+        """
+        if self.final_result is None or isinstance(self.final_result.output, DeferredToolRequests):
+            return
+        if (pending := await self._pending()) is None:
+            return
+        part = self.winning_output_part
+        assert part is not None
+        submitted = all(self.tool_calls[i].tool_call_id != part.tool_call_id for i in self.output_indices)
+        message = self._refusal_message(*pending, tool_name=None if submitted else part.tool_name)
+        refusal = (
+            dataclasses.replace(part, content=message)
+            if submitted
+            else _output.build_retried_tool_return(
+                exceptions.ModelRetry(message),
+                tool_name=part.tool_name,
+                tool_call_id=part.tool_call_id,
+                tool_kind=part.tool_kind,
+                ui_visibility=part.ui_visibility,
+                cause='unavailable_tool',
+            )
         )
-        refusal = _output.build_retried_tool_return(
-            exceptions.ModelRetry(message),
-            tool_name=self.winning_output_part.tool_name,
-            tool_call_id=self.winning_output_part.tool_call_id,
-            tool_kind=self.winning_output_part.tool_kind,
-            ui_visibility=self.winning_output_part.ui_visibility,
-            cause='unavailable_tool',
-        )
-        self.output_parts[self.output_parts.index(self.winning_output_part)] = refusal
+        self.output_parts[self.output_parts.index(part)] = refusal
         self.winning_output_part = refusal
         self.final_result = None
-        queue.release_when_idle()
-        return None if queue else frozenset(work.id for work in draining)
 
     async def _finalize_deferred(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Stub, collect, or inline-resolve deferred (`external`/`unapproved`) tool calls."""

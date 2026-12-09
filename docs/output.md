@@ -531,11 +531,13 @@ An output tool call doesn't end the run while the run is still waiting for somet
 The output was produced without that work's result or that content, so, like an output beside a retried tool above, it isn't used.
 
 - This applies under every end strategy. Under `'graceful'` and `'exhaustive'`, work that a function tool in the same response starts counts. Under `'early'` those tools don't run, so only work or content from earlier steps does.
-- The model gets a retry for the call, with [`cause='unavailable_tool'`][pydantic_ai.messages.ToolRetryCause], naming what's pending. It doesn't use up the output tool's retries.
+- The model gets a retry for the call, with [`cause='unavailable_tool'`][pydantic_ai.messages.ToolRetryCause], saying what's pending. It doesn't use up the output tool's retries. Calls in the same response that need approval or are deferred stay pending, as they would without the output.
+- When the work or content was already pending as the output tool's turn came, the call is refused before your output function or [output validators](#output-validator-functions) run. When a function tool in the same response started the work after the output tool ran, as can happen under `'exhaustive'`, the output function has already run and its result is discarded, so give output functions with side effects a way to run twice safely.
+- An output a function tool [submitted](#submit-output) is refused too: the tool's return stays in the history, with its content replaced by the refusal.
 - Queued content goes into the next model request, whatever its priority.
-- With only work pending, the refusal goes back at once, so the model can do something else meanwhile. If it calls the output tool again while the same work runs, the next request waits until the work queues its result or finishes, so it doesn't spend more turns on the same refusal.
+- With only work pending, the refusal goes back at once, so the model can do something else meanwhile. If it gives an output again while work it was refused for is still running, the next request waits until work queues a result or finishes, and goes out with what was queued, so the model doesn't spend more turns on the same refusal.
 
-A plain text output already works this way: a model that ends its turn with text while `'drain'` work runs gets another turn once the work's result is queued. [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] checks before it commits a streamed output tool call, so it refuses one the same way.
+A plain text output already works this way: a model that ends its turn with text while `'drain'` work runs gets another turn once the work's result is queued. [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] checks before it commits a streamed output tool call, so it refuses one for work or content pending when the call streams in. Work a function tool in the same response starts later doesn't stop the commit: that output ends the run.
 
 To let an output win over a piece of work, start that work with `on_end='cancel'` (cancelled when the run ends), or register it with `on_end='detach'` (left running).
 
