@@ -975,19 +975,23 @@ def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
             self.__dict__[f.name] = f.default_factory()
 
 
-def own_annotations(cls: type) -> dict[str, Any]:
-    """The annotations written on `cls` itself, without forcing lazy (PEP 649) evaluation.
+def own_annotations(obj: Callable[..., object]) -> dict[str, Any]:
+    """The annotations written on `obj` itself, without forcing lazy (PEP 649) evaluation.
+
+    `obj` is a class or a function; a `functools.partial` gives the annotations of the function it wraps.
 
     On Python 3.14+ annotations are evaluated lazily, so a field referencing a class defined later in
     the module must not be evaluated while the class is still being built — `@dataclass` defers it,
     and anything inspecting a class from `__init_subclass__` has to as well. `Format.FORWARDREF`
     never raises `NameError`, so an unresolvable annotation comes back as a `ForwardRef` instead.
     """
+    if isinstance(obj, partial):
+        obj = obj.func
     if sys.version_info >= (3, 14):
         import annotationlib
 
-        return dict(annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF))
-    return dict(inspect.get_annotations(cls))
+        return dict(annotationlib.get_annotations(obj, format=annotationlib.Format.FORWARDREF))
+    return dict(inspect.get_annotations(obj))
 
 
 def prepend_class_annotations(cls: type, extra: dict[str, Any]) -> None:

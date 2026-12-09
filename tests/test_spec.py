@@ -1425,6 +1425,18 @@ class TestBuildSchemaTypes:
             ]
         )
 
+    def test_partial_kwargs_schema_target(self):
+        """A `functools.partial` target that takes `**kwargs` keeps the annotations of the function it wraps."""
+
+        def my_factory(name: str, count: int, **kwargs: Any) -> None: ...  # pragma: no cover
+
+        types = build_schema_types({'MyClass': object}, get_schema_target=lambda c: functools.partial(my_factory))
+        params = TypeAdapter(types[-1]).json_schema()['$defs']['spec_params_MyClass']
+        assert params['properties'] == {
+            'name': {'title': 'Name', 'type': 'string'},
+            'count': {'title': 'Count', 'type': 'integer'},
+        }
+
     def test_custom_schema_target(self):
         def my_factory(name: str, count: int = 1) -> None: ...  # pragma: no cover
 

@@ -437,8 +437,9 @@ def _spec_annotation_hints(
     """
     parameters = inspect.signature(target).parameters
     if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
-        hints = get_function_type_hints(target)
-        return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
+        # Older Pydantic can't evaluate a `ClassVar` hint, and its type needn't resolve: skip it unevaluated.
+        names = {name for name, hint in own_annotations(target).items() if not is_classvar_annotation(hint)}
+        return get_function_type_hints(target, include_keys=names), False
     try:
         return get_function_type_hints(target, include_keys=set(parameters)), False
     except (NameError, TypeError, AttributeError):
