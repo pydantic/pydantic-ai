@@ -27,6 +27,7 @@ from pydantic_ai_harness._code_tools import (
     signatures_and_conflicts,
 )
 from pydantic_ai_harness._durable import durable_engine_spec
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
@@ -294,6 +295,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 capability_id=capability_id,
+                tool_kind=IPYTHON_RUN_CODE_KIND.id,
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,

@@ -1,10 +1,10 @@
 """Where `/mcp` keeps servers: a user file, plus project files that load only once trusted.
 
-A repository can ship `.clai/mcp_servers.json` and Claude Code's `.mcp.json`. A stdio server
+A repository can ship `.pax/mcp_servers.json` (with `.clai/mcp_servers.json` fallback) and Claude Code's `.mcp.json`. A stdio server
 runs a program, so a cloned repository must not be able to start one by shipping either.
 Trust is recorded on the user side, keyed by the file's path and a SHA-256 of its bytes: any
 edit makes the file untrusted again, and a repository cannot trust itself. A symlinked file
-(or `.clai` folder) is never trusted, so a repository cannot borrow trust given to a file
+(or `.pax`/`.clai` folder) is never trusted, so a repository cannot borrow trust given to a file
 elsewhere. Files are opened with `O_NOFOLLOW` where the platform has it, so a symlink swapped
 in after the check is not read. This follows Code Puppy's `/mcp trust`.
 """
@@ -23,10 +23,13 @@ from pydantic_ai_pax.config.project_settings import find_project_file
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
 from pydantic_ai_pax.paths import config_dir
 
-PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
+PROJECT_MCP_FILE = Path('.pax') / 'mcp_servers.json'
+_LEGACY_PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
+PAX_MCP_FILES = (PROJECT_MCP_FILE, _LEGACY_PROJECT_MCP_FILE)
+"""Pax project MCP paths in precedence order: `.pax/mcp_servers.json` with `.clai/mcp_servers.json` fallback."""
 CLAUDE_MCP_FILE = Path('.mcp.json')
 PROJECT_MCP_FILES = (PROJECT_MCP_FILE, CLAUDE_MCP_FILE)
-"""Project files in precedence order: when both define a name, the earlier file wins."""
+"""Project files in precedence order: when both define a name, the earlier file wins; `.pax/` falls back to `.clai/`."""
 TrustState = Literal['trusted', 'changed', 'untrusted']
 
 
@@ -40,7 +43,7 @@ class UserFile(BaseModel):
 
 
 class ProjectFile(BaseModel):
-    """A repository's `.clai/mcp_servers.json`."""
+    """A repository's `.pax/mcp_servers.json` (or legacy `.clai/mcp_servers.json`)."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, hide_input_in_errors=True)
     servers: Servers = Field(default_factory=dict[str, StdioServer | HTTPServer | SSEServer])
@@ -59,10 +62,10 @@ class ClaudeProjectFile(BaseModel):
         return self.mcpServers
 
 
-_FORMATS: dict[Path, type[ProjectFile | ClaudeProjectFile]] = {
-    PROJECT_MCP_FILE: ProjectFile,
-    CLAUDE_MCP_FILE: ClaudeProjectFile,
-}
+_MCP_SOURCES: tuple[tuple[tuple[Path, ...], type[ProjectFile | ClaudeProjectFile]], ...] = (
+    (PAX_MCP_FILES, ProjectFile),
+    ((CLAUDE_MCP_FILE,), ClaudeProjectFile),
+)
 
 
 class MCPStore:
@@ -107,11 +110,11 @@ class MCPStore:
         return True
 
     def project_files(self) -> list[Path]:
-        """The nearest copy of each `PROJECT_MCP_FILES` name between the workspace and the git root."""
+        """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`)."""
         return list(self._project_files())
 
     def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
-        found = ((find_project_file(self.workspace, name), model) for name, model in _FORMATS.items())
+        found = ((find_project_file(self.workspace, names), model) for names, model in _MCP_SOURCES)
         return {path: model for path, model in found if path is not None}
 
     def trust_state(self, path: Path) -> TrustState:
@@ -147,6 +150,18 @@ class MCPStore:
             self.save(data.model_copy(update={'trusted_projects': trusted}))
         return revoked
 
+    def revoke_project_files(self) -> list[Path]:
+        """Withdraw acceptance for every active or shadowed project MCP file for `workspace`; the paths that had it."""
+        candidates: list[Path] = []
+        for names, _ in _MCP_SOURCES:
+            for name in names:
+                found = find_project_file(self.workspace, name)
+                if found is None:
+                    continue
+                root = found.parents[len(name.parts) - 1]
+                candidates.extend(root / other for other in names)
+        return self.revoke(*dict.fromkeys(candidates))
+
     def review(self, path: Path) -> str:
         """A project file's text, to read before trusting it, or why it cannot be read."""
         if not _regular(path):
@@ -160,7 +175,7 @@ class MCPStore:
         """Each trusted project file's servers, in precedence order; absent and untrusted files are left out.
 
         A stdio server's relative `command` path (such as `./scripts/mcp-server`) is anchored to the folder
-        holding `.mcp.json` or `.clai`, not the session's subdirectory.
+        holding `.mcp.json`, `.pax`, or `.clai`, not the session's subdirectory.
         """
         accepted = self.load().trusted_projects
         loaded = ((path, _read_trusted(path, model, accepted)) for path, model in self._project_files().items())
@@ -184,7 +199,7 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
         servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
-    # The folder holding `.clai` for `.clai/mcp_servers.json`, or the folder holding `.mcp.json`.
+    # The folder holding `.pax`/`.clai` for `.pax/mcp_servers.json` (or `.clai/mcp_servers.json`), or the folder holding `.mcp.json`.
     root = path.parent.parent if model is ProjectFile else path.parent
     return {
         name: server.model_copy(update={'command': project_program(server.command, root)})

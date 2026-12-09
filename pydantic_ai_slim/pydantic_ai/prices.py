@@ -10,6 +10,8 @@ __all__ = ('update_in_background',)
 def update_in_background() -> UpdatePrices:
     """Download the latest model prices now, and again every hour, in the background.
 
+    Prices are downloaded from `genai-prices.pydantic.dev`.
+
     Pydantic AI bundles model prices at release time. Call this when your app starts to estimate
     costs for models released after you installed it.
 

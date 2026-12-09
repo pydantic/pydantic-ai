@@ -40,16 +40,12 @@ stop by ID.
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Shell
 
 Path('./workspace').mkdir(exist_ok=True)
 agent = Agent(
     'anthropic:claude-opus-5-5',
-    capabilities=[
-        LocalWorkspace('./workspace'),
-        Shell(allowed_commands=['ls', 'cat', 'rg']),
-    ],
+    capabilities=[Shell(working_dir='./workspace', allowed_commands=['ls', 'cat', 'rg'])],
 )
 
 result = agent.run_sync('List the Python files and summarize the largest one.')
@@ -61,9 +57,12 @@ print(result.output)
 Commands run in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/):
 on your machine with `LocalWorkspace`, or in a sandbox. A run without a
 workspace fails at its start. Commands start in the workspace's working
-directory; to run them in a subdirectory, set it on the workspace:
-`LocalWorkspace('./repo')`. A read-only workspace can't run commands, so
-`Shell` offers no tools for that run.
+directory. To run them in a subdirectory, pass `Shell(working_dir='./repo')`:
+shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on Windows)
+next to `Shell()`. Use the workspace capability instead to set its `env`,
+`read_only` or `authority`, or to use a sandbox: a run that has another
+workspace as well fails at its start rather than picking one. A read-only
+workspace can't run commands, so `Shell` offers no tools for that run.
 
 ## Tools
 
@@ -340,8 +339,12 @@ no lasting effect. Set
 `persist_cwd=True` to make `cd` sticky across calls: each command is wrapped so
 that after it runs, its final working directory is recorded to a private file
 inside the workspace, and that directory is carried into subsequent calls. The path is only
-updated when the command exits `0`. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
-to stdout) so command output can never spoof the tracked directory.
+updated when the command finishes with status `0`, checked before any `EXIT` trap it set runs, and
+not for a path that contains a newline. The update happens in the workspace as the command finishes,
+in the same workspace call, so if the call fails after that (a dropped connection, a cancelled run),
+the directory may already have moved, like any file the command wrote. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
+to stdout) so command output can't change the tracked directory, and the paths it writes can't be reassigned. A command
+can still write the record itself, which only changes its own run's directory, as `cd` would.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
 many capabilities bring it, and starts a sandbox that isn't running to ask for it.

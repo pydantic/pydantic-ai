@@ -42,6 +42,7 @@ from unittest import mock
 
 from pydantic_ai._utils import is_str_dict
 
+from ..cassette_hooks import scrub_vertex_project_in_text
 from ..conftest import try_import
 
 with try_import() as imports_successful:
@@ -272,12 +273,19 @@ def _scrub(value: Any) -> Any:
         value = _SECRET_RE.sub(_SECRET_PLACEHOLDER, value)
         for secret in _configured_secret_values():
             value = value.replace(secret, _SECRET_PLACEHOLDER)
-        return value
+        return scrub_vertex_project_in_text(value)
     if isinstance(value, dict):
-        return {
-            key: _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
-            for key, item in cast('dict[str, Any]', value).items()
-        }
+        scrubbed: dict[str, Any] = {}
+        for key, item in cast('dict[str, Any]', value).items():
+            item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
+            # A Google Cloud project id or number is often recognizable only next to its key.
+            if isinstance(item, str | int):
+                # The key can name a project too, so take both back from the scrubbed pair.
+                ((key, item),) = json.loads(scrub_vertex_project_in_text(json.dumps({key: item}))).items()
+            else:
+                key = scrub_vertex_project_in_text(key)
+            scrubbed[key] = item
+        return scrubbed
     if isinstance(value, list):
         return [_scrub(item) for item in cast('list[Any]', value)]
     return value
@@ -714,7 +722,7 @@ class RecordingWebSocket:
         self._cassette.interactions.append(
             CassetteClose(
                 code=close.code if close is not None else 1000,
-                reason=close.reason if close is not None else '',
+                reason=_scrub(close.reason) if close is not None else '',
                 ok=ok,
                 at=self._cassette.elapsed(),
             )
