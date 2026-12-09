@@ -45,7 +45,7 @@ def _parent_of(spans: list[dict[str, Any]], name: str) -> str:
 
 
 async def test_internal_run_is_traced_under_an_instrumented_parent(capfire: CaptureLogfire) -> None:
-    await Agent(TestModel(), name='parent', capabilities=[Inner(), Instrumentation()]).run('hi')
+    await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner(), Instrumentation()]).run('hi')
 
     spans = _spans(capfire)
     assert [span['attributes']['agent_name'] for span in spans if span['name'] == 'invoke_agent inner'] == ['inner']
@@ -67,7 +67,9 @@ async def test_internal_run_follows_instrumentation_the_parent_resolves(
     capfire: CaptureLogfire, instrumentation: AgentCapability[None]
 ) -> None:
     """An `Instrumentation` a capability function returns, or one a wrapper holds, instruments the parent run too."""
-    await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi', capabilities=[instrumentation])
+    await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run(
+        'hi', capabilities=[instrumentation]
+    )
 
     assert _parent_of(_spans(capfire), 'invoke_agent inner') == 'invoke_agent parent'
 
@@ -81,7 +83,9 @@ async def test_internal_run_follows_the_parents_content_setting(
 ) -> None:
     """Without binary content the internal run records no content: its prompt can hold binary data as text."""
     settings = InstrumentationSettings(include_content=include_content, include_binary_content=include_binary_content)
-    await Agent(TestModel(), name='parent', capabilities=[Inner(), Instrumentation(settings=settings)]).run('hi')
+    await Agent(
+        TestModel(), name='parent', deps_type=type(None), capabilities=[Inner(), Instrumentation(settings=settings)]
+    ).run('hi')
 
     spans = _spans(capfire)
     inner = [span for span in spans if span['attributes'].get('gen_ai.agent.name') == 'inner']
@@ -92,7 +96,7 @@ async def test_internal_run_follows_the_parents_content_setting(
 async def test_internal_run_is_traced_under_instrument_all(capfire: CaptureLogfire) -> None:
     Agent.instrument_all(True)
     try:
-        await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi')
+        await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run('hi')
     finally:
         Agent.instrument_all(False)
 
@@ -101,7 +105,7 @@ async def test_internal_run_is_traced_under_instrument_all(capfire: CaptureLogfi
 
 
 async def test_internal_run_follows_an_instrument_attribute_on_the_parent(capfire: CaptureLogfire) -> None:
-    parent = Agent(TestModel(), name='parent', capabilities=[Inner()])
+    parent = Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()])
     parent.instrument = InstrumentationSettings()
     await parent.run('hi')
 
@@ -109,7 +113,7 @@ async def test_internal_run_follows_an_instrument_attribute_on_the_parent(capfir
 
 
 async def test_internal_run_is_not_traced_under_an_uninstrumented_parent(capfire: CaptureLogfire) -> None:
-    await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi')
+    await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run('hi')
 
     assert _spans(capfire) == []
 
@@ -127,7 +131,7 @@ async def test_internal_run_does_not_show_the_first_run_banner(
 
     monkeypatch.setattr(_display.shutil, 'which', no_uvx)
 
-    await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi')
+    await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run('hi')
 
     banner = capsys.readouterr().err
     assert 'agent: parent' in banner
