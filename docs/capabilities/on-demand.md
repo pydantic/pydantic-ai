@@ -653,7 +653,7 @@ Never issue refunds over $500 without manager approval.
 
 Load it into an agent as an on-demand capability:
 
-```python {title="skill_from_markdown.py" test="skip"}
+```python {title="skill_from_markdown.py"}
 from pathlib import Path
 
 import yaml

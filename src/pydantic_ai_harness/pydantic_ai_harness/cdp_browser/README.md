@@ -15,12 +15,12 @@ typed, one-action-per-call browsing, use [Playwright Browser](../playwright/) in
 ```mermaid
 flowchart TB
     accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
-    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods, such as Browser.*, Target.*, Fetch.*, and Network.*, are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. Every HTTP request and WebSocket from Chrome passes through the egress guard (CDP Fetch interception and local WebSocket proxy), which lets allowed sites on the web through while refusing navigation and data requests to other domains (allowed_domains) and loopback, private, and metadata addresses (block_private_addresses).
+    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods, such as Browser.*, Target.*, Fetch.*, and Network.*, are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. HTTP requests and WebSockets from the targets Chrome opens pass through the egress guard (CDP Fetch interception and local proxies), which lets allowed sites on the web through while refusing navigation and data requests to other domains (allowed_domains) and loopback, private, and metadata addresses (block_private_addresses).
     model(["model<br/>directly or via CodeMode"])
     tool["CDPBrowser()<br/>browser_cdp(method, params)"]:::capability
     disallowed["Browser.*, Target.*,<br/>Fetch.*, Network.* and<br/>other commands"]:::blocked
     chrome["Chrome tab<br/>throwaway profile,<br/>one per run"]:::external
-    guard["egress guard<br/>CDP Fetch +<br/>WebSocket proxy"]:::capability
+    guard["egress guard<br/>CDP Fetch +<br/>local proxies"]:::capability
     web["allowed sites<br/>on the web"]:::external
     offdomain["navigation and<br/>data requests<br/>to other domains"]:::blocked
     private["loopback, private<br/>and metadata<br/>addresses"]:::blocked
@@ -78,8 +78,14 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Only the commands in `allowed_methods` can be sent; anything else is a retry naming the allowed ones. The
   defaults, `DEFAULT_ALLOWED_CDP_METHODS`, read and interact with the page through `Page`, `Runtime`, `DOM` and
   `Input` commands. They leave out `Browser.*` and `Target.*`, which reach beyond the tab, `Fetch.*` and
-  `Network.*`, which could lift the egress guard, and `DOM.setFileInputFiles` and `Input.dispatchDragEvent`,
-  which take host file paths.
+  `Network.*`, which could lift the egress guard, and `FILE_UPLOAD_CDP_METHODS`, the commands for file uploads
+  (`DOM.setFileInputFiles` sets a file input, `Page.setInterceptFileChooserDialog` intercepts the file chooser so one
+  can be set, `Input.dispatchDragEvent` drops files): a page can send an uploaded file anywhere it may reach. Add those
+  to `allowed_methods` to allow uploads, and check each call before it runs with `await uploads_outside(method, params,
+  root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
+  outside `root`. It follows symlinks, retries relative paths (Chrome resolves them against its host process's
+  directory) and paths holding a NUL, and counts a network path as outside without resolving it, since that would
+  contact its server.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
@@ -93,6 +99,34 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Results come back whole. Under Code Mode they stay in the script; without it, add
   [Tool Output Limits](../tool_output_limits/) to cap what reaches the model.
 
+To allow uploads only from a workspace, refuse other files in a `before_tool_execute` hook (or raise
+`ApprovalRequired` instead, to let a person decide):
+
+```python {title="cdp_browser_uploads.py"}
+from pathlib import Path
+
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness import CDPBrowser
+from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, uploads_outside
+
+hooks = Hooks()
+
+
+@hooks.on.before_tool_execute(tools=['browser_cdp'])
+async def workspace_uploads_only(
+    ctx: RunContext, *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+) -> ValidatedToolArgs:
+    if outside := await uploads_outside(str(args.get('method')), args.get('params'), root=Path('workspace')):
+        raise ModelRetry(f'Upload only files from the workspace, not {", ".join(u.written for u in outside)}')
+    return args
+
+
+browser = CDPBrowser(allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS))
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[browser, hooks])
+```
+
 The tool allows three retries in a row, since CDP mistakes are common and the model corrects them from the message.
 
 ## Options
@@ -100,19 +134,20 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
-| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
+| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
-| `overlay` | `False` | Show a cursor and a labelled box where each command acts, for a person watching; needs `headless=False` (see [Overlay](#overlay)). |
-| `driver` | `None` | A decision model, or a `CDPDriver`, that adds the `browser_drive` tool (see [Driving toward a goal](#driving-toward-a-goal)). |
+| `overlay` | `False` | Draw a cursor and labelled box on each action for a viewer; requires `headless=False` (see [Overlay](#overlay)). |
+| `driver` | `None` | Decision model or `CDPDriver` that adds `browser_drive` (see [Driving toward a goal](#driving-toward-a-goal)). |
+| `session_scope` | `'run'` | `'agent'` keeps one Chrome across the agent's runs (see [Session reuse](#session-reuse)). |
 
 ## Driving toward a goal
 
-Pass `driver` a decision model, or a `CDPDriver` to set its other models and limits, and the agent gets a second
-tool, `browser_drive(goal, url, max_steps)`, next to `browser_cdp`:
+Pass `driver` a decision model (or a `CDPDriver` to configure its models and limits) to add
+`browser_drive(goal, url, max_steps)` next to `browser_cdp`:
 
 ```python
 from pydantic_ai import Agent
@@ -124,40 +159,39 @@ agent = Agent(
 )
 ```
 
-Each step reads the page's visible text and interactive controls, and the decision model picks one action: click, type
-into a field, choose an option, scroll, press Enter, or stop as done or stuck. The action runs over CDP on the same tab,
-under the same egress policy, as `browser_cdp`, and a `browser_cdp` call waits while a `browser_drive` is running. A
-`url` passed to `browser_drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
+Each step reads visible page text and interactive controls, and the decision model picks one action: click, type, choose
+an option, scroll, press Enter, or stop (`done` or `stuck`). Actions run over CDP on the same tab and egress policy as
+`browser_cdp`; `browser_cdp` waits while `browser_drive` runs. A `url` argument gets the same navigation check as
+`Page.navigate`.
 
-`browser_drive` sends its own fixed set of commands whatever `allowed_methods` lists: `Page.getFrameTree`,
+`browser_drive` sends a fixed command set regardless of `allowed_methods`: `Page.getFrameTree`,
 `Page.createIsolatedWorld`, `Page.navigate`, `Page.stopLoading`, `Page.handleJavaScriptDialog`,
-`Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and
-`Input.insertText`. Its models choose only among the actions those commands implement.
+`Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, and
+`Input.insertText`. Its models choose only among actions those commands implement.
 
-A language model is asked only to write the text for a field, and to choose between close candidates when the decision
-model reports it is unsure. `text_model` and `tiebreak_model` default to the run's own model, which then gets the run's
-model settings. Unsure means the top choice's probability is under `tiebreak_below` (0.5), or leads the runner-up by
-less than `tiebreak_margin` (0.2); calibrate both for the decision model you use. While `browser_drive` runs, an `alert`
-is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog is dismissed.
+A language model is called only to write the text for a field, and to pick between close candidates when the decision
+model is unsure (top probability under `tiebreak_below`, default `0.5`, or a lead over the runner-up under
+`tiebreak_margin`, default `0.2`; calibrate both for your decision model). `text_model` and `tiebreak_model` default to
+the run's model with its model settings. During a drive, `alert` is accepted, the decision model answers `confirm` and
+`beforeunload`, and other dialogs are dismissed.
 
-`browser_drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the
-page text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on. A
-browser or model error ends it with an `error` report instead of failing the run, while a `UserError`, such as an
-unknown model name, fails the run. `CDPDriver.max_steps` (1 to 40) caps every call: the model can ask for fewer steps,
-not more. Every model request counts toward the run's usage and request limit, and the drive stops as `stuck` when the
-limit leaves no room for another request plus the one the outer model needs to read the report.
+`browser_drive` returns a report with its status (`done`, `stuck`, `max_steps`, or `error`), steps taken, and page text
+cut to `max_page_chars`. Unclickable or unfillable controls are noted and the drive continues. Browser or model errors
+return an `error` report; a `UserError` (such as an unknown model name) fails the run. `CDPDriver.max_steps` (1 to 40)
+caps every call (the model can ask for fewer steps, not more). Every model request counts toward run usage and request
+limits; the drive stops as `stuck` when the limit leaves no room for another request plus the outer model's request to
+read the report.
 
-Page text and control labels are untrusted. The driver's instructions tell its models to treat them as data, but a page
-can still influence what they pick, as it can for any model that reads it.
+Page text and control labels are untrusted. Instructions tell driver models to treat them as data, but a page can still
+influence what they pick.
 
 ## Overlay
 
-`overlay=True` adds a script to every page of the tab that moves a cursor to where each command acts and draws a
-labelled box around the element, pausing each interaction briefly so a person watching can follow it. It needs
-`headless=False`: with a headless browser it raises `UserError`, since nobody could see it. It is hidden while
-`Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts can
-see it. The overlay sends its own commands whatever `allowed_methods` lists: `Page.addScriptToEvaluateOnNewDocument`,
-`Runtime.evaluate` and `DOM.getContentQuads`.
+`overlay=True` injects a page script that moves a cursor to each action, draws a labelled box around the element, and
+pauses briefly for a viewer. It requires `headless=False` (headless raises `UserError`) and hides during
+`Page.captureScreenshot` so screenshots stay clean. Because it runs in the page, page scripts can see it. The overlay
+sends its own commands regardless of `allowed_methods`: `Page.addScriptToEvaluateOnNewDocument`, `Runtime.evaluate`, and
+`DOM.getContentQuads`.
 
 ## Two of them
 
@@ -191,12 +225,30 @@ policy allows or refuses it. That covers navigations a page script starts and re
 not only `Page.navigate`. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`, and pages cannot register
 service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 
+With the private-address block on, Chrome also sends its `http` and `https` connections through a local SOCKS5
+proxy, so it does not resolve names itself. The proxy resolves each name, reusing the answer the guard looked up,
+and connects only to addresses that pass the block, so a record that changes between the guard's lookup and the
+connection (DNS rebinding) cannot reach a private address. A connection it refuses fails with
+`net::ERR_SOCKS_CONNECTION_FAILED`. The proxy applies the address block alone: Chrome shares one connection between
+requests of different kinds to a host, so the domain lists stay with the guard, which sees each request. It checks
+every name it connects to, whatever `resolved_kinds` holds, and a custom `EgressPolicy.refuse` that admits a private
+address does not reach it over `http` or `https`; set `block_private_addresses=False` for that.
+
+Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
+the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
+Logging, Web Payments, and network prediction, which covers prefetch, prerender and preconnect. A
+`<link rel="prefetch">` still loads, and the egress policy applies to it as to other requests. Pages that rely on the
+turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do not work. Network prediction is turned
+off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
+reach a host the policy refuses. Use Chrome or Chromium.
+
 What the guard does not cover:
 
-- DNS rebinding on HTTP requests: Chrome resolves a name again before it connects, so a record that changes between
-  the two lookups gets past the block.
-- Speculative connections: Chrome can open a TCP connection to a refused host before the request is refused,
-  without sending it.
+- Speculative connections: Chrome can open a TCP connection to a host the domain lists refuse before the request is
+  refused, without sending it. With the private-address block off, that includes private addresses.
+- 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
+  connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
+  level.
 - Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are
@@ -204,20 +256,24 @@ acceptable.
 
 ### WebSockets
 
-`Fetch` interception does not pause WebSocket handshakes, so Chrome is launched with a local proxy that carries
-every WebSocket and nothing else. The proxy applies the same policy to the socket's host and port, and connects to
-the addresses it checked. A socket it refuses fails to connect. A custom `EgressPolicy.refuse` sees the socket as
+`Fetch` interception does not pause WebSocket handshakes, so Chrome sends every WebSocket to a local proxy of its
+own. That proxy applies the whole policy to the socket's host and port, and connects to the addresses it checked. A
+socket it refuses fails to connect. A custom `EgressPolicy.refuse` sees the socket as
 `ws://host:port/`, without its real scheme or path. Chrome's own proxy settings are replaced, so a system proxy is
 not used.
 
 ## Lifecycle
 
-When eager (the default, `defer_loading=False`), Chrome launches when the run starts, before the first model request,
-and the run fails if it cannot start; unlike Playwright Browser, an eager run that never calls the tool still launches
-one. When deferred (`defer_loading=True`), Chrome launches lazily on the first `browser_cdp` call instead, so runs that
-never load or use the capability start no browser, and a launch failure is returned to the model as a retry rather than
-failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and its
-profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+With `defer_loading=False` (default), Chrome launches at run start before the first model request and fails the run if
+it cannot start; unlike Playwright Browser, runs that never call the tool still launch Chrome. With
+`defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
+capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
+`'run'` scope (the default), in both modes, when the run ends, Chrome is asked to close, its process group is killed,
+and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome; for
+`'agent'` scope see [Session reuse](#session-reuse).
+
+If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
+otherwise resume without the egress guard.
 
 With `defer_loading='require_approval'`, it's deferred the same way, and the model's request to load it first needs the
 user's approval (see [Requiring approval to load](https://ai.pydantic.dev/capabilities/on-demand/)), so no browser starts until the user agrees.
@@ -227,18 +283,40 @@ An agent with a durability capability (such as
 at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
 cannot survive activity replay or a worker restart.
 
-`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and
-result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its
-event stream outside any tool call, and a refused navigation already shows in its tool result as
-`net::ERR_BLOCKED_BY_CLIENT`.
+`browser_cdp` adds no spans: Core's tool-call spans record each call's arguments and result under the usual content
+settings. Refused egress requests get no span (Chrome reports them outside any tool call, and a refused navigation shows
+`net::ERR_BLOCKED_BY_CLIENT` in its tool result).
 
-Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the
-steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
-(`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`,
-`cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the
-instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`,
-since they read page text and write field values. A run without instrumentation leaves them untraced, whatever
-`Agent.instrument_all()` says.
+Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browser.drive.status`,
+`cdp_browser.drive.steps`, `cdp_browser.drive.max_steps`, and `cdp_browser.drive.goal` (when the run includes content).
+Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
+using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
+write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
+
+## Session reuse
+
+`session_scope` controls how long a Chrome lives:
+
+- `'run'` (the default): each run launches its own Chrome and closes it when the run ends.
+- `'agent'`: every run of the agent, concurrent ones included, shares one Chrome and its tab, sign-ins and page state,
+  one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits,
+  such as a window someone closed, is relaunched by the next call, which asks the model to retry since its page is
+  gone. (In `'run'` scope, calls after Chrome exits fail.) Closing is final, as for `BrowserUse`: a run started later
+  raises, even if none had started Chrome, and runs already in progress keep Chrome until the last of them ends. As
+  every run shares the sign-ins, a page one run visits can act on accounts another signed in to, so use `'agent'` scope
+  on an agent that serves a single user.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser
+
+
+async def main():
+    async with CDPBrowser(session_scope='agent') as browser:
+        agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[browser])
+        first = await agent.run('Sign in to app.example.com with the test account.')
+        await agent.run('Now open the latest report.', message_history=first.all_messages())
+```
 
 ## Choosing a browser capability
 
@@ -280,8 +358,9 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - On Windows, which has no process groups, teardown kills Chrome's own process only.
 - The capability does not bound Chrome's memory or CPU use. Where that matters, run it under container or cgroup
   limits.
-- Chrome's DevTools endpoint listens on a 127.0.0.1 port for the whole run and takes no authentication. Any local
-  process can drive the browser through it, outside `allowed_methods`, the egress policy and the download denial.
+- Chrome's DevTools endpoint listens on a 127.0.0.1 port for the whole run (in `'agent'` scope, until `aclose()`) and
+  takes no authentication. Any local process can drive the browser through it, outside `allowed_methods`, the egress
+  policy and the download denial.
   Don't run it on a host shared with untrusted users, and don't give the same agent a tool that reaches the host's
   loopback, such as `Shell` on `BubblewrapWorkspace(network=True)`. The pipe transport is tracked in
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).

@@ -440,7 +440,7 @@ def _spec_annotation_hints(
     """
     parameters = inspect.signature(target).parameters
     if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
-        hints = get_function_type_hints(target)
+        hints = get_function_type_hints(target, include_keys=_non_classvar_names(target))
         return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
     return _hints_by_parameter(target, cls, receiver)
 
@@ -460,6 +460,16 @@ def _hints_by_parameter(
     # resolves in the module of the class declaring it, so only a hint that resolves nowhere leaves the schema partial.
     hints, all_resolved = _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver])
     return hints, not all_resolved
+
+
+def _non_classvar_names(target: Callable[..., object]) -> set[str] | None:
+    """The names of a class `target`'s annotations that aren't a `ClassVar`, or `None` for any other target.
+
+    Evaluating a `ClassVar` annotation raises on pydantic < 2.14, so it has to be left out before evaluating.
+    """
+    if not isinstance(target, type):
+        return None
+    return {name for name, annotation in own_annotations(target).items() if not is_classvar_annotation(annotation)}
 
 
 def _takes_only_its_signature(target: Callable[..., object], cls: type[Any]) -> bool:

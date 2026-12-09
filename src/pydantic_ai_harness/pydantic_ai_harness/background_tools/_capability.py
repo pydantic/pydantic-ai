@@ -207,9 +207,11 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
     if isinstance(result, ToolReturn):
         return_value: object = result.return_value
         extra_content = result.content
+        metadata = result.metadata
     else:
         return_value = result
         extra_content = None
+        metadata = None
 
     return_part = ToolReturnPart(tool_name=tool_name, tool_call_id=task_id, content=return_value)
     # The frame's attributes name the call the "running in background" reply announced, so the result needs no
@@ -227,7 +229,7 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
         else:
             merged.append(item)
     body = merged[0] if len(merged) == 1 and isinstance(merged[0], str) else merged
-    return make_background_result(tool_name, task_id, body)
+    return make_background_result(tool_name, task_id, body, metadata=metadata)
 
 
 @dataclass

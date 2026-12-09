@@ -232,7 +232,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     result = await session.prompt('click and type')
     assert 'computer' in seen_tools[-1]
     assert result.response.workspace_ref == ref
-    assert result.response.metadata == {'clai2_computer_use': True}
+    assert result.response.metadata == {'clai2_computer_use': True, 'pax_sandbox_authority': 'operator'}
     assert display.actions == [Click(x=120, y=240), TypeText(text='hi')]
     [first_req] = [m for m in result.new_messages() if isinstance(m, ModelRequest)][:1]
     assert 'also has a desktop' in (first_req.instructions or '')

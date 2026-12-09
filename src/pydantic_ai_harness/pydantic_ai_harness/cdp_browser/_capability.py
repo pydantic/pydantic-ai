@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import DeferLoading
@@ -31,8 +31,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
     Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
-    throwaway profile and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
-    write code that calls the tool in loops: combine it with `CodeMode`.
+    throwaway profile and closes it when the run ends, unless `session_scope='agent'`. Raw CDP is a low-level API, so
+    models do best with it when they write code that calls the tool in loops: combine it with `CodeMode`.
 
     ```python
     from pydantic_ai import Agent
@@ -49,10 +49,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Only the commands in `allowed_methods` can be sent. Every request any frame or worker makes is paused until the
     egress policy allows it: by default every public host is reachable and private, loopback, link-local and other
-    reserved addresses are refused. On an HTTP request Chrome resolves a name again before it connects, so DNS
-    rebinding is not closed.
+    reserved addresses are refused. With that block on, `http` and `https` connections go through a local proxy that
+    resolves each name and connects only to addresses that pass the block, so DNS rebinding cannot reach a private
+    address.
 
-    WebSocket connections go through a local proxy that applies the same policy.
+    WebSocket connections go through a local proxy that applies the whole policy.
 
     Durable execution (e.g. `TemporalDurability`) is not supported: a live browser cannot survive activity replay
     or worker restart, so combining both on one agent, or wrapping the agent in a deprecated wrapper agent such as
@@ -117,6 +118,18 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     limits. `None` (default) adds only `browser_cdp`.
     """
 
+    session_scope: Literal['run', 'agent'] = 'run'
+    """How long a Chrome lives.
+
+    `'run'` (the default) launches one per run and closes it when the run ends. `'agent'` keeps one Chrome, and its tab,
+    signed-in sites and page state, across every run of the agent, concurrent ones included (their commands run one at a
+    time), until `aclose()` is called (or the capability's `async with` block ends). A Chrome that exits, such as a
+    window someone closed, is replaced by the next call, which asks the model to retry (in `'run'` scope, calls after
+    Chrome exits fail). After `aclose()` the capability is closed for good, as `BrowserUse`'s is: a later run raises
+    rather than start a Chrome nothing would close, and runs already in progress keep the browser until the last of
+    them ends.
+    """
+
     id: str | None = 'cdp_browser'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -127,6 +140,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
     _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
+    _shared: CDPBrowserToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -165,6 +179,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
         """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
+        if self._shared is not None:
+            return self._shared
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
@@ -173,10 +189,27 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             policy=self._policy,
             overlay=self.overlay,
             driver=self._driver,
+            session_scope=self.session_scope,
             id=self.id,
         )
         toolset._lazy = bool(self.defer_loading)  # pyright: ignore[reportPrivateUsage]
+        if self.session_scope == 'agent':
+            self._shared = toolset
         return toolset
+
+    async def aclose(self) -> None:
+        """Close an `'agent'`-scoped capability for good; a no-op in `'run'` scope.
+
+        A later run raises, even if no run had started Chrome yet. Runs in progress keep Chrome until the last ends.
+        """
+        if self.session_scope == 'agent':
+            await self.get_toolset().aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
 
     @classmethod
     def from_spec(
@@ -190,6 +223,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         block_private_addresses: bool = True,
         overlay: bool = False,
         driver: str | None = None,
+        session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = 'cdp_browser',
         description: str | None = None,
         defer_loading: DeferLoading = False,
@@ -204,6 +238,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             block_private_addresses=block_private_addresses,
             overlay=overlay,
             driver=driver,
+            session_scope=session_scope,
             id=id,
             description=description,
             defer_loading=defer_loading,
