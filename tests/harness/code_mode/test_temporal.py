@@ -1627,14 +1627,27 @@ async def test_remote_turns_cut_output_to_fit_a_payload(
     assert len(output) < 3000
 
 
-def test_turns_fit_their_payload_with_non_ascii_escaped(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both engines send JSON with non-ASCII text escaped, so a turn is cut to its escaped size, not its UTF-8 size."""
-    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 1000)
-    turn = MontyTurn('complete', prints='é' * 200 + '😀' * 50)
-    assert wire_bytes(turn) == len(json.dumps(json.loads(to_json(turn)), separators=(',', ':')))
-    fitted = fit_turn(turn)
-    assert fitted.prints.endswith(_CUT.format(1000))
-    assert wire_bytes(fitted) <= 1000
+@pytest.mark.parametrize('escaped', [False, True])
+def test_turns_fit_their_payload_as_the_engine_encodes_it(monkeypatch: pytest.MonkeyPatch, escaped: bool) -> None:
+    """Azure Durable Task escapes non-ASCII text in JSON and Temporal sends UTF-8, so a turn is cut to that size."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns._WIRE_CHUNK', 7)  # escapes straddle chunks
+    turn = MontyTurn('complete', prints='é' * 600 + '😀' * 100 + '中' * 200)
+    encoded = json.dumps(json.loads(to_json(turn)), separators=(',', ':'), ensure_ascii=escaped).encode()
+    assert wire_bytes(turn, escaped=escaped) == len(encoded)
+    fitted = fit_turn(turn, escaped=escaped)
+    assert fitted.prints.endswith(_CUT.format(2000))
+    assert wire_bytes(fitted, escaped=escaped) <= 2000
+
+
+async def test_remote_turns_keep_the_utf8_budget_under_temporal(
+    client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temporal sends UTF-8, so non-ASCII prints that fit in UTF-8 are not cut as if escaped."""
+    monkeypatch.setattr('pydantic_ai_harness._monty_turns.TURN_PAYLOAD_BYTES', 2000)
+    output = await _run(client, workflow_id, snippet_agents['default'], 'print("中" * 400)')
+    assert '中' * 400 in output
+    assert _CUT.format(2000) not in output
 
 
 async def test_remote_turns_charge_cut_prints_to_the_print_cap(
