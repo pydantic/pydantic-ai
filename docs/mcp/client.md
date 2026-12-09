@@ -21,8 +21,7 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     The command above installs FastMCP 4, which `MCPToolset` supports alongside FastMCP 3. By
     default FastMCP 4 connects with the 2026-07-28 MCP protocol, which has no request for setting
     a server's log level, so `log_level` isn't applied: `MCPToolset` warns, and you can filter by
-    level in `log_handler` instead. `log_level` is also skipped with a warning when a legacy-protocol
-    server doesn't handle `logging/setLevel`. That protocol also changes how a server asks for
+    level in `log_handler` instead. That protocol also changes how a server asks for
     [sampling](#mcp-sampling) and [elicitation](#elicitation); see
     [how the server asks](#how-the-server-asks).
 
@@ -59,6 +58,8 @@ You can use [`async with agent`][pydantic_ai.agent.Agent.__aenter__] to open and
 A stdio server's subprocess starts with the toolset's first connection. FastMCP's [`StdioTransport`](https://gofastmcp.com/clients/transports) keeps it running between connections by default, so later runs reuse it. It stops when the transport is closed or garbage-collected, for example once the agent and its toolsets go out of scope, whether or not you entered the agent with `async with agent:`. Before Python 3.13, an agent without `name=` can stay alive until the function that ran it returns, because Pydantic AI infers the agent's name from that function's local variables; passing `name=` avoids this. With `StdioTransport(..., keep_alive=False)`, the subprocess stops whenever its connection closes instead.
 
 Note that a shared `MCPToolset` instance connects to the server as a single identity; if your users have their own credentials for the MCP server, see [per-user authentication](#per-user-authentication).
+
+If the server doesn't handle `logging/setLevel` (it answers "method not found"), `MCPToolset` warns and connects without applying `log_level`.
 
 ### Streamable HTTP
 
