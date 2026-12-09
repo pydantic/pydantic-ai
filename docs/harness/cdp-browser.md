@@ -97,7 +97,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
-| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Use Chrome or Chromium: `chrome-headless-shell` does not honor every setting `CDPBrowser` launches with. |
+| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
@@ -187,12 +187,23 @@ policy allows or refuses it. That covers navigations a page script starts and re
 not only `Page.navigate`. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`, and pages cannot register
 service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 
+Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
+the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
+Logging, Web Payments, and network prediction, which covers prefetch, prerender and preconnect. A
+`<link rel="prefetch">` still loads, and the egress policy applies to it as to other requests. Pages that rely on the
+turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do not work. Network prediction is turned
+off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
+reach a host the policy refuses. Use Chrome or Chromium.
+
 What the guard does not cover:
 
 - DNS rebinding on HTTP requests: Chrome resolves a name again before it connects, so a record that changes between
   the two lookups gets past the block.
 - Speculative connections: Chrome can open a TCP connection to a refused host before the request is refused,
   without sending it.
+- 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
+  connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
+  level.
 - Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are

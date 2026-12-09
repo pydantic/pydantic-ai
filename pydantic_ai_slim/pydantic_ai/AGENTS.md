@@ -2,7 +2,7 @@
 
 # pydantic_ai_slim/pydantic_ai/ Guidelines
 
-For non-trivial changes to this package, also read [Pydantic AI Slim Architecture](../../agent_docs/pydantic-ai-slim.md). For anything that adds to, edits, or renders message history, instructions or tools, also read [Message History & Prompt Caching](../../agent_docs/message-history-and-caching.md).
+For non-trivial changes to this package, also read [Pydantic AI Slim Architecture](../../agent_docs/pydantic-ai-slim.md). For changes to the run loop, run results or output processing (`_agent_graph.py`, `_tool_execution.py`, `run.py`, `result.py`, `_run_context.py`, `_output.py`, `output.py`, and the others in that guide's scope), also read [Agent Loop, Run and Output](../../agent_docs/agent-loop.md). For anything that adds to, edits, or renders message history, instructions or tools, also read [Message History & Prompt Caching](../../agent_docs/message-history-and-caching.md).
 
 ## API Design
 

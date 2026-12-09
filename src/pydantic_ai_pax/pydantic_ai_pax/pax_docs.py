@@ -75,6 +75,8 @@ _HARNESS_DOCS = (
     'repair_tool_arguments',
     'render_sandbox',
     'repo_context',
+    'report_stale_files',
+    'report_tool_errors',
     'require_verification',
     'shell',
     'skills',

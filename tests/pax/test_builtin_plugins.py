@@ -46,6 +46,7 @@ CURATED = {
     'refinement',
     'system_one',
     'detect_loops',
+    'plugin_loading',
     'planning',
     'persistence',
     'timers',
@@ -75,6 +76,7 @@ CURATED = {
 }
 OPT_IN = {
     'aoe',
+    'cdp_browser',
     'day_ai',
     'github',
     'google_workspace',

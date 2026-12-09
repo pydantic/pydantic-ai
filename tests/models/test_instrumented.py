@@ -3637,3 +3637,22 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
         TextPart('It is sunny in Paris.'),
         version,
     )
+
+
+async def test_instrumented_model_excludes_message_history(capfire: CaptureLogfire):
+    """`include_message_history=False` records only the current request's messages on a model request span.
+
+    Unit test because a cassette holds the request a provider served, not the span it ends.
+    """
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_message_history=False))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')], timestamp=IsDatetime()),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+        ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime()),
+    ]
+    await model.request(messages, model_settings=None, model_request_parameters=ModelRequestParameters())
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert attrs['gen_ai.input.messages'] == snapshot(
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
+    )
