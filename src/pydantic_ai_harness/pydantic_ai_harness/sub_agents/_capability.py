@@ -861,6 +861,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             _record_delegation=self._delegate
             if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
+            _charged_by_capability=True,
         )
 
     @durable_operation('delegate')

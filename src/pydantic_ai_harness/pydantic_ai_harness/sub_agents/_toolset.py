@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     ToolCallPart,
+    ToolReturn,
     is_retry,
     repair_messages,
 )
@@ -56,7 +57,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
@@ -78,6 +79,7 @@ from pydantic_ai_harness._sub_agent_output import (
     unresumable_output_message,
 )
 from pydantic_ai_harness._tool_names import tool_name_exposes
+from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
@@ -95,6 +97,7 @@ from pydantic_ai_harness.sub_agents._control import (
     validate_agent_name,
 )
 from pydantic_ai_harness.sub_agents._deferred import (
+    STATE_KEY,
     DeferredStateStore,
     InMemoryDeferredStateStore,
     deferral_metadata,
@@ -368,29 +371,44 @@ RecordDelegation = Callable[
 delegating run's level in its delegation tree, and whether it is a task, under an owner's usage rules."""
 
 
-@dataclass
-class DelegationCharge:
-    """A delegate tool call's `max_calls` slot, charged by `SubAgents` before the call runs.
-
-    `SubAgents` counts in its per-run instance, in workflow code under durable execution, so the counts are rebuilt on
-    replay and nothing is left on a worker. The toolset reports back through this when the call runs in the same
-    process, so a delegation that never started gives its slot back.
-    """
-
-    run_id: str | None
-    tool_call_id: str | None
-    seen: bool = False
-    """Whether the call reached the delegate tool in this process, rather than in a durable unit elsewhere."""
-    started: bool = False
-    """Whether the delegation passed every check that could refuse it, and no listener vetoed it."""
-
-
 _DELEGATE_TOOL_KEY = 'pydantic_ai_harness.sub_agents.delegate_tool'
 """The `ToolDefinition.metadata` key that marks a delegate tool, with its unprefixed name, so `SubAgents` finds its
 calls under a `PrefixTools` prefix."""
 
-_charge: ContextVar[DelegationCharge | None] = ContextVar('pydantic_ai_harness.sub_agents.charge', default=None)
-"""The charge `SubAgents.wrap_tool_execute` took for the delegate tool call it is running."""
+_NOT_STARTED_KEY = 'pydantic_ai_harness.sub_agents.not_started'
+"""The `ToolReturn.metadata` key that marks a delegate call that never started, for `SubAgents` to refund and unwrap.
+
+Its value is `'retry'` for a refusal the tool raised as a `ModelRetry`, or `'reply'` for one it returned. It travels in
+the call's result, so a durable engine records it, and a replay that returns the recorded result refunds the same way."""
+
+
+@dataclass
+class _Start:
+    """Whether the delegate tool call running in this context got past every check that could refuse it."""
+
+    started: bool = False
+
+
+_start: ContextVar[_Start | None] = ContextVar('pydantic_ai_harness.sub_agents.start', default=None)
+"""The delegate tool call running in this context, set by `SubAgentToolset.call_tool` around the tool's body."""
+
+
+def _refusal(result: object) -> tuple[str, bool] | None:
+    """The message of a delegate call's result marked as never started, and whether the tool raised it as a retry.
+
+    `None` for any other result.
+    """
+    if not isinstance(result, ToolReturn) or not is_str_keyed_dict(metadata := result.metadata):
+        return None
+    if (kind := metadata.get(_NOT_STARTED_KEY)) is None:
+        return None
+    return str(result.return_value), kind == 'retry'
+
+
+def _mark_started() -> None:
+    """Mark the delegate tool call running in this context as started, so its result counts against `max_calls`."""
+    if (start := _start.get()) is not None:
+        start.started = True
 
 
 @dataclass(frozen=True)
@@ -647,6 +665,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         forward_deferred_calls: bool = False,
         deferred_state_store: DeferredStateStore | None = None,
         _record_delegation: RecordDelegation | None = None,
+        _charged_by_capability: bool = False,
     ) -> None:
         super().__init__(id=id)
         if dynamic_agents is not None and created is None:
@@ -687,9 +706,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self._max_depth = max_depth
         for name, sub_agent in self._agents.items():
             validate_restriction(name, sub_agent.models, self._models)
-        # Run-scoped delegation counts, keyed by run_id then sub-agent name, for a toolset used without `SubAgents`,
-        # which counts in its per-run instance instead and passes `None`.
+        # Run-scoped delegation counts, keyed by run_id then sub-agent name, for a toolset used without `SubAgents`.
         self._call_counts = call_counts
+        # `SubAgents` counts in its per-run instance instead, in `_run_charged`, and passes no `call_counts`. The delegate
+        # tool then marks a call that never started in its result, which `_run_charged` refunds and unwraps.
+        self._charged_by_capability = _charged_by_capability
         # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
         # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
         # become units of their own. Inside a unit, the child would have no parent run's model (`ctx.model` is
@@ -787,6 +808,28 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if not _is_capability_contributed(toolset)
         ]
 
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        """Call a tool, marking the result of a delegate call that never started, for `SubAgents` to refund and unwrap.
+
+        A refusal the tool raises as a `ModelRetry` before the delegation starts comes back as a marked `ToolReturn`
+        too. This runs in the tool's durable unit, if it has one, so the mark is part of the result the engine records.
+        """
+        if name != self._tool_name or not self._charged_by_capability:
+            return await super().call_tool(name, tool_args, ctx, tool)
+        start = _Start()
+        token = _start.set(start)
+        try:
+            result = await super().call_tool(name, tool_args, ctx, tool)
+        except ModelRetry as exc:
+            if start.started:
+                raise
+            return ToolReturn(exc.message, metadata={_NOT_STARTED_KEY: 'retry'})
+        finally:
+            _start.reset(token)
+        return result if start.started else ToolReturn(result, metadata={_NOT_STARTED_KEY: 'reply'})
+
     async def _run_charged(
         self,
         ctx: RunContext[AgentDepsT],
@@ -803,44 +846,43 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         costs nothing. The check and the charge happen before the first await, so concurrent delegations in one run
         can't overshoot.
 
-        A delegation that never started gives its slot back: one another capability held before the tool ran, and,
-        when the tool runs in this process, one it refused or a listener vetoed.
+        A delegation that never started gives its slot back: one another capability skipped or held for approval
+        before the tool ran, and one the tool refused or a listener vetoed. That's decided from what the call returns
+        or raises, which a durable engine records, so a replay refunds the same calls as the original run.
         """
         if (tool_def.metadata or {}).get(_DELEGATE_TOOL_KEY) != self._tool_name:
             return await handler()
         agent_name: str = args['agent_name']
         if (owner := DelegationTasks.current()) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
+        sub_agent: SubAgent[AgentDepsT] | None
         try:
             sub_agent = self._resolve_agent(ctx, agent_name)
             self._resolve_model_key(agent_name, sub_agent, args.get('model'))
         except ModelRetry:
-            return await handler()
-        if sub_agent.max_calls is None:
-            return await handler()
-        if counts[agent_name] >= sub_agent.max_calls:
-            return self._budget_exhausted(agent_name, sub_agent)
-        counts[agent_name] += 1
-        charge = DelegationCharge(ctx.run_id, ctx.tool_call_id)
-        token = _charge.set(charge)
+            sub_agent = None
+        charged = False
+        if sub_agent is not None and sub_agent.max_calls is not None:
+            if counts[agent_name] >= sub_agent.max_calls:
+                return self._budget_exhausted(agent_name, sub_agent)
+            counts[agent_name] += 1
+            charged = True
         try:
-            return await handler()
-        except (SkipToolExecution, ApprovalRequired):
-            # Unless the delegation itself deferred, another capability held the call before it reached the tool.
-            charge.seen = True
-            raise
-        finally:
-            _charge.reset(token)
-            if charge.seen and not charge.started:
+            result = await handler()
+        except (SkipToolExecution, ApprovalRequired) as exc:
+            # Another capability held the call before the tool ran, unless the delegation itself deferred its child's
+            # calls to this run's caller.
+            if charged and not (isinstance(exc, ApprovalRequired) and exc.metadata and STATE_KEY in exc.metadata):
                 counts[agent_name] -= 1
-
-    @staticmethod
-    def _charge_of(ctx: RunContext[AgentDepsT]) -> DelegationCharge | None:
-        """The charge `SubAgents` took for the call `ctx` belongs to, when the call runs in its process."""
-        charge = _charge.get()
-        if charge is None or charge.run_id != ctx.run_id or charge.tool_call_id != ctx.tool_call_id:
-            return None
-        return charge
+            raise
+        if (refusal := _refusal(result)) is None:
+            return result
+        if charged:
+            counts[agent_name] -= 1
+        message, retry = refusal
+        if retry:
+            raise ModelRetry(message)
+        return message
 
     def _budget_exhausted(self, agent_name: str, sub_agent: SubAgent[AgentDepsT]) -> str:
         return self._steer(
@@ -853,14 +895,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _call_budget_message(
         self, ctx: RunContext[AgentDepsT], agent_name: str, sub_agent: SubAgent[AgentDepsT]
     ) -> str | None:
-        """Mark the delegation started, charging it against `max_calls` here when `SubAgents` didn't already.
+        """Charge this run's delegation to `agent_name` against `max_calls`, and steer the model away when it is over.
 
-        Runs synchronously before any await, so concurrent delegations in one run
-        count without a lock.
+        Only for a toolset used without `SubAgents`, which charges in `_run_charged` instead. Runs synchronously
+        before any await, so concurrent delegations in one run count without a lock.
         """
-        if (charge := self._charge_of(ctx)) is not None:
-            charge.started = True
-            return None
         if sub_agent.max_calls is None or self._call_counts is None:
             return None
         counts = self._call_counts.setdefault(ctx.run_id or '', {})
@@ -886,11 +925,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if sub_agent is None:
             return None
         return self._call_budget_message(ctx, agent_name, sub_agent)
-
-    def _refund_call(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Give back the `max_calls` slot `SubAgents` charged for a task a listener vetoed."""
-        if (charge := self._charge_of(ctx)) is not None:
-            charge.started = False
 
     def _resolve_model_key(self, agent_name: str, sub_agent: SubAgent[AgentDepsT], key: str | None) -> str | None:
         """The menu key one delegation runs on, or `None` to leave the model as it was.
@@ -944,8 +978,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             working_directory: Start the child in this directory using the configured workspace resolver.
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
         """
-        if (charge := self._charge_of(ctx)) is not None:
-            charge.seen = True
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
         if owner is not None:
@@ -983,6 +1015,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         if (exhausted := self._call_budget_message(ctx, agent_name, sub_agent)) is not None:
             return exhausted
+        _mark_started()
         if owner is not None:
             background, in_flight = _in_flight(ctx, background)
 
@@ -1217,9 +1250,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 ),
             )
         if start.vetoed:
-            # The task never started, so it doesn't count against `max_calls`.
-            self._refund_call(ctx)
+            # The task never started, so `SubAgents` gives its `max_calls` slot back. Only a toolset of `SubAgents`
+            # emits the event a listener vetoes, so no count of its own was charged.
             return _vetoed_reply('The task was not sent', start)
+        _mark_started()
         run = partial(
             self._run_announced,
             ctx=ctx,

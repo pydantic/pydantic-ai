@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.conftest import try_import
@@ -119,3 +119,53 @@ async def test_delegation_to_self_alongside_other_agents(prefect_test_server: No
     assert calls == ['lead', 'lead', 'child', 'lead']
     assert nested == [False, False, False, False]
     assert worker_tasks == ['Capability: sub_agents.delegate']
+
+
+async def test_a_flow_retry_refunds_max_calls_as_the_original_run_did(prefect_test_server: None) -> None:
+    """A delegation the tool refused gives its `max_calls` slot back on a flow retry too.
+
+    The retry returns the delegate task's cached result without running the tool again, and the refund is decided
+    from that result, so the next delegation runs on both attempts rather than hitting the budget on the retry.
+    """
+    worker_calls: list[None] = []
+
+    def work(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        worker_calls.append(None)
+        return ModelResponse(parts=[TextPart('from the worker')])
+
+    def lead(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            refused = {'agent_name': 'worker', 'task': 'Work elsewhere', 'working_directory': 'elsewhere'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', refused, tool_call_id='refused')])
+        if len(returns) < 3:
+            task = {'agent_name': 'worker', 'task': f'Work on part {len(returns)}'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', task, tool_call_id=f'part-{len(returns)}')])
+        return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
+
+    agent = Agent(
+        FunctionModel(lead),
+        name='subagents_prefect_max_calls_retry',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(Agent(FunctionModel(work), name='worker'), max_calls=1)]),
+            PrefectDurability[None](),
+        ],
+    )
+    outputs: list[str] = []
+
+    @flow(retries=1)
+    async def run() -> None:
+        outputs.append((await agent.run('go')).output)
+        if len(outputs) == 1:
+            raise RuntimeError('retry after the run')
+
+    await run()
+    refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
+    exhausted = (
+        "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+        "choose the next action; do not delegate to 'worker' again."
+    )
+    assert outputs == [f'{refused} | from the worker | {exhausted}'] * 2
+    # The retry reused the delegation's cached result.
+    assert len(worker_calls) == 1

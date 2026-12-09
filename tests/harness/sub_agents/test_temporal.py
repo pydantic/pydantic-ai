@@ -402,18 +402,22 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(client: C
 
 
 def _delegate_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Delegate to `worker` twice in one response, then answer with both results in call order."""
+    """Make a delegation the tool refuses, then delegate to `worker` twice in one response, and answer with all three
+    results in call order."""
     returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
-    if returns:
-        return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
-    return ModelResponse(
-        parts=[
-            ToolCallPart(
-                'delegate_task', {'agent_name': 'worker', 'task': f'Work on part {i}'}, tool_call_id=f'part-{i}'
-            )
-            for i in (1, 2)
-        ]
-    )
+    if not returns:
+        refused = {'agent_name': 'worker', 'task': 'Work elsewhere', 'working_directory': 'elsewhere'}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', refused, tool_call_id='refused')])
+    if len(returns) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'delegate_task', {'agent_name': 'worker', 'task': f'Work on part {i}'}, tool_call_id=f'part-{i}'
+                )
+                for i in (1, 2)
+            ]
+        )
+    return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
 
 
 # The sandbox imports this module again for workflow code, so this instance is the one the worker's activities use.
@@ -436,7 +440,9 @@ class MaxCallsWorkflow:
 async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> None:
     """`max_calls` is charged in workflow code, on the run's own copy of the capability.
 
-    The two delegations run in separate activities, and only one is allowed. Two runs with the same `run_id`, as a
+    The tool refuses the first delegation in its activity, before it starts, and the result it records gives the slot
+    back, on the original run and on every replay alike. The two delegations after it run in separate activities, and
+    only one is allowed. Two runs with the same `run_id`, as a
     business key gives them, each get a fresh budget, and no counts are left on the worker. Each workflow task
     replays the run from history, which rebuilds the count.
     """
@@ -463,7 +469,8 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
                     execution_timeout=timedelta(seconds=60),
                 )
             )
-    assert outputs == [f'from the worker | {exhausted}'] * 2
+    refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
+    assert outputs == [f'{refused} | from the worker | {exhausted}'] * 2
     assert budgeted_sub_agents._calls == {}  # pyright: ignore[reportPrivateUsage]
 
     history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()

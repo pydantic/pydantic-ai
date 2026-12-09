@@ -5,11 +5,15 @@ These tests start a local Temporal dev server via `WorkflowEnvironment.start_loc
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.advisor import Advisor
@@ -43,19 +47,37 @@ def _advisor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 def _executor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Consult the advisor three times in one response, then answer with the results in call order."""
+    """Consult the advisor four times in one response, the first of which is skipped, then answer with the results in
+    call order."""
     returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
     if returns:
         return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
     return ModelResponse(
-        parts=[ToolCallPart('advisor', {'prompt': f'Question {i}'}, tool_call_id=f'question-{i}') for i in (1, 2, 3)]
+        parts=[ToolCallPart('advisor', {'prompt': 'Skipped'}, tool_call_id='skipped')]
+        + [ToolCallPart('advisor', {'prompt': f'Question {i}'}, tool_call_id=f'question-{i}') for i in (1, 2, 3)]
     )
+
+
+@dataclass
+class SkipFlagged(AbstractCapability[None]):
+    """Skip the call with ID `skipped` in workflow code, before its activity, so it consults no one."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        if call.tool_call_id == 'skipped':
+            raise SkipToolExecution('skipped')
+        return args
 
 
 executor = Agent(
     FunctionModel(_executor),
     name='advisor_max_uses',
-    capabilities=[Advisor[None](FunctionModel(_advisor), native=False, max_uses=1), TemporalDurability[None]()],
+    capabilities=[
+        Advisor[None](FunctionModel(_advisor), native=False, max_uses=1),
+        SkipFlagged(),
+        TemporalDurability[None](),
+    ],
 )
 
 
@@ -70,6 +92,8 @@ class ExecutorWorkflow(PydanticAIWorkflow):
 
 async def test_max_uses_is_counted_in_workflow_code() -> None:
     """The three consultations run in separate activities, and only one is allowed in each run.
+
+    The call another capability skips gives its use back, on the original run and on every replay alike.
 
     The `advisor` tool registered when the agent was built serves every run, and each workflow task replays the run
     from history, which rebuilds the count.
@@ -99,7 +123,7 @@ async def test_max_uses_is_counted_in_workflow_code() -> None:
         history = await client.get_workflow_handle('advisor-max-uses-2').fetch_history()
 
     limit = 'Advisor consultation limit reached for this model request. Continue without further advice.'
-    assert outputs == [f'advice | {limit} | {limit}'] * 2
+    assert outputs == [f'skipped | advice | {limit} | {limit}'] * 2
     assert consultations == ['consulted'] * 2
 
     replay = await Replayer(
