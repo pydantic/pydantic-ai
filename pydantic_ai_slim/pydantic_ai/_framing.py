@@ -928,7 +928,8 @@ _COMBINING_MARK_RANGES: Final[tuple[tuple[int, int], ...]] = (
     (0x1A75, 0x1A7C),
     (0x1A7F, 0x1A7F),
     (0x1AB0, 0x1ABD),
-    (0x1ABF, 0x1ACE),
+    (0x1ABF, 0x1ADD),
+    (0x1AE0, 0x1AEB),
     (0x1B34, 0x1B34),
     (0x1B44, 0x1B44),
     (0x1B6B, 0x1B73),
@@ -984,6 +985,7 @@ _COMBINING_MARK_RANGES: Final[tuple[tuple[int, int], ...]] = (
     (0x10D24, 0x10D27),
     (0x10D69, 0x10D6D),
     (0x10EAB, 0x10EAC),
+    (0x10EFA, 0x10EFB),
     (0x10EFD, 0x10EFF),
     (0x10F46, 0x10F50),
     (0x10F82, 0x10F85),
@@ -1045,10 +1047,14 @@ _COMBINING_MARK_RANGES: Final[tuple[tuple[int, int], ...]] = (
     (0x1E2EC, 0x1E2EF),
     (0x1E4EC, 0x1E4EF),
     (0x1E5EE, 0x1E5EF),
+    (0x1E6E3, 0x1E6E3),
+    (0x1E6E6, 0x1E6E6),
+    (0x1E6EE, 0x1E6EF),
+    (0x1E6F5, 0x1E6F5),
     (0x1E8D0, 0x1E8D6),
     (0x1E944, 0x1E94A),
 )
-"""The inclusive code point ranges NFKC turns into nothing but combining marks, as Unicode 16.0 has them.
+"""The inclusive code point ranges NFKC turns into nothing but combining marks, as Unicode 17.0 has them.
 
 These are the code points with a nonzero combining class, and the few with class 0 that decompose into such marks
 (U+0F73 is U+0F71 U+0F72). Each decomposes into at most two marks, so a run cut to `_MAX_COMBINING_RUN` stays short

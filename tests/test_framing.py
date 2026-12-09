@@ -772,8 +772,8 @@ def _only_combining_marks(char: str) -> bool:
 def test_the_combining_mark_ranges_match_unicodedata() -> None:
     """The precomputed ranges hold every code point this Python's Unicode data decomposes into only combining marks.
 
-    The ranges are Unicode 16.0's: a Python with older data has fewer such code points, so they are a subset of the
-    constant, and one with newer data needs the constant regenerated.
+    The ranges are Unicode 17.0's: a Python with older data has fewer such code points (a character's combining class
+    and decomposition never change), so they are a subset of the constant, and one with newer data needs it regenerated.
     """
     starts = [start for start, _ in _COMBINING_MARK_RANGES]
 
@@ -784,5 +784,5 @@ def test_the_combining_mark_ranges_match_unicodedata() -> None:
     found = {cp for cp in range(sys.maxunicode + 1) if _only_combining_marks(chr(cp))}
 
     assert all(in_ranges(cp) for cp in found)
-    if unicodedata.unidata_version == '16.0.0':
+    if unicodedata.unidata_version == '17.0.0':
         assert sum(end - start + 1 for start, end in _COMBINING_MARK_RANGES) == len(found)
