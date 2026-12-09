@@ -173,7 +173,7 @@ def test_assert_evaluation_passes_sync_truncates_failed_assertions() -> None:
 
 
 def test_invalid_min_assertion_pass_rate_raises() -> None:
-    with pytest.raises(ValueError, match='`min_assertion_pass_rate` must be between 0 and 1.'):
+    with pytest.raises(ValueError, match=r'`min_assertion_pass_rate` must be between 0 and 1\.'):
         assert_evaluation_passes_sync(_passing_dataset(), str.upper, min_assertion_pass_rate=2.0)
 
 

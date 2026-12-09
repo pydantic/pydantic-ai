@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import FunctionType
@@ -57,9 +58,10 @@ _CONFIG_KWARGS = {
     'report_check',
 }
 _MARKER_KWARGS = _EVALUATE_KWARGS | _CONFIG_KWARGS | {'task_factory'}
-_DIRECT_TASK_ATTR = '__pydantic_evals_direct_task__'
 _EVAL_REPORT_OPTION = '--pydantic-evals-report'
-_LOGFIRE_OPTION = '--pydantic-evals-logfire'
+
+_DIRECT_TASKS: weakref.WeakSet[FunctionType] = weakref.WeakSet()
+"""The `pytest.mark.eval` test functions that are the task themselves, rather than a task factory."""
 
 
 @dataclass(kw_only=True)
@@ -71,7 +73,6 @@ class _EvalReportEntry:
 
 
 _EVAL_REPORTS_KEY: pytest.StashKey[list[_EvalReportEntry]] = pytest.StashKey()
-_LOGFIRE_CONFIGURED_KEY: pytest.StashKey[bool] = pytest.StashKey()
 
 
 @dataclass(kw_only=True)
@@ -228,17 +229,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default='all',
         help='Control pydantic-evals report rendering in the pytest terminal summary.',
     )
-    group.addoption(
-        _LOGFIRE_OPTION,
-        choices=('auto', 'none'),
-        default='auto',
-        help='Control automatic Logfire configuration for pytest eval runs.',
-    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_EVAL_REPORTS_KEY] = []
-    config.stash[_LOGFIRE_CONFIGURED_KEY] = False
     config.addinivalue_line(
         'markers',
         (
@@ -247,34 +241,6 @@ def pytest_configure(config: pytest.Config) -> None:
             'Use task_factory=True when the function should receive pytest fixtures and return the task callable.'
         ),
     )
-
-
-def _configure_logfire_for_pytest(config: pytest.Config) -> None:
-    if config.stash[_LOGFIRE_CONFIGURED_KEY] or config.getoption(_LOGFIRE_OPTION) == 'none':
-        return
-    config.stash[_LOGFIRE_CONFIGURED_KEY] = True
-    try:
-        import logfire
-    except ImportError:
-        _configure_otel_tracer_provider()
-        return
-
-    logfire.configure(
-        send_to_logfire='if-token-present',
-        service_name='pydantic-evals-pytest',
-        environment='test',
-    )
-
-
-def _configure_otel_tracer_provider() -> None:
-    try:
-        from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.trace import ProxyTracerProvider, get_tracer_provider, set_tracer_provider
-    except ImportError:
-        return
-
-    if isinstance(get_tracer_provider(), ProxyTracerProvider):
-        set_tracer_provider(TracerProvider())
 
 
 def pytest_pycollect_makeitem(
@@ -291,20 +257,21 @@ def pytest_pycollect_makeitem(
     if _has_parametrize_mark(obj):
         raise pytest.UsageError('`pytest.mark.eval` cannot be combined with `pytest.mark.parametrize`.')
 
-    _configure_logfire_for_pytest(collector.config)
     if not config.task_factory and _is_direct_task(obj):
-        setattr(obj, _DIRECT_TASK_ATTR, True)
-        obj.__dict__['__signature__'] = inspect.Signature()
+        _DIRECT_TASKS.add(obj)
+        # pytest requests a fixture for each parameter of a test function, but a direct task's one parameter is
+        # each case's inputs, which `pytest_pyfunc_call` passes in. An empty signature stops pytest requesting it.
+        obj.__signature__ = inspect.Signature()  # pyright: ignore[reportFunctionMemberAccess]
     return None
 
 
 def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
-    eval_mark = pyfuncitem.get_closest_marker('eval')
+    eval_mark = _get_eval_mark(pyfuncitem.function)
     if eval_mark is None:
         return None
 
     config = _parse_eval_mark(eval_mark)
-    if getattr(pyfuncitem.obj, _DIRECT_TASK_ATTR, False):
+    if pyfuncitem.function in _DIRECT_TASKS:
         task = pyfuncitem.obj
     else:
         task = _call_task_factory(pyfuncitem)
@@ -375,15 +342,16 @@ def _logfire_evals_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
     except ImportError:
         return None
 
-    url_from_eval = getattr(logfire, 'url_from_eval', None)
-    if not callable(url_from_eval):
+    # `logfire.url_from_eval` is newer than the oldest `logfire` this package supports.
+    url_from_eval: Callable[[EvaluationReport[Any, Any, Any]], str | None] | None = getattr(
+        logfire, 'url_from_eval', None
+    )
+    if url_from_eval is None:
         return None
 
     eval_url = url_from_eval(report)
-    if not isinstance(eval_url, str):
-        return None
     marker = '/evals/'
-    if marker not in eval_url:
+    if eval_url is None or marker not in eval_url:
         return None
     project_url, _ = eval_url.split(marker, maxsplit=1)
     return f'{project_url}/evals'
@@ -518,8 +486,17 @@ def _pluralize(count: int, singular: str) -> str:
 
 
 def _get_eval_mark(obj: object) -> pytest.Mark | None:
+    """The function's own `pytest.mark.eval(dataset, ...)` marker, if it has one.
+
+    An `eval` marker whose first argument isn't a `Dataset` belongs to the project, not this plugin, so the test is
+    left as it is: the plugin is loaded into every pytest run in an environment with `pydantic-evals` installed.
+    """
     marks = getattr(obj, 'pytestmark', ())
-    eval_marks = [mark for mark in marks if isinstance(mark, pytest.Mark) and mark.name == 'eval']
+    eval_marks = [
+        mark
+        for mark in marks
+        if isinstance(mark, pytest.Mark) and mark.name == 'eval' and mark.args and _is_dataset(mark.args[0])
+    ]
     if len(eval_marks) > 1:
         raise pytest.UsageError('Only one `pytest.mark.eval` marker can be applied to a test.')
     return eval_marks[0] if eval_marks else None
@@ -528,10 +505,7 @@ def _get_eval_mark(obj: object) -> pytest.Mark | None:
 def _parse_eval_mark(mark: pytest.Mark) -> _EvalMarkConfig:
     if len(mark.args) != 1:
         raise pytest.UsageError('`pytest.mark.eval` requires exactly one positional argument: the dataset.')
-    raw_dataset: object = mark.args[0]
-    if not _is_dataset(raw_dataset):
-        raise pytest.UsageError('The first argument to `pytest.mark.eval` must be a `pydantic_evals.Dataset`.')
-    dataset = raw_dataset
+    dataset: Dataset[Any, Any, Any] = mark.args[0]
 
     unknown_kwargs = set(mark.kwargs) - _MARKER_KWARGS
     if unknown_kwargs:
