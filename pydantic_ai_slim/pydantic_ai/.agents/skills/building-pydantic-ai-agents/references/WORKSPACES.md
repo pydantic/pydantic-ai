@@ -62,8 +62,9 @@ workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reas
 on any backend, by changing into it through `sh`; a missing one raises `FileNotFoundError`.
 
 `move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
-there and raise `IsADirectoryError` for a directory there. They use the backend's optional `SupportsMove` /
-`SupportsCopy` (the local backend's `os.replace` is atomic within one filesystem, and its copy is renamed into place),
+there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
+They use the backend's optional `SupportsMove` / `SupportsCopy` (the local backend's `os.replace` is atomic within one
+filesystem, and its copy is renamed into place; a backend with only `SupportsCopy` moves by copying and removing `src`),
 else read/write/remove through its file methods (never a shell command), which isn't atomic, copies what a symlink leads to,
 and refuses a directory symlink inside a tree before writing anything. A `WrapperWorkspace` subclass that overrides
 `read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets `move` and `copy` built from those overrides, so its

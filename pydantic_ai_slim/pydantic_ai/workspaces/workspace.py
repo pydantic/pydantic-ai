@@ -719,8 +719,9 @@ class Workspace(WorkspaceBackend):
 
         Uses the backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove]: `LocalWorkspaceBackend` renames
         with `os.replace`, which is atomic within one filesystem, and moves a symlink as itself. Without it, it
-        copies through the file methods, as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes
-        `src`, which is not atomic; a new name that differs from `src` only in case goes through a temporary
+        copies with the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy], or else through the file
+        methods as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes `src`, which is not
+        atomic; a new name that differs from `src` only in case goes through a temporary
         sibling, so the file survives on a filesystem that ignores case. It never runs a command.
 
         Under durable execution, a move that finished before its result was recorded runs again on retry, finds
@@ -739,6 +740,9 @@ class Workspace(WorkspaceBackend):
             await native.move(source, destination)
         elif not source_is_dir and await self._differ_only_in_case(source, destination):
             await self._move_to_other_case(source, destination)
+        elif isinstance(native, SupportsCopy):
+            await native.copy(source, destination)
+            await self.remove(source)
         else:
             await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=None)
             await self.remove(source)
@@ -857,7 +861,7 @@ class Workspace(WorkspaceBackend):
         # `normcase` folds case on Windows, whose filesystems ignore it, so no other spelling of the root gets past.
         if is_within(paths.normcase(await self.working_dir()), paths.normcase(real_source), sep=paths.sep):
             raise ValueError(f'cannot {verb} the workspace root or its ancestor')
-        if is_within(real_destination, real_source, sep=paths.sep):
+        if self._is_onto_or_into(real_destination, real_source):
             raise ValueError(f'cannot {verb} {source!r} onto or into itself')
         source_is_dir = (await self.stat(source)).is_dir
         try:
@@ -869,6 +873,18 @@ class Workspace(WorkspaceBackend):
         if source_is_dir:
             raise NotADirectoryError(destination)
         return source_is_dir
+
+    def _is_onto_or_into(self, destination: str, source: str) -> bool:
+        """Whether `destination` is `source` or inside it, inside it in any case."""
+        paths = self.paths
+        if is_within(destination, source, sep=paths.sep):
+            return True
+        # A filesystem that ignores case would put `SRC/inner` inside `src`, so a destination inside the source in any
+        # case is refused; on a case-sensitive one this also refuses a distinct `SRC/inner`, an accepted cost. Only
+        # one that differs in case alone is let through, as a case-only rename.
+        folded_destination = paths.normcase(destination).casefold()
+        folded_source = paths.normcase(source).casefold()
+        return folded_destination != folded_source and is_within(folded_destination, folded_source, sep=paths.sep)
 
     async def _copy_through_file_methods(
         self, source: str, destination: str, *, is_dir: bool, mover: SupportsMove | None
@@ -922,7 +938,7 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         real_source = await self.realpath(source)
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
-        if is_within(real_destination, real_source, sep=paths.sep):
+        if self._is_onto_or_into(real_destination, real_source):
             raise ValueError(f'cannot copy {source!r} into itself')
         plan: list[tuple[str, str, bool]] = []
         pending = [(source, real_source, destination)]

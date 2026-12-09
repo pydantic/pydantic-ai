@@ -2409,6 +2409,19 @@ async def test_a_move_to_another_case_replaces_that_file_where_case_matters() ->
     assert backend.files == {'/workspace/a.txt': b'A'}
 
 
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_directory_into_itself_in_another_case_is_refused(wrapped: bool) -> None:
+    """On a filesystem that ignores case, `SRC/inner` is inside `src`, so a composed move would remove the copy too."""
+    files = {'/workspace/src/a.txt': b'a'}
+    backend = _CaseFoldingWorkspace('case-folding', files.copy())
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='onto or into itself'):
+            await operation('src', 'SRC/inner')
+        assert backend.files == files
+
+
 class _RefusesRemovingTheOldName(WrapperWorkspace):
     async def remove(self, path: str) -> None:
         if path == '/workspace/notes.txt':
@@ -2596,6 +2609,45 @@ async def test_a_copy_removes_its_partial_file_when_the_backends_move_fails() ->
         await Workspace(_MovingBackend(inner, fail=True)).copy('a.txt', 'b.txt')
 
     assert inner.files == {'/workspace/a.txt': b'a'}
+
+
+class _CopyingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can copy files but not move them."""
+
+    def __init__(self, inner: FakeWorkspace) -> None:
+        super().__init__(inner)
+        self.copies: list[tuple[str, str]] = []
+
+    async def copy(self, src: str, dst: str) -> None:
+        self.copies.append((src, dst))
+        await self.write_bytes(dst, await self.read_bytes(src))
+
+
+async def test_a_move_uses_the_backends_own_copy_when_it_cannot_move() -> None:
+    inner = FakeWorkspace('copying', {'/workspace/a.txt': b'a', '/workspace/dir/b.txt': b'b'})
+    backend = _CopyingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.move('a.txt', 'b.txt')
+
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # The same refusals as a native move run first, and nothing is copied or removed.
+    with pytest.raises(IsADirectoryError):
+        await workspace.move('b.txt', 'dir')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A case-only rename still goes through a temporary sibling, which is safe where case is ignored.
+    await workspace.move('b.txt', 'B.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/B.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A wrapper that overrides a file method moves through its own file methods, not the backend's copy.
+    await _OwnWritesWorkspace(workspace).move('B.txt', 'c.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/c.txt': b'a', '/workspace/dir/b.txt': b'b'}
 
 
 async def test_a_plain_wrapper_uses_the_backends_own_move() -> None:
