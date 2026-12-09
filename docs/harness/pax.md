@@ -138,19 +138,19 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
 | <kbd>Ctrl</kbd>+<kbd>J</kbd> | Insert a newline, including when Shift+Enter arrives as plain Enter. On Windows it steers. |
-| <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft. |
-| <kbd>F4</kbd> | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode. |
+| <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft (configurable in `/input`). |
+| <kbd>F4</kbd> | Queue actions: Edit, Remove, Steer, and persistent busy delivery mode (configurable in `/input`). |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
 | <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Queued messages and steering the model has not read yet are not saved: Pax lists them as it quits. |
 
-Run `/input` to configure send, steer, and newline keys and choose Mac, PC, or neutral
+Run `/input` to configure send, steer, newline, question, and queue keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
 closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
 stay unchanged unless you remap them. Mac hints use Return and Option.
 
-F4 then `m` switches new busy prompts between **after turn** (the default) and
+F4 (configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
 **next checkpoint**, after current tool work and before the next feasible model
 request. With older queued entries or a saved edit, choose **Steer/promote** at the
 next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
@@ -195,6 +195,7 @@ These are on from the start:
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
+- `label_cross_model_history`: tells the model which earlier answers another model wrote, after `/model` or an import
 - `refinement`: `/refine`, which has the model review and revise its last answer, and `/reflect`,
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
@@ -208,8 +209,9 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`, and
-`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)).
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
+`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
+and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -248,7 +250,10 @@ show it under the row, or `/set display.tool_output true` to always print a prev
 model always gets the full output. Consecutive file reads, searches, and listings share one
 line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
 call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
-instead, such as `● shell 4, grep 2`. That style prints no result rows.
+instead, such as `● shell 4, grep 2`. That style prints no result rows. To keep your prompt
+visible above the final reply on multi-step turns, `/set display.transcript compact` folds
+thinking, intermediate text, tool calls, and file diffs into a bounded process summary that
+<kbd>Ctrl</kbd>+<kbd>O</kbd> expands in full.
 
 ### Questions from the model
 
@@ -257,7 +262,7 @@ an answer with the arrow keys and <kbd>Enter</kbd>, or press its number. **Other
 your own answer. <kbd>Esc</kbd> declines; the model is told, and carries on with a choice it states.
 
 To keep typing while questions and approvals wait, set `input.questions` to `composer` in `/input`.
-Press <kbd>F2</kbd> to review a waiting question's choices; <kbd>F2</kbd> returns to your draft. Sending
+Press <kbd>F2</kbd> (configurable in `/input`) to review a waiting question's choices; <kbd>F2</kbd> returns to your draft. Sending
 your draft while a question waits offers **Answer this question** or **Queue follow-up**, with a
 remember-my-choice option. It never approves tools: approvals require explicitly focusing their choices.
 
@@ -629,7 +634,9 @@ runs from the same install, updating would break it, so Pax asks you to quit it 
 
 When a newer build is out, the status row tells you, for example
 `update 0.76.0: /update`. Pax checks once at startup and again when you change channel.
-It shows nothing when you are offline.
+It shows nothing when you are offline. On `stable`, a `uv tool` install asks Pydantic AI's
+[version check](../network-requests.md#the-version-check) at most once a day, and PyPI when the check can't answer.
+With `PYDANTIC_AI_NO_VERSION_CHECK` or `DO_NOT_TRACK` set, Pax never checks on its own.
 
 There are two channels. Pick one with `/set updates.channel`:
 

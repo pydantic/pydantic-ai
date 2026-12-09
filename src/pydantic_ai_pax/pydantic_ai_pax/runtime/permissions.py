@@ -18,8 +18,14 @@ from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    HandleDeferredToolCalls,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -31,9 +37,11 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
+    DEFAULT_ASK_COMMANDS,
     Approver,
     PermissionDecision,
     PermissionMode,
@@ -42,7 +50,7 @@ from pydantic_ai_harness.permissions import (
     ask_permissions,
     permission_requests,
 )
-from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
+from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
@@ -119,6 +127,10 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
 
 
+ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
+"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+
+
 def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
 
@@ -161,7 +173,10 @@ def session_permissions(
     `unattended_only`.
     """
     permissions = Permissions[AgentDepsT](
-        lambda ctx: mode(), protected_paths=protected_paths(store), protected_commands=PROTECTED_COMMANDS
+        lambda ctx: mode(),
+        ask_commands=ASK_COMMANDS,
+        protected_paths=protected_paths(store),
+        protected_commands=PROTECTED_COMMANDS,
     )
     return (
         permissions,
@@ -243,6 +258,63 @@ class _ToolCallRequest(PermissionRequest):
 def require_tool_approval(reason: str) -> ApprovalRequired:
     """Hold a non-shell/non-write tool call for Pax's approval handler. Internal to built-ins, not plugin API."""
     return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def host_permission_mode(read_setting: Callable[[str], object]) -> str:
+    """Read `run.permissions` from a plugin host's `setting` callback, failing closed to `'read-only'` when absent."""
+    try:
+        return str(read_setting(SETTING))
+    except KeyError:
+        return 'read-only'
+
+
+@dataclass
+class BrowserGuard(AbstractCapability[AgentDepsT]):
+    """Check browser availability on capability load, and hold its tools outside `full` or while planning.
+
+    A call uploading a file from outside the workspace is held in every mode.
+
+    Internal to built-ins (`cdp_browser`, `browser`).
+    """
+
+    capability_id: str
+    permission_mode: Callable[[], str]
+    check_available: Callable[[], Awaitable[str | None]]
+    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
+    """The files a call uploads from outside the workspace, which are held for approval in every mode."""
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
+            if (error := await self.check_available()) is not None:
+                raise ModelRetry(error)
+        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
+            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
+                raise require_tool_approval(
+                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
+                    + ', '.join(outside)
+                )
+            if self._holds(ctx):
+                raise require_tool_approval('Browser access can reach external hosts.')
+        return args
+
+    def _holds(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a browser tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
+
+        The run's `Permissions` modes win over `permission_mode`, so a mode the session narrows for a turn (such as
+        read-only after plan mode is switched on mid-turn) applies here too.
+        """
+        bound = list(ctx.capabilities.values())
+        if any(guard.is_active(ctx) for guard in plan_mode_guards(bound)):
+            return True
+        modes = [capability.mode_for(ctx) for capability in capabilities_of_type(bound, Permissions)]
+        return any(mode != 'full' for mode in modes or [self.permission_mode()])
 
 
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:

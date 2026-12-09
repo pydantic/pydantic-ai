@@ -1288,6 +1288,8 @@ class SqliteStepStore:
             resolved = media_store
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
+        self._text_in_database = media_store in ('auto', None)
+        """Whether restored message text already lives in this database, so `SqliteIndexedHistorySource` may index it here."""
         # Per run, the committed `seq` and idempotency key of the last incremental save, whose refs the next may copy.
         self._last_saved: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
 
@@ -1308,6 +1310,19 @@ class SqliteStepStore:
     def _maybe_close(self, conn: sqlite3.Connection) -> None:
         if self._connection is None:
             conn.close()
+
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection]:
+        """A connection to the store's database with the schema in place, closed afterwards if the store opened it.
+
+        `SqliteIndexedHistorySource` keeps its full-text index in the same database through this.
+        """
+        conn = self._open()
+        try:
+            self._ensure_schema(conn)
+            yield conn
+        finally:
+            self._maybe_close(conn)
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._schema_ready:

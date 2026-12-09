@@ -169,6 +169,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
@@ -280,7 +281,7 @@ def _fast_command(
         on = 'ultrafast' if model_defaults(model=settings_as).get('codex_speed') == 'ultrafast' else 'fast'
         speed = on if form.codex_speed in (None, 'standard') else 'standard'
     store.save_model_settings(model, with_codex_speed(saved, speed))
-    return f'Codex speed {speed} for {model}. Applies on the next prompt.' + (
+    return f'Codex speed {speed} for {model}. Applies on the next request.' + (
         ' Uses more ChatGPT credits; availability depends on your model and account.' if speed != 'standard' else ''
     )
 
@@ -307,6 +308,7 @@ def _attach_trust(
             description="Show whether you trust this session's folder, or change it: /trust [yes|no]",
             handler=lambda args: _trust_command(session, process, args),
             complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
+            during_turn=True,
         )
     )
     if not needs_folder_trust(
@@ -464,6 +466,8 @@ def create_shell(
             description='View or set reasoning effort: /effort [VALUE|reset]',
             handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
             complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
+            during_turn=True,
+            args_during_turn=True,
             menu=effort_menu,
         )
     )
@@ -476,6 +480,8 @@ def create_shell(
             available=lambda: (
                 provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
             ),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(
@@ -529,6 +535,8 @@ def create_shell(
             description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
             handler=context.project_command,
             complete=context.project_completions,
+            during_turn=True,
+            during_turn_subcommands=('list',),
         )
     )
     commands.register(
@@ -604,7 +612,13 @@ def create_shell(
         )
     )
     commands.register(
-        Command(name='help', description='Show commands', handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}')
+        Command(
+            name='help',
+            description='Show commands',
+            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
+            during_turn=True,
+            args_during_turn=True,
+        )
     )
 
     def reset_screen() -> None:
@@ -668,6 +682,8 @@ def create_shell(
             description='show|get|set|reset settings',
             handler=lambda args: config_command(store, args),
             complete=config_completions,
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     screen = Screen()
@@ -745,6 +761,7 @@ def create_shell(
             handler=lambda args: spinner_command(context, spinners, args),
             complete=lambda args: spinner_completions(spinners, args),
             during_turn=True,
+            args_during_turn=True,
             menu=lambda: settings_menu(context, keys=('display.spinner',), title='Working animation'),
         )
     )
@@ -827,7 +844,9 @@ def create_shell(
             during_turn=True,
         )
     )
-    commands.register(Command(name='forks', description='Show background forks', handler=shell.forks.status_command))
+    commands.register(
+        Command(name='forks', description='Show background forks', handler=shell.forks.status_command, during_turn=True)
+    )
     commands.register(
         Command(
             name='monty',
@@ -1641,7 +1660,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def bind(self, editor: LivePrompt | None) -> None:
         """Read from `editor`, the open editor of the terminal showing this session; `None` stops that."""
-        # Focus taken with F2 never outlives the screen it was taken on: a key read later must not answer unseen.
+        # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
             # Prompts queued for this session stay its own while the terminal shows another.
@@ -1725,7 +1744,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return (self.editor.suspended if self.editor is not None else bare_screen)()
 
     def run_now(self, text: str) -> bool:
-        """Open a bare `during_turn` command's menu over a streaming turn instead of queueing it.
+        """Run a `during_turn` command over a streaming turn instead of queueing it.
 
         Key handlers call this from an input reader callback, which runs on the event loop but
         outside any task, so it hands the command to the turn's task rather than spawning one.
@@ -2196,7 +2215,8 @@ def _stream_renderer(
     console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
-    return StreamRenderer(
+    renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
+    return renderer_cls(
         console,
         stop_loading=lambda: None,
         show_thinking=settings.thinking,
@@ -2344,7 +2364,7 @@ async def _run_prompt(
     @asynccontextmanager
     async def take_screen() -> AsyncGenerator[None]:
         async with render_lock:
-            await renderer.finish()
+            await renderer.pause()
         async with status_line.paused():
             yield
 

@@ -43,6 +43,8 @@ The response is cached in `pydantic-ai/version-check.json` under the user cache 
 
 The cache contains no identifying information and is never sent to the server.
 
+[Pax](harness/pax.md), the coding agent for your terminal, installed with `uv tool`, can make this check for the update status in its status row and **About Pax** menu, with the same `User-Agent` plus `pydantic-ai-pax/{version}`. It keeps the same limits: only after a banner has announced the check, and only when no banner or Pax made it in the last 24 hours, so one request per user cache directory per day covers both. Pax's other update lookups, including every `/update` and `pax update` install, ask PyPI (or, on its `main` update channel, GitHub) directly. With the check turned off, Pax never looks for an update on its own, and asks PyPI or GitHub only when you run `/update` or `pax update`, or open **About Pax** (**Settings > About** in the web UI).
+
 ### Turning the version check off {#turning-the-version-check-off}
 
 Set `PYDANTIC_AI_NO_VERSION_CHECK` to any value (for example, `PYDANTIC_AI_NO_VERSION_CHECK=1`) to turn the check off without hiding the banner. A non-empty `DO_NOT_TRACK` value other than `0` or `false` also turns it off. Anything that keeps the banner from being displayed, as described in [the first-run banner](logfire.md#the-first-run-banner), also keeps the check from running.

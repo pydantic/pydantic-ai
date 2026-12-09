@@ -446,10 +446,12 @@ this integration, not the agent.
 
 The pane title follows the persisted conversation title, including background
 naming and manual renames in `/resume`, as `on_conversation_changed` reports
-them. Each metadata update keeps the current title. Only single-pane tabs are
-renamed. The original tab label is restored on session changes or clean unload,
-but a manually renamed or shared tab is left alone. An abrupt exit may leave the
-last tab label in place.
+them. Each metadata update keeps the current title. Only unnamed single-pane
+tabs (where the tab label still matches its tab number) are renamed; a tab that
+already has a custom name is left alone, while the pane metadata title still
+updates. For a tab Pax renamed, the original tab label is restored on session
+changes or clean unload, unless the tab was later renamed manually or split into
+multiple panes. An abrupt exit may leave the last tab label in place.
 
 Socket IO uses a plugin-owned daemon worker with bounded, latest-wins mailboxes.
 State and session reports take priority over activity and metadata. Requests
@@ -669,7 +671,12 @@ Each entry takes:
   arguments come from the model, so keep them out of shell code: write
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
-  it, so a value starting with `-` is not read as an option.
+  it, so a value starting with `-` is not read as an option. On Windows, a
+  list's program without a folder, such as `ruff`, is looked for only in
+  absolute `PATH` directories other than Pax's working directory, as
+  `ruff.exe` unless it names an extension. A string command runs through
+  `cmd.exe` there, which looks for its program in the session's folder before
+  `PATH`.
 - `tools` (tool events only): run only for these tool names; every tool when
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.
@@ -1340,10 +1347,12 @@ settings using the former import paths are redirected to the new modules.
 |---|---|---|---|
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
-| `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, and reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
+| `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
@@ -1366,8 +1375,9 @@ deferred-capability catalog instead of its tools and instructions. The model
 loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
-[`web_search`](#web_search-keyless-web-search-through-keenable) is deferred the
-same way.
+[`web_search`](#web_search-keyless-web-search-through-keenable) and
+[`browser`](#browser-a-headless-chromium-the-model-drives) are deferred the same
+way.
 
 ### Other harness capabilities
 
@@ -1699,7 +1709,8 @@ the editor's input reader. It keeps the live panel on screen. The draft
 is restored on exit, and the question and your picks are printed to the transcript afterwards.
 
 With `input.questions=composer`, each question instead waits above the composer without
-taking focus or changing the draft, cursor, undo history, or attachments. F2 focuses its
+taking focus or changing the draft, cursor, undo history, or attachments. The configured question key
+(F2 by default) focuses its
 numbered picker and returns to the composer; the configured send key (Enter by default)
 or an option's number selects. Ctrl+C while focused declines the whole request, and Esc
 backs out of custom entry or returns from choices to the composer. The composer's own key
@@ -1733,7 +1744,7 @@ session`, and `Deny`; a typed answer denies the call with it as the reason. The 
 picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
 replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
 `approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
-approvals wait in the live composer without taking focus and require explicit F2 focus before a choice
+approvals wait in the live composer without taking focus and require explicit focus (F2 by default) before a choice
 authorizes a call. Generic
 send, steering, queue actions, custom text, and remembered question routing never
 approve tools. On that path, each held command is printed once its own approval's choices are the
@@ -2819,6 +2830,107 @@ That declaration is not deferred: its tools are in every request.
 plugin at a time: `ExaSearch`, `YouSearch`, and core's `WebSearch` also name their
 tool `web_search`, and an agent with two tools of the same name fails its run.
 
+### `browser`: a headless Chromium the model drives
+
+`browser` (`pydantic_ai_pax.builtin_plugins.browser`) gives the agent harness's
+[`PlaywrightBrowser`](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md):
+a real Chromium, without a window, that the model drives with high-level tools
+(`navigate`, `snapshot`, `click`, `type_text`, `screenshot`, and the rest). Pick
+`browser` when you want high-level Playwright actions and a Playwright-managed
+Chromium; `cdp_browser`, also off until enabled, sends raw DevTools Protocol
+commands to your installed Chrome or Chromium without the `playwright` extra.
+Like `cdp_browser` and the hosted integrations, `browser` is deferred: the model
+sees one catalog line, `playwright_browser`, and loads the tools when a task
+needs them.
+
+It starts disabled, and needs two installs that Pax does not make for you: the
+`playwright` extra, and Playwright's own Chromium build.
+
+```sh
+uv tool install 'pydantic-ai-pax[playwright]'
+"$(uv tool dir)/pydantic-ai-pax/bin/python" -E -P -m playwright install chromium
+```
+
+On Windows, that Python is `Scripts\python.exe` under `uv tool dir`'s
+`pydantic-ai-pax` folder. Run the installer with Pax's own Python, as above: a `playwright` command on your
+`PATH` may belong to another Playwright version, whose Chromium build this one does
+not use. On a fresh Linux machine, `install --with-deps chromium` also installs the
+system libraries Chromium needs.
+
+`/plugins enable browser` turns it on for the next prompt, and `/plugins disable
+browser` turns it off. There is no `/browser on|off`: a plugin's commands exist only
+while it is loaded, so a `/browser` command could not turn on a browser that is
+off. Without the `playwright` extra, enabling it fails with the command that
+installs it, and Pax carries on without the plugin; it stays enabled, so each
+launch says the same until you install the extra or disable it. With the extra
+installed, enabling starts nothing at launch: Playwright is checked only when the
+model loads `playwright_browser` (skipped after 3 seconds if the driver does not
+answer). If Chromium is missing, loading returns the install command to the model
+as a retryable error, so it can install Chromium or tell you, and retry.
+
+The browser lasts one turn. Chromium starts at the turn's first browser call and
+closes when the turn ends, so each turn starts on a blank page with no cookies,
+and the browser is signed in to nothing of yours. Downloads are refused, and no
+tool puts a file into a page.
+
+**Where it can go.** The browser checks the requests Playwright routes to it, and
+refuses private, loopback, link-local and other reserved addresses, including the
+cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
+also when a hostname resolves to one; so are `file:` URLs. By default, this also
+means the browser cannot open a local development server (see
+`block_private_addresses` below). `allowed_domains`
+narrows it further, to the sites you list and their subdomains:
+
+```text
+/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
+```
+
+Neither is a security boundary. The allowlist bounds navigation and the requests a
+page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the
+images, scripts, styles and frames a page loads, so a page can still send data out
+in those URLs. A name is checked on the address this process gets, and Chromium
+looks it up again before it connects, so DNS rebinding gets past the
+private-address block. See
+[Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md#egress-and-ssrf)
+for everything the guard covers and what it leaves open.
+
+**Untrusted pages.** Page text, snapshots and screenshots reach the model as tool
+output, and a page can carry instructions meant for it. Matching `cdp_browser`,
+[`/permissions`](docs/reference.md#permissions) holds every browser tool call for
+approval outside `full` mode and while plan mode is on. Set `allowed_domains` when
+the model reads pages you do not control and you want it kept to known sites.
+
+**In a sandbox.** Chromium runs where Pax runs, also for a
+[`/sandbox`](docs/reference.md#sandboxes-sandbox) conversation: pages load over
+this machine's network, not the sandbox's, and a server the model starts in the
+sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
+unless you set `chromium_sandbox: false`.
+
+Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
+note that a visible window lets the model paste from your desktop clipboard,
+lets `mailto:` and other app links open desktop apps, and lets Chromium send
+Reporting API reports outside `allowed_domains`, see
+[#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
+`block_private_addresses` (set `false` to reach a local dev server; that lifts
+the check for every private address, cloud metadata included, so pair it with
+`allowed_domains`; `file:` URLs remain refused either way, so pages still lose
+WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, speculation rules
+and worker WebSockets, which the guard cannot check), and
+`chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
+cannot start and pages are trusted, as it removes the isolation around a
+compromised renderer), keeping Pax's approval hold, deferred loading, and
+Chromium check:
+
+```text
+/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"headless": false}'
+```
+
+For other `PlaywrightBrowser` knobs (such as `screenshot_on_navigate` or custom
+timeouts), you can declare `pydantic_ai_harness.playwright:PlaywrightBrowser` under
+the same id, which takes the built-in's place. Replacing the built-in bypasses
+Pax's approval hold and Chromium check, and puts its tools in every request unless
+you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
+
 ## Managing plugins
 
 `/plugins` on its own opens a full-screen menu, the same kind Code Puppy uses
@@ -3513,8 +3625,11 @@ and `display.grep_lines` then control preview lengths (20 lines each by default)
 setting does not suppress file diffs, plugin renderers, or interactive questions. With
 `/set display.tool_calls grouped`,
 calls no renderer claims are counted by tool on one line instead, except `edit_file` and
-`write_file`, which still print their summary and diff; `display.tool_output`
-has no effect, and anything a renderer draws ends that line.
+`write_file`, which still print their summary and diff; `display.tool_output` has no effect, and anything a renderer draws ends that line. With
+`/set display.transcript compact`, `display.transcript` owns the turn's process layout instead of
+`display.tool_calls`: thinking, intermediate assistant text, tool calls, and file diffs fold into a
+bounded process block between the user prompt and the final reply that Ctrl+O expands in full, while
+plugin renderers still draw their own renderables between process blocks.
 
 Pax shows unknown tool calls as `● tool_name`, with the name in pink. To show something
 better, return a Rich renderable (a `str` is fine). Return `None` to say "not mine,
@@ -3559,7 +3674,7 @@ streamed, such as `FileWrittenEvent`, are not saved and are not sent again.
 A plugin that answers `ask_user` questions or held calls itself, such as a replacement
 for the built-in `ask_user`, asks in the session's composer with
 `await self.host.ask_in_composer(request)`. The request waits above the draft without
-taking its focus; F2 focuses it. Pass `approval=True` for a held call, which only a
+taking its focus; the configured question key (F2 by default) focuses it. Pass `approval=True` for a held call, which only a
 choice made with that focus answers, and `preamble` for text printed in the transcript
 just before the request appears, such as the held command. A session the terminal does
 not show keeps the request until the terminal shows it, so race it with another way to
@@ -3581,7 +3696,7 @@ editor's input reader, and restores the editor and its draft when the block exit
 The editor remains active during agent turns. By default, Enter queues a separate
 turn with its own `turn_start` and `turn_end` hooks. Opt-in
 `input.busy_delivery=next-checkpoint` instead steers new busy composer prompts
-through the same native enqueue path described below. F4 shows the saved delivery
+through the same native enqueue path described below. The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers
 questions or grants approval. With saved edits or older queued entries, Send opens
@@ -4028,7 +4143,8 @@ menu or a command, and runs use only what is already stored.
   plain text. While the screen is open, the session being handled reports the
   user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
   that value and the web UI and live registry show it as waiting.
-- `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
+- `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`, with
+  `during_turn=True` so bare `/NAME` reports sign-in status mid-turn.
   `sign_in_subcommands(method, *, dialogs=None)` returns that handler dict
   (accepting a `SignInMethod` or a zero-argument callable returning one) for
   merging into `Command.subcommands` when a command adds or overrides
@@ -4929,7 +5045,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an

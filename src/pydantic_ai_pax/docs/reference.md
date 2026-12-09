@@ -32,7 +32,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/login [NAME[@PROFILE]]` | Sign in: `openai-codex`, `github-copilot`, or one a plugin adds; `@PROFILE` adds another account |
 | `/accounts` | Add, rename, reorder, and sign out of accounts |
 | `/keys` | Manage saved API keys |
-| `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline bindings and question routing |
+| `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline/question/queue bindings and question routing |
 | `/permissions [full\|auto\|read-only]` | Show or set what runs without asking |
 | `/plan [on\|off\|status]` | Toggle plan mode (read-only tools and planning until you approve); `Shift+Tab` toggles it too |
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |
@@ -106,11 +106,11 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 |---|---|---|
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
 | `run.request_limit` | `10000` | Most model requests one prompt may make. The last one answers with what the model has instead of failing the turn (a `delegate_task` child spending the last request still raises). |
-| `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
+| `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter","question":"f2","queue":"f4"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
-| `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and F2 reviews them. |
-| `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. F4 inspects/changes it. |
+| `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and the question binding (F2 by default) reviews them. |
+| `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. The queue binding (F4 by default) inspects/changes it. |
 | `display.thinking` | `true` | Show the model's thinking as it streams. |
 | `display.task_models` | `true` | Name the model each sub-agent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
@@ -118,8 +118,9 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
+| `display.transcript` | `full` | How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as they arrive; compact folds a turn into a bounded process summary between the prompt and final reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and display.grep_lines while clipping expanded shell output to display.shell_lines. |
 | `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
-| `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
+| `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown, except that display.transcript compact folds them under Ctrl+O. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
 | `display.tool_arg_chars` | `40` | Characters shown per tool argument value; 0 hides arguments. |
@@ -155,6 +156,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory; MCP server sign-in starts it through FastMCP without that lookup |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -449,7 +451,11 @@ which loads no plugins.
 Install with `uv tool install --compile-bytecode pydantic-ai-pax` and Pax can update itself.
 `updates.channel` picks where it looks:
 
-- `stable` (default): the newest release on PyPI.
+- `stable` (default): the newest release on PyPI. Once a day, after Pydantic AI's
+  banner has announced its [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check),
+  a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
+  adding Pax's version to its `User-Agent`;
+  every other lookup, `/update` included, and one the check can't answer, asks PyPI directly.
 - `main`: the newest build from the `main` branch. For each `main` commit that changes
   Pax, harness, or core, CI builds an sdist of each and publishes them to the
   [`clai2-bleeding`](https://github.com/pydantic/pydantic-ai/releases/tag/clai2-bleeding)
@@ -486,7 +492,9 @@ PAX_BLEEDING_URL=http://localhost:8000 pax
 
 When a newer build exists, the status row shows `update <version or commit>: /update`.
 Pax checks once at startup and again when you change the channel, and only for
-`uv tool` installs. Offline, it shows nothing.
+`uv tool` installs. Offline, it shows nothing. With `PYDANTIC_AI_NO_VERSION_CHECK`
+or `DO_NOT_TRACK` set, it never checks on its own; `/update`, `pax update` and **About Pax** still
+look when you use them, asking PyPI directly instead of Pydantic AI's endpoint.
 
 Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
 environment still installed as `pydantic-clai2`, the status row shows
@@ -616,20 +624,35 @@ immediately, the same as `/set KEY VALUE`; **Save & close** only leaves the menu
 with those edits already saved. `/settings` is
 an alias of `/set` and accepts the same arguments.
 
-While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model decision`,
-`/model settings`, `/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/diffs`, `/keys`, `/login`, `/resume`, and the
-`/google_workspace`, `/grain`, and `/pylon` settings menus typed without further
-arguments open right away instead of queueing.
-The turn keeps running: its output is held while the menu is open
+While a turn is running, non-blocking menus, status queries, and quick controls
+run right away instead of queueing:
+
+- Menus and pickers (typed without further arguments): `/set`, `/settings`,
+  `/system_prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
+  `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
+  `/auto-compact`, and the `/google_workspace`, `/grain`, and `/pylon` settings
+  menus.
+- Read-only status commands: `/help` (with or without arguments), `/usage`,
+  `/cost`, `/forks`, `/workspace`, `/sandbox`, `/trust`, `/project` (and
+  `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
+  status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
+  `/logfire_mcp`, `/ordinal`).
+- Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
+  `/effort`, `/fast`, `/config`, `/web`, `/permissions`, `/plan`, `/input`, and
+  `/diffs`.
+
+The turn keeps running: its output is held while a full-screen menu is open
 and printed in order when the menu closes. A question from the agent waits for
-the menu to close. Model and run settings saved in the menu apply once the
+the menu to close. Model and run settings saved in `/set` or `/model` apply once the
 running turn ends, and so do account changes: the running turn keeps the
-accounts it started with. `/model settings` edits to the running model apply to its
-next model request in the same turn. `/resume` can browse, rename, and delete
-sessions mid-turn, but a running conversation cannot be swapped out: picking one
-tells you to enter `/resume ID`, which restores it once the turn ends. With
-arguments, these commands queue like any other, except `/theme NAME`, which
-repaints at once as the picker does.
+accounts it started with. `/model settings`, `/effort`, and `/fast` edits to the
+running model apply to its next model request in the same turn. `/resume` can
+browse, rename, and delete sessions mid-turn, but a running conversation cannot
+be swapped out: picking one tells you to enter `/resume ID`, which restores it
+once the turn ends. With other arguments, commands from the bare-only groups
+queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
+`/workspace DIR`, `/trust yes`, `/project approve`, `/sandbox ...`,
+`/auto-compact VALUE`, and `/NAME login|logout`).
 
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
@@ -674,7 +697,7 @@ ignored, so a newer file still works with an older Pax. Precedence, lowest
 first: defaults, your user settings, the project file, `PAX_MODEL`, CLI flags.
 
 Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`,
-`footer_fields`, `splash`, `full_screen`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
+`footer_fields`, `splash`, `full_screen`, `transcript`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
 first, as project plugins do: `model`, `request_limit`, `tool_retries`, `code_mode`,
 `speculative_code_mode`, `permissions`, `instructions`, `pool_accounts`, `accounts`, `chains`,
@@ -998,7 +1021,8 @@ among them. `/fast` still toggles, as in the terminal.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes the native effort override. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. Like `/fast`, `/effort` waits for the current turn to finish.
+control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
+model's next request.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
@@ -1036,7 +1060,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
@@ -1552,9 +1576,14 @@ has omitted usage information.
 ### Keyboard setup
 
 Run `/input` to choose Mac, PC, or neutral key labels and configure **Send**,
-**Steer**, and **Newline**. The launch hints name `/input`.
-The defaults stay Enter to send or queue, Alt/Option+Enter to steer, and a
-distinctly reported Shift+Enter to insert a newline. Ctrl+J inserts a
+**Steer**, **Newline**, **Question**, and **Queue**. The launch hints name `/input`.
+The defaults stay Enter to send or queue, Alt/Option+Enter to steer, a
+distinctly reported Shift+Enter to insert a newline, F2 to focus waiting
+composer questions or approvals, and F4 to open queue actions and delivery
+controls. On macOS laptops with default function-key settings, F2 and F4
+require holding Fn (`Fn+F2` / `Fn+F4`), so you can remap them in `/input`
+(for example to `ctrl-t`, or to `alt-a`/`alt-q` once your terminal sends
+Option as Alt; see [Option keys on macOS](#option-keys-on-macos)). Ctrl+J inserts a
 newline, including in custom question answers, except on
 [Windows](#windows-terminal), where Ctrl+Enter and Ctrl+J steer with whatever
 key you bind to **Steer**.
@@ -1661,13 +1690,13 @@ Pending text appears above the editor as `Follow-up:` previews, with queued
 slash commands labeled `Command:`; in next-checkpoint mode they read
 `Follow-up (after turn):` and `Command (after turn):`. Previews are shown in
 execution order and disappear as each submission starts. A queued `/compact` or
-`/auto-compact` goes ahead of the prompts queued since the last command, so they
+`/auto-compact VALUE` goes ahead of the prompts queued since the last command, so they
 run on the compacted context, but stays behind earlier commands. An edit that turns a
 queued entry into one of these, or one of these into something else, moves it only among the
 prompts between the same two commands. Long or multiline messages
 have a single-line preview; large queues show a `+N more queued` summary to leave
 room for the editor. The original message text is unchanged. The footer also shows
-the number waiting when the `queued` footer field is visible, excluding the entry held for editing, and, once the oldest has waited a minute, how long (`queued: 3, oldest waiting 21m`). Press F4 for visible
+the number waiting when the `queued` footer field is visible, excluding the entry held for editing, and, once the oldest has waited a minute, how long (`queued: 3, oldest waiting 21m`). Press F4 (configurable in `/input`) for visible
 **Edit**, **Remove**, **Steer**, and **Delivery** controls.
 Up/Down chooses an entry; `e` edits, `d` removes, `s` steers, and Esc closes without
 interrupting. Any other key closes the panel and acts as it would without it, so typing keeps its letters. Edit shows **Editing - won't send while you edit it**.
@@ -1686,7 +1715,7 @@ With the default `input.busy_delivery=after-turn`, messages and slash commands
 run in submission order after the current turn and cleanup finish, including
 after an interrupt; queued entries do not steer the active turn.
 
-For new busy composer prompts, press F4 then `m` to switch delivery persistently,
+For new busy composer prompts, press F4 (configurable in `/input`) then `m` to switch delivery persistently,
 or use `/set input.busy_delivery next-checkpoint`. **Next checkpoint** transfers
 the prompt to the active run through native steering, without cancelling current
 work. It waits for current tool work, including parallel tools and explicit
@@ -1711,7 +1740,7 @@ to after-turn delivery. Pasted text and same-batch typeahead cannot select a del
 action. Commands and shell lines retain their explicit routing and are never steered.
 Delivery actions never answer questions or approve tools.
 
-Changing delivery mode does not promote existing entries. F4 opens delivery controls
+Changing delivery mode does not promote existing entries. F4 (configurable in `/input`) opens delivery controls
 even with an empty queue, showing only the delivery mode then. `/input` and `/set` also edit/reset the preference; reset
 restores `after-turn`. Bare settings menus such as
 `/set` are the exception: they open during the turn (see "Settings and commands"). An unsubmitted draft stays
@@ -1850,13 +1879,22 @@ terminals keep Cmd shortcuts for their own menus:
 ### Option keys on macOS
 
 Pax asks the terminal to report modified keys, so Option+Enter (steer) works in
-Herdr, and in iTerm2 even with its default Option key setting. If Option+Enter
-still queues the message like Enter, the terminal is sending a plain Enter:
+Herdr, and in iTerm2 even with its default Option key setting because Enter has
+no composed character.
+
+Alt/Option letter bindings offered in `/input` (`alt-a`, `alt-q`, `alt-s`,
+`alt-n`, and word editing such as Option+B / Option+F / Option+Backspace) need
+the terminal to send Option as Meta/Alt. Without that setting, macOS composes a
+character such as `å` or `œ` instead of sending the shortcut to Pax:
 
 - Terminal.app: turn on Settings > Profiles > Keyboard > Use Option as Meta key.
-- tmux: tmux forwards Alt+Enter, but does not pass Pax's request on to the
-  outer terminal. Set that terminal to send Option as Alt, for example iTerm2's
-  Settings > Profiles > Keys > Left Option key: Esc+. Herdr needs no setup.
+- iTerm2: set Settings > Profiles > Keys > Left Option key to *Esc+*.
+- Ghostty: set `macos-option-as-alt = true` (or `left`).
+- kitty: set `macos_option_as_alt yes` (or `left`).
+- VS Code: set `terminal.integrated.macOptionIsMeta` to `true`.
+- tmux: tmux forwards Alt bindings, but does not pass Pax's request on to the
+  outer terminal. Configure the outer terminal to send Option as Alt as above.
+  Herdr needs no setup for Option+Enter.
 - For Shift+Enter (newline) inside tmux, add `set -g extended-keys on` to
   `~/.tmux.conf`. Without it, tmux sends Shift+Enter as Enter.
 
@@ -2090,6 +2128,30 @@ writes still print their summary and diff, which ends the line.
 `/set` previews the headers of both styles when you pick one, without result rows.
 The default is `detailed`, one line per call, except that file reads, searches, and listings
 share one.
+
+To keep each turn compact enough that your prompt stays visible above the final reply, run
+`/set display.transcript compact`. In `compact` mode, `display.transcript` owns the turn's
+process layout (overriding `display.tool_calls` and inline `display.tool_output` / `display.grep_lines`
+streaming):
+
+- Consecutive same-kind actions collapse to one line with brief previews (`Explored 2 files (...)`,
+  `Ran 3 commands (...)`, `Edited 1 file (...)`, `Called 1 MCP tool (...)` for provider-native MCP
+  calls, and `Called 2 tools (...)` for other function tools). The leading dot turns
+  green when all calls in the group succeed and red (with `· N failed` in the summary text) when
+  any call fails or is refused.
+- `run_code` wrapper headers stay hidden while nested sandbox calls render directly.
+- Thinking collapses to one line (`Thought for 15s (...)`, or `Thought (...)` on `/resume`), unless
+  `display.thinking` is off.
+- Intermediate assistant text emitted before tool calls and `edit_file`/`write_file` diffs fold into
+  the turn's process block, leaving strictly `prompt -> bounded process -> final reply`.
+- Turns with more than 7 process rows fold middle actions into `… N more actions (...) …`
+  (naming any failures inside the folded span).
+- In the interactive prompt, Ctrl+O expands the full chronological turn process (thinking,
+  intermediate text, tool headers, shell status and masked output clipped to `display.shell_lines`,
+  and syntax-highlighted diffs) and collapses it again. `/resume` replays saved turns in the same layout.
+
+`/set` previews both `full` and `compact` styles when you pick `display.transcript`. The default is
+`full`, which leaves existing `display.tool_calls` behavior unchanged.
 
 ### Streaming
 
@@ -2680,7 +2742,7 @@ on screen never answer it; the web UI can answer it meanwhile.
 
 Set `input.questions` to `composer`, in `/input` or with `/set`, to keep typing instead. A pending
 question then appears above the composer without taking focus, leaving your cursor, undo history,
-draft, and attachments intact. Press F2 to review its numbered choices; F2 or Esc returns to the
+draft, and attachments intact. Press F2 (configurable in `/input`) to review its numbered choices; pressing it again or Esc returns to the
 composer, and Ctrl+C while focused declines the request. A question from a session the terminal does
 not show, such as one the browser opened, waits until you show that session there with `/resume`;
 the web UI can answer it meanwhile.
@@ -2714,7 +2776,7 @@ A held call waits for your answer: the inline picker in the terminal, or an appr
 showing the command or the file change; the terminal prints the command (or a path too long for the
 picker) in full above it. A call held in a session the terminal does not show waits until the terminal
 shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
-instead: F2 focuses it before an option can authorize the call. Generic send, steering, queued
+instead: F2 (configurable in `/input`) focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
@@ -2725,8 +2787,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` and `browser` plugins holding their browser
+calls for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `auto` and `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -3588,7 +3650,8 @@ them as your prompts and compaction doesn't treat them as your requests. A note
 opens the history saying it ran in the other agent, and another closes it saying
 it continues in Pax, whose tools and instructions now apply. A Claude Code
 session keeps the name you or Claude Code gave it, and a Codex session the name
-in Codex's index.
+in Codex's index. The built-in `label_cross_model_history` plugin also tells the
+model that the imported answers are not its own, whichever model continues the session.
 
 A compaction summary Claude Code or Codex wrote is imported as a summary like
 the ones Pax's own compaction writes, so Pax's compaction later builds on it
@@ -4322,6 +4385,17 @@ Keenable's API. Every model gets these tools, including one with its own native
 search, since Pax turns on no provider search. See
 [PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
 
+`/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
+`snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium,
+as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
+Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
+and Playwright's Chromium; enabling without the extra prints the install command, and a
+missing Chromium is reported when the model loads the capability. It holds calls for
+approval outside `full` mode and in plan mode, refuses private and loopback addresses
+by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
+`block_private_addresses` settings. See
+[PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
+
 ### Plugins for one launch
 
 ```sh
@@ -4357,8 +4431,13 @@ see [Questions from the model](#questions-from-the-model). The built-in
 you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
 it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
 (`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
-it is used, requires a local Chrome or Chromium binary (returning an error on
+it is used, keeps that one browser for every prompt of the session, delegated
+and background tasks included, which share its tab one command at a time (closing it
+when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
 load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
+path: a file inside the workspace goes through, and one outside it asks first in every
+permission mode, since a page can send an uploaded file to any site it may reach.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
@@ -4380,6 +4459,14 @@ provider, and relies on argument repair and retries instead. A `NativeOutput` sc
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+The built-in `label_cross_model_history` plugin, harness
+[Label Cross Model History](../../../docs/harness/label-cross-model-history.md), tells the model when
+earlier answers in the conversation came from another model: after `/model` switches models mid-session,
+or in a session imported from Claude Code or Codex. It adds a short note to the conversation where that
+starts, leaving the earlier messages as they were so the cached prompt prefix doesn't move, and a
+conversation that stays on one model is sent exactly as without it. The same
+model on another of your accounts (`PROVIDER@PROFILE:NAME`) counts as the same model.
+`/plugins disable label_cross_model_history` turns it off.
 When a tool raises an exception, such as a plugin's tool hitting a bug or an MCP server
 dropping its connection, the model gets a failed tool result that names the tool and the
 exception type, and the turn goes on; see [Tool errors](../PLUGINS.md#tool-errors).
@@ -4398,10 +4485,10 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
-Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and `web_search` load on
-demand: the model sees one catalog line for each enabled one and loads its tools
-with `load_capability` when a task needs them; see
-[the built-in plugins](../PLUGINS.md#the-built-in-plugins).
+Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
+`web_search`, and the `cdp_browser` and `browser` plugins, load on demand: the model
+sees one catalog line for each enabled one and loads its tools with `load_capability`
+when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
 ### MCP servers: `/mcp`
 
@@ -4409,6 +4496,12 @@ with `load_capability` when a task needs them; see
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
+On Windows, a stdio server's command and the editor's program come from absolute
+`PATH` directories other than Pax's working directory, as for
+[hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
+is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
+servers working. A `.cmd` server runs through `cmd.exe`, which looks for the
+programs it starts in the server's working directory before `PATH`.
 `/mcp edit NAME` reopens the same form. `/mcp start NAME`, `stop NAME`,
 `restart NAME`, `status NAME`, `logs NAME [LINES]`, `auth NAME [logout]`,
 `remove NAME`, and `trust [status|accept|revoke]` manage servers, and `/mcp help`
@@ -4481,7 +4574,10 @@ Use `/plugins disable terminal_status` to turn them off. See
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
 pane. It reports Pax's state, session reference, model/token metadata, and
 conversation title under the agent name `pax` (`clai2` before this release),
-and lets herdr reopen the conversation after a herdr restart. Show the
+and lets herdr reopen the conversation after a herdr restart. It renames only
+unnamed single-pane tabs (where the tab label still matches its tab number) and
+restores the original label while it owns the tab; custom-named tabs keep their
+label while pane metadata still updates. Show the
 `$model`, `$tokens`, and `$context` metadata through your herdr sidebar's
 `[ui.sidebar.agents] rows`, not `rows_by_agent`, which herdr rejects for agents
 it does not detect itself.

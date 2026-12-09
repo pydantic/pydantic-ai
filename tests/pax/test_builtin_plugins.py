@@ -43,6 +43,7 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'label_cross_model_history',
     'refinement',
     'system_one',
     'detect_loops',
@@ -69,6 +70,7 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'browser',
     'web',
     'web_search',
     'sandbox',
@@ -76,6 +78,7 @@ CURATED = {
 }
 OPT_IN = {
     'aoe',
+    'browser',
     'cdp_browser',
     'day_ai',
     'github',
