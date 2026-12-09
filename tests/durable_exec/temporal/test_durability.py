@@ -368,7 +368,7 @@ _bounded_tool_active_by_workflow: dict[str, int] = {}
 _bounded_tool_peak_by_workflow: dict[str, int] = {}
 _BOUNDED_TOOL_WORKFLOWS = 4
 _BOUNDED_TOOL_CONCURRENCY = 2
-_bounded_tool_all_running = asyncio.Event()
+_bounded_tool_all_running = anyio.Event()
 
 
 def _bounded_tool_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -416,7 +416,7 @@ class BoundedToolDurableAgentWorkflow:
 async def test_max_tool_concurrency_temporal_replay(client: Client) -> None:
     """Each workflow gets an independent agent-level bound and replays deterministically."""
     global _bounded_tool_active, _bounded_tool_peak, _bounded_tool_all_running
-    _bounded_tool_all_running = asyncio.Event()
+    _bounded_tool_all_running = anyio.Event()
     _bounded_tool_active = 0
     _bounded_tool_peak = 0
     _bounded_tool_active_by_workflow.clear()
