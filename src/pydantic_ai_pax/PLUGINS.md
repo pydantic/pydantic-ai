@@ -5016,6 +5016,8 @@ requests, hooks, or telemetry.
 `/model settings` opens a searchable list of added models. Enter configures a
 model without changing the active model. Esc returns from settings to this list;
 Esc again closes it. `/model settings PROVIDER:NAME` opens that model directly.
+If it has not been added, Pax asks **Create model** or **Cancel**. Creating it saves it
+and opens its settings without changing the active model; **Cancel** or Esc leaves it unsaved.
 Tab completes added models.
 `Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with
