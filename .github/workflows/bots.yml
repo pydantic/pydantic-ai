@@ -793,7 +793,7 @@ jobs:
             Set verdict to APPROVE only after a complete review with no blocking findings.
             Set verdict to INCOMPLETE when review coverage is incomplete for another reason.
             Keep optional findings in comments with an Optional: prefix. Repository-rule violations are blocking.
-            Never put an optional finding in discussion: an approval with any discussion text fails the clean-approval gate, and the author can settle an inline optional finding only by resolving its thread.
+            Never put an optional finding in discussion: discussion has no thread, and the author settles an optional finding by resolving its inline thread.
             Each inline comment needs path, line, side (LEFT or RIGHT), and body.
             Put blocking feedback without a commentable line in discussion; otherwise use an empty string. With an APPROVE verdict, discussion is always an empty string.
             Do not duplicate earlier findings; assess them when choosing the verdict.
