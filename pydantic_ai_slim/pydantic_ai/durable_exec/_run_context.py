@@ -129,7 +129,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
     `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
     `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
     `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
-    attributes are carried. Reading any other field raises a `UserError` rather than returning its default
+    attributes are carried, plus, for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
     value, so a field that didn't cross the boundary can't be mistaken for real run state.
 
     `agent` and `root_capability` are re-attached from the worker's agent instance, `pending_messages`
