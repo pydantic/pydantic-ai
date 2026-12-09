@@ -43,11 +43,11 @@ Where each piece of a production deployment runs, and **who operates it**.
 ```mermaid
 flowchart TB
     accTitle: What a Pydantic AI deployment is made of, and who operates each piece
-    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover. In your infrastructure: your database holds each run's Conversation, and the durable engine's journal, which is either a database you already run or a server you operate depending on the engine, holds the finished steps your process replays after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
+    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover, with permissions, spend limits and sandboxes coming from the Harness rather than core. In your infrastructure: your database holds each run's Conversation, and the durable engine's journal, which is either a database you already run or a server you operate depending on the engine, holds the finished steps your process replays after a crash. Outside the process: a model provider or the Gateway answers model requests, which every deployment needs in some form, while Logfire or any OpenTelemetry backend receives traces and a sandbox or container host runs shell and file calls away from your machine, each of which you can do without.
     subgraph proc["Your process, whatever starts it"]
         entry["your web route,<br/>worker or job"]
         agent(["Agent.run()"])
-        caps["capabilities: tools, file and shell<br/>access, permissions, compaction,<br/>ModelFallback, SpendLimits"]:::capability
+        caps["capabilities: tools, file and shell<br/>access, permissions, compaction,<br/>ModelFallback, SpendLimits<br/>(permissions, spend limits and<br/>sandboxes are in the Harness)"]:::capability
         limits["UsageLimits,<br/>a run argument"]
     end
     subgraph infra["Your infrastructure"]
@@ -79,7 +79,7 @@ Everything in the first group is your own Python process, so it scales and fails
 | File and shell access | Your process, or a sandbox you point it at | [`LocalWorkspace`](workspace.md#supported-workspaces) is built in; the sandboxes, from Docker and a micro-VM to Modal and E2B, are in the Harness behind their own extras, and the container or account each one talks to is **yours** to run or pay for | [limiting what the agent can touch](#safety) |
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
-| Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
+| Conversation state | Your database | The database is **yours**; [`ConversationStore`](persistence.md#using-a-conversation-store) is built in, with SQLite, PostgreSQL and MongoDB backends in the Harness, or store the `Conversation` yourself | [keeping conversation state](#state) |
 | Surviving a crash mid-run | Your process, with snapshots or the engine's journal in your database or its own server | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine at all. A durable engine's library runs in **your** process, and its journal is either a database you already run or a server that is **yours** to run or to buy as that engine's own cloud; [when the process crashes](#crash) says which engine needs which | [when the process crashes](#crash) |
 | Cost and loop bounds | Your process | [`UsageLimits`][pydantic_ai.usage.UsageLimits] is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
@@ -87,8 +87,6 @@ Everything in the first group is your own Python process, so it scales and fails
 | Evals | Your test runs, and your process for [online evaluation](evals/online-evaluation.md) | Built in (`pydantic-evals`, included in `pydantic-ai`); the datasets and evaluators are **yours** | [testing and evaluating](#quality) |
 | Streaming to a frontend | Your ASGI app | The adapters are built in; the frontend is **yours** | [serving a frontend](#frontend) |
 | Where the process itself lives | Your infrastructure | **Yours** | [deploying it](#deploy) |
-
-The only **Pydantic-hosted** pieces here are [Logfire](logfire.md) and the [Gateway](gateway.md), both optional. Model providers and cloud sandboxes are hosted too, by other people.
 
 ## An end-to-end service {#end-to-end}
 
