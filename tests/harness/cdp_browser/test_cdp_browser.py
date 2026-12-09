@@ -1479,12 +1479,9 @@ class TestCDPBrowserProfile:
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """Chrome holds `lockfile` open without delete sharing, so removing it fails while Chrome runs."""
-        unlink = Path.unlink
 
         def held(self: Path, missing_ok: bool = False) -> None:
-            if self.name == 'lockfile':
-                raise PermissionError(self)
-            unlink(self, missing_ok=missing_ok)
+            raise PermissionError(self)
 
         monkeypatch.setattr(sys, 'platform', 'win32')
         monkeypatch.setattr(Path, 'unlink', held)
