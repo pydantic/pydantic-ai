@@ -172,7 +172,7 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
     for name, calls in SUBJECTS.items():
         for route in routes:
             marks: list[pytest.MarkDecorator] = []
-            if (known := KNOWN.get((name, route))) is not None:
+            if (known := KNOWN.get((name, route))) is not None:  # pragma: lax no cover
                 reason, raises = known
                 marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
             if route in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
