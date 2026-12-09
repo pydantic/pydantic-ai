@@ -4505,7 +4505,10 @@ async def test_a_callable_description_is_resolved_once_per_step():
 
 
 async def test_may_add_deferred_tools_is_decided_once_per_run():
-    """A tool added mid-run to a deferred instructions-only capability doesn't flip `may_add_deferred_tools`."""
+    """A tool added mid-run to a deferred instructions-only capability doesn't flip `may_add_deferred_tools`.
+
+    Not a VCR test: the flag is only visible on the model request parameters, which a recording doesn't expose.
+    """
     notes = Capability[None](id='notes', description='Notes.', instructions='Keep notes.', defer_loading=True)
     seen: list[bool] = []
 
