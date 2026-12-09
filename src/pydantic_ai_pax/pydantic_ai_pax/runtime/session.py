@@ -645,21 +645,25 @@ def personal_files_authority(
     return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in folders}}
 
 
-def _reaches_into(path: str, folder: Path) -> bool:
-    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
-    written = Path(path).expanduser()
-    # The workspace collapses `..` before following links, while `resolve` follows them first: check both readings.
-    normalized = Path(os.path.normpath(written))
-    candidates = [written, normalized]
-    for candidate in (written, normalized):
+def _readings(path: Path) -> list[Path]:
+    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead."""
+    # The workspace collapses `..` before following links, while `resolve` follows them first: keep both readings.
+    normalized = Path(os.path.normpath(path))
+    readings = [path, normalized]
+    for reading in (path, normalized):
         # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
         with suppress(OSError, RuntimeError):
-            candidates.append(candidate.resolve())
+            readings.append(reading.resolve())
+    return readings
+
+
+def _reaches_into(path: str, folder: Path) -> bool:
+    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
     # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
     # rejected is never beaten by a longer spelling of it.
     return any(
-        candidate.is_relative_to(folder) or PurePath(str(candidate).casefold()).is_relative_to(str(folder).casefold())
-        for candidate in candidates
+        reading.is_relative_to(folder) or PurePath(str(reading).casefold()).is_relative_to(str(folder).casefold())
+        for reading in _readings(Path(path).expanduser())
     )
 
 
@@ -709,14 +713,6 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     entries = output.decode('utf-8', errors='replace').split('\0')
     paths = [path for entry in entries if (path := entry.partition('\n')[2])]
     return ['.'] if returncode or len(paths) > _MAX_SUBMODULES else paths
-
-
-def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
-    resolved = None
-    with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
-    return resolved
 
 
 def untrusted_paths_authority(
@@ -777,7 +773,8 @@ def workspace_path_authority(
     )
     # An untrusted folder needs its untrusted paths only to cap your own files beside it.
     lowered = _untrusted_entries(untrusted, root) if authority != 'none' or personal else {}
-    caps = [cap for path in lowered if (cap := _resolved(root / path))]
+    # Each untrusted path caps every way the workspace may read it, as each of your own paths is checked every way.
+    caps = [cap for path in lowered for cap in _readings(root / path)]
     granted: dict[str, Authority] = {
         path: level
         for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
@@ -790,7 +787,7 @@ def workspace_path_authority(
 
 
 def _inside_any(path: str, caps: Sequence[Path]) -> bool:
-    """Whether `path`, as written or where its links lead, is in one of the resolved `caps`, whatever its case."""
+    """Whether `path`, in any way it can be read, is in one of `caps`, whatever its case."""
     return any(_reaches_into(path, cap) for cap in caps)
 
 

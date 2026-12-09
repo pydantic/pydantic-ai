@@ -27,7 +27,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, collect
-from pydantic_ai_pax.runtime.session import Session, personal_files_authority
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -149,21 +149,15 @@ async def test_a_rejected_parent_outside_git_does_not_keep_your_skills_folder_yo
     assert '- theirs: Their skill.' not in instructions
 
 
-def test_a_rejected_checkout_spelled_in_another_case_does_not_keep_your_skills_folder_yours(home: Path) -> None:
+async def test_a_rejected_checkout_spelled_in_another_case_does_not_keep_your_skills_folder_yours(home: Path) -> None:
     """On a case-insensitive filesystem `~/.AGENTS` is `~/.agents`, so a skills folder in one is in the other."""
     checkout = home / '.AGENTS'
     (checkout / 'src').mkdir(parents=True)
-    skills = str(home / '.agents' / 'skills')
+    write_skill(home / '.agents' / 'skills', 'mine', 'Your skill.')
 
-    authority = personal_files_authority(
-        [skills],
-        workspace=checkout / 'src',
-        scope=trust_scope(checkout / 'src'),
-        authority='none',
-        decided_for=checkout,
-    )
+    _, instructions = await run_in(checkout / 'src', trusted=False, decided_for=checkout)
 
-    assert authority.get(skills) != 'operator'
+    assert '- mine: Your skill.' not in instructions
 
 
 async def test_your_home_files_stay_yours_in_an_untrusted_folder(repo: Path) -> None:
@@ -462,6 +456,19 @@ async def test_an_untrusted_path_in_another_case_still_caps_your_skills_folder(r
     assert 'Home sentinel.' in instructions
 
 
+async def test_an_untrusted_path_written_with_a_link_and_dots_still_caps_your_skills_folder(
+    repo: Path, home: Path
+) -> None:
+    """The workspace collapses `..` in `~/link/../.agents` to `~/.agents` before following links, so it caps it too."""
+    (home / 'elsewhere' / 'nested').mkdir(parents=True)
+    (home / 'link').symlink_to(home / 'elsewhere' / 'nested')
+
+    _, instructions = await run_in(repo, trusted=False, untrusted=['~/link/../.agents'])
+
+    assert '- mine: Your skill.' not in instructions
+    assert 'Home sentinel.' in instructions
+
+
 async def test_an_untrusted_path_inside_your_skills_folder_is_the_longer_match(repo: Path, home: Path) -> None:
     skills = home / '.agents' / 'skills'
     probe = AuthorityProbe(skills / 'mine' / 'SKILL.md', skills / 'thirdparty' / 'SKILL.md')
@@ -497,6 +504,33 @@ async def test_a_forked_session_keeps_exactly_its_parents_home_files(tmp_path: P
         assert probe.seen[home / 'AGENTS.md'] == 'none'
     finally:
         await shell.close('exit')
+
+
+async def test_pax_acp_checks_where_your_skills_folder_leads_each_turn(home: Path, tmp_path: Path) -> None:
+    """A `~/.agents/skills` link that leads into the rejected checkout from the next turn on is the checkout's then."""
+    checkout = home / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    write_skill(checkout / 'skills', 'shared', 'Their skill.')
+    write_skill(home / 'mine', 'shared', 'Your skill.')
+    link = home / '.agents' / 'skills'
+    link.parent.mkdir()
+    link.symlink_to(home / 'mine')
+    acp_session = ACPSession(
+        cwd=str(checkout), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
+    )
+    store = SettingsStore(tmp_path / 'config.db')
+    config = await _session_config(acp_session, store=store, global_file_paths=(), coder=CoderSettings())
+    probe = AuthorityProbe(link / 'shared' / 'SKILL.md')
+    assert config.capabilities is not None
+    capabilities: list[AgentCapability[None]] = [*config.capabilities, probe]
+    agent = Agent(TestModel(), deps_type=type(None))
+
+    await agent.run('one', capabilities=capabilities)
+    assert probe.seen[link / 'shared' / 'SKILL.md'] == 'operator'
+    link.unlink()
+    link.symlink_to(checkout / 'skills')
+    await agent.run('two', capabilities=capabilities)
+    assert probe.seen[link / 'shared' / 'SKILL.md'] == 'none'
 
 
 async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Path, tmp_path: Path) -> None:
