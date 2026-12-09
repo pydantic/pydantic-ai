@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
@@ -37,19 +39,22 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.computer_use import Click, Point, Region
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    Authority,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     SupportsFilesystem,
+    Workspace,
     WorkspaceCommand,
     WorkspaceRef,
     WorkspaceUnavailableError,
@@ -63,9 +68,15 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
+from pydantic_ai_pax.builtin_plugins.sandbox import (
+    SANDBOX_AUTHORITY,
+    SandboxPlugin,
+    history_sandbox,
+)
+from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
@@ -89,6 +100,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     seed,
     snapshot,
 )
+from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import SandboxTrustStore
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
 from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -98,13 +110,18 @@ from pydantic_ai_pax.plugins import (
     LoadedPlugin,
     PluginHost,
     SessionEnd,
+    SessionStart,
     Transcript,
     collect,
     load_plugin,
 )
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
+from pydantic_ai_pax.runtime.session import ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -328,12 +345,14 @@ def load(
     *,
     terminal: bool = False,
     settings: Mapping[str, JsonValue] | None = None,
+    database: Path | None = None,
 ) -> LoadedPlugin[None]:
     """The plugin on a host whose Pax `settings` (a test may change them) default to `/permissions full`."""
     host = PluginHost[None](
         name='sandbox',
         console=Console(file=io.StringIO(), force_terminal=terminal),
         settings={},
+        settings_database=database,
         conversation=conversation or Transcript(),
         workspace=lambda: directory,
         setting=(settings or {PERMISSIONS_SETTING: 'full'}).__getitem__,
@@ -586,15 +605,19 @@ class TestCommand:
         with pytest.raises(ValueError, match=r'^Add your Fake key in /keys\.$'):
             await plugin_of(load(checkout)).command(['fake'])
 
-    @pytest.mark.parametrize('args', [['nope'], ['fake', 'extra']])
+    @pytest.mark.parametrize(
+        'args', [['nope'], ['fake', 'extra'], ['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']]
+    )
     async def test_usage(self, checkout: Path, provider: FakeProvider, args: list[str]) -> None:
-        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| delete\]$'):
+        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
             await plugin_of(load(checkout)).command(args)
 
     def test_complete(self, checkout: Path, provider: FakeProvider) -> None:
         plugin = plugin_of(load(checkout))
-        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'delete']
+        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'bubblewrap', 'delete']
         assert list(plugin.complete(['fake', ''])) == []
+        assert list(plugin.complete(['bubblewrap', ''])) == ['on', 'off']
+        assert list(plugin.complete(['bubblewrap', 'on', ''])) == []
 
     def test_complete_offers_the_shipped_providers(self, checkout: Path) -> None:
         assert list(plugin_of(load(checkout)).complete([])) == [
@@ -607,6 +630,7 @@ class TestCommand:
             'render',
             'sprites',
             'kubernetes',
+            'bubblewrap',
             'delete',
         ]
 
@@ -914,6 +938,32 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
     result = await fork.prompt('in the background')
     assert working_dirs[-1] == str(provider.folder(WorkspaceRef(provider='fake', id='sbx-1')))
     assert result.response.workspace_ref == WorkspaceRef(provider='fake', id='sbx-1')
+
+
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: FakeProvider) -> None:
+    """`coder`'s `report_stale_files` reads a sandboxed conversation's files in the sandbox, not the checkout."""
+    from tests.pax.test_coder_plugin import coder_capabilities, notices, reads_then_answers
+
+    loaded = load(checkout)
+    agent = Agent(reads_then_answers(ToolCallPart('read_file', {'path': 'README.md'})), deps_type=type(None))
+    plugins = [*coder_capabilities(report_stale_files=True), *loaded.capabilities]
+    session = Session(agent, deps=None, plugins=plugins, workspace=checkout)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('read the readme')
+    # An edit to the launch directory's copy is not the file the model read.
+    await anyio.Path(checkout / 'README.md').write_text('edited on the host\n')
+    await session.prompt('and now?')
+    readme = anyio.Path(provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))) / 'README.md'
+    await readme.write_text('edited in the sandbox\n')
+    await session.prompt('and now?')
+    changed = (
+        'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of '
+        'date. Read them again before relying on them or editing them:\n- `README.md`'
+    )
+    # The first exchange is the sandbox's own note; each prompt then reads and answers.
+    assert notices(session.messages) == [[], [], [], [], [], [changed], []]
 
 
 def sandboxed_shell(
@@ -1585,6 +1635,39 @@ def test_the_credential_helper(tmp_path: Path, gh_token: str | None) -> None:
     env = {'HOME': str(home), 'PATH': os.environ['PATH'], **({} if gh_token is None else {'GH_TOKEN': gh_token})}
     result = subprocess.run(['sh', '-c', f'{helper} get'], env=env, capture_output=True, text=True, check=True)
     assert result.stdout == f'username=x-access-token\npassword={gh_token or "gho_saved"}\n'
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_the_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path, provider: FakeProvider, trusted: bool, authority: Authority
+) -> None:
+    """The sandbox holds a copy of the folder, so its files reach the model framed as the folder's trust says."""
+    seen: list[Authority] = []
+    requests: list[list[ModelMessage]] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    repo = RepoContext[None](walk_up='repo_root')
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe(), repo], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    (provider.folder(WorkspaceRef(provider='fake', id='sbx-1')) / 'AGENTS.md').write_text('Use tabs.', encoding='utf-8')
+    await session.prompt('go')
+
+    assert seen == [authority]
+    sent = ' '.join(m.instructions or '' for m in requests[0] if isinstance(m, ModelRequest))
+    # Untrusted, the file is named but not loaded; trusted, its text is in the instructions.
+    assert ('Use tabs.' in sent) is trusted
+    assert ("because it isn't from the operator: `AGENTS.md`" in sent) is not trusted
 
 
 async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: Path, provider: FakeProvider) -> None:
@@ -2540,7 +2623,8 @@ class TestLocal:
         assert computer_use_command.name == 'computer-use'
         assert command.description == (
             'Run a new conversation in a sandbox (local smol, local boxlite, e2b, boxd, daytona, opensandbox, modal, '
-            'render, sprites, kubernetes; local ones run a VM on this machine), or show where it runs'
+            "render, sprites, kubernetes; local ones run a VM on this machine), wrap this folder's commands in "
+            'bubblewrap on Linux, or show where it runs'
         )
         assert await plugin.command([]) == (
             'This conversation runs on this machine. /sandbox local smol or /sandbox local boxlite or /sandbox e2b or '
@@ -3047,3 +3131,384 @@ async def test_provider_reopen_desktop_wiring(
     # Only these can't add a desktop to a running sandbox, so `/computer-use on` asks for a new one.
     assert prov.desktop_at_create is (prov.name in {'e2b', 'modal', 'local boxlite'}), prov.name
     await prov.close(backend)
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_a_shell_line_s_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path,
+    provider: FakeProvider,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted: bool,
+    authority: Authority,
+) -> None:
+    """A `!` line runs in the same sandbox workspace as the agent's commands, with the same trust."""
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    await plugin_of(loaded).command(['fake'])
+    seen: list[Authority] = []
+
+    async def run(command: str, *, place: ShellLineWorkspace, **kwargs: object) -> None:
+        seen.append(await Workspace(place.workspace).authority_of('AGENTS.md'))
+
+    monkeypatch.setattr(session_runtime, 'run_workspace_command', run)
+    for line in ('!pwd', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert seen == [authority]
+
+
+@pytest.mark.parametrize(
+    ('started', 'resumed', 'authority'),
+    [(False, True, 'none'), (True, False, 'none'), (True, True, 'operator'), (False, False, 'none')],
+)
+async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
+    checkout: Path, provider: FakeProvider, started: bool, resumed: bool, authority: Authority
+) -> None:
+    """A sandbox conversation run from an untrusted clone stays untrusted when resumed from a trusted repo."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=started)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=resumed)
+    await session.prompt('again')
+
+    assert seen == [('operator' if started else 'none'), authority]
+
+
+async def test_a_computer_use_record_carries_the_trust_the_sandbox_is_held_to(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """`/compact` can keep this response and drop every one that recorded the trust, so it records it too."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    loaded.host.conversation = session
+    await plugin_of(loaded).computer_use_command(['on'])
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+
+    await plugin_of(loaded).computer_use_command(['off'])
+
+    last = session.messages[-1]
+    assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: False, SANDBOX_AUTHORITY: 'none'}
+
+
+async def test_a_fresh_process_resuming_the_history_reads_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """A plugin that holds nothing in memory still reads the recorded trust from the history it resumes."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    first = load(checkout)
+    first_session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=first.capabilities,
+        workspace=checkout,
+    )
+    first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    first.host.conversation = first_session
+    await plugin_of(first).command(['fake'])
+    await first_session.prompt('go')
+
+    resumed = load(checkout)
+    session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=[*resumed.capabilities, Probe()],
+        workspace=checkout,
+    )
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    session.replace_messages(first_session.messages)
+    resumed.host.conversation = session
+    await session.prompt('again')
+
+    assert seen == ['none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """The trust a sandbox ran with is kept beside the history, so rewinding past that run can't undo it."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    started = len(session.messages)
+    await session.prompt('go')
+    # Rewind to before the run, which drops the response that recorded the trust, then trust the folder.
+    session.replace_messages(session.messages[:started])
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await session.prompt('again')
+
+    assert seen == ['none', 'none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+@pytest.mark.parametrize('ending', ['responded', 'failed', 'failed after a shell line'])
+async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, ending: str
+) -> None:
+    """The lowest trust is saved beside the history when a run starts, so a rewind and a restart can't raise it.
+
+    A run that fails before the model responds records nothing in the history, but its trust is saved all the same,
+    as is the trust a `!` line held the sandbox to before the folder was trusted.
+    """
+    database = tmp_path / 'settings.db'
+    session, plugin, _ = trust_session(
+        checkout, database, trusted=False, stream=_respond if ending == 'responded' else _fail
+    )
+    await plugin.command(['fake'])
+    started = len(session.messages)
+    if ending == 'failed after a shell line':
+        # A `!` line held the sandbox to the untrusted folder's trust, then the user trusted the folder.
+        ref = history_sandbox(session.messages)
+        assert ref is not None
+        plugin.sandbox(ref).hold('none')
+        session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    if ending == 'responded':
+        await session.prompt('go')
+    else:
+        with pytest.raises(RuntimeError, match='failed'):
+            await session.prompt('go')
+        assert not any(isinstance(m, ModelResponse) for m in session.messages[started:])
+
+    assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
+
+
+async def _respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'done'
+
+
+async def _fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise RuntimeError('failed')
+    yield  # pragma: no cover
+
+
+def trust_session(
+    checkout: Path,
+    database: Path | None,
+    *,
+    trusted: bool,
+    messages: list[ModelMessage] | None = None,
+    stream: StreamFunctionDef = _respond,
+) -> tuple[Session[None, str], SandboxPlugin, list[Authority]]:
+    """A session in `checkout` with the sandbox plugin loaded on `database`, and the trust each run's workspace had."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    loaded = load(checkout, database=database)
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    session.replace_messages(messages or [])
+    loaded.host.conversation = session
+    return session, plugin_of(loaded), seen
+
+
+async def _trusted_run(checkout: Path, messages: list[ModelMessage], database: Path | None) -> list[Authority]:
+    """The trust a run sees from a trusted `checkout`, after a fresh Pax loads with `messages` and `database`."""
+    session, plugin, seen = trust_session(checkout, database, trusted=True, messages=messages)
+    await plugin.on_session_start(SessionStart(agent=session.agent))
+    await session.prompt('again')
+    return seen
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can_remove_it(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A history from a build that saved no trust has it saved when it is resumed, before it can be rewound."""
+    older_session, older, _ = trust_session(checkout, None, trusted=False)
+    await older.command(['fake'])
+    started = len(older_session.messages)
+    await older_session.prompt('go')
+
+    database = tmp_path / 'settings.db'
+    resumed = load(checkout, database=database)
+    resumed.host.conversation = Transcript(messages=older_session.messages)
+    await plugin_of(resumed).on_session_start(SessionStart(agent=older_session.agent))
+
+    assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_a_recorded_trust_that_could_not_be_saved_on_resume_survives_a_rewind(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A failed save on resume keeps the history's trust for the next save, so rewinding past it can't raise it."""
+    older_session, older, _ = trust_session(checkout, None, trusted=False)
+    agent = older_session.agent
+    await older.command(['fake'])
+    started = len(older_session.messages)
+    await older_session.prompt('go')
+
+    database = tmp_path / 'settings.db'
+    (tmp_path / 'sessions.db').mkdir()
+    resumed = load(checkout, database=database)
+    resumed.host.conversation = Transcript(messages=older_session.messages)
+    await plugin_of(resumed).on_session_start(SessionStart(agent=agent))
+    (tmp_path / 'sessions.db').rmdir()
+    rewound = Session(agent, deps=None, plugins=resumed.capabilities, workspace=checkout)
+    rewound.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    rewound.replace_messages(older_session.messages[:started])
+    resumed.host.conversation = rewound
+    await rewound.prompt('again')
+
+    assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, trusted: bool
+) -> None:
+    """A failing `sessions.db` stops the run before the model, but not the plugin load or the session start.
+
+    The unknown trust is never saved or recorded as if a run had it: once the database answers, runs get what it says.
+    """
+    (tmp_path / 'sessions.db').mkdir()
+    session, plugin, seen = trust_session(checkout, tmp_path / 'settings.db', trusted=trusted)
+    await plugin.command(['fake'])
+    started = len(session.messages)
+    await plugin.on_session_start(SessionStart(agent=session.agent))
+    with pytest.raises(UserError, match="Could not read or save this sandbox's trust"):
+        await session.prompt('go')
+
+    (tmp_path / 'sessions.db').rmdir()
+    # Trusting the folder now can't raise the trust the failed save was for.
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await session.prompt('again')
+    await session.prompt('once more')
+    # Rewound past every run, so only `sessions.db` can say what trust they had.
+    restarted, plugin, restarted_seen = trust_session(
+        checkout, tmp_path / 'settings.db', trusted=True, messages=session.messages[:started]
+    )
+    await plugin.on_session_start(SessionStart(agent=restarted.agent))
+    await restarted.prompt('after a restart')
+    seen += restarted_seen
+
+    expected: Authority = 'operator' if trusted else 'none'
+    # The run that finds the database again had its workspace attached while its trust was still unknown.
+    assert seen == ['none', expected, expected]
+
+
+@pytest.mark.parametrize('existing', [False, True])
+async def test_trusted_sandbox_runs_save_nothing(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, existing: bool
+) -> None:
+    """Only a lowered trust is saved: a session that never ran a sandbox untrusted makes no `sessions.db` or table."""
+    if existing:
+        (tmp_path / 'sessions.db').touch()
+    loaded = load(checkout)
+    loaded.host.conversation = transcript = Transcript()
+    await plugin_of(loaded).command(['fake'])
+
+    assert await _trusted_run(checkout, transcript.messages, tmp_path / 'settings.db') == ['operator']
+    assert (tmp_path / 'sessions.db').exists() == existing
+    assert not existing or (tmp_path / 'sessions.db').stat().st_size == 0
+
+
+@pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
+@pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
+async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
+    checkout: Path, provider: FakeProvider, recorded: object
+) -> None:
+    """A hand-edited saved session can't crash the run or raise the trust with an unhashable or unknown value."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    edited = ModelResponse(parts=[TextPart('ok')], workspace_ref=ref, metadata={SANDBOX_AUTHORITY: recorded})
+    session.replace_messages([*session.messages, edited])
+    await session.prompt('again')
+
+    assert seen == ['operator', 'operator']
+
+
+@pytest.mark.parametrize('stored', [-1, 3, 'operator'])
+async def test_a_saved_trust_that_is_not_a_level_stops_the_run(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, stored: object
+) -> None:
+    """A hand-edited `sessions.db` can't grant trust: a value that isn't a level stops the run."""
+    session, plugin, _ = trust_session(checkout, tmp_path / 'settings.db', trusted=True)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    with closing(sqlite3.connect(tmp_path / 'sessions.db')) as connection, connection:
+        connection.execute('UPDATE pax_sandbox_trust SET level = ?', (stored,))
+    with pytest.raises(UserError, match='is not a trust level'):
+        await session.prompt('again')
+
+
+async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A workspace attached before another session saved a lower trust isn't run with: the next run gets the lower one."""
+    session, plugin, seen = trust_session(checkout, tmp_path / 'settings.db', trusted=True)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    with pytest.raises(UserError, match='Another session lowered'):
+        await session.prompt('again')
+    assert plugin.sandbox(ref).hold() == 'none'
+    await session.prompt('once more')
+    assert seen[0] == 'operator' and seen[-1] == 'none'

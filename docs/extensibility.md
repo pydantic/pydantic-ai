@@ -34,7 +34,7 @@ To make a capability installable and usable in [agent specs](agent-spec.md):
 
 4. **Registration** — users pass custom capability types via `custom_capability_types`, or say where to find them with a [`CapabilityNamespace`](agent-spec.md#custom-capabilities-in-specs), on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file].
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: my_package is your own package" lint="skip"}
 from pydantic_ai import Agent
 
 from my_package import MyCapability
