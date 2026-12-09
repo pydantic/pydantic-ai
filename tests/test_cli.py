@@ -2043,16 +2043,24 @@ async def test_agent_to_cli_keeps_clai(mocker: MockerFixture, monkeypatch: pytes
     assert kwargs.items() <= mock_run_chat.call_args.kwargs.items()
 
 
-@pytest.mark.parametrize('wrap', [False, True])
-async def test_agent_to_cli_keeps_clai_with_overridden_capabilities(
-    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, wrap: bool
+@pytest.mark.parametrize(
+    'wrap, override',
+    [
+        (False, {'capabilities': []}),
+        (True, {'capabilities': []}),
+        (False, {'model': 'test'}),
+        (False, {'model_settings': {'temperature': 0}}),
+    ],
+)
+async def test_agent_to_cli_keeps_clai_while_overridden(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, wrap: bool, override: dict[str, Any]
 ):
-    """Pax reads the agent's own capabilities, so an override (such as a sandbox) keeps the `clai` chat."""
+    """Pax reads the agent's own model and capabilities, so an active override keeps the `clai` chat."""
     pax = types.ModuleType('pydantic_ai_pax')
     pax.__getattr__ = _pax_unused
     monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', pax)
     mock_run_chat = mocker.patch('pydantic_ai._cli.run_chat')
     agent = Agent(TestModel())
-    with agent.override(capabilities=[]):
+    with agent.override(**override):
         await (WrapperAgent(agent) if wrap else agent).to_cli()
     mock_run_chat.assert_awaited_once()

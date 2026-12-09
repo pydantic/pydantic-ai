@@ -4539,8 +4539,25 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """The root capability of the agent, containing all registered capabilities."""
         return self._root_capability
 
-    def _capabilities_overridden(self) -> bool:
-        return self._override_root_capability.get() is not None
+    def _overridden(self) -> bool:
+        return any(
+            var.get() is not None
+            for var in (
+                self._override_name,
+                self._override_deps,
+                self._override_model,
+                self._override_toolsets,
+                self._override_tools,
+                self._override_native_tools,
+                self._override_instructions,
+                self._override_metadata,
+                self._override_model_settings,
+                self._override_output_retries,
+                self._override_tool_retries,
+                self._override_workspace,
+                self._override_root_capability,
+            )
+        )
 
     @property
     def toolsets(self) -> Sequence[AbstractToolset[AgentDepsT]]:
