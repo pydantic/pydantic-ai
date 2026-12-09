@@ -98,7 +98,8 @@ class CompactionThreshold(AbstractCapability[Any]):
     """One-off: an agent compacts past one threshold, so the id is fixed by default.
 
     Two of them resolve to the later one via [`combine`][pydantic_ai.capabilities.AbstractCapability.combine],
-    which replaces the earlier one whole, as `fraction` and `tokens` can't both be set.
+    which replaces the earlier one whole, as `fraction` and `tokens` can't both be set. One with a `handler` is
+    that handler's own threshold, so it has no default id, and the agent keeps it next to another threshold.
     """
 
     _warned_unknown_window: bool = field(default=False, init=False, repr=False, compare=False)
@@ -117,6 +118,8 @@ class CompactionThreshold(AbstractCapability[Any]):
             raise UserError('`CompactionThreshold.context_window` only applies to `fraction`, not `tokens`.')
         if self.fallback and self.handler is None:
             raise UserError('`CompactionThreshold.fallback` only applies with a `handler`.')
+        if self.handler is not None and self.id == 'compaction_threshold':
+            self.id = None
 
     @classmethod
     def from_spec(

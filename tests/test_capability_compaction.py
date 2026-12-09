@@ -984,11 +984,17 @@ async def test_a_request_for_a_combined_capability_is_served_by_its_children():
 
 
 async def test_a_scoped_threshold_requests_compaction_by_its_handler():
+    """A threshold with a handler has no default id, so a threshold for any capability doesn't replace it."""
     asked: list[str] = []
     handler = Ordered('handler', asked)
     agent = Agent(
         FunctionModel(_done),
-        capabilities=[CompactionThreshold(tokens=1, handler=handler), Ordered('first', asked), handler],
+        capabilities=[
+            CompactionThreshold(tokens=1, handler=handler),
+            CompactionThreshold(tokens=1_000_000),
+            Ordered('first', asked),
+            handler,
+        ],
     )
     result = await agent.run('hi', message_history=[ModelRequest(parts=[UserPromptPart('earlier')]), _reply_ok()])
     assert asked == ['handler']

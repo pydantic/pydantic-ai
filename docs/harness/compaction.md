@@ -84,8 +84,27 @@ agent = Agent(
 
 A `'manual'` compaction is yours to see fail: a summary that fails raises, and one that [isn't smaller](#a-summary-that-isnt-smaller) is applied anyway. On any other reason, `'model_requested'` included, so a model asking through [`CompactOnRequest`](#compactonrequest-let-the-model-choose-the-moment) doesn't fail its run, the strategy records the failure on its [span](#tracing) and leaves the request to the next capability, or sends it uncompacted. `ClampOversizedMessages` is the exception to all of this: it clamps on its own per-*part* trigger (`max_part_tokens` / `max_part_chars`) before each request, since its failure is one oversized part, not a large total.
 
+A threshold can name the strategy it's for. With `handler=`, only that strategy compacts past it, so a cheap tier can clear old tool results at 70% while a summarizer on the same agent still waits for its own threshold. A threshold with a `handler` has no default `id`, so it stays next to the agent's other `CompactionThreshold`; `fallback=True` lets the other strategies compact when the handler has nothing to do. A strategy that a `FallbackCompaction` or `TieredCompaction` holds isn't one of the run's capabilities, so name the chain. See [requesting compaction](../capabilities/compaction.md#requesting-compaction) for how scoped requests merge.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai_harness import ClearToolResults, SummarizingCompaction
+
+clear = ClearToolResults()
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[
+        CompactionThreshold(fraction=0.7, handler=clear),
+        CompactionThreshold(fraction=0.9),
+        clear,
+        SummarizingCompaction(keep_messages=20),
+    ],
+)
+```
+
 !!! warning "Upgrading: strategies no longer take triggers"
-    `max_messages`, `max_tokens` and `max_fraction` on a strategy, and `context_window` and `fallback_context_window` on one that has no `target_fraction`, raise a `TypeError`. Add a `CompactionThreshold` next to the strategy instead: `ClearToolResults(max_fraction=0.7)` becomes `CompactionThreshold(fraction=0.7), ClearToolResults()`, and `max_tokens=N` becomes `CompactionThreshold(tokens=N)`. Pydantic AI has no message-count trigger, so replace `max_messages` with a token or fraction threshold. `DeduplicateFileReads`, which ran on every request without a trigger, now runs when compaction is requested. `SummarizingCompaction` no longer takes `preserve_first_user_message`: [its summary](#summarizingcompaction-compress-do-not-discard) carries the user's original request. The `CompactionStrategy` and `SupportsFocus` protocols were removed: a strategy is a capability that compacts in its [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook and reads the focus from `CompactionRequest.focus`. Importing either raises an `ImportError` saying so. `ReportContextUsage` registered after a strategy used to measure the history that strategy had compacted, since both ran before the request; compaction now runs in core's compaction step, after it, so a reading taken when compaction runs is the size before compaction. Pass [`measure_after_compaction=True`](#reporting-usage-reportcontextusage) to also measure the compacted history.
+    `max_messages`, `max_tokens` and `max_fraction` on a strategy, and `context_window` and `fallback_context_window` on one that has no `target_fraction`, raise a `TypeError`. Add a `CompactionThreshold` next to the strategy instead: `ClearToolResults(max_fraction=0.7)` becomes `clear = ClearToolResults()` with `CompactionThreshold(fraction=0.7, handler=clear)`, so only it compacts there, as before, and `max_tokens=N` becomes `CompactionThreshold(tokens=N)`. Pydantic AI has no message-count trigger, so replace `max_messages` with a token or fraction threshold. `DeduplicateFileReads`, which ran on every request without a trigger, now runs when compaction is requested. `SummarizingCompaction` no longer takes `preserve_first_user_message`: [its summary](#summarizingcompaction-compress-do-not-discard) carries the user's original request. The `CompactionStrategy` and `SupportsFocus` protocols were removed: a strategy is a capability that compacts in its [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook and reads the focus from `CompactionRequest.focus`. Importing either raises an `ImportError` saying so. `ReportContextUsage` registered after a strategy used to measure the history that strategy had compacted, since both ran before the request; compaction now runs in core's compaction step, after it, so a reading taken when compaction runs is the size before compaction. Pass [`measure_after_compaction=True`](#reporting-usage-reportcontextusage) to also measure the compacted history.
 
 Without a `tokenizer`, history that provider usage doesn't cover is measured with a text estimate of about 4 characters per token for English-like prose. Non-ASCII text, emoji, base64-like runs, and compact JSON count as denser. The estimate errs high on dense content, since an undercount can send a request over the context window, but some scripts, such as Hebrew, Thai, and Indic scripts, can still use more tokens than it counts; pass a `tokenizer` if your history is mostly in one of them. The same estimate measures `keep_tokens`, `target_tokens`, `max_part_tokens`, `ToolOutputLimits(over_tokens=True)` bands and the `compaction.tokens_*` span attributes.
 
