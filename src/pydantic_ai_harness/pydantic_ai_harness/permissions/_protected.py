@@ -438,7 +438,7 @@ async def command_locations(
     """
     if posix and _only_reads(command):
         return []
-    if _matches_dots(command):
+    if _matches_dots(command, posix=posix):
         return None
     paths = workspace.paths
     words = _words(command, posix=posix)
@@ -579,20 +579,26 @@ def _names_a_dot(location: str, *, posix: bool) -> bool:
     )
 
 
-_DOT_QUALIFIER = re.compile(r'\([^()D\s]*D[^()\s]*\)')
-"""A zsh glob qualifier with `D`, which lets every wildcard of its pattern match a leading `.`, not only its own."""
-
 _PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IGNORECASE)
 """PowerShell's provider prefix, as in `FileSystem::C:\\x`, which names the same file as the bare path."""
 
 
-def _matches_dots(command: str) -> bool:
+def _matches_dots(command: str, *, posix: bool) -> bool:
     """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
 
     A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
     """
     folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
-    return any(option in folded for option in _DOT_OPTIONS) or _DOT_QUALIFIER.search(command) is not None
+    if any(option in folded for option in _DOT_OPTIONS):
+        return True
+    words = _words(command, posix=posix)
+    return words is None or any(_has_dot_qualifier(word) for word in words)
+
+
+def _has_dot_qualifier(word: str) -> bool:
+    """Whether `word` is a pattern that ends in a zsh glob qualifier with `D`, as `*(D)` does."""
+    start = next((start for start, end in _paren_closes(word).items() if end == len(word) - 1), None)
+    return start is not None and 'D' in word[start:] and any(char in word[:start] for char in '*?[')
 
 
 _PWD = re.compile(r'\$(?:PWD\b|\{PWD\})')

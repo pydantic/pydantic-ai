@@ -1690,6 +1690,10 @@ class TestProtectedCommandWords:
             'echo $((2*(3+4)))',
             'touch notes(1).txt',
             'git commit -m "(wip)"',
+            'git commit -m "Fix (Docs)"',
+            "git commit -m 'Bump deps (DX)'",
+            "sqlite3 app.db 'SELECT max(ID) FROM t'",
+            'python -c "df.groupby(Date)"',
             "touch '*(draft'",
         ]
         assert await _held(*map(_command, commands)) == []
