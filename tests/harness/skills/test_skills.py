@@ -267,6 +267,26 @@ class TestSkills:
 
         assert run.instructions == _catalog('- alpha: Help with the task.')
 
+    async def test_run_level_skills_keep_a_lowered_librarys_authority(self, tmp_path: Path) -> None:
+        """A library lowered with `with_authority` isn't promoted to the application's voice by being combined.
+
+        Combining builds one `Skills` from the first library, so without core lowering it to the least trusted
+        one, a loaded vendor skill's instructions were stated as the application's.
+        """
+        _write_skill(tmp_path / 'trusted', 'alpha')
+        _write_skill(tmp_path / 'vendor', 'beta')
+        run = _Run()
+        agent: Agent[None, str] = Agent(_model(run, 'beta'))
+
+        await agent.run(
+            'go',
+            capabilities=[Skills('trusted'), Skills('vendor').with_authority('none')],
+            workspace=LocalWorkspaceBackend(tmp_path),
+        )
+
+        # Stated as the application's, a loaded skill's instructions come in a `<pyai:context>` statement.
+        assert run.loaded is None
+
     async def test_two_libraries_sharing_a_skill_name_collide(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'first', 'shared', description='First.')
         _write_skill(tmp_path / 'second', 'shared', description='Second.')

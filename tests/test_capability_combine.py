@@ -1310,6 +1310,39 @@ async def test_two_capabilities_supplied_for_one_run_merge_like_two_on_the_agent
     assert seen == snapshot([[WebSearchTool(search_context_size='low', max_uses=3)]])
 
 
+@pytest.mark.parametrize('level', ['agent', 'run'])
+async def test_combining_keeps_the_lowest_authority_of_what_it_merged(level: str) -> None:
+    """A `combine` that builds its result from the first capability doesn't carry over another's lowered authority.
+
+    Core lowers the result to the least trusted capability it merged, so a library lowered with `with_authority`
+    isn't promoted by being combined with a trusted one.
+    """
+
+    @dataclass
+    class Library(AbstractCapability[Any]):
+        id: str | None = 'library'
+        names: tuple[str, ...] = ()
+
+        @classmethod
+        def combine(cls, capabilities: Sequence[AbstractCapability[Any]]) -> AbstractCapability[Any]:
+            names = [name for capability in capabilities for name in cast(Library, capability).names]
+            return Library(names=tuple(names))
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            seen.append((self.names, self._effective_authority))
+            return self
+
+    seen: list[tuple[tuple[str, ...], str]] = []
+    libraries = [Library(names=('trusted',)), Library(names=('vendor',)).with_authority('none')]
+
+    if level == 'agent':
+        await Agent(TestModel(call_tools=[]), capabilities=libraries).run('hi')
+    else:
+        await Agent(TestModel(call_tools=[])).run('hi', capabilities=libraries)
+
+    assert seen == [(('trusted', 'vendor'), 'none')]
+
+
 async def test_two_capabilities_supplied_for_one_run_combine_before_for_run() -> None:
     """A run's layer is combined before `for_run`, as the agent's is at construction.
 
