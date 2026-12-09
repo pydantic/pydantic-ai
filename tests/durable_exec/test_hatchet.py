@@ -84,6 +84,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 
+from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
@@ -265,6 +266,7 @@ class App:
     run_failing_model: Standalone[Prompt, dict[str, str]]
     run_inline_tool: Standalone[Prompt, dict[str, bool]]
     inline_tool_contexts: list[str]
+    inline_in_flight_errors: list[str]
     after_run_durability: HatchetDurability[Any]
     run_after_run_failing: Standalone[Prompt, dict[str, str]]
     unserializable: Scenario
@@ -332,12 +334,16 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
 
     # `durable=False` runs a tool in the durable task itself instead of a child task.
     inline_tool_contexts: list[str] = []
+    inline_in_flight_errors: list[str] = []
     inline_durability = HatchetDurability[Any](hatchet)
     inline_agent = Agent(TestModel(), name='inline', capabilities=[inline_durability])
 
-    @inline_agent.tool_plain(durable=False)
-    async def where_am_i() -> str:
+    @inline_agent.tool(durable=False)
+    async def where_am_i(ctx: RunContext[Any]) -> str:
         inline_tool_contexts.append(type(hatchet.current_context).__name__)
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        inline_in_flight_errors.append(str(exc_info.value))
         return 'here'
 
     @hatchet.durable_task(
@@ -376,6 +382,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         run_failing_model=run_failing_model,
         run_inline_tool=run_inline_tool,
         inline_tool_contexts=inline_tool_contexts,
+        inline_in_flight_errors=inline_in_flight_errors,
         after_run_durability=after_run_durability,
         run_after_run_failing=run_after_run_failing,
         unserializable=_build_unserializable(hatchet),
@@ -1478,9 +1485,15 @@ async def test_retry_on_model_errors_replaces_task_retries(app: App):
 
 
 async def test_non_durable_tool_runs_in_the_durable_task(app: App):
-    """A tool with `durable=False` runs in the durable task's own code, not in a child task."""
+    """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
+    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
+    assert app.inline_in_flight_errors == snapshot(
+        [
+            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        ]
+    )
 
 
 async def test_outside_durable_task_is_transparent(app: App):
