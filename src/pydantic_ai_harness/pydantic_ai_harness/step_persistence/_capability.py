@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import inspect
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
@@ -22,6 +21,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.step_persistence._context import (
     current_run_id,
@@ -235,9 +235,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        # The typed `from_spec` restates this class's fields and defaults; a subclass loads through the store builder.
-        if inspect.getattr_static(cls, 'from_spec') is vars(StepPersistence)['from_spec']:
-            cls.from_spec = vars(StepPersistence)['_from_store_spec']
+        use_default_from_spec(cls, StepPersistence, fallback='_from_store_spec')
 
     def compaction_transcript_handle(self) -> str | None:
         """Retrieval handle to this run's transcript, for compaction receipts.

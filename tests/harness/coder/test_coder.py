@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import pytest
 
@@ -30,8 +30,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
-from pydantic_ai_harness import coder
-from pydantic_ai_harness._capability_tree import capabilities_of_type
+from pydantic_ai_harness import HarnessDeprecationWarning, coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
@@ -338,15 +337,19 @@ def test_coder_loads_from_agent_spec() -> None:
         {'model': 'test', 'capabilities': [{'Coder': {'sub_agents': False, 'detect_loops': False}}]},
         custom_capability_types=[Coder],
     )
-    capabilities = agent.root_capability.capabilities
-    assert capabilities_of_type(capabilities, FileSystem)
-    assert not capabilities_of_type(capabilities, SubAgents) and not capabilities_of_type(capabilities, DetectLoops)
+    names = {type(capability).__name__ for capability in agent.root_capability.capabilities}
+    assert 'FileSystem' in names and not names & {'SubAgents', 'DetectLoops'}
+
+
+def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match='workspace'):
+        assert isinstance(Coder[None].from_spec('./project'), Coder)
+    assert isinstance(Coder[None].from_spec(task_control=TaskControl()), Coder)
 
 
 def test_spec_refuses_a_non_bool_unrestricted_filesystem() -> None:
-    spec: dict[str, Any] = {'unrestricted_filesystem': 'false'}
     with pytest.raises(TypeError, match="`unrestricted_filesystem` must be a bool, got 'false'"):
-        Coder[None].from_spec(**spec)
+        Coder[None].from_spec(unrestricted_filesystem='false')  # pyright: ignore[reportArgumentType]
 
 
 def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
@@ -355,10 +358,9 @@ def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
             super().__init__(sub_agents=sub_agents)
             self.label = label
 
-    spec: dict[str, Any] = {'label': 'set'}
-    loaded = Quiet.from_spec(**spec)
+    loaded = Quiet.from_spec(label='set')
     assert isinstance(loaded, Quiet) and loaded.label == 'set'
-    assert not capabilities_of_type(loaded.capabilities, SubAgents)
+    assert 'SubAgents' not in _coder_members(loaded)
 
 
 def test_coder_publishes_its_spec_schema() -> None:

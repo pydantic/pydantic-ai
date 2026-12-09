@@ -459,6 +459,31 @@ agent = Agent(
 )
 ```
 
+## Agent spec (YAML/JSON)
+
+`Coder` works with Pydantic AI's
+[agent spec](https://ai.pydantic.dev/agent-spec/). List a workspace capability next to it, as `Coder` needs one:
+
+```yaml
+# agent.yaml
+model: anthropic:claude-opus-5-5
+capabilities:
+  - LocalWorkspace: .
+  - Coder:
+      autonomy: high
+      sub_agents: false
+```
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Coder
+
+agent = Agent.from_file('agent.yaml', custom_capability_types=[Coder])
+```
+
+A spec sets the same options as the constructor, but turns each bundled part (`repo_context`, `sub_agents`, `detect_loops`, `wrap_up_at_limits`) only on or off: a configured part, or a `task_control`, needs the constructor.
+
 ## Durable execution
 
 `Coder` works under Temporal, DBOS, and Prefect: attach it next to the workspace and the durability capability, as the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows with what works on each engine. On Temporal, `delegate_task` delegates to `self` only; see [delegation on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).

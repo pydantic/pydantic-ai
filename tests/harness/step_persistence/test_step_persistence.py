@@ -1367,15 +1367,14 @@ class TestStepPersistenceCapability:
             extra: int = 0
             capture_frontier: bool = True
 
-        spec: dict[str, Any] = {'backend': 'file', 'directory': tmp_path, 'extra': 3}
-        loaded = Mine.from_spec(**spec)
+        loaded = Mine.from_spec(backend='file', directory=tmp_path, **{'extra': 3})  # pyright: ignore[reportArgumentType]
         assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
         assert (loaded.extra, loaded.capture_frontier) == (3, True)
 
     def test_a_subclass_keeps_its_own_from_spec(self) -> None:
         class Own(StepPersistence[None]):
             @classmethod
-            def from_spec(cls, *args: Any, **kwargs: Any) -> StepPersistence[Any]:
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
                 return cls(InMemoryStepStore(), agent_name='own')
 
         assert Own.from_spec().agent_name == 'own'

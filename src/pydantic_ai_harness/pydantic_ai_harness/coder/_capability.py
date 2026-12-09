@@ -404,13 +404,13 @@ class Coder(CombinedCapability[AgentDepsT]):
         super().__init__(capabilities)
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
-    # form for a configured part or a `TaskControl`, whose transport is a live object. That leaves out `workspace`
-    # and `task_control`, so `Coder` isn't in the spec tests' `NARROWED_FROM_SPEC`; a subclass still loads through
-    # the default `from_spec`.
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
+    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A subclass
+    # loads through the default `from_spec`.
     @classmethod
     def from_spec(
         cls,
-        *,
+        *args: Any,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
@@ -422,11 +422,13 @@ class Coder(CombinedCapability[AgentDepsT]):
         max_image_side: int | None = MAX_IMAGE_SIDE,
         detect_loops: bool = True,
         wrap_up_at_limits: bool = True,
+        **kwargs: Any,
     ) -> Coder[Any]:
         """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
         if not isinstance(unrestricted_filesystem, bool):
             raise TypeError(f'`unrestricted_filesystem` must be a bool, got {unrestricted_filesystem!r}.')
         return cls(
+            *args,
             instructions=instructions,
             autonomy=autonomy,
             unrestricted_filesystem=unrestricted_filesystem,
@@ -438,6 +440,7 @@ class Coder(CombinedCapability[AgentDepsT]):
             max_image_side=max_image_side,
             detect_loops=detect_loops,
             wrap_up_at_limits=wrap_up_at_limits,
+            **kwargs,
         )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
