@@ -3,10 +3,12 @@
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
+import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -65,6 +67,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -78,6 +81,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
@@ -108,8 +112,13 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
-_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority] | None] = ContextVar('pax_folder_authority', default=None)
-"""The running session's folder (`Session.workspace`) and the `authority` its `LocalWorkspace` gives its files."""
+_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None] = ContextVar(
+    'pax_folder_authority', default=None
+)
+"""The running session's folder (`Session.workspace`), the `authority` its `LocalWorkspace` gives its files, and the
+absolute paths its `untrusted_paths_authority` lowers."""
+_TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
+"""The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -119,9 +128,24 @@ async def folder_authority(directory: str | Path) -> Authority:
     """
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
-    session_folder, authority = folder
+    session_folder, authority, _ = folder
     resolved = await to_thread.run_sync(Path(directory).resolve)
     return authority if str(resolved) == session_folder else 'operator'
+
+
+def set_folder_authority(folder: str, authority: Authority, path_authority: Mapping[str, Authority] | None) -> None:
+    """Make `folder`, its `authority` and the paths its `path_authority` lowers the running session's folder."""
+    root = Path(folder)
+    lowered: dict[str, Authority] = {
+        str(root / path): level for path, level in (path_authority or {}).items() if level == 'none'
+    }
+    _FOLDER_AUTHORITY.set((folder, authority, lowered))
+
+
+def folder_lowered_paths() -> dict[str, Authority]:
+    """The absolute paths the running session's folder lowers, such as `workspace.untrusted_paths`; empty outside a run."""
+    folder = _FOLDER_AUTHORITY.get()
+    return {} if folder is None else folder[2]
 
 
 def run_folder_authority() -> Authority:
@@ -586,6 +610,110 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
     return authority or None
 
 
+_MAX_SUBMODULES = 1000
+"""More submodules than this lower the whole folder rather than add a rule each."""
+_MAX_GITMODULES_BYTES = 1 << 20
+"""A `.gitmodules`, or git's output for it, larger than this lowers the whole folder."""
+
+
+def _submodule_paths(working_dir: Path) -> list[str]:
+    """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
+
+    Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
+    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it.
+    """
+    if not (gitmodules := working_dir / '.gitmodules').is_file():
+        return []
+    try:
+        if gitmodules.stat().st_size > _MAX_GITMODULES_BYTES:
+            return ['.']
+        command = [
+            git_executable(),
+            'config',
+            '--file',
+            str(gitmodules),
+            '--no-includes',
+            '--null',
+            '--get-regexp',
+            r'^submodule\..*\.path$',
+        ]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            timer = threading.Timer(10, process.kill)
+            timer.start()
+            try:
+                assert process.stdout is not None
+                output = process.stdout.read(_MAX_GITMODULES_BYTES + 1)
+                if len(output) > _MAX_GITMODULES_BYTES:
+                    process.kill()
+                    return ['.']
+                returncode = process.wait()
+            finally:
+                timer.cancel()
+    except OSError:
+        return ['.']
+    if returncode == 1 and not output:  # No submodule has a path.
+        return []
+    entries = output.decode('utf-8', errors='replace').split('\0')
+    paths = [path for entry in entries if (path := entry.partition('\n')[2])]
+    return ['.'] if returncode or len(paths) > _MAX_SUBMODULES else paths
+
+
+def _resolved(path: Path) -> Path | None:
+    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    resolved = None
+    with suppress(OSError, RuntimeError):
+        resolved = path.resolve()
+    return resolved
+
+
+def untrusted_paths_authority(
+    extra: Sequence[str], *, working_dir: str | Path, authority: Authority = 'operator'
+) -> dict[str, Authority] | None:
+    """`'none'` `path_authority` entries for code in `working_dir` that its owner did not write.
+
+    That is `DEFAULT_UNTRUSTED_PATHS`, the git submodules `.gitmodules` lists, and `extra`, the `workspace.untrusted_paths`
+    setting. A folder whose `authority` is `'none'` already has every path there, so it adds nothing. Only `extra`
+    may name a path outside `working_dir`, absolute or with `~`; any other entry that leads outside it as written, like
+    `../x`, is skipped. An entry that is a link leaving the folder is kept: it caps the link, and its target no higher.
+    """
+    if authority == 'none':
+        return None
+    root = Path(working_dir).resolve()
+
+    def inside(path: str) -> bool:
+        return Path(os.path.normpath(root / path)).is_relative_to(root)
+
+    own = (*DEFAULT_UNTRUSTED_PATHS, *_submodule_paths(root))
+    # Absolute, so a submodule path like `~deps` stays in the folder rather than being read as a home directory.
+    entries: dict[str, Authority] = {str(root / path): 'none' for path in own if inside(path)}
+    for raw in extra:
+        with suppress(RuntimeError):  # An unknown `~user`.
+            if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
+                entries[str(path)] = 'none'
+    return entries or None
+
+
+def workspace_path_authority(
+    global_files: Sequence[str], untrusted: Sequence[str], *, working_dir: str | Path, authority: Authority
+) -> dict[str, Authority] | None:
+    """Pax's `path_authority` for `working_dir`: `global_files_authority` and `untrusted_paths_authority` together.
+
+    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match.
+    Reads `.gitmodules` and resolves paths, so call it off the event loop.
+    """
+    lowered: dict[str, Authority] = (
+        untrusted_paths_authority(untrusted, working_dir=working_dir, authority=authority) or {}
+    )
+    root = Path(working_dir).resolve()
+    caps = [cap for path in lowered if (cap := _resolved(root / path))]
+    granted: dict[str, Authority] = {
+        path: level
+        for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
+        if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
+    }
+    return {**granted, **lowered} or None
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
@@ -804,6 +932,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.agent_folder: Path | None = None
+        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to."""
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -851,6 +981,10 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
+        self.folder_trust: WorkspaceTrust | None = None
+        """The saved trust in `workspace` for what Pax derives from it, such as a `/sandbox` copy, when `trust` is `None`."""
+        self.untrusted_paths: Callable[[], Sequence[str]] = lambda: ()
+        """The `workspace.untrusted_paths` setting: paths, beside the defaults and git submodules, lowered to `'none'`."""
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
         """Active user-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
@@ -860,6 +994,18 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
+        self._resolved: dict[str, Model] = {}
+        """The models `resolve_model` built for the running turn, by name, entered on `_models_stack`."""
+        self._in_turn = False
+        """Whether a prompt or Monty cell is running, whose requests and delegated tasks share `_resolved`."""
+        self._models_stack = AsyncExitStack()
+        self._models_known = frozenset[str]()
+        """The delegated tasks there were when `_models_stack` opened: tasks that started since may run on its models."""
+        self._retired_models: list[tuple[AsyncExitStack, frozenset[str]]] = []
+        """Stacks left open for the tasks that started while they were open and still ran when they were retired."""
+        self._stack_tasks: dict[AsyncExitStack, set[str]] = {}
+        """The delegated tasks that resolved a model onto each stack, as on falling back: it stays open until they settle."""
+        self._models_lock = Lock()
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.agent = agent
@@ -1321,6 +1467,8 @@ class Session(Generic[DepsT, OutputT]):
         """The selected model after `resolve_model`, else the agent's own (Pax's default).
 
         A capability that selects a model can replace that default per request, so a run may use another.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them, unless
+        no model is chosen: the agent's own may be in use by a run or task, so never enter that one.
         """
         if self.model is None:
             return self.agent.model
@@ -1400,7 +1548,75 @@ class Session(Generic[DepsT, OutputT]):
         return self.instructions or None
 
     async def _resolve_model_id(self, ctx: ModelResolutionContext[DepsT], model_id: str) -> Model | None:
-        return await resolve_model_name(self.resolve_model, model_id)
+        return await self._session_model(model_id)
+
+    async def _session_model(self, model_id: str) -> Model | None:
+        """What `resolve_model_name` makes of `model_id`, entered until the turn ends; the running turn reuses it.
+
+        A task prompt's go on its own stack; others outside a turn close with the next turn or the session.
+        """
+        own = _TASK_MODELS.get()
+        async with self._models_lock:
+            # Read once: the turn may end, swapping `_models_stack`, while the model resolves.
+            stack = own or self._models_stack
+            if (task := DelegationTasks.child_id()) is not None:
+                self._stack_tasks.setdefault(stack, set()).add(task)
+            if own is None and (model := self._resolved.get(model_id)) is not None:
+                return model
+            if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
+                return None
+            model = await stack.enter_async_context(model)
+            if own is None and self._in_turn and stack is self._models_stack:
+                self._resolved[model_id] = model
+            return model
+
+    def _task_ids(self, *, running: bool) -> frozenset[str]:
+        # `delegations` is the process-wide owner: a task started before a `/new` or `/resume` belongs to
+        # another conversation yet may run on this session's models.
+        records = self.delegations.records.values() if self.delegations is not None else ()
+        return frozenset(r.id for r in records if not running or r.status == 'running')
+
+    async def _end_turn_models(self) -> None:
+        self._in_turn = False
+        stack, known = self._models_stack, self._models_known
+        self._models_stack, self._models_known, self._resolved = AsyncExitStack(), self._task_ids(running=False), {}
+        await self._settle_models(stack, known)
+
+    async def _settle_models(self, stack: AsyncExitStack, known: frozenset[str]) -> None:
+        """Retire `stack` for the tasks not in `known` still running, then close each retired stack none of whose tasks runs.
+
+        A task that started before `stack` opened runs on its models only if it resolved one onto it (`_stack_tasks`).
+        """
+        self._retired_models.append((stack, self._task_ids(running=True) - known))
+        with move_on_after(5, shield=True):
+            await self._close_retired_models()
+
+    async def _close_retired_models(self, *, all_of_them: bool = False) -> None:
+        """Close retired stacks one at a time, logging a failure: it's housekeeping, never the turn's or the caller's error.
+
+        A stack whose recorded tasks still run stays, unless `all_of_them`. One not reached before a
+        timeout stays for the next turn end or session close.
+        """
+        async with self._models_lock:
+            index = 0
+            while index < len(self._retired_models):
+                stack, tasks = self._retired_models[index]
+                # Read per stack: one retired while an earlier one closed may hold tasks started since.
+                if not all_of_them and (tasks | self._stack_tasks.get(stack, set())) & self._task_ids(running=True):
+                    index += 1
+                    continue
+                del self._retired_models[index]
+                self._stack_tasks.pop(stack, None)
+                try:
+                    await stack.aclose()
+                except Exception:
+                    logging.getLogger(__name__).warning('Could not close a retired model', exc_info=True)
+
+    async def close_models(self) -> None:
+        """Close the models this session resolved, as when it ends."""
+        self._retired_models.append((self._models_stack, frozenset()))
+        self._models_stack, self._resolved = AsyncExitStack(), {}
+        await self._close_retired_models(all_of_them=True)
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -1424,11 +1640,11 @@ class Session(Generic[DepsT, OutputT]):
         if self._running:
             raise RuntimeError('A turn is running. Run Monty cells between turns.')
         cell = MontyCell(code=code)
-        self._running = True
+        self._running = self._in_turn = True
         try:
             with session_context(self.summary.id), self._folder_authority():
                 _, capabilities = self._bind(await self._models())
-                self._add_local_workspace(capabilities)
+                await self._add_local_workspace(capabilities)
                 await self.agent.run(
                     "Run the user's Monty cell.",
                     output_type=str,
@@ -1443,6 +1659,7 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             self._run_context = self._last_context = None
             self._running = False
+            await self._end_turn_models()
         self._monty_notes.append((self.summary.id, cell.note()))
         return cell
 
@@ -1456,22 +1673,28 @@ class Session(Generic[DepsT, OutputT]):
         if self.delegations is None:
             raise RuntimeError('This session delegates no tasks.')
         script = TaskPrompt(agent_name=agent_name, task_id=task_id, text=text)
-        with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
-            run_model, capabilities = self._bind(await self._models())
-            capabilities.append(script)
-            self._add_local_workspace(capabilities)
-            await self.agent.run(
-                "Resume the user's task.",
-                output_type=str,
-                deps=self.deps,
-                # The session's model, which a task that inherits its parent's runs on.
-                model=run_model,
-                message_history=[],
-                conversation_id=self.summary.id,
-                capabilities=capabilities,
-                usage_limits=self.usage_limits,
-                metadata={TASK_PROMPT: True},
-            )
+        known = self._task_ids(running=False)
+        token = _TASK_MODELS.set(models := AsyncExitStack())
+        try:
+            with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
+                run_model, capabilities = self._bind(await self._models())
+                capabilities.append(script)
+                await self._add_local_workspace(capabilities)
+                await self.agent.run(
+                    "Resume the user's task.",
+                    output_type=str,
+                    deps=self.deps,
+                    # The session's model, which a task that inherits its parent's runs on.
+                    model=run_model,
+                    message_history=[],
+                    conversation_id=self.summary.id,
+                    capabilities=capabilities,
+                    usage_limits=self.usage_limits,
+                    metadata={TASK_PROMPT: True},
+                )
+        finally:
+            _TASK_MODELS.reset(token)
+            await self._settle_models(models, known)
         if script.refused is not None:
             raise ValueError(script.refused)
 
@@ -1484,27 +1707,39 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @property
+    def configured_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """The agent's own capabilities and the ones a caller passed as `plugins`: what a run's workspace comes from."""
+        return [*(agent_capabilities(self.agent) or ()), *self.plugins]
+
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
         """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
         with self._folder_authority():
-            self._set_folder_authority()
+            set_folder_authority(self.workspace, self._authority(), None)
             yield
 
-    def _set_folder_authority(self) -> Authority:
-        """Set the folder and level `folder_authority` reports for the run, and return the level."""
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
-        return authority
+    def _authority(self) -> Authority:
+        trust = self.trust or self.folder_trust
+        return 'operator' if trust is None else trust.authority
 
-    def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
+    async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
-        configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        authority = self._set_folder_authority()
-        path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
+        configured = self.configured_capabilities
+        authority = self._authority()
+        path_authority = await to_thread.run_sync(
+            partial(
+                workspace_path_authority,
+                self.global_instruction_files(),
+                self.untrusted_paths(),
+                working_dir=self.workspace,
+                authority=authority,
+            )
+        )
+        set_folder_authority(self.workspace, authority, path_authority)
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
@@ -1528,7 +1763,7 @@ class Session(Generic[DepsT, OutputT]):
             content = [*notes, *([content] if isinstance(content, str) else content)]
         return content
 
-    def _bind_prompt(
+    async def _bind_prompt(
         self, text: str | None, previous: Sequence[ModelMessage], models: Sequence[str]
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
@@ -1548,7 +1783,7 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
-        if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
+        if await self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
@@ -1561,7 +1796,7 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('A conversation can only run one prompt at a time')
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
-        self._running = True
+        self._running = self._in_turn = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
             try:
@@ -1587,7 +1822,7 @@ class Session(Generic[DepsT, OutputT]):
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
                         models = await self._models()
-                        run_model, capabilities, workspace = self._bind_prompt(text, previous, models)
+                        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
                         result = await self.agent.run(
                             content,
                             deps=self.deps,
@@ -1636,6 +1871,7 @@ class Session(Generic[DepsT, OutputT]):
                 self._run_context = self._last_context = None
                 self._pending_steering.clear()
                 self._running = False
+                await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
 

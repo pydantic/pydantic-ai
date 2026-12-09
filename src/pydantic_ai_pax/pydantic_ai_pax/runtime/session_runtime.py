@@ -15,7 +15,7 @@ from contextlib import (
     suppress,
 )
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Generic, TypeVar, cast
 
@@ -136,7 +136,13 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    folder_pax_picked,
+    needs_folder_trust,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -163,6 +169,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
@@ -274,7 +281,7 @@ def _fast_command(
         on = 'ultrafast' if model_defaults(model=settings_as).get('codex_speed') == 'ultrafast' else 'fast'
         speed = on if form.codex_speed in (None, 'standard') else 'standard'
     store.save_model_settings(model, with_codex_speed(saved, speed))
-    return f'Codex speed {speed} for {model}. Applies on the next prompt.' + (
+    return f'Codex speed {speed} for {model}. Applies on the next request.' + (
         ' Uses more ChatGPT credits; availability depends on your model and account.' if speed != 'standard' else ''
     )
 
@@ -287,24 +294,59 @@ def _attach_trust(
     status: Status,
     commands: Commands,
 ) -> None:
-    """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`."""
-    session.trust = process.trust_for(Path(session.workspace), initial=trust)
+    """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`.
+
+    A session whose agent, or a caller's plugins, chose its own workspace folder (see `needs_folder_trust`) gets
+    none: its workspace keeps the authority the agent declared, nobody is asked, and nothing says the folder is
+    untrusted. What Pax derives from the session's folder still gets the folder's saved decision, which `/trust`
+    shows and changes.
+    """
     session.resolve_trust = process.resolve_trust
-    status.trust = lambda: None if session.trust is None else session.trust.level
     commands.register(
         Command(
             name='trust',
             description="Show whether you trust this session's folder, or change it: /trust [yes|no]",
             handler=lambda args: _trust_command(session, process, args),
             complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
+            during_turn=True,
         )
+    )
+    if not needs_folder_trust(
+        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
+    ):
+        session.folder_trust = process.trust_for(Path(session.workspace))
+        return
+    session.trust = process.trust_for(
+        trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder),
+        initial=trust,
+    )
+
+    # Shown only beside a folder the decision covers, as a resumed session can work outside the agent's workspace.
+    @cache
+    def scope_key(workspace: str) -> Path:
+        return trust_scope(Path(workspace)).key
+
+    status.trust = lambda: (
+        None
+        if session.trust is None or scope_key(session.workspace) != session.trust.scope.key
+        else session.trust.level
     )
 
 
+PINNED_TRUST_NOTE = (
+    "Your agent's own workspace keeps the authority it declares; "
+    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+)
+
+
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
-    """`/trust` for `session`, whose folder `create_shell` always gave a trust decision; it reads the folder's names."""
-    assert session.trust is not None, 'create_shell sets the trust of every session it builds'
-    return await process.run_trust_command(session.trust, Path(session.workspace), args)
+    """`/trust` for `session`: its folder's decision, or for a pinned-root session, the one its derived workspaces get."""
+    if session.trust is None:
+        assert session.folder_trust is not None, '`_attach_trust` gives every session one or the other'
+        reply = await process.run_trust_command(session.folder_trust, Path(session.workspace), args)
+        return f'{reply}\n{PINNED_TRUST_NOTE}'
+    folder = trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder)
+    return await process.run_trust_command(session.trust, folder, args)
 
 
 def create_shell(
@@ -331,6 +373,7 @@ def create_shell(
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     trust: WorkspaceTrust | None = None,
+    agent_folder: Path | None = None,
 ) -> 'SessionRuntime[DepsT, OutputT]':
     """Build one session's runtime, without attaching terminal input in headless mode.
 
@@ -368,6 +411,7 @@ def create_shell(
         summary=summary,
         workspace=workspace,
     )
+    session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
@@ -422,6 +466,8 @@ def create_shell(
             description='View or set reasoning effort: /effort [VALUE|reset]',
             handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
             complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
+            during_turn=True,
+            args_during_turn=True,
             menu=effort_menu,
         )
     )
@@ -434,6 +480,8 @@ def create_shell(
             available=lambda: (
                 provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
             ),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(
@@ -487,6 +535,8 @@ def create_shell(
             description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
             handler=context.project_command,
             complete=context.project_completions,
+            during_turn=True,
+            during_turn_subcommands=('list',),
         )
     )
     commands.register(
@@ -562,7 +612,13 @@ def create_shell(
         )
     )
     commands.register(
-        Command(name='help', description='Show commands', handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}')
+        Command(
+            name='help',
+            description='Show commands',
+            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
+            during_turn=True,
+            args_during_turn=True,
+        )
     )
 
     def reset_screen() -> None:
@@ -626,6 +682,8 @@ def create_shell(
             description='show|get|set|reset settings',
             handler=lambda args: config_command(store, args),
             complete=config_completions,
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     screen = Screen()
@@ -693,6 +751,7 @@ def create_shell(
     models.logins = loader.logins
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -702,6 +761,7 @@ def create_shell(
             handler=lambda args: spinner_command(context, spinners, args),
             complete=lambda args: spinner_completions(spinners, args),
             during_turn=True,
+            args_during_turn=True,
             menu=lambda: settings_menu(context, keys=('display.spinner',), title='Working animation'),
         )
     )
@@ -784,7 +844,9 @@ def create_shell(
             during_turn=True,
         )
     )
-    commands.register(Command(name='forks', description='Show background forks', handler=shell.forks.status_command))
+    commands.register(
+        Command(name='forks', description='Show background forks', handler=shell.forks.status_command, during_turn=True)
+    )
     commands.register(
         Command(
             name='monty',
@@ -1109,7 +1171,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.leaving(self)
         try:
             try:
-                await self.session.save_unsaved_turn()
+                try:
+                    await self.session.save_unsaved_turn()
+                finally:
+                    await self.session.close_models()
             finally:
                 await self.loader.close(reason)
         finally:
@@ -1221,7 +1286,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
-            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
+            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            store=self.context.store,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
@@ -1303,6 +1369,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.folder_trust = self.session.folder_trust
+        child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window
@@ -1592,7 +1660,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def bind(self, editor: LivePrompt | None) -> None:
         """Read from `editor`, the open editor of the terminal showing this session; `None` stops that."""
-        # Focus taken with F2 never outlives the screen it was taken on: a key read later must not answer unseen.
+        # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
             # Prompts queued for this session stay its own while the terminal shows another.
@@ -1676,7 +1744,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return (self.editor.suspended if self.editor is not None else bare_screen)()
 
     def run_now(self, text: str) -> bool:
-        """Open a bare `during_turn` command's menu over a streaming turn instead of queueing it.
+        """Run a `during_turn` command over a streaming turn instead of queueing it.
 
         Key handlers call this from an input reader callback, which runs on the event loop but
         outside any task, so it hands the command to the turn's task rather than spawning one.
@@ -2147,7 +2215,8 @@ def _stream_renderer(
     console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
-    return StreamRenderer(
+    renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
+    return renderer_cls(
         console,
         stop_loading=lambda: None,
         show_thinking=settings.thinking,
@@ -2295,7 +2364,7 @@ async def _run_prompt(
     @asynccontextmanager
     async def take_screen() -> AsyncGenerator[None]:
         async with render_lock:
-            await renderer.finish()
+            await renderer.pause()
         async with status_line.paused():
             yield
 

@@ -225,6 +225,8 @@ class Conversation(Protocol):
         """The model Pax or the user selected for the next run; `None` when neither has chosen one.
 
         A capability that selects a model can replace Pax's default per request, so a run may use another.
+        It isn't entered: `async with` it around requests made outside a turn, so its client closes after them, unless
+        no model is chosen: the agent's own may be in use by a run or task, so never enter that one.
         """
         ...
 
@@ -957,10 +959,13 @@ class ModelProvider:
     """Models a plugin runs under its own `PREFIX:`; return it from `Plugin.get_model_providers`.
 
     `resolve` gets NAME without the prefix. Pax calls it in a worker thread before every run with
-    one of these models, so it may read the keyring; raise `UserError` saying how to set up when it
-    cannot build the model. A prefix Pydantic AI or Pax already runs is rejected; when two plugins
-    offer one prefix, the later one wins. Unloading the plugin removes the prefix, and a run with
-    a model under it then fails as an unknown provider until the plugin is enabled again.
+    one of these models, so it may read the keyring, and closes the model it returns when the run
+    ends, or, while tasks the run delegated still run, after a later run or when the session ends;
+    one built for `/compact` or session naming closes when that request ends. Raise `UserError`
+    saying how to set up when it cannot build the model. A prefix Pydantic AI or Pax already runs is
+    rejected; when two plugins offer one prefix, the later one wins. Unloading the plugin removes
+    the prefix, and a run with a model under it then fails as an unknown provider until the plugin
+    is enabled again.
 
     When `resolve` returns that provider's model class, such as an `AnthropicModel` subclass, set
     `settings_from` so `/model settings` offers its controls (thinking, effort) for these models.
@@ -1147,7 +1152,7 @@ class PluginHost(Generic[DepsT]):
         idle: Callable[[], bool] | None = None,
         process_idle: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
-        commands: Commands | None = None,
+        commands: Commands | Callable[[], Commands | None] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
         plugins: PluginCatalog | None = None,
@@ -1169,7 +1174,7 @@ class PluginHost(Generic[DepsT]):
         and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
         check automated idle wake-up turns with no user prompt, and `idle` and `process_idle` read the
         session's and the process's full idle checks; see the methods and properties of the same names.
-        `commands` is the shell's registry, which `complete` reads; `sessions` its saved
+        `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
@@ -1203,7 +1208,7 @@ class PluginHost(Generic[DepsT]):
         self._idle = idle
         self._process_idle = process_idle
         self._interrupt = interrupt
-        self._commands = commands
+        self._commands = commands if callable(commands) else lambda: commands
         self.sessions = sessions
         """The saved conversations `/resume` lists; `None` on a host without session persistence."""
         self._setting = setting
@@ -1223,8 +1228,11 @@ class PluginHost(Generic[DepsT]):
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `idle`,
         `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
-        or run is being handled, else the session that loaded it (once that one has closed, the oldest live session).
-        Its other attributes, such as `conversation` and `status`, always name the session that loaded it.
+        or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
+        `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
+        session holding the plugin. While none holds it, `console`, `conversation`, `status`, `sessions`, `complete`
+        and `command_menu` are detached (output dropped, an empty `Transcript`, no catalog or commands) and the rest act
+        on the oldest live session outside a handled one. The next session to load the plugin takes them all back.
         """
 
     def warn(self, message: str) -> None:
@@ -1370,7 +1378,7 @@ class PluginHost(Generic[DepsT]):
     ) -> AskUserResponse | None:
         """Ask `request` in the session's terminal composer: it waits above the draft until it is answered.
 
-        It never takes the composer's focus: F2 does. With `approval`, the request asks whether a held tool call
+        It never takes the composer's focus: the configured question key (F2 by default) does. With `approval`, the request asks whether a held tool call
         may run, so only a choice made with that focus answers it; text sent from the composer never does.
         `preamble` is printed in the session's transcript first, as `TerminalAnswerer` prints a held command.
 
@@ -1399,7 +1407,7 @@ class PluginHost(Generic[DepsT]):
         editor, they are computed in a worker thread, since `@` paths read the disk, at most
         `COMPLETION_LIMIT` of them, and none when a completer fails. A host without a shell offers nothing.
         """
-        commands = self._commands
+        commands = self._commands()
         if commands is None:
             return []
 
@@ -1419,7 +1427,8 @@ class PluginHost(Generic[DepsT]):
         instead of opening it in the terminal. `None` for a command that declares none, an unknown or
         unavailable one, and on a host without a shell.
         """
-        command = None if self._commands is None else self._commands.get(name)
+        commands = self._commands()
+        command = None if commands is None else commands.get(name)
         return None if command is None or command.menu is None else command.menu()
 
     @property

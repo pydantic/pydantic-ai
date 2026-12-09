@@ -926,7 +926,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """Log level requested from the server via `logging/setLevel` after initialization.
 
     This is supported by FastMCP 3, and by FastMCP 4 on legacy protocol sessions; a modern session
-    warns and leaves it unapplied. `None` (default) leaves the server's default log level alone.
+    warns and leaves it unapplied, as does a server that doesn't handle `logging/setLevel`.
+    `None` (default) leaves the server's default log level alone.
     Combine with `log_handler` to receive log messages.
     """
 
@@ -1059,7 +1060,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             log_level: Log level requested via `logging/setLevel` after initialization. A modern MCP
                 session warns and skips it because the method is handshake-era only, and expects the
                 client to filter in `log_handler`; legacy sessions remain supported despite the
-                upstream deprecation.
+                upstream deprecation. A server that answers `logging/setLevel` with "method not
+                found" also warns, and the connection continues.
             progress_handler: A FastMCP-shaped progress handler.
             message_handler: A FastMCP-shaped message handler called for every server-sent message.
                 Pydantic AI installs its own message handler internally to invalidate caches on
@@ -1520,7 +1522,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                             message='The logging capability is deprecated.*',
                             category=Warning,
                         )
-                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        try:
+                            await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        except McpError as e:
+                            if e.error.code != mcp_types.METHOD_NOT_FOUND:
+                                raise
+                            warnings.warn(
+                                f'`log_level` was not applied: {self.label} does not handle `logging/setLevel`.',
+                                UserWarning,
+                                stacklevel=3,
+                            )
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities

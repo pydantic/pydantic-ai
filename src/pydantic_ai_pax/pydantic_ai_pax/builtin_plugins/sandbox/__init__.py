@@ -73,6 +73,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     ref_provider,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend, Snapshot, seed, snapshot
+from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import TRUST_ORDER, SandboxTrustStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.config.api_keys import load_keys
@@ -84,6 +85,7 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionEnd,
+    SessionStart,
     TurnStart,
 )
 from pydantic_ai_pax.plugins.keys import choose_key
@@ -133,9 +135,6 @@ def _owner(ref: WorkspaceRef) -> SandboxProvider | None:
 
 logger = logging.getLogger(__name__)
 
-_TRUST_ORDER: tuple[Authority, ...] = ('none', 'user', 'operator')
-"""The authority levels, least trusted first."""
-
 SANDBOX_AUTHORITY = 'pax_sandbox_authority'
 """The `metadata` key of a sandbox run's responses, holding the lowest trust of the folders the conversation ran from."""
 
@@ -182,10 +181,12 @@ class _Sandbox:
     """Backends `add_desktop` replaced, which `close` closes."""
     _authority: Authority = 'operator'
     """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
+    trust_unknown: bool = False
+    """Whether `sessions.db` last failed to give this sandbox's saved trust."""
 
     def hold(self, *levels: Authority) -> Authority:
         """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
-        self._authority = min((self._authority, *levels), key=_TRUST_ORDER.index)
+        self._authority = min((self._authority, *levels), key=TRUST_ORDER.index)
         return self._authority
 
     def add_desktop(self) -> None:
@@ -311,6 +312,17 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             ref = history_sandbox(messages)
         return None if (ref := _owned(ref)) is None else self._workspace(ref, messages)
 
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        """Save the trust the run's sandbox is held to before the model sees anything, so a failed run saves it too."""
+        if (ref := _owned(ctx.workspace.ref)) is not None:
+            await self.plugin.sync_trust(ref, run_folder_authority(), *_recorded_authority(ctx.messages))
+            # Another session may have lowered it since the workspace was attached, which capabilities already read.
+            held = self.plugin.sandbox(ref, ctx.messages).hold()
+            if TRUST_ORDER.index(held) < TRUST_ORDER.index(ctx.workspace.authority):
+                raise UserError(
+                    "Another session lowered this sandbox's trust as the run started: send the prompt again."
+                )
+
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
@@ -347,7 +359,8 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         # The sandbox holds a copy of the launch folder, so its files are as trusted as that folder is: as trusted
         # as the folder `/sandbox` ran in, and never more than the folder this run is in.
         authority = sandbox.hold(run_folder_authority(), *_recorded_authority(messages))
-        return AuthorityWorkspace(env, authority=authority)
+        # Until `sessions.db` answers, its trust is unknown: held to none, but not recorded or saved as if a run had it.
+        return AuthorityWorkspace(env, authority='none' if sandbox.trust_unknown else authority)
 
 
 class _EnvWorkspace(WrapperWorkspace):
@@ -400,6 +413,11 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         super().__init__(host, settings)
         self._sandboxes: dict[WorkspaceRef, _Sandbox] = {}
         """Each sandbox this session made or opened."""
+        self._trust_store = (
+            None
+            if host.settings_database is None
+            else SandboxTrustStore(host.settings_database.with_name('sessions.db'))
+        )
         self._bubblewrap_on = settings.bubblewrap
         """The saved `bubblewrap`, read again at each turn start, so a session follows `/sandbox bubblewrap` in another."""
         self._armed_for: str | None = None
@@ -436,6 +454,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 ),
                 handler=self.command,
                 complete=self.complete,
+                during_turn=True,
             ),
             self._computer_use_cmd,
         )
@@ -491,14 +510,48 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if running is None or running.done():
             self._minting[sandbox.ref] = asyncio.create_task(self._mint_watch_link(sandbox), name='pax-watch-live')
 
-    async def on_conversation_changed(self, event: ConversationChanged) -> None:
-        del event
-        self._mint_in_background()
-
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
         await self._refresh_bubblewrap()
+        await self._sync_conversation_trust()
         self._mint_in_background(reached_only=False)
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        del event
+        await self._sync_conversation_trust()
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        del event
+        await self._sync_conversation_trust()
+        self._mint_in_background()
+
+    async def _sync_conversation_trust(self) -> None:
+        """Save the trust the history recorded for the conversation's sandbox, before anything can rewind past it."""
+        messages = self.host.conversation.messages
+        if (ref := history_sandbox(messages)) is not None:
+            try:
+                await self.sync_trust(ref, *_recorded_authority(messages))
+            except UserError:
+                # Kept here so a rewind can't drop it; the next run saves it before it starts, or stops.
+                logger.warning('Could not save the sandbox trust the history recorded', exc_info=True)
+
+    async def sync_trust(self, ref: WorkspaceRef, *levels: Authority) -> None:
+        """Lower the saved trust of the sandbox `ref` names to `levels`, and hold the sandbox to what is saved.
+
+        Only trust a run, a `!` command or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
+        answers, the sandbox stays held to `levels` for the next save, and `UserError` is raised.
+        """
+        if self._trust_store is None:
+            return
+        sandbox = self.sandbox(ref)
+        level = sandbox.hold(*levels)
+        try:
+            saved = await self._trust_store.lower(ref, level)
+        except UserError:
+            sandbox.trust_unknown = True
+            raise
+        sandbox.trust_unknown = False
+        sandbox.hold(saved)
 
     async def _refresh_bubblewrap(self) -> None:
         """Read the saved `bubblewrap` again, which another session may have changed."""
