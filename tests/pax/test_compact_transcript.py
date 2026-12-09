@@ -644,8 +644,24 @@ async def test_non_tty_buffers_turn_and_prints_compact_summary_before_final_repl
     assert abort_out.getvalue() == '● Ran 1 command\n\n'
 
 
+@pytest.fixture
+def resumed_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None, str]:
+    """Build a prior session outside the async loop so `Path.resolve()` stays off the event loop."""
+    monkeypatch.chdir(tmp_path)
+
+    def read_file(path: str) -> str:
+        return path
+
+    return Session(
+        Agent(TestModel(custom_output_text='resumed answer'), tools=[read_file]),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+
+
 async def test_resume_history_replays_turns_in_compact_mode_with_ctrl_o(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, resumed_session: Session[None, str]
 ) -> None:
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('first task')], run_id='r1'),
@@ -693,18 +709,7 @@ async def test_resume_history_replays_turns_in_compact_mode_with_ctrl_o(
     assert '  ⎿ 1 result: ai.pydantic.dev' in expanded
 
     # End-to-end startup `--resume` honors `Settings.transcript = 'compact'`.
-    monkeypatch.chdir(tmp_path)
-
-    def read_file(path: str) -> str:
-        return path
-
-    prior = Session(
-        Agent(TestModel(custom_output_text='resumed answer'), tools=[read_file]),
-        deps=None,
-        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
-        workspace=tmp_path,
-    )
-    await prior.prompt('check file')
+    await resumed_session.prompt('check file')
     out = io.StringIO()
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text('/exit\r')
@@ -714,7 +719,7 @@ async def test_resume_history_replays_turns_in_compact_mode_with_ctrl_o(
             console=Console(file=out, width=100),
             store=SettingsStore(tmp_path / 'settings.db'),
             settings=Settings(model=None, session_namer=False, transcript='compact'),
-            resume=prior.summary.id,
+            resume=resumed_session.summary.id,
         )
     assert '● Explored 1 file (a)\n\nresumed answer' in out.getvalue()
 
