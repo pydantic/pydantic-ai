@@ -2100,3 +2100,25 @@ def test_the_attachment_id_mask_walks_any_mapping() -> None:
     masked = _AttachmentIdMask([capability]).walk(UserDict({'nested': part}))
 
     assert masked['nested'].attachments[0].capability_id == '[REDACTED]'
+
+
+def test_the_attachment_id_mask_walks_a_deeply_nested_value_with_many_siblings() -> None:
+    """The path guard costs the same at every depth, so a deep result with many containers under it is still walked."""
+    from pydantic_ai._instrumentation import _AttachmentIdMask  # pyright: ignore[reportPrivateUsage]
+
+    value: Any = [[] for _ in range(2000)]
+    for _ in range(400):
+        value = [value, {'sibling': []}]
+    cycle: list[Any] = []
+    cycle.append(cycle)
+
+    masked = _AttachmentIdMask([]).walk([value, cycle, cycle])
+
+    assert masked[1][0] is cycle and masked[2][0] is cycle
+    depth = 0
+    node = masked[0]
+    while len(node) == 2:
+        assert node[1] == {'sibling': []}
+        node = node[0]
+        depth += 1
+    assert depth == 400 and node == [[]] * 2000

@@ -759,28 +759,37 @@ class _AttachmentIdMask:
             for attachment in attachments
         ]
 
-    def walk(self, value: Any, active: frozenset[int] = frozenset()) -> Any:
+    def walk(self, value: Any, active: set[int] | None = None) -> Any:
+        """`value` with the IDs masked. `active` holds the containers on the path to `value`, to stop at a cycle."""
         from pydantic_ai.messages import BaseToolReturnPart, ToolReturn
 
-        if not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)) or id(value) in active:
+        if not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)):
             return value
-        active = active | {id(value)}
-        if isinstance(value, ToolReturn):
-            tool_return = cast(ToolReturn[Any], value)
-            return replace(
-                tool_return,
-                return_value=self.walk(tool_return.return_value, active),
-                attachments=self.attachments(tool_return.attachments),
-                metadata=self.walk(tool_return.metadata, active),
-            )
-        if isinstance(value, BaseToolReturnPart):
-            return self._part(cast(BaseToolReturnPart[Any, Any], value), active)
-        if isinstance(value, Mapping):
-            return {key: self.walk(item, active) for key, item in cast(Mapping[Any, Any], value).items()}
-        items = [self.walk(item, active) for item in cast(Sequence[Any], value)]
-        return items if isinstance(value, list) else tuple(items)
+        if active is None:
+            active = set()
+        identity = id(value)
+        if identity in active:
+            return value
+        active.add(identity)
+        try:
+            if isinstance(value, ToolReturn):
+                tool_return = cast(ToolReturn[Any], value)
+                return replace(
+                    tool_return,
+                    return_value=self.walk(tool_return.return_value, active),
+                    attachments=self.attachments(tool_return.attachments),
+                    metadata=self.walk(tool_return.metadata, active),
+                )
+            if isinstance(value, BaseToolReturnPart):
+                return self._part(cast(BaseToolReturnPart[Any, Any], value), active)
+            if isinstance(value, Mapping):
+                return {key: self.walk(item, active) for key, item in cast(Mapping[Any, Any], value).items()}
+            items = [self.walk(item, active) for item in cast(Sequence[Any], value)]
+            return items if isinstance(value, list) else tuple(items)
+        finally:
+            active.discard(identity)
 
-    def _part(self, part: BaseToolReturnPart[Any, Any], active: frozenset[int]) -> Any:
+    def _part(self, part: BaseToolReturnPart[Any, Any], active: set[int]) -> Any:
         from pydantic_ai.messages import ToolReturnPart
 
         metadata = self.walk(part.metadata, active)
