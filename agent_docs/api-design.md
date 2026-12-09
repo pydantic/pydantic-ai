@@ -8,7 +8,7 @@
 
 ### Start from a baseline
 
-- Before proposing a design, check what Claude Code and other agent frameworks and tools do for the same problem, and treat that as the sane baseline: state where the proposal matches it and why it differs where it does (Douwe, 12/08: "look at what Claude does, look at what competitors does").
+- Before proposing a design, check what Claude Code and other agent frameworks and tools do for the same problem, and treat that as the sane baseline: state where the proposal matches it and why it differs where it does. An approach users already know from those tools is the default to beat, not to rediscover.
 
 ### Compatibility impacts
 
