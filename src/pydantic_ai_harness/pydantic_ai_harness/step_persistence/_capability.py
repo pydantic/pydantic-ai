@@ -189,7 +189,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     cross-process delegation where `ContextVar`s do not propagate).
     """
 
-    metadata: dict[str, str] = field(default_factory=_empty_metadata)
+    metadata: Mapping[str, str] = field(default_factory=_empty_metadata)
     """Free-form metadata stored on the `RunRecord` and on each event."""
 
     capture_frontier: bool = False
