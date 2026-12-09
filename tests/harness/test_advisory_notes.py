@@ -11,13 +11,14 @@ new note next to one, is covered without being listed here.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import inspect
 import re
 import sys
 from functools import cache
 from pathlib import Path
 
-from pydantic_ai.messages import CAPABILITY_PART_TYPES, CapabilityPart
+from pydantic_ai.messages import CAPABILITY_PART_TYPES, CapabilityPart, CapabilityPartRendering
 
 # Walking the packages imports many modules, which would cost against the collection budget if done at import time (see
 # `tests/AGENTS.md`, "Test cost"), so everything below walks inside the tests, and `capability_cases` is imported there.
@@ -62,8 +63,10 @@ def _data_notes() -> list[tuple[str, str]]:
     """Each registered kind's note, naming its frame as it does for content from a source other than the operator."""
     notes: list[tuple[str, str]] = []
     for kind, cls in _registered_kinds().items():
-        rendering = cls._class_rendering  # pyright: ignore[reportPrivateUsage]
-        if rendering is not None and rendering.note is not None:
+        # The class's rendering is the default of its `rendering` field, which new instances store.
+        factory = next(field.default_factory for field in dataclasses.fields(cls) if field.name == 'rendering')
+        rendering: CapabilityPartRendering = factory()  # pyright: ignore[reportAssignmentType]
+        if rendering.note is not None:
             notes.append((kind, rendering.note.replace('{frame}', f'<{rendering.tag}>')))
     return notes
 
