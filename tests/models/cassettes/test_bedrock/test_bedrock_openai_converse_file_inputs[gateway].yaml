@@ -1,0 +1,241 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-5.6-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - f992f327-3797-4d93-84f7-df9a45780a4c
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "1016"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Summarize the files.
+        - role: assistant
+          content:
+          - toolUse:
+              toolUseId: call_f331ab2c230f5d94a02baba7d14d1a8d
+              name: get_files
+              input: {}
+        - role: user
+          content:
+          - toolResult:
+              toolUseId: call_f331ab2c230f5d94a02baba7d14d1a8d
+              content:
+              - text: See file chart.
+              - text: "File report (application/pdf, 8 bytes) was not sent: this model cannot read documents."
+              status: success
+          - text: >-
+              <pyai:tool_result tool_name="get_files"
+              tool_call_id="call_f331ab2c230f5d94a02baba7d14d1a8d" file_id="chart">
+          - image:
+              format: png
+              source:
+                bytes: >-
+                  iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC
+          - text: </pyai:tool_result>
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_files
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties: {}
+                  type: object
+          toolChoice:
+            auto: {}
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.004335USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0043USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 2578
+        output:
+          message:
+            content:
+            - reasoningContent:
+                redactedContent: >-
+                  cnNuX2V5SmhiR2NpT2lKRlV6STFOaUlzSW5SNWNDSTZJbUZ5WTJncmFuZHpJaXdpY0hKdlptbHNaU0k2SW1GeVkyZ3RNU0lzSW1semN5STZJbUYzY3lJc0ltdHBaQ0k2SW5aU2FVZGxXSGc0Wld0U2IyNVFiazV3ZGtONlNIRkhhRkIxTkRSR1pYVnRheTFIYUhaRGVtZFZUazBpTENKalpYSjBhV1pwWTJGMFpTSTZJbVY1U21oaVIyTnBUMmxLUmxWNlNURk9hVWx6U1c1U05XTkRTVFpKYlVaNVdUSm5kR015Ykc1aWJWWjVTekp3TTJONVNYTkpia0o1WWpKYWNHSkhWV2xQYVVwb1kyMU9iMHhVUldsTVEwcHdZek5OYVU5cFNtaGtNMDFwVEVOS2NtRlhVV2xQYVVwcFdUTldlRlF4U2pCV1ZHeE9aVVJLZUZveVNtaFZSV3hwVlVSYVRWSXdWblpsYlZZMFVXMTNNRnBJY0ZkWGEwWkdXakZaTVdKdGNGSkpiakF1WlhsS2NXUXljMmxQYm5OcFlUTlNOVWxxYjJsU1ZVMXBURU5LYW1OdVdXbFBhVXBSVEZSSk1VNXBTWE5KYm1kcFQybEtNRlJWVFhoU1JrWXhVMFV3ZDFKWVFrUlVWVFZEVmxST1dtUkZiM2xWTWtwR1ZtdEtRbU50TlV0WFYwNHpWbXN4ZEZaRldqSmtWRTVXU1dsM2FXVlRTVFpKYms1VVlXcENiMlJHUVRWa1JURk1VMjFKTWxKdE1XMVVSMDVaVW1wU1RsRjZUbkJXZWxKclZraFNlV0l5T1d0VmEzQnFWVU13TkZZelRXbE1RMG94WXpKVmFVOXBTbnBoVjJOcFRFTkthR0pIWTJsUGFVcEdWWHBKTVU1cFNYTkpiWFJ3V2tOSk5rbHVXbE5oVldSc1YwaG5ORnBYZEZOaU1qVlJZbXMxZDJSclRqWlRTRVpJWVVaQ01VNUVVa2RhV0ZaMFlYa3hTR0ZJV2tSbGJXUldWR3N3YVdaVGQybGpTRXAyWkcxc2ExcFlTbnBKYW5CaVNXMDVhR0ZUU21STVEwb3pZMjFzTUZwV09XMWpiVGwwU1dwdmVFNTZhekpPZW1Nd1RucFZlVXhEU2pOamJXd3dXbFk1TVdKdVVuQmlRMGsyVFZSak5VNXFaekpOVkVVeFRXbDNhV050Vm1oYVJqa3hZbTVTY0dKRFNUWk5WR2MxVFdwRk1rMUVRWGROU0RBdWVIbDVSSFJsY25FelpVNTBlRFZMTldwaVFWQlFPVkJoVUdvd00ySmxOaTFzTldsa2RHUk5YMGh3Vms5TlFYbG1Nbmt3ZFZGQ1psTmFjR2xVUXpkWGJXZElTWEJaUzFoa1R6bDFWbE4wZWs5Zk1UQXlUV2NpTENKcGMzTmZiV1YwWVNJNmV5SnliM1YwYVc1bklqb2lTVUZFT0NKOWZRLmV5SndjbTkwWldOMFpXUWlPaUpsZVVwcFkyMUdkVmt5YUdaaFYxRnBUMmxLYjJOdGFGTlVWazU2V1ZSb2FHSkZkRlpVYWxKSVdWVTFSazVJYUc1SmFYZHBZekpHYzJSRFNUWkphbFpQVGxaS2IxUjZRbHBVVkZaQ1RVZHNRbUZWZEZkYWJGa3lWakZXWmxWdGJEQk5lbEpaVG14Vk5HTnVTbWhpVldSNFdrUmtkbFJGVldsTVEwcHFZakkxTUZwWE5UQllNalYyWW0xT2JFbHFiMmxOVkZsNVdWUkJlVTlZV25wT1JXZ3dZakkwTUUxcFNYTkpia3BzV1RKc2QyRlhWblZrU0UxcFQyeDBOMGx1UW5OWldGSnRZak5LZEVscWIybFpXR1I2U1dsM2FXRXliR3RKYW05cFVucGFSbE5ITVd0YVdFWkdWa1JHU0ZaNlRsQmlhMmhJV0ROWk5WVnJPVkJPUlVwd1dtNU9hbUV6VWtsYVJXUnFZVlU1V0UxdWJHRk9RMGx6U1cxV2RWa3pTalZqU0ZKc1drWTVhV050Um5WWk1tZHBUMmxLYUZWc2FFOWFNMEpTVVd0T1Yxa3lSakZpUm1oWVRsZEdhV0ZzVlROaE1uQllWR3RzUjFaVldUTlNWRm95Wld4a1QxVlhkSEJsVlRWVVQwaENlV1J1UWpOT1YyUnNVakk1YkZNeVNsUlZXRlpJWTBWa1Vsa3dlRFZoYWxKWFRGaFZOR0ZWVmtaa2FrWjJaSHBhV2xSSGRFWldSMmcwVTFWVmVXSklSakJXVjJSRlQwaG9iMlI2V1hsYVJFNHdXbFYwU1ZwWVozaFRWemxNVFVoR2ExcFlhSFpOUkVKRVdqSk5NRlZyVWtWWlYyaG1Wa2hLUjJWWFJscFhSbGw1WkZkb00weFlWakpPTW1STlQxWlNSV0pFYTNSUk1ITjRVbnBLYjJGSWJIWmxWVFF5WkROQmRGcFliRk5hUjNRMllrUmtWVk14VG05WFJWSnhUVE5zTTJKVVFUVk9NbEkwWkRKd1NsZEZOV1pSVkZaM1YxYzVNVmx1Y0haUlZHUjNaVzFTYVdFd1pIRlZhbVJKWW1zMWNHRnJVa2RrTUVwWFVUQm9XVTlXUm0xWmJXaDNUMVJPTlZveGNFMVhhbXh1VjIxTk5Wb3hTVEpPVjA0d1VsWmpNVlJHT0RKalJVWTJZbFJLUW1ScVRuWmllVEYwWWxobmQyRkZiRU5WVkZaWVdURmFVVlpzYkhaVk1rcEhWV3hPZVdSWVJscGpiVkV6VGtkV01tRnVRak5aVjFaVllXMDVXRkZZUWtWVU0wcG1WSHBrVm1FeVRYZGxha1owVFdzNGVWWnBNVmxOTTFaRVRVaHNUbVJJWkd4T1J6VlJXV3RyTVdORVJtWlhiVFZVVVRCMFZXUlhSbXBXVjNoTlYyNWFXbUl5TVhKa1IzQkxZbFJTU2xaWGRFbFNSbWgyWkdwYWVWTjZRVEZPVlRGaFdqSndUMlZIVWs5aVIyeEZWVmhHVGxWSE1XOVpiR1IwVFZWS2QxVlVWVEpqZWxGM1kycFdjMWR1YkRaVWJVcG1WRWRHUlZkRVFrZFJNVVpLVG5wb01WbHJhREprU0VJMFl6TmtXbUpUTUhkWFZrWndXa1phZVZGcVJuQmlNRFZQVTBac2RrMUZkM2RXZW1Nd1pFaG9SRXhYZERSU1JVWTFWbTF3ZGsxSGNGSlhSMUkyV1ZkU1VsVkVRblZTVkU1YVlqQndORm95T1VWWFdFcHNaR2xLT1ZoWU1DSXNJbU5wY0dobGNuUmxlSFFpT2lKZmNrSklSbFZwVEZkblJHcERaMnBhZWpSRU1EUm1SazVyVkhaTmNFOWxabXBzZDBwcWRUVXRURVJxTlZaUlVGaDZOR1ZGUkVaUU1ubzVWMUJEV1ZwRVNrZzNVakl3WTFaWFozVkplVFUzUzFCTVlVVnVlbXhNTVhsdE5VMXNXRzFFZEhaUFEyNXFZVUppYlhaMlJFazRhamxFVXpGa1FtcDBRMDVhWTJ0Uk9GTlhUbkJJT1dWa05WTkNjMlZIVURSTFpGazRObXRPTjBaT2VsUkdYM2xTY3pWMFVGUjBORmRaUjFSVlkzQm1lRlZJUkY4NFgzbFBTMWxZUWxndFlYRjZXRmwxT1d4RmFIRTJNa2hQYkVKV01HRmllV3R6T0RCQmJHRmxYM3AyWWtSUE1FNUpYMk5vVkcweVJsVlVSSGR3YkZRMFVVNHpSa1F6Ukd4NVdGVk1XSHBIV0VwUE1tdHhUVlp4VDFwTE1VMTNhMkZLTXpoalpuUjNaa0ZSUjJ4alpVUm5kRWhvVm5OUFRuRkdZVEpYZGtJeVRVc3pRVkZ5Y1haYVpGQlpjemR4UTBSMmRGSm9WRmxuU2pCRVNtOXBOSEZDWmw5SmIyZEVXRVZZVG5JNVJIbENNVXd3ZW1GcFlYUTBiRk5PZHpSaVdYUkhZazF3T1daVGJrbGhTWFZVUVhJMmREbGlWamx0YWpOQ2FXSlRNR0l6V21ORlRFbFhabkJxYVhwU2NsZFRRMkY2ZERJMVdITkdkVlJOYzBNdFYydGxZMHgyYTJ4TFNsaHpiMWsxUWpCVU1DMUViVXhJV2xwMVRraDRWVkp5U0RNek4xZ3RiUzB3T1ZKc1UxWjJOVEp1UlVkV1pXMWliSEF3VWpoTFZHSkdNRzFIWlZsM01HODJOMVV0YjFjNWVGaHFUR2R6U1RoMVprUmpSRXRhUjFGNFlsbzRZMWt6ZEVaRlMwSlZUbkF0WVc1NFFrOVJXbGRuU2xKYWRucDZTbXhaVDBWcGJVVjBRMGx4WkVsSlVrNVNha1pFZFROd2VubHRZMmQzUTNaSGRVSmlPV3g2TjNnNFIwZGxVVEYwVWtGWlJGcFhWbFpHY0ZKalFXVmlaVXhEVFRCSE9FdHdMVXhTVmt0UlFucE5VMUk0ZVdnMlVXSmhWVlZNWVVzNFIzYzFUMWt0Wm1oMGNIRnJWbFZMVjJGMGR6bHFjMFpXVEc1clJGODJhV05rWkhwQlEycHFSR0ZIUVRaTmNsOTBhWGQxYkV0clpHcEhNbGRNYVVaWE9FcFdORlZ5VEZSc2J6WjJiekkyUVhsWllrcEZSamhCWHpkdFptdENja0p4U1RKclozbExSMmR0WlVkVFpVRXdhRnB5YTJZeVMweHZOVUp2UjBaTFpHRTBOUzFEZWtOTGRrdEdaWGg1VkdzMlVHbzRYemt0UlZCUFdrUkRNVUZoUzNGRGF5MUZXbGhrTTA5UVNXdDVjbXBTYTBWT09XTXlWalkyVXpScVJXdzFjRWhpTUZsR1pXOXpObkpoTmxKSVpGUkpORVZaU1V0eVQyaElja2w0WTJ4TGVrVk5ZVGhKYVV0SVRHRmZhRFpFUkZGTVNqSTFSVUpoT0d0SGJtaFZZMFZ3VG1aNE9GQnJOREZZWlVWd1EzRlZMWEo0U0ZWalRuUkRiWEpYTUdoRVVYaDZRa2wxUkRoNlFrbHRPWGRCUmpoZmRUQm1aM040ZVRoMldGTTFRV2h6TkZwQmVUbGZUbm93U0hNM04yWkdiM1pqYmxFNFEwRlRZWFp3Tld0dlVWRXhkM05mYVcxRWEwMVZPVGhUUmxSd1pEUjRSSFJzTmt0VmIwVTBkVmQxUWsxdWFrZHBWMFkxUldSS2VGWkNkMmcxVm5NMmFrUnZWM1ZhTFdjaWZRLmhpQjdMd2FvSlprY2UweDR5bFliWF9qNE90MS05OU9DWUFtZlFwY01iWmdmUzVzSUtLT3h2VXVrS1JUOGZONlBSTDRXWlRRajBBaGxHMENnWUdOSGtR
+            - text: |-
+                - **chart:** A plain solid red square with no text or data.
+                - **report.pdf:** Could not be read or summarized because its contents were unavailable.
+
+                No substantive information was accessible in the files.
+            role: assistant
+        stopReason: end_turn
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 141
+          outputTokens: 121
+          serverToolUsage: {}
+          totalTokens: 262
+          logfire_ai_gateway:
+            cost: "0.004335"
+          pydantic_ai_gateway:
+            cost_estimate: "0.004335"
+  recorded_at: 2026-12-09T06:51:54.440048+00:00
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-5.6-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - bec38e42-8853-42d8-ba44-4c9afaec0526
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "302"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Summarize the files.
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_files
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties: {}
+                  type: object
+          toolChoice:
+            auto: {}
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.000595USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0006USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 718
+        output:
+          message:
+            content:
+            - toolUse:
+                input: {}
+                name: get_files
+                toolUseId: call_f331ab2c230f5d94a02baba7d14d1a8d
+            role: assistant
+        stopReason: tool_use
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 35
+          outputTokens: 14
+          serverToolUsage: {}
+          totalTokens: 49
+          logfire_ai_gateway:
+            cost: "0.000595"
+          pydantic_ai_gateway:
+            cost_estimate: "0.000595"
+  recorded_at: 2026-12-09T06:51:51.634256+00:00
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-5.6-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - b1631d13-3744-4c1c-941d-4113ec6c688a
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "396"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Summarize this report.
+          - document:
+              name: Document 1
+              format: pdf
+              source:
+                bytes: JVBERi0xLjQ=
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_files
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties: {}
+                  type: object
+          toolChoice:
+            auto: {}
+  response:
+    status: 400
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        message: This model doesn't support documents.
+  recorded_at: 2026-12-09T06:51:54.902091+00:00

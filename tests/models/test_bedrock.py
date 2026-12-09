@@ -4,7 +4,7 @@ import io
 import json
 import os
 from collections.abc import Callable, Generator, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -2731,19 +2731,40 @@ async def test_bedrock_media_kind_delivered_in_tool_result(
         assert 'See file' not in json.dumps(request_json(request))
 
 
-@pytest.mark.parametrize('via_gateway', [False, True], ids=['bedrock', 'gateway'])
-async def test_bedrock_openai_converse_file_inputs(allow_model_requests: None, via_gateway: bool):
-    """GPT-5.6, GPT-6 and GPT-6.1 on Converse get a tool's image after the `toolResult`, and a tool's document as a note.
+@pytest.mark.parametrize(
+    'via_gateway',
+    [
+        False,
+        pytest.param(
+            True,
+            marks=[
+                pytest.mark.vcr(additional_matchers=['body']),
+                pytest.mark.moves_cache_prefix(reason='the prompt-document run starts a new conversation'),
+            ],
+        ),
+    ],
+    ids=['bedrock', 'gateway'],
+)
+async def test_bedrock_openai_converse_file_inputs(
+    allow_model_requests: None, gateway_api_key: str | None, via_gateway: bool
+):
+    """GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 on Converse get a tool's image after the `toolResult`, and a tool's document as a note.
 
     Their AWS model cards say Converse rejects `document` blocks and an `image` inside a `toolResult` for these models
     (https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html). A document in the user
-    prompt is still sent, as for any model that can't read a file the user chose.
+    prompt is still sent, as for any model that can't read a file the user chose, and Converse rejects it.
 
-    Not a VCR test until a live recording is made: the serialized request is captured at `before-send`, which answers
-    it instead of sending it.
+    The `gateway` arm is recorded through the Gateway's Bedrock route. The `bedrock` arm is capture-only: the project's
+    AWS test account gets a 403 `AccessDeniedException` on every proprietary GPT model on Bedrock
+    (https://github.com/pydantic/pydantic-ai/pull/14580), so its serialized request is captured at `before-send`, which
+    answers it instead of sending it.
     """
     provider = (
-        gateway_provider('bedrock', api_key='test-api-key', base_url='https://gateway.pydantic.info/proxy')
+        gateway_provider(
+            'bedrock',
+            api_key=gateway_api_key or 'test-api-key',
+            base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+        )
         if via_gateway
         else BedrockProvider(
             region_name='us-east-1',
@@ -2751,9 +2772,15 @@ async def test_bedrock_openai_converse_file_inputs(allow_model_requests: None, v
             aws_secret_access_key='6666666666666666666666666666666666666666',
         )
     )
-    model = BedrockConverseModel('us.openai.gpt-6.1-terra', provider=provider)
+    model = BedrockConverseModel(
+        'global.openai.gpt-5.6-sol' if via_gateway else 'us.openai.gpt-6.1-terra', provider=provider
+    )
     agent = Agent(model)
-    image = BinaryContent(data=b'\x89PNG\r\n\x1a\n', media_type='image/png', identifier='chart')
+    image = BinaryContent(
+        data=b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82',
+        media_type='image/png',
+        identifier='chart',
+    )
     document = BinaryContent(data=b'%PDF-1.4', media_type='application/pdf', identifier='report')
 
     @agent.tool_plain
@@ -2783,9 +2810,11 @@ async def test_bedrock_openai_converse_file_inputs(allow_model_requests: None, v
     )
     sent: list[dict[str, Any]] = []
 
-    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse | None:
         assert isinstance(request.body, bytes)
         sent.append(json.loads(request.body))
+        if via_gateway:
+            return None
         body = io.BytesIO(json.dumps(next(responses)).encode())
         return AWSResponse(request.url, 200, HTTPHeaders(), HTTPResponse(body=body, preload_content=False))
 
@@ -2801,14 +2830,14 @@ async def test_bedrock_openai_converse_file_inputs(allow_model_requests: None, v
             {'role': 'user', 'content': [{'text': 'Summarize the files.'}]},
             {
                 'role': 'assistant',
-                'content': [{'toolUse': {'toolUseId': 'tooluse_1', 'name': 'get_files', 'input': {}}}],
+                'content': [{'toolUse': {'toolUseId': IsStr(), 'name': 'get_files', 'input': {}}}],
             },
             {
                 'role': 'user',
                 'content': [
                     {
                         'toolResult': {
-                            'toolUseId': 'tooluse_1',
+                            'toolUseId': IsStr(),
                             'content': [
                                 {'text': 'See file chart.'},
                                 {
@@ -2818,15 +2847,27 @@ async def test_bedrock_openai_converse_file_inputs(allow_model_requests: None, v
                             'status': 'success',
                         }
                     },
-                    {'text': '<pyai:tool_result tool_name="get_files" tool_call_id="tooluse_1" file_id="chart">'},
-                    {'image': {'format': 'png', 'source': {'bytes': 'iVBORw0KGgo='}}},
+                    {
+                        'text': IsStr(
+                            regex=r'<pyai:tool_result tool_name="get_files" tool_call_id=".+" file_id="chart">'
+                        )
+                    },
+                    {
+                        'image': {
+                            'format': 'png',
+                            'source': {
+                                'bytes': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
+                            },
+                        }
+                    },
                     {'text': '</pyai:tool_result>'},
                 ],
             },
         ]
     )
 
-    await agent.run(['Summarize this report.', document])
+    with pytest.raises(ModelHTTPError) if via_gateway else nullcontext():
+        await agent.run(['Summarize this report.', document])
 
     assert sent[-1]['messages'] == snapshot(
         [
