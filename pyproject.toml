@@ -229,6 +229,9 @@ boxd = "2026-11-23T10:00:00Z"
 # semver 3.1.3 fixes GHSA-3qgw-g8j9-rcg4. This cutoff admits it and leaves out 3.2.0.
 # TODO(dsfaccini): Remove after 2026-12-03 10:00 UTC, then run `uv lock`.
 semver = "2026-11-26T10:00:00Z"
+# instabox-sdk 0.5.16 is the `instabox` extra's floor, released on 2026-12-05, inside the 7-day window above.
+# TODO: Remove after 2026-12-12 UTC, then run `uv lock`.
+instabox-sdk = "2026-12-06T00:00:00Z"
 
 [dependency-groups]
 dev = [
@@ -621,6 +624,7 @@ markers = [
     "sprites_live: runs against a real Sprites control plane; needs credentials",
     "daytona_live: runs against a real Daytona control plane; needs credentials",
     "boxd_live: runs against a real boxd control plane; needs credentials",
+    "instabox_live: runs against a real InstaBox control plane; needs credentials",
     "opensandbox_live: runs against a real OpenSandbox server; needs one running",
     "smol_live: boots real smolvm VMs; needs a host that can run them",
     "boxlite_live: boots real BoxLite VMs; needs a host that can run them",

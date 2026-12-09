@@ -109,6 +109,7 @@ _PROVIDER_CAPABILITIES = {
     'sprites': 'SpritesSandbox()',
     'daytona': 'DaytonaSandbox()',
     'boxd': 'BoxdSandbox()',
+    'instabox': 'InstaboxSandbox()',
     'kubernetes': 'KubernetesSandbox(warm_pool=...)',
     'opensandbox': 'OpenSandbox()',
 }

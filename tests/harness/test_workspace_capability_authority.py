@@ -23,6 +23,7 @@ CAPABILITIES: dict[str, dict[str, str]] = {
     'DaytonaSandbox': {},
     'DockerContainer': {'image': 'python:3.13-slim'},
     'E2BSandbox': {},
+    'InstaboxSandbox': {},
     'KubernetesSandbox': {'warm_pool': 'pool'},
     'ModalSandbox': {},
     'OpenSandbox': {'image': 'python:3.13-slim'},
