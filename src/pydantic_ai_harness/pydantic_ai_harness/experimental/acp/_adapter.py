@@ -109,16 +109,33 @@ def _supports_terminal_output(capabilities: schema.ClientCapabilities | None) ->
     return capabilities is not None and (capabilities.field_meta or {}).get('terminal_output') is True
 
 
+def _bounded_json(value: object, *, budget: int) -> tuple[str, bool]:
+    """Pretty-print `value` as JSON, stopping once the output exceeds `budget`."""
+    parts: list[str] = []
+    size = 0
+    for chunk in json.JSONEncoder(indent=2).iterencode(value):
+        parts.append(chunk)
+        size += len(chunk)
+        if size > budget:
+            return ''.join(parts), True
+    return ''.join(parts), False
+
+
 def _output_text(raw_output: object) -> str | None:
     """Render a tool result as bounded text for ACP `content` or fallback `terminal_output`."""
     if raw_output is None:
         return None
-    text = raw_output if isinstance(raw_output, str) else json.dumps(jsonable(raw_output), indent=2)
-    if not text:
-        return None
+    if isinstance(raw_output, str):
+        if not raw_output:
+            return None
+        chunk = next(chunk_text(raw_output, budget=MAX_RAW_FIELD_CHARS))
+        if len(chunk) < len(raw_output):
+            return f'{chunk}\n... (truncated, {len(raw_output)} chars total)'
+        return raw_output
+    text, truncated = _bounded_json(jsonable(raw_output), budget=MAX_RAW_FIELD_CHARS)
     chunk = next(chunk_text(text, budget=MAX_RAW_FIELD_CHARS))
-    if len(chunk) < len(text):
-        return f'{chunk}\n... (truncated, {len(text)} chars total)'
+    if truncated or len(chunk) < len(text):
+        return f'{chunk}\n... (truncated)'
     return text
 
 

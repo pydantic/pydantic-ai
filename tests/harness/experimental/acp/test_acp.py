@@ -2904,9 +2904,13 @@ class TestToolInputAndOutputContent:
 
     async def test_non_diff_tool_results_emit_text_content_and_truncate_oversized(self) -> None:
         big = 'x' * (MAX_RAW_FIELD_CHARS + 500)
+        nested: object = ['x'] * 500
+        for _ in range(80):
+            nested = [nested]
         calls = (
             DeltaToolCall(name='t_str', json_args='{}', tool_call_id='c-str'),
             DeltaToolCall(name='t_dict', json_args='{}', tool_call_id='c-dict'),
+            DeltaToolCall(name='t_nested', json_args='{}', tool_call_id='c-nested'),
             DeltaToolCall(name='t_empty', json_args='{}', tool_call_id='c-empty'),
             DeltaToolCall(name='t_none', json_args='{}', tool_call_id='c-none'),
             DeltaToolCall(name='t_big', json_args='{}', tool_call_id='c-big'),
@@ -2920,6 +2924,10 @@ class TestToolInputAndOutputContent:
         @agent.tool_plain
         def t_dict() -> dict[str, int]:
             return {'count': 3}
+
+        @agent.tool_plain
+        def t_nested() -> object:
+            return nested
 
         @agent.tool_plain
         def t_empty() -> str:
@@ -2950,6 +2958,12 @@ class TestToolInputAndOutputContent:
         assert dict_content is not None and isinstance(dict_content[0], schema.ContentToolCallContent)
         assert isinstance(dict_content[0].content, schema.TextContentBlock)
         assert json.loads(dict_content[0].content.text) == {'count': 3}
+
+        nested_content = done['c-nested'].content
+        assert nested_content is not None and isinstance(nested_content[0], schema.ContentToolCallContent)
+        assert isinstance(nested_content[0].content, schema.TextContentBlock)
+        assert nested_content[0].content.text.endswith('\n... (truncated)')
+        assert len(nested_content[0].content.text) <= MAX_RAW_FIELD_CHARS + 64
 
         assert done['c-empty'].content is None
         assert done['c-none'].content is None
