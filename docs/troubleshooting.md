@@ -51,7 +51,7 @@ These conditions do not raise an exception. Each appears in a different place: a
 
 **Modern Jupyter/IPython (7.0+)**: This environment supports top-level `await` natively. You can use [`Agent.run()`][pydantic_ai.agent.Agent.run] directly in notebook cells without additional setup:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: awaits at the top level, as in a Jupyter notebook" lint="skip"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}')
@@ -60,7 +60,7 @@ result = await agent.run('Who let the dogs out?')
 
 **Legacy environments or specific integrations**: If you encounter event loop conflicts, use [`nest-asyncio`](https://pypi.org/project/nest-asyncio/):
 
-```python {test="skip"}
+```python {test="skip - nest_asyncio.apply() patches asyncio for the whole process"}
 import nest_asyncio
 
 from pydantic_ai import Agent
@@ -165,7 +165,7 @@ Smaller and local models often answer in text instead of calling the output tool
 
 ### [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded]: `Model token limit (...) exceeded ...`
 
-The response reached the [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens] limit, shown in parentheses (or `provider default` when you didn't set one), before the model finished its output. The rest of the message says where it was cut off: before any output was generated, often while the model was thinking; while generating structured output, leaving incomplete JSON; or, as [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall], while generating a tool call's arguments. Re-prompting the model with the same limit would run into it again, so the run ends right away, except for a [function tool](tools.md) call: `IncompleteToolCall` is raised for one once its retries are used up. Raise `max_tokens`, ask for a shorter answer, or have [another model take over](capabilities/model-fallback.md#token-limit). See [Output cut off by the token limit](output.md#truncated-output).
+The response reached the [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens] limit, shown in parentheses (or `provider default` when you didn't set one), before the model finished its output. The rest of the message says where it was cut off: before any output was generated, often while the model was thinking; while generating structured output, leaving incomplete JSON; or, as [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall], while generating a tool call's arguments. Re-prompting the model with the same limit would run into it again, so the run ends right away when the arguments don't validate, for a [function tool](tools.md) call as for an output tool call. A function tool call in a response that also has an output tool call with valid arguments is not treated as cut off: under the `'graceful'` and `'exhaustive'` [end strategies](output.md#parallel-output-tool-calls) it's retried, and under `'early'` it's skipped once that output becomes the final result. Raise `max_tokens`, ask for a shorter answer, or have [another model take over](capabilities/model-fallback.md#token-limit). See [Output cut off by the token limit](output.md#truncated-output).
 
 ## Message History
 

@@ -31,6 +31,8 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     ToolReturnPart,
     UserContent,
+    _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
+    _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
@@ -83,7 +85,13 @@ from pydantic_ai_harness._monty_exec import (
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, renamed_duration_limit, warn_argument_renamed
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    renamed_duration_limit,
+    stacklevel_past_positional_shim,
+    warn_argument_renamed,
+)
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -180,7 +188,8 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
         'The positional form will be removed in the next breaking release.',
         category=HarnessDeprecationWarning,
-        stacklevel=4,  # this function, `__post_init__`, the dataclass `__init__`, then the caller
+        # this function, `__post_init__`, the dataclass `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
     )
     callback: Callable[..., object] = os_access
 
@@ -188,6 +197,24 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         return callback(name, args, kwargs)
 
     return handler
+
+
+def _downgrade_mount(mount: MountDir) -> MountDir:
+    if mount.mode != 'read-write':
+        return mount
+    return MountDir(
+        virtual_path=mount.virtual_path,
+        host_path=mount.host_path,
+        mode='read-only',
+        write_bytes_limit=mount.write_bytes_limit,
+    )
+
+
+def downgrade_read_write_mounts(mount: CodeModeMount) -> CodeModeMount:
+    """`mount`, with `'read-write'` mounts downgraded to `'read-only'` (`'overlay'` and `'read-only'` stay as-is)."""
+    if isinstance(mount, list):
+        return [_downgrade_mount(item) for item in mount]
+    return _downgrade_mount(mount)
 
 
 def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
@@ -214,12 +241,23 @@ def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resour
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
-def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
-    """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
-    return tuple(
-        error_type
-        for capability in _active_durability(ctx)
-        for error_type in capability.engine_spec.nondeterminism_error_types
+def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
+    """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
+
+    The errors the run's durable engine fails a diverged replay with, and `UserError`: a configuration
+    error the model can't fix, such as an engine refusing to wait for an external event, fails the run as
+    it does for a direct tool call, rather than reaching the model as a retry a `try/except` can hide.
+    """
+    capabilities = _active_durability(ctx)
+    if not capabilities:
+        return ()
+    return (
+        UserError,
+        *(
+            error_type
+            for capability in capabilities
+            for error_type in capability.engine_spec.nondeterminism_error_types
+        ),
     )
 
 
@@ -441,14 +479,15 @@ def _split_by_placement(
 _RUN_CODE_ADAPTER = TypeAdapter(_RunCodeArgs)
 _RUN_CODE_JSON_SCHEMA = _RUN_CODE_ADAPTER.json_schema()
 _RUN_CODE_ARGS_VALIDATOR: SchemaValidatorProt = _RUN_CODE_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
-# Used to serialize tool return values before sending into Monty (dump_python)
-# and to reconstruct multimodal types (e.g. BinaryContent) from Monty results (validate_python).
+# Used to serialize tool return values before sending into Monty.
 _TOOL_RETURN_CONTENT_TA: TypeAdapter[Any] = TypeAdapter(ToolReturnContent)
 
 # Values Monty holds as-is. `bytes` is here because Monty carries binary payloads
 # natively and JSON would utf-8 decode them, which arbitrary bytes fail. `Ellipsis`
 # is here because Monty holds it and JSON has no form for it at all.
 _SANDBOX_NATIVE_SCALARS = (str, bytes, bytearray, bool, int, float, type(None), type(Ellipsis))
+# Leaves `_jsonable_for_sandbox` returns as they are, so they skip the call.
+_PLAIN_SANDBOX_SCALARS = frozenset({str, bool, int, float, type(None)})
 
 
 def _jsonable_key(key: Any) -> Any:
@@ -459,6 +498,8 @@ def _jsonable_key(key: Any) -> Any:
     key is rejected by Monty and an `int` key silently contradicts that stub, so a
     snippet indexing with the declared `str` raises `KeyError` at runtime.
     """
+    if type(key) is str:
+        return key
     (jsonable_key,) = to_jsonable_python({key: None})
     return jsonable_key
 
@@ -479,20 +520,37 @@ def _jsonable_for_sandbox(value: Any) -> Any:
     if isinstance(value, _SANDBOX_NATIVE_SCALARS):
         return value
     if isinstance(value, Mapping):
-        jsonable: dict[Any, Any] = {}
-        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-            jsonable_key = _jsonable_key(key)
-            if jsonable_key in jsonable:
-                raise UserError(
-                    f'A tool returned a mapping where key {key!r} renders as the JSON key '
-                    f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
-                    'one entry per JSON key, so one of the two values would be dropped.'
-                )
-            jsonable[jsonable_key] = _jsonable_for_sandbox(item)
-        return jsonable
+        return _jsonable_mapping_for_sandbox(value)  # pyright: ignore[reportUnknownArgumentType]
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        return [item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     return to_jsonable_python(value)
+
+
+def _rebuild_returned_files(result: Any, record: frozenset[str]) -> Any:
+    """Rebuild the file items in a snippet's result that tools handed the sandbox, so they reach the model as files.
+
+    Only the result itself, or an item of a list or tuple it is, is rebuilt, and only if `record` holds it: a file
+    nested deeper, a mapping the snippet built, and one a tool returned as data stay as they are, whatever their shape.
+    """
+    if isinstance(result, list | tuple):
+        items = [_rebuild_recorded_file(item, record) for item in result]  # pyright: ignore[reportUnknownVariableType]
+        return tuple(items) if isinstance(result, tuple) else items
+    return _rebuild_recorded_file(result, record)
+
+
+def _jsonable_mapping_for_sandbox(value: Mapping[Any, Any]) -> dict[Any, Any]:
+    """`_jsonable_for_sandbox` for a mapping, refusing two keys that render as the same JSON key."""
+    jsonable: dict[Any, Any] = {}
+    for key, item in value.items():
+        jsonable_key = _jsonable_key(key)
+        if jsonable_key in jsonable:
+            raise UserError(
+                f'A tool returned a mapping where key {key!r} renders as the JSON key '
+                f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
+                'one entry per JSON key, so one of the two values would be dropped.'
+            )
+        jsonable[jsonable_key] = item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item)
+    return jsonable
 
 
 # Every module the sandbox imports, as `test_advertised_modules_cover_every_importable_module` checks against
@@ -817,6 +875,9 @@ class RunCodeExecution:
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
+    # The digests of the typed file items tool results handed the sandbox: the session's record, which each
+    # feed points this at, so a file kept in a variable can be returned by a later call.
+    file_digests: set[str] = field(default_factory=set[str])
 
     @property
     def output_accepted(self) -> bool:
@@ -847,8 +908,11 @@ class RunCodeExecution:
             if outcome.usage_limit_exceeded is not None:
                 self.run_ending_error = outcome.usage_limit_exceeded
             raise outcome.error
-        # Serialize to JSON-compatible form so Monty receives only plain data.
-        return _jsonable_for_sandbox(_TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False))
+        # Serialize to JSON-compatible form so Monty receives only plain data, recording the file items in it.
+        with _recording_files() as digests:
+            content = _TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False)
+        self.file_digests.update(digests)
+        return _jsonable_for_sandbox(content)
 
     def make_tool_return(self, result: Any) -> ToolReturn[Any]:
         """Build the single public result for the logical `run_code` call."""
@@ -1005,7 +1069,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     Some tools always stay native rather than being sandboxed:
 
-    - Framework control tools (`tool_kind` of `'tool-search'` or `'capability-load'`).
+    - Tools annotated `model_facing=True` (such as `search_tools`, `load_capability`, and
+      `ComputerUse`'s `computer`; those kinds also stay native when `model_facing` is
+      unset, while `model_facing=False` lets them be sandboxed).
     - `defer_loading=True` tools, until tool search or capability loading reveals them.
     - `unless_native` tools, so `Model.prepare_request` can drop them when the
       provider supports the native tool.
@@ -1480,7 +1546,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         from pydantic_ai_harness.code_mode._capability import CodeMode  # imports this module
 
         capability = self.capability
-        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability.id, 'monty_turn') is None:
+        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability, 'monty_turn') is None:
             return None
         if self.monty_sandbox is None or self.os_access is not None:
             return None
@@ -1505,10 +1571,17 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         in_workflow: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
+        read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
         if in_workflow and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since Temporal's timeout does not stop a running activity.
-            feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
+            feed = TurnFeed(
+                run_turn,
+                run_state,
+                capture,
+                _resolve_resource_limits(self.resource_limits),
+                read_only_mounts=read_only_mounts,
+            )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
         session = await run_state.get_session(
@@ -1520,7 +1593,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             print_callback=capture.callback,
             # Already converted in `__post_init__`; this narrows the field's type.
             os=as_os_handler(self.os_access),
-            mount=self.mount,
+            mount=downgrade_read_write_mounts(self.mount)
+            if read_only_mounts and self.mount is not None
+            else self.mount,
             skip_type_check=not type_check,
         )
         return start, run_state.portal
@@ -1642,10 +1717,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         in_workflow = in_temporal_workflow()
         configured = _resolve_resource_limits(self.resource_limits)
         limits = _replay_safe_limits(configured, replayed=in_workflow or in_durable_execution(ctx))
-        reraise = _nondeterminism_error_types(ctx)
+        reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, in_temporal_workflow=in_workflow):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
+        # Set after any restore, which can reset the session and with it the record.
+        execution.file_digests = run_state.file_digests
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
@@ -1683,10 +1760,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         _raise_run_ending_error(execution)
         result = completed.output
-        # Validate result to reconstruct multimodal types (e.g. BinaryContent from
-        # serialized dicts) so they flow through to the model natively.
         if result is not None:
-            result = model_safe_result(_TOOL_RETURN_CONTENT_TA.validate_python(result))
+            result = model_safe_result(_rebuild_returned_files(result, frozenset(run_state.file_digests)))
 
         return result
 

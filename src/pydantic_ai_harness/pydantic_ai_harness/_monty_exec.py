@@ -294,6 +294,8 @@ class MontyRunState:
     """False once a turn found that the server stores no sessions; the run's turns then stay in the workflow."""
     suspensions: int = 0
     """The pauses the session's turns made, which count toward its `max_suspensions` (see `TurnFeed`)."""
+    file_digests: set[str] = field(default_factory=set[str])
+    """The digests of the typed file items tool results handed the session, which Code Mode rebuilds from a result."""
     _pool_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
     _session_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
 
@@ -349,6 +351,7 @@ class MontyRunState:
         self.stored_state = None
         self.suspensions = 0
         self.has_executed_feed = False
+        self.file_digests = set()
         await _release_monty(stack)
 
     async def aclose(self) -> None:
@@ -487,11 +490,19 @@ class TurnFeed:
     run_state: MontyRunState
     capture: PrintCapture
     limits: ResourceLimits
+    read_only_mounts: bool = False
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
         limits = self._limits(restored_pauses=0)
-        request = TurnRequest(state, limits, self.capture.unused_bytes, code=code, type_check_stubs=type_check_stubs)
+        request = TurnRequest(
+            state,
+            limits,
+            self.capture.unused_bytes,
+            code=code,
+            type_check_stubs=type_check_stubs,
+            read_only_mounts=self.read_only_mounts,
+        )
         return await self._turn(request)
 
     async def resume(self, encode: Callable[[], TurnResume]) -> TurnSnapshot:
@@ -503,7 +514,13 @@ class TurnFeed:
         except TypeError as error:  # pragma: lax no cover
             raise _unsendable_turn('TypeError', str(error), resuming=True) from None
         limits = self._limits(restored_pauses=1)
-        request = TurnRequest(self.run_state.stored_state, limits, self.capture.unused_bytes, resume=resume)
+        request = TurnRequest(
+            self.run_state.stored_state,
+            limits,
+            self.capture.unused_bytes,
+            resume=resume,
+            read_only_mounts=self.read_only_mounts,
+        )
         return await self._turn(request)
 
     def _limits(self, *, restored_pauses: int) -> ResourceLimits:

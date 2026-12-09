@@ -78,7 +78,7 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 ## In practice
 
-Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, the [harness Quick start](../../README.md#quick-start) agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
+Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, an agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
 
 See [the full Logfire
 trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
@@ -135,7 +135,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model
@@ -252,8 +252,10 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | Final assignment or `None` result with no print output | `{}` |
 | Print output with no final expression or a `None` result | `{"output": "<printed text>"}` |
 | Print output with a plain, non-`None` final expression | `{"output": "<printed text>", "result": <last expression>}` |
-| Multimodal final expression with no print output | Returned natively for model processing |
-| Print output with a multimodal final expression | List with printed text followed by native multimodal content |
+| A tool's file as the final expression, with no print output | Returned natively for model processing |
+| Print output with a tool's file as the final expression | List with printed text followed by the native file |
+
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
@@ -852,6 +854,8 @@ for msg in result.all_messages():
             tool_returns = metadata['tool_returns']  # dict[str, ToolReturnPart]
 ```
 
+Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
+
 ## Recognizing `run_code` calls
 
 `run_code` declares the `'code_mode.run_code'` [tool kind](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#typed-tool-parts), so its call parts are promoted to `RunCodeCallPart` (from `pydantic_ai_harness.code_mode`). Hooks and history processors can match them with `isinstance` instead of by tool name, and read the code from `code`, or all arguments, validated as `RunCodeArgs`, from `typed_args`:
@@ -1069,7 +1073,9 @@ Code runs inside [Monty](https://github.com/pydantic/monty), a sandboxed Python 
   toolset wrapped with `.approval_required()` or a tool that raises `ApprovalRequired` or
   `CallDeferred` from its body (both keep `kind='function'`), needs a `HandleDeferredToolCalls` (or
   equivalent) capability to resolve it inline; without one, it raises an error the model sees as a
-  retry
+  retry. In a durable run, such as a DBOS workflow, a `UserError` from a sandboxed call fails the
+  run instead of reaching the model, as it does for a direct tool call. This covers the error for a
+  call no handler resolved and an engine's refusal to wait for a handler's answer
 - Tool results arrive in the JSON shape of their generated stub, which comes from the tool's JSON
   schema: `Decimal`, `UUID`, and `datetime` arrive as strings, and mapping keys are stringified
   (`{1: 'a'}` arrives as `{'1': 'a'}`). `bytes` and `bytearray` cross unchanged, since Monty carries

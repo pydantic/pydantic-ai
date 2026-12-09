@@ -609,6 +609,10 @@ def _run_step_body(
             # out. What it must not do is block forever on a loop that is no longer there
             # to deliver the result: the loop is what runs the done-callback, so if it has
             # stopped, nothing will ever resolve `result`.
+            if result.done() and not result.cancelled() and isinstance(result.exception(), FutureTimeoutError):
+                # The operation itself raised a `TimeoutError`, like a workspace command's `WorkspaceTimeoutError`,
+                # which `result.result()` raises on every poll.
+                return result.result()
             if loop.is_running() or result.done():
                 continue
             raise AgentLoopGone(
