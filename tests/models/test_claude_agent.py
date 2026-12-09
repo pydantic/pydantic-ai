@@ -563,14 +563,17 @@ async def test_a_native_output_response_in_the_history_is_replayed_as_text():
     )
     agent = Agent(model, output_type=NativeOutput(Place))
 
-    async with model:
-        first = await agent.run('Where is the Eiffel Tower?')
-        second = await agent.run('And another city?', message_history=first.all_messages())
+    # Without a surrounding `async with model`, each run closes its session, so the second replays the history.
+    first = await agent.run('Where is the Eiffel Tower?')
+    second = await agent.run('And another city?', message_history=first.all_messages())
 
     assert second.output == Place(name='Lyon', country='France')
-    # Both runs answer through one session, which continues from the text it produced.
-    [session] = fake.sessions
-    assert frame_shape(session) == [('user', ['text'], True), ('user', ['text'], True)]
+    assert frame_shape(fake.sessions[1]) == snapshot(
+        [('user', ['text'], False), ('assistant', ['text'], True), ('user', ['text'], True)]
+    )
+    assert fake.sessions[1].frames[1]['message']['content'] == snapshot(
+        [{'text': '{"name": "Paris", "country": "France"}', 'type': 'text'}]
+    )
 
 
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():
@@ -1046,6 +1049,9 @@ async def test_a_block_newer_than_the_anthropic_types_replays_the_next_request()
 
     assert (first.output, second.output) == ('One.', 'Two.')
     assert len(fake.sessions) == 2
+    assert frame_shape(fake.sessions[1]) == snapshot(
+        [('user', ['text'], False), ('assistant', ['text'], True), ('user', ['text'], True)]
+    )
 
 
 async def test_a_process_that_fails_between_turns_is_replaced():
