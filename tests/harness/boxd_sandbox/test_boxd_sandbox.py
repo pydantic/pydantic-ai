@@ -281,7 +281,8 @@ def test_from_spec_forwards_the_spec_fields(size: dict[str, Any]) -> None:
 
 def test_auto_suspend_timeout_is_a_deprecated_name_for_idle_timeout() -> None:
     with pytest.warns(
-        HarnessDeprecationWarning, match=r'`BoxdSandbox\(auto_suspend_timeout=\.\.\.\)` has been renamed'
+        HarnessDeprecationWarning,
+        match=r'`BoxdSandbox\(auto_suspend_timeout=\.\.\.\)` has been renamed to `BoxdSandbox\(idle_timeout=\.\.\.\)`',
     ):
         assert BoxdSandbox[None](auto_suspend_timeout=30).idle_timeout == 30
     with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
