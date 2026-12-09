@@ -166,13 +166,14 @@ import sys
 import warnings
 from collections import deque
 from collections.abc import Awaitable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
+from urllib.request import getproxies_environment
 
 import anyio
 from opentelemetry import trace
@@ -192,6 +193,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
+from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
@@ -219,6 +221,7 @@ if TYPE_CHECKING:
         BrowserContext as PlaywrightBrowserContext,
         Page as PlaywrightPage,
         Playwright as PlaywrightDriver,
+        ProxySettings,
         Request as PlaywrightRequest,
         Route as PlaywrightRoute,
         StorageState,
@@ -1136,6 +1139,8 @@ class PlaywrightBrowserSession:
         self._pending_child_replies: dict[int, anyio.Event] = {}
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
+        self._proxy_stack = AsyncExitStack()
+        self._proxy: ProxySettings | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
         self._page_error_listeners: dict[_Page, Callable[[object], None]] = {}
@@ -1870,7 +1875,8 @@ class PlaywrightBrowserSession:
         and the sandbox is what keeps a compromised renderer inside the browser.
         A browser reached over `cdp_url` is already running, so its own
         configuration decides this. Under an enforced policy, a launched browser also
-        gets `_ENFORCED_POLICY_LAUNCH_ARGS`.
+        gets `_ENFORCED_POLICY_LAUNCH_ARGS`, and `_launch_proxy` decides what it
+        connects through.
         """
         if self._cdp_url is None and self._cdp_url_function is not None:
             endpoint = self._cdp_url_function()
@@ -1890,6 +1896,7 @@ class PlaywrightBrowserSession:
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
                 args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
+                proxy=await self._launch_proxy(),
             )
         # Binary genuinely absent: raise a clear install hint, or fetch it when
         # opted in. A launch failure with the binary present (sandbox, missing
@@ -1903,6 +1910,42 @@ class PlaywrightBrowserSession:
             # the failed operation. Neither reaches a developer reading a terminal.
             warnings.warn(self.launch_error, BrowserUnavailableWarning, stacklevel=2)
         return browser
+
+    async def _launch_proxy(self) -> ProxySettings | None:
+        """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
+
+        `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
+        reaches the web only through it. A proxy is set when the `http_proxy`, `https_proxy` or `all_proxy` variable
+        is, or on macOS and Windows when the system settings hold an HTTP, HTTPS or SOCKS proxy. A `socks_proxy`
+        variable does not count, since Chromium ignores it. The system settings are read directly because
+        `urllib.request.getproxies` skips them whenever any `*_proxy` variable is set, `NO_PROXY` included.
+
+        A proxy set any other way, such as a PAC script, a Linux desktop setting, `socks_proxy` alone, or a SOCKS-only
+        macOS system setting under Python 3.11, isn't detected: the browser still connects through the local proxy,
+        so a host it can reach only through that proxy fails.
+
+        The proxy applies the private-address block to every address it dials, so a name that resolved to a public
+        address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
+        explicitly, so loopback and link-local hosts go through the proxy whatever
+        `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
+        """
+        if not self.policy.block_private_addresses:
+            return None
+        proxies = set(getproxies_environment()) & {'http', 'https', 'all'}
+        if sys.platform == 'darwin':
+            from urllib.request import getproxies_macosx_sysconf
+
+            proxies |= set(getproxies_macosx_sysconf()) & {'http', 'https', 'all', 'socks'}
+        elif sys.platform == 'win32':
+            from urllib.request import getproxies_registry
+
+            proxies |= set(getproxies_registry()) & {'http', 'https', 'all', 'socks'}
+        if proxies:
+            return None
+        if self._proxy is None:
+            port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+            self._proxy = {'server': f'socks5://127.0.0.1:{port}', 'bypass': '<-loopback>'}
+        return self._proxy
 
     async def _install_and_retry(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle | None:
         """Fetch Chromium and relaunch once.
@@ -1918,6 +1961,7 @@ class PlaywrightBrowserSession:
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
                 args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
+                proxy=await self._launch_proxy(),
             )
         self.launch_error = f'{_CHROMIUM_MISSING_MESSAGE}\nAuto-install failed:\n{install_output[-300:]}'
         return None
@@ -2172,7 +2216,7 @@ class PlaywrightBrowserSession:
         """Release everything the session started, without masking the run's own failure.
 
         Page-event tasks are cancelled first so none outlives the browser it acts
-        on. A `close()` failure still exits the driver, and when the run is
+        on. A `close()` failure still exits the driver and stops the proxy, and when the run is
         already unwinding the teardown error is dropped: the exception the caller
         is carrying is the one worth reporting.
 
@@ -2219,6 +2263,9 @@ class PlaywrightBrowserSession:
             except Exception:
                 if exc_type is None:
                     raise
+            finally:
+                self._proxy = None
+                await self._proxy_stack.aclose()
 
 
 async def _moved_through_history(page: _Page, traverse: Callable[[], Awaitable[object]]) -> bool:
