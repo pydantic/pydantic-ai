@@ -438,12 +438,10 @@ async def command_locations(
     """
     if posix and _only_reads(command):
         return []
-    if _matches_dots(command, posix=posix):
+    words = _words(command, posix=posix)
+    if words is None or _matches_dots(command, words):
         return None
     paths = workspace.paths
-    words = _words(command, posix=posix)
-    if words is None:
-        return None
     expanded = _expanded(words, cwd, posix=posix, expand=expand)
     locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
     if locations is None:
@@ -585,7 +583,7 @@ _PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IG
 """PowerShell's provider prefix, as in `FileSystem::C:\\x`, which names the same file as the bare path."""
 
 
-def _matches_dots(command: str, *, posix: bool) -> bool:
+def _matches_dots(command: str, words: list[str]) -> bool:
     """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
 
     A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
@@ -593,8 +591,7 @@ def _matches_dots(command: str, *, posix: bool) -> bool:
     folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
     if any(option in folded for option in _DOT_OPTIONS):
         return True
-    words = _words(command, posix=posix)
-    return words is None or any(_has_dot_qualifier(word) for word in words)
+    return any(_has_dot_qualifier(word) for word in words)
 
 
 def _has_dot_qualifier(word: str) -> bool:
