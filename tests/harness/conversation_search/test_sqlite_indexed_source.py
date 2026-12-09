@@ -313,7 +313,35 @@ class TestSqliteIndexedHistorySource:
         assert _rows(
             database, 'SELECT COUNT(*) FROM conversation_search_fts WHERE conversation_search_fts MATCH ?', ('private',)
         ) == [(0,)]
+        assert _rows(database, 'SELECT words FROM conversation_search_documents') == [('user a public lynx detail',)]
         assert 'private' not in await _search(_toolset(store), 'lynx')
+
+    async def test_threaded_runs_store_each_message_once(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        turns: list[ModelMessage] = [_user(f'turn {i}') for i in range(20)]
+        for run in range(10):
+            await _seed_run(store, f'r{run}', turns[: 2 * (run + 1)], conversation_id='c1', minute=run)
+
+        assert 'turn 7' in await _search(_toolset(store, context_lines=0), 'turn')
+
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_documents') == [(20,)]
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(110,)]
+
+    async def test_deleting_a_run_keeps_the_documents_other_runs_hold(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        alpha, beta, gamma = _user('alpha'), _user('beta'), _user('gamma')
+        await _seed_run(store, 'r1', [alpha], conversation_id='c1', minute=1)
+        await _seed_run(store, 'r2', [alpha, beta], conversation_id='c1', minute=2)
+        await _seed_run(store, 'r3', [alpha, beta, gamma], conversation_id='c1', minute=3)
+        assert 'gamma' in await _search(_toolset(store, context_lines=0), 'gamma')
+
+        for run_id, remaining in (('r3', ['user alpha', 'user beta']), ('r2', ['user alpha']), ('r1', [])):
+            await _write(database, 'DELETE FROM snapshots WHERE run_id = ?', (run_id,))
+            await _write(database, 'DELETE FROM runs WHERE run_id = ?', (run_id,))
+            words = _rows(database, 'SELECT words FROM conversation_search_documents ORDER BY words')
+            assert words == [(word,) for word in remaining]
 
     async def test_an_existing_database_is_indexed_once(self, tmp_path: Path) -> None:
         """A database written before the index existed is indexed by its first search, and only then."""
@@ -369,13 +397,13 @@ class TestSqliteIndexedHistorySource:
                 raced.append(True)
                 # The other process indexes the run between this search's check and its write.
                 await _search(_toolset(SqliteStepStore(database=database)), 'moose')
-                await _write(database, 'UPDATE conversation_search_messages SET length = 99')
+                await _write(database, 'UPDATE conversation_search_documents SET length = 99')
             return await original(source, run_id=run_id)
 
         monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
 
         assert 'the MOOSE note' in await _search(_toolset(store), 'moose')
-        assert _rows(database, 'SELECT run_id, length FROM conversation_search_messages') == [('r1', 99)]
+        assert _rows(database, 'SELECT length FROM conversation_search_documents') == [(99,)]
 
     async def test_instruction_change_keys_survive_a_core_repr_change(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -453,6 +481,7 @@ class TestSqliteIndexedHistorySource:
 
         assert 'No matches' in await _search(_toolset(store), 'bison')
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_documents') == [(0,)]
 
     async def test_a_run_id_reused_in_another_conversation_stays_out_of_scope(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -478,7 +507,7 @@ class TestSqliteIndexedHistorySource:
 
         rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
         assert 'secret' not in rendered
-        assert 'secret' in str(_rows(database, 'SELECT words FROM conversation_search_messages'))
+        assert 'secret' in str(_rows(database, 'SELECT words FROM conversation_search_documents'))
 
     async def test_a_run_reregistered_while_indexing_keeps_none_of_the_old_text(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -557,7 +586,7 @@ class TestSqliteIndexedHistorySource:
         await _seed_run(store, 'r1', [ModelRequest(parts=[prompt])])
 
         assert 'the PELICAN picture' in await _search(_toolset(store), 'pelican')
-        stored = str(_rows(database, 'SELECT * FROM conversation_search_messages'))
+        stored = str(_rows(database, 'SELECT * FROM conversation_search_documents'))
         assert 'pelicanbytes' not in stored.lower()
         assert base64.b64encode(data).decode() not in stored
 

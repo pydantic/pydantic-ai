@@ -1,7 +1,7 @@
 """`SqliteIndexedHistorySource`: search through an FTS5 index kept in the database a `SqliteStepStore` writes.
 
-The index stores no messages: one row per message of each run's durable record, holding the words the
-search ranks and the keys that identify the message. The messages around a match are reloaded from the
+The index stores no messages: one row per message of each run's durable record, holding the keys that identify the message, and
+one document per distinct message, holding the words the search ranks. The messages around a match are reloaded from the
 store, so binary content is not copied into the index. A search refreshes a run's rows when the
 run's `complete` snapshots changed since they were indexed, so the write path needs no hook, and a
 database written before the index existed is indexed by its first search.
@@ -54,18 +54,23 @@ _TABLES = (
     'CREATE TABLE IF NOT EXISTS conversation_search_runs ('
     'run_id TEXT PRIMARY KEY, registration TEXT NOT NULL, snapshot_seq INTEGER NOT NULL, '
     'snapshot_count INTEGER NOT NULL, format_version TEXT NOT NULL) WITHOUT ROWID',
+    # A run that continues a conversation repeats its earlier messages, so each run's rows only
+    # point at the document that holds a message's words, which are stored once.
+    'CREATE TABLE IF NOT EXISTS conversation_search_documents ('
+    'id INTEGER PRIMARY KEY, hash TEXT NOT NULL, deltas TEXT NOT NULL, length INTEGER NOT NULL, '
+    'words TEXT NOT NULL, UNIQUE (hash, deltas))',
     'CREATE TABLE IF NOT EXISTS conversation_search_messages ('
     'id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, '
-    'deltas TEXT NOT NULL, length INTEGER NOT NULL, words TEXT NOT NULL, '
-    'UNIQUE (run_id, position))',
+    'deltas TEXT NOT NULL, UNIQUE (run_id, position))',
+    'CREATE INDEX IF NOT EXISTS conversation_search_messages_document ON conversation_search_messages (hash, deltas)',
 )
 
 _CREATE_FTS_TABLE = (
     'CREATE VIRTUAL TABLE IF NOT EXISTS conversation_search_fts USING fts5(words, '
-    "content='conversation_search_messages', content_rowid='id', "
+    "content='conversation_search_documents', content_rowid='id', "
     'tokenize="unicode61 remove_diacritics 0 tokenchars \'_\'")'
 )
-"""The external-content FTS5 table over `conversation_search_messages.words`.
+"""The external-content FTS5 table over `conversation_search_documents.words`.
 
 `MATCH` must find exactly the messages holding a word the toolset scores, so the table indexes the
 toolset's own words, space separated, instead of the text: FTS5's tokenizer draws other word
@@ -74,13 +79,18 @@ an FTS5 string that FTS5 tokenizes as it tokenized the same word in a message, s
 """
 
 _TRIGGERS = (
-    'CREATE TRIGGER IF NOT EXISTS conversation_search_messages_insert '
-    'AFTER INSERT ON conversation_search_messages BEGIN '
+    'CREATE TRIGGER IF NOT EXISTS conversation_search_documents_insert '
+    'AFTER INSERT ON conversation_search_documents BEGIN '
     'INSERT INTO conversation_search_fts (rowid, words) VALUES (NEW.id, NEW.words); END',
-    'CREATE TRIGGER IF NOT EXISTS conversation_search_messages_delete '
-    'AFTER DELETE ON conversation_search_messages BEGIN '
+    'CREATE TRIGGER IF NOT EXISTS conversation_search_documents_delete '
+    'AFTER DELETE ON conversation_search_documents BEGIN '
     'INSERT INTO conversation_search_fts (conversation_search_fts, rowid, words) '
     "VALUES ('delete', OLD.id, OLD.words); END",
+    # A document no run points at any more is dropped, so deleting a run removes its text unless another run holds it.
+    'CREATE TRIGGER IF NOT EXISTS conversation_search_messages_delete '
+    'AFTER DELETE ON conversation_search_messages BEGIN '
+    'DELETE FROM conversation_search_documents WHERE hash = OLD.hash AND deltas = OLD.deltas '
+    'AND NOT EXISTS (SELECT 1 FROM conversation_search_messages WHERE hash = OLD.hash AND deltas = OLD.deltas); END',
     # Deleting a run (as deleting a saved conversation does) removes its text from the index too.
     'CREATE TRIGGER IF NOT EXISTS conversation_search_runs_delete AFTER DELETE ON runs BEGIN '
     'DELETE FROM conversation_search_messages WHERE run_id = OLD.run_id; '
@@ -89,9 +99,12 @@ _TRIGGERS = (
 
 _SCHEMA_OBJECTS = (
     'conversation_search_runs',
+    'conversation_search_documents',
     'conversation_search_messages',
+    'conversation_search_messages_document',
     'conversation_search_fts',
-    'conversation_search_messages_insert',
+    'conversation_search_documents_insert',
+    'conversation_search_documents_delete',
     'conversation_search_messages_delete',
     'conversation_search_runs_delete',
 )
@@ -219,7 +232,8 @@ class _IndexReader:
     def total_length(self, spans: Mapping[str, int]) -> float:
         """Summed token count of the messages in `spans` (run id to the position its corpus starts at)."""
         (total,) = self._conn.execute(
-            'SELECT TOTAL(m.length) FROM conversation_search_messages m '
+            'SELECT TOTAL(d.length) FROM conversation_search_messages m '
+            'JOIN conversation_search_documents d ON d.hash = m.hash AND d.deltas = m.deltas '
             'JOIN json_each(?) s ON s.key = m.run_id WHERE m.position >= s.value',
             (json.dumps(dict(spans)),),
         ).fetchone()
@@ -233,8 +247,9 @@ class _IndexReader:
         is matched as text instead of being interpreted.
         """
         return self._conn.execute(
-            'SELECT m.run_id, m.position, m.words FROM conversation_search_fts f '
-            'JOIN conversation_search_messages m ON m.id = f.rowid '
+            'SELECT m.run_id, m.position, d.words FROM conversation_search_fts f '
+            'JOIN conversation_search_documents d ON d.id = f.rowid '
+            'JOIN conversation_search_messages m ON m.hash = d.hash AND m.deltas = d.deltas '
             'JOIN json_each(?) s ON s.key = m.run_id '
             'WHERE conversation_search_fts MATCH ? AND m.position >= s.value',
             (json.dumps(dict(spans)), ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms)),
@@ -320,9 +335,12 @@ class _SqliteSearchIndex:
                 return
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
-                'INSERT INTO conversation_search_messages '
-                '(run_id, position, hash, deltas, words, length) VALUES (?, ?, ?, ?, ?, ?)',
-                [(run_id, position, m.hash, m.deltas, m.words, m.length) for position, m in enumerate(messages)],
+                'INSERT OR IGNORE INTO conversation_search_documents (hash, deltas, length, words) VALUES (?, ?, ?, ?)',
+                [(m.hash, m.deltas, m.length, m.words) for m in messages],
+            )
+            conn.executemany(
+                'INSERT INTO conversation_search_messages (run_id, position, hash, deltas) VALUES (?, ?, ?, ?)',
+                [(run_id, position, m.hash, m.deltas) for position, m in enumerate(messages)],
             )
             conn.execute(
                 'INSERT OR REPLACE INTO conversation_search_runs '
