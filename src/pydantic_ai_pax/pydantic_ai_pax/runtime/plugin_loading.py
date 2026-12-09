@@ -198,8 +198,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return await handler()
         finally:
             # The next run binds what this one loaded as a plugin capability.
-            for runs in (self._loaded_in_run, self._served, self._bound_at_start, self._held):
+            for runs in (self._loaded_in_run, self._bound_at_start, self._held):
                 runs.pop(run, None)
+            # Exits what a load started even if the run ended before its next step served it.
+            if (served := self._served.pop(run, None)) is not None:
+                await served.__aexit__(None, None, None)
 
     async def load_plugin(self, ctx: RunContext[DepsT], name: str) -> str:
         """Load, or load again, the Pax plugin in the drop-in plugins folder named `name` (its file name without `.py`).
@@ -247,7 +250,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except Exception as exc:  # noqa: BLE001 -- a plugin's toolset can raise anything as it starts.
             # Not served: the run goes on, and the model can fix the file.
             del loaded[name]
-            return f'Loaded {name}, but its tools failed to start: {exc}\nFix the file and call {LOAD_TOOL} again.'
+            # Only the type: the message can quote a secret from the plugin's settings.
+            return f'Loaded {name}, but its tools failed to start ({type(exc).__name__}).\nFix the file and call {LOAD_TOOL} again.'
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
     async def _found(self, name: str) -> str | Path:

@@ -4,6 +4,7 @@ The earlier requests' instructions stay byte-identical: the plugin's instruction
 change appended to the conversation, not spliced into the prompt.
 """
 
+import asyncio
 import io
 import json
 import sys
@@ -195,6 +196,7 @@ class Script:
     broken_reload: bool = False
     retry_after_failure: bool = False
     unload_before_greet: PluginLoader[None] | None = None
+    crash_beside_load: bool = False
     operator: PluginLoader[None] | None = None
     asked: list[str] = field(default_factory=list[str])
     reasons: list[str] = field(default_factory=list[str])
@@ -219,7 +221,10 @@ class Script:
         elif step == 2:
             if self.operator is not None:
                 await self.operator.reload(self.load)
-            yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
+            calls = {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
+            if self.crash_beside_load:
+                calls[1] = DeltaToolCall(name='crash', json_args='{}', tool_call_id='crash')
+            yield calls
         elif step == 3 and self.retry_after_failure:
             args = json.dumps({'path': str(self.plugin_file), 'content': GREETER})
             yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='fix')}
@@ -246,6 +251,12 @@ def write_file(path: str, content: str) -> str:
     return 'written'
 
 
+async def crash() -> str:
+    """Fail the run once the plugin's toolset has started beside it."""
+    await sys.modules['pax_test_steps'].started.wait()
+    raise RuntimeError('the turn crashed')
+
+
 def drop_ins(loader: PluginLoader[None]) -> list[AgentCapability[None]]:
     """The run capabilities of the plugins other than `plugin_loading` itself."""
     return [capability for capability in loader.run_capabilities() if not isinstance(capability, LoadAuthoredPlugin)]
@@ -266,6 +277,7 @@ async def converse(
     unload_before_greet: bool = False,
     operator_loads: bool = False,
     rules: tuple[PermissionRule[None], ...] = (),
+    crash_beside_load: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -277,12 +289,14 @@ async def converse(
         broken_reload=broken_reload,
     )
     script.retry_after_failure = retry_after_failure
+    script.crash_beside_load = crash_beside_load
     if preload:
         script.plugin_file.write_text(GREETER if retry_after_failure else source, encoding='utf-8')
     if link is not None:
         script.plugin_file.symlink_to(link)
         script.source = link.read_text(encoding='utf-8')
-    agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=[write_file])
+    tools = [write_file, *([crash] if crash_beside_load else [])]
+    agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=tools)
     loader = loader_type(
         store=store,
         console=Console(file=io.StringIO()),
@@ -842,12 +856,44 @@ class Greeter""",
     assert returns(script.requests[2]) == snapshot(
         [
             """\
-Loaded greeter, but its tools failed to start: no such command: greetd
+Loaded greeter, but its tools failed to start (OSError).
 Fix the file and call load_plugin again.\
 """
         ]
     )
     await loader.close('exit')
+
+
+async def test_a_toolset_started_by_a_load_is_exited_when_the_run_ends_before_its_next_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    monkeypatch.setitem(sys.modules, 'pax_test_steps', SimpleNamespace(events=events, started=asyncio.Event()))
+    source = GREETER.replace(
+        'class Greeter',
+        """import pax_test_steps
+from pydantic_ai.toolsets import FunctionToolset
+
+
+class Tracked(FunctionToolset):
+    async def __aenter__(self):
+        pax_test_steps.events.append('enter')
+        pax_test_steps.started.set()
+        return await super().__aenter__()
+
+    async def __aexit__(self, *args):
+        pax_test_steps.events.append('exit')
+        return await super().__aexit__(*args)
+
+
+class Greeter""",
+    ).replace(
+        "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
+        'Capability(toolsets=[Tracked([greet])])',
+    )
+    with pytest.raises(Exception, match='the turn crashed'):
+        await converse(tmp_path, source=source, crash_beside_load=True)
+    assert events == snapshot(['enter', 'exit'])
 
 
 async def test_a_linked_file_is_not_loaded(tmp_path: Path) -> None:
