@@ -822,6 +822,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     summary-of-summary decay.
     """
 
+    incremental_instruction: str | None = field(default=None, kw_only=True)
+    """Notes appended to the built-in update instruction whenever a summary is extended.
+
+    That is when `incremental` updates an earlier summary, and between chunks when a long history is
+    summarized in chunks (even with `incremental=False`). `summary_prompt` and `instructions` are unchanged.
+    """
+
     bridge_prefix: bool = False
     """When `True` and the summarizer's model family differs from the family that produced
     the history, prepend a neutral one-line note marking the summary as a cross-model handoff.
@@ -1498,8 +1505,11 @@ class _SummaryRequests(Generic[AgentDepsT]):
         if has_data:
             prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
         if summary is not None:
+            instruction = '\n\n'.join(
+                filter(None, [_INCREMENTAL_UPDATE_INSTRUCTION, self.summarizer.incremental_instruction])
+            )
             prompt = (
-                f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
+                f'{prompt}\n\n{instruction}\n\n'
                 f'<previous-summary>\n{_neutralize_transcript_tags(summary)}\n</previous-summary>'
             )
         if (budget := self.summarizer.max_summary_tokens) is not None:
