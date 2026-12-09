@@ -236,16 +236,20 @@ class TestCDPBrowser:
     ):
         navigate = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
         agent = Agent(
-            calls_then_reply({**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'}),
+            calls_then_reply(
+                {**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'},
+                {**navigate, 'wait_for_event': 'Page.loadEventFired'},
+            ),
             capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')],
         )
         result = await agent.run('go')
         assert tool_returns(result.all_messages()) == [
-            'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime'
+            'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime',
+            {'result': {'frameId': 'PAGE-TARGET'}, 'event': {'timestamp': 1.0}},
         ]
         sent = [method for _, method, _ in chrome.received]
         assert sent.index('Network.enable') < sent.index('Network.setBypassServiceWorker')
-        assert 'Page.navigate' not in sent
+        assert sent.count('Page.navigate') == 1
 
     async def test_allowed_methods_can_be_narrowed(self, chrome: FakeChrome):
         agent = Agent(
