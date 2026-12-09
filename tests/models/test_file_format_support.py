@@ -25,7 +25,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import pytest
 
@@ -50,6 +50,8 @@ from .test_multimodal_tool_returns import (
 )
 
 with try_import():
+    from pydantic_ai.providers.bedrock import BedrockProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.xai import XaiProvider
 
 # A recording run rewrites `file_format_support.json` from each probe case and renders the docs table from it, so the
@@ -251,9 +253,9 @@ async def test_probe(
     provider: ProviderName,
     path: FilePath,
     api_keys: dict[str, str],  # noqa: F811
-    bedrock_provider: Any,
-    xai_provider: Any,
-    vertex_provider: Any,  # noqa: F811
+    bedrock_provider: BedrockProvider,
+    xai_provider: XaiProvider | None,
+    vertex_provider: GoogleCloudProvider | None,  # noqa: F811
     allow_model_requests: None,
     request: pytest.FixtureRequest,
 ):
@@ -313,8 +315,8 @@ The test fails both on a new disagreement and on one that went away, so the list
 def test_profile_agrees_with_probe(
     provider: ProviderName,
     api_keys: dict[str, str],  # noqa: F811
-    bedrock_provider: Any,
-    vertex_provider: Any,  # noqa: F811
+    bedrock_provider: BedrockProvider,
+    vertex_provider: GoogleCloudProvider | None,  # noqa: F811
 ):
     if not is_provider_available(provider):  # pragma: no cover
         pytest.skip(f'{provider} is not installed')
