@@ -64,7 +64,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
+| `/exit` | Quit, listing queued input and unread steering, which are not saved; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/sandbox` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -105,14 +105,14 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | Setting | Default | What it does |
 |---|---|---|
 | `model` | `openai-codex:gpt-6-astra` | Provider-qualified model for every turn. Overrides the model baked into the agent. |
-| `run.request_limit` | `10000` | Most model requests one prompt may make; with the `coder` plugin on, the main run uses its last allowed request for a final answer instead of raising (a `delegate_task` child spending the last request still raises). |
+| `run.request_limit` | `10000` | Most model requests one prompt may make. The last one answers with what the model has instead of failing the turn (a `delegate_task` child spending the last request still raises). |
 | `input.bindings` | `{"send":"enter","steer":"alt-enter","newline":"shift-enter"}` | User-only decoded composer keys; `/input` edits each action. Ctrl+J inserts a newline, except on Windows, where it steers. |
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Labels do not detect terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
 | `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and F2 reviews them. |
 | `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. F4 inspects/changes it. |
 | `display.thinking` | `true` | Show the model's thinking as it streams. |
-| `display.task_models` | `true` | Name the model each subagent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
+| `display.task_models` | `true` | Name the model each sub-agent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
 | `display.spinner` | `working` | Working animation; /spinner previews the choices. An unknown name shows working. |
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
@@ -329,7 +329,8 @@ a sandbox, and it does not approve anything else in the folder. Project settings
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
-`/clear` starts a new one when you want a clean break. The status row shows `trusted`, or
+`/clear` starts a new one when you want a clean break. A `/sandbox` conversation that has run a turn never
+takes a higher trust than it had, so `/trust yes` reaches only a new `/sandbox`. The status row shows `trusted`, or
 `untrusted` in the warning colour, beside the `workspace` directory.
 
 Where the decision is kept:
@@ -833,7 +834,8 @@ Use Ctrl+J there, or a terminal that supports modified-key reporting, such as
 Kitty or xterm. Pax enables xterm and Kitty keyboard reporting only while the
 editor is active and releases it for menus and on exit.
 Ctrl+R searches history; Enter accepts a search
-result without submitting it. Ctrl+D exits when the draft is empty. Ctrl+C at
+result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, queued messages and steering the
+model has not read are not saved, and Pax lists them as it quits. Ctrl+C at
 input clears the line; during a run it cancels the turn and returns to input. No cancelled run is automatically retried.
 
 ## Models and accounts
@@ -1483,6 +1485,14 @@ than zero, the line under the table names the model, and only the cost total
 excludes those responses. Their requests and tokens remain in the usage totals. Cost is shown to four decimal places; a nonzero amount below that
 reads `<$0.0001`. There is no spending cap here; use the agent's `UsageLimits`
 for that.
+
+`run.request_limit` caps the model requests of one prompt, its delegated tasks'
+included. The last request the limit allows asks the model to answer with what it
+has, with the provider asked not to call function tools ([Wrap Up At Limits](../../../docs/harness/wrap-up-at-limits.md)),
+so the turn ends on that answer instead of a request-limit error. An `--agent` of your
+own gets the same, since Pax runs it under the same limit. Pax does not add
+[Report Remaining Budget](../../../docs/harness/report-remaining-budget.md), which would
+add a line to every request; add it with a plugin if you want the model to see its budget.
 
 When a provider response omits usage information, `/usage` and `/cost` mark the
 known token and cost totals as lower bounds. The response count is still
@@ -2205,13 +2215,13 @@ Every field is independently selectable and reorderable:
 
 | Field | Shows |
 |---|---|
-| `model` | Selected model, or the focused subagent's model when its figures are shown |
+| `model` | Selected model, or the focused sub-agent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
 | `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only`; `auto mode (no sandbox)` while the agent's commands run straight on this machine, with neither a [`/sandbox`](#sandboxes-sandbox) nor [bubblewrap](#bubblewrap-sandbox-bubblewrap) around them |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs and the subagent it belongs to |
+| `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2256,7 +2266,7 @@ and preserve its saved value. Other invalid saved values remain errors.
 The optional `assistant_age` field reads `last text: 2m 3s`. Only a nonempty
 main-assistant text part start or text delta resets it. Empty text, thinking,
 tool calls and results, user messages, and descendant activity do not. It keeps
-tracking the main assistant even when the footer shows a focused subagent.
+tracking the main assistant even when the footer shows a focused sub-agent.
 While `assistant_age` is enabled, Pax saves the observed live text time in
 response metadata and restores it on resume, rewind, or conversation switch.
 Disabling the field stops those metadata writes without erasing existing history.
@@ -2279,17 +2289,17 @@ until a response has price data.
 After `/compact`, the footer keeps the previous figure until the next turn;
 `/cost` and `/usage` read the retained history immediately.
 
-While the main run waits on a subagent, the footer shows that subagent's own
+While the main run waits on a sub-agent, the footer shows that sub-agent's own
 figures instead: the model it is using, its context over that model's window,
 its streamed output estimate, and its activity followed by its name and short
 task ID, such as `claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204 streamed
 tokens | running: grep (Explore [abcd1234])`. An activity with no name is the
-main run's own, and the web UI's activity names a subagent the same way. The
-newest such subagent wins, so a nested child takes the row from its parent.
+main run's own, and the web UI's activity names a sub-agent the same way. The
+newest such sub-agent wins, so a nested child takes the row from its parent.
 When it settles, the row returns to the next one still running, then to the
 main conversation, with its figures as they were. Background tasks, and
 children below one, stay in the task panel and leave the footer to the main
-run. A subagent's figures show `?` until its model reports them.
+run. A sub-agent's figures show `?` until its model reports them.
 
 The shell owns a pinned editor below a Termflow live transcript panel. It uses
 Termflow's cell buffer and changed-cell painter, not a second terminal canvas or
@@ -2828,6 +2838,7 @@ You can also redeclare the plugin with your own settings;
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
 | `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
+| `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -2845,6 +2856,36 @@ than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value
 `/compact` does not override that protection. Run `/compact` to retry the chain,
 or `/new` to clear the history. The figure and colour
 refresh with the next request; `/compact` alone does not change them.
+
+#### Searching what compaction dropped
+
+Compaction replaces older messages with a summary, or drops them, so an exact detail such as a file
+path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
+each turn's steps are recorded before the next compaction.
+
+In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+searches both the current conversation's saved steps and earlier sessions in the same repository.
+When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
+search without cross-session recall — setting `search_history` to `true` (in
+`/plugins configure compaction`) gives the model harness
+[`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
+tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
+`search_history` has no effect.
+
+When `compaction`'s search is active, it covers the current conversation only: turns saved under its
+session ID, including ones from before a `/resume` and ones a `/rewind` undid, and never reaches
+another session. A fork is a session of its own, so it searches what it inherited and what it adds,
+not what its parent compacted before the fork. Without saved sessions there is nothing to search, and
+the tool is not added. The records come from the built-in
+[`persistence`](#storage-and-recovery-limits) plugin, so with it disabled the search finds only turns recorded
+before.
+
+When active, the tool and its instruction line are part of every request, whether or not the
+conversation has compacted yet, so turning `search_history` on or off changes the requests that
+follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
+so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
 #### Background compaction (experimental)
 
@@ -2901,7 +2942,7 @@ Pax compares the `run_code` calls themselves: running the same code again counts
 tool the same way from code that differs each time does not.
 
 A note does not stop a model that ignores it; `run.request_limit` does (ending the main run with a
-final answer when the `coder` plugin is on). A tool polled on purpose
+final answer). A tool polled on purpose
 until a job finishes, with the same arguments and status each time, gets a note after 3 polls.
 `/plugins disable detect_loops` turns it off. To change the thresholds, replace the built-in with
 your own declaration of the harness capability under the same id, with the settings from its
@@ -3135,8 +3176,8 @@ delegation is disabled.
 The `coder` plugin loads [Agent Skills](https://agentskills.io/specification)
 (`<folder>/<skill>/SKILL.md`) from these folders, in this order:
 
-1. `.agents/skills` and `.claude/skills` in the project
-2. `~/.agents/skills` and `~/.claude/skills` in your home directory
+1. `~/.agents/skills` and `~/.claude/skills` in your home directory
+2. `.agents/skills` and `.claude/skills` in the project
 
 Project folders are looked for in the directory you launch Pax in, then in
 each directory above it up to the root of its git repository, nearest directory
@@ -3172,7 +3213,8 @@ Pax quietly ignores the other behavioral fields some clients support, such as
 `allowed-tools` or `model`, so skills shared with those clients load as they are.
 
 When two folders have a skill with the same name, the earlier folder wins:
-project skills over personal ones, nearer directories over further ones, and
+personal skills over project ones, as in Claude Code, so a repository can't
+shadow a skill of your own; nearer directories over further ones; and
 `.agents` over `.claude` in the same directory. A skill reached
 twice, such as through a symlinked `.agents/skills`, or a byte-identical copy,
 counts once. Pax prints one line for each skipped skill when it starts: a
@@ -3221,7 +3263,7 @@ The docs are this reference, the [README](../README.md), the
 [plugin contract](../PLUGINS.md), the customization guide, the
 [declarative plugins](declarative-plugins.md) design note, and the README of each
 Pydantic AI Harness capability Pax uses, such as `harness/shell` and
-`harness/subagents`. They ship with the installed packages and are read only when a
+`harness/sub_agents`. They ship with the installed packages and are read only when a
 tool is called, never included in every prompt or loaded capability. No network
 access or source checkout is needed.
 
@@ -3267,7 +3309,8 @@ opens, not historical branch names. Missing directories, non-Git workspaces, and
 unavailable Git fall back to directory labels. Separate repositories with the
 same name remain separate and use paths to distinguish them. Transcript previews
 keep the original saved path; resuming does not change directories or migrate
-saved data.
+saved data. Resuming does not bring back input that was still queued, or steering
+the model had not read, when the session closed; Pax listed it then.
 
 In the browser, <kbd>a</kbd> archives the selected session: it leaves the list and
 the web UI's sidebar, except its **Archived** view, and nothing is deleted.
@@ -3808,6 +3851,13 @@ uncommitted files) into a new sandbox, saying which step it is on, and every com
 conversation runs there, `!` lines included. `/resume` and `/fork` reopen it, and `/sandbox delete` deletes it. `/sandbox` alone says where
 the conversation runs. To work on this machine again, run `/new`.
 
+The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/sandbox` from: in an
+untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
+its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/sandbox` if the
+repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
+rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/sandbox` picks up the
+new decision.
+
 A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes
 it. A fork or copy of the conversation uses the same sandbox, and stops working once it is deleted.
@@ -4237,6 +4287,9 @@ provider, and relies on argument repair and retries instead. A `NativeOutput` sc
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+When a tool raises an exception, such as a plugin's tool hitting a bug or an MCP server
+dropping its connection, the model gets a failed tool result that names the tool and the
+exception type, and the turn goes on; see [Tool errors](../PLUGINS.md#tool-errors).
 The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/refine` has the model review its last answer and give it again, revised, as a turn of its own. Add words to say what to look at, such as `/refine check the error handling`. To have every answer reviewed without asking, add harness [Refine Output](../../../docs/harness/refine-output.md): `/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows the first answer followed by the revised one.
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
@@ -4363,7 +4416,10 @@ pax = "pax"
 ```
 
 Then `aoe add --tool pax -l`. The plugin does nothing outside an AoE session.
-See [the plugin guide](../PLUGINS.md#agent-of-empires-integration) for details and limitations.
+For a script that restarts Pax, it also writes an `idle` file beside AoE's status file: `true`
+only while restarting loses nothing, queued input and background work counted, which AoE's
+`idle` status does not count; see [the plugin guide](../PLUGINS.md#agent-of-empires-integration) for
+details and limitations.
 
 ### Telemetry and references
 
@@ -4451,6 +4507,12 @@ configured telemetry destination, so review that destination first. Settings sav
 before these options defaulted to off, and that never set them, now leave content
 out as well; turn them on again to keep it. Keep tokens out of plugin settings,
 which are saved as plaintext.
+
+Each model request span records only the messages of its own request; the run
+span keeps the stored history, not what compaction or history processors sent.
+At most 512 finished spans wait for export, so a stalled exporter drops the
+oldest spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` sets another
+size, and a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` raises it to that.
 
 ```text
 /plugins configure observability
@@ -4735,6 +4797,11 @@ plugin_settings = {'coder': {'unrestricted_filesystem': False, 'agent_folders': 
 
 `capabilities` adds your own capabilities. They are bound beside the built-ins, so
 delegated tasks carry them too.
+
+Unlike in `pax`, an exception a tool raises ends the run. To send it to the model as a
+failed tool result instead, pass harness
+[`ReportToolErrors`](../../../docs/harness/report-tool-errors.md):
+`capabilities=[ReportToolErrors()]`.
 
 #### Serving it over ACP
 
