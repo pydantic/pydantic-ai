@@ -162,8 +162,9 @@ def version_check_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path
 
 
 @pytest.fixture
-def announced(version_check_cache: Path) -> Path:
-    """A banner has announced the version check, so the next lookup may make it."""
+def announced(version_check_cache: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A banner has announced the version check, so the next lookup may make it, from a Pax older than its answers."""
+    monkeypatch.setattr(self_update, 'running', lambda: Installed(version='0.50.0'))
     version_check_cache.parent.mkdir(parents=True)
     version_check_cache.write_text(json.dumps({'checked_at': None, 'latest': {}}), encoding='utf-8')
     return version_check_cache
@@ -309,7 +310,7 @@ def test_latest_stable_asks_the_version_check_once_a_day(announced: Path, monkey
     assert latest('stable', transport=transport) == '1.0.0'
     [request] = seen
     assert str(request.url) == VERSION_CHECK_URL
-    pax = f'pydantic-ai-pax/{metadata.version("pydantic-ai-pax")}'
+    pax = 'pydantic-ai-pax/0.50.0'
     assert request.headers['user-agent'].startswith('pydantic-ai/')
     # Pax's own product goes before the coding agent's, which always ends the header.
     assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']

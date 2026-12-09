@@ -207,7 +207,7 @@ def _checked_version(client: 'httpx.Client') -> str | None:
 
     if (checked_at := _version_check.claim_due_check()) is None:
         return None
-    product = f'{DISTRIBUTION}/{metadata.version(DISTRIBUTION)}'
+    product = f'{DISTRIBUTION}/{running().version}'
     try:
         response = client.get(
             _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(product)}
