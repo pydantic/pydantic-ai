@@ -533,7 +533,7 @@ An [on-demand capability loaded from code](capabilities/on-demand.md#loading-fro
 
 Changes to recorded model settings, today the thinking effort, are stored the same way, as [`ModelSettingsDeltaPart`][pydantic_ai.messages.ModelSettingsDeltaPart] request parts at the end of the request they apply to; see [Changing effort mid-conversation](capabilities/thinking.md#changing-effort-mid-conversation).
 
-In a model request span's `gen_ai.input.messages` in [traces](logfire.md), each of these three parts is a text part with a `"kind"` naming it (such as `"model-settings-delta"`), so a trace viewer can show it as an event rather than a message. The announcement a model without native tool addition reads in place of a `ToolAvailabilityDeltaPart` is a system prompt, and has no `"kind"`.
+In [traces](logfire.md), each of these three parts is recorded as a text part with a `"kind"` naming it (such as `"model-settings-delta"`), so a trace viewer can show it as an event rather than a message. All three are in the agent run span's `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` has only what the model was sent: a `ToolAvailabilityDeltaPart` or `ModelSettingsDeltaPart` when the model takes that change natively, and never a `CapabilityLoadDeltaPart`. The announcement a model without native tool addition reads in place of a `ToolAvailabilityDeltaPart` is a system prompt, and has no `"kind"`.
 
 The guiding rule is to adapt the history to what the provider accepts without ever discarding something you meant to send. Repairs only **add** synthesized parts or **remove** parts that are fundamentally unsendable (no provider could accept them); nothing meaningful is silently dropped. Concretely, before each request Pydantic AI:
 
