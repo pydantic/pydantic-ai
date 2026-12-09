@@ -914,7 +914,7 @@ async def test_a_deferred_groups_lowered_container_states_its_guidance_only_once
     deferred = CombinedCapability(
         [inner.with_authority('none')], id='group', description='A group.', defer_loading=True
     )
-    agent = Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[deferred])
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[deferred])
 
     result = await agent.run('Hi')
 

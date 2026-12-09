@@ -338,7 +338,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         # being a child, so it is lowered too: what it says is its own, not a child's.
         owned = {id(child) for child in rebound.capabilities}
         rebound._instruction_sources = [
-            source if id(source) in owned else CombinedCapability._lowered_container(source, authority)
+            source if id(source) in owned else rebound._lowered_container(source, authority)
             for source in rebound._instruction_sources
         ]
         return rebound
@@ -359,7 +359,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         )
         owned = {id(child) for child in lowered.capabilities}
         lowered._instruction_sources = [
-            inner if id(inner) in owned else CombinedCapability._lowered_container(inner, authority)
+            inner if id(inner) in owned else lowered._lowered_container(inner, authority)
             for inner in lowered._instruction_sources
         ]
         return lowered

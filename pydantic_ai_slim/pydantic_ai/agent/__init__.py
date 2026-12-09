@@ -6578,7 +6578,8 @@ def _spec_instructions_capability(
     # Literal text: a template would render against the run's `deps`, which a lower authority has no business reading.
     normalized: list[_instructions.AgentInstruction[Any]] = _instructions.normalize_instructions(spec.instructions)
     spec_instructions = [
-        str(instruction) if isinstance(instruction, TemplateStr) else instruction for instruction in normalized
+        str(cast('TemplateStr[Any]', instruction)) if isinstance(instruction, TemplateStr) else instruction
+        for instruction in normalized
     ]
     if spec_instructions:
         return _SpecInstructions(spec_instructions, layer=layer).with_authority(authority)
