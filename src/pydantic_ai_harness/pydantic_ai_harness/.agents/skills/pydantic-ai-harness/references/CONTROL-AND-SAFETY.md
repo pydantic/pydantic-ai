@@ -625,8 +625,8 @@ print(agent.run_sync('Set up storage').output)
   Notes reach the user channel in `answer_note` frames and remain user turns during compaction.
   See [Adding notes to an answer](https://pydantic.dev/docs/ai/harness/ask-user/#adding-notes-to-an-answer)
   for supported content, validation and provenance; annotate tool results with `AskUserResult` from `pydantic_ai_harness.ask_user`.
-- Answer from another agent: `AskUserResponse(answered_by='the orchestrating agent', ...)`. The answer, or the decline,
-  comes back in an `<agent_answer answered_by="...">` frame with a note that it is from an agent, not the user; notes are
+- Answer from another agent: `AskUserResponse(answering_agent='the orchestrating agent', ...)`. The answer, or the decline,
+  comes back in an `<agent_answer answering_agent="...">` frame with a note that it is from an agent, not the user; notes are
   rejected on such a response. The name is a nonblank single line of at most 100 printable characters; its tags are
   neutralized. The default `None` means the user answered.
 - An answer that does not fit (unknown header/label, several picks on single-select, missing

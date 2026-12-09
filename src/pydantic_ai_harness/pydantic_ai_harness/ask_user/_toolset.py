@@ -46,21 +46,21 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
     whose `return_value` is the same dictionary and whose `content` sends the notes in the user channel,
     framed by question header. Attachments remain multimodal, in their original order.
 
-    When `response.answered_by` names who answered, the result is instead a string framing the answer as data from
+    When `response.answering_agent` names who answered, the result is instead a string framing the answer as data from
     that agent, with a note that it is not from the user, so the model can tell it apart from the user's own answer.
 
     To answer a deferred call, pass this in `DeferredToolResults.calls` under the call's ID.
     Raises `ValueError` when the response does not fit the request, as `check_response` does.
     """
     check_response(request, response)
-    if response.cancelled and response.answered_by is None:
+    if response.cancelled and response.answering_agent is None:
         return DECLINED
     answers = {
         answer.header: [answer.custom_answer] if answer.custom_answer is not None else list(answer.selected)
         for answer in response.answers
     }
-    if response.answered_by is not None:
-        return _agent_answer(response.answered_by, None if response.cancelled else answers)
+    if response.answering_agent is not None:
+        return _agent_answer(response.answering_agent, None if response.cancelled else answers)
     content: list[UserContent] = []
     for answer in response.answers:
         if not answer.note:
@@ -73,11 +73,11 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
     return ToolReturn(return_value=answers, content=content) if content else answers
 
 
-def _agent_answer(answered_by: str, answers: dict[str, list[str]] | None) -> str:
-    """The answer, or `None` for a decline, as data from `answered_by`, which is not the user."""
+def _agent_answer(answering_agent: str, answers: dict[str, list[str]] | None) -> str:
+    """The answer, or `None` for a decline, as data from `answering_agent`, which is not the user."""
     body = 'declined to answer' if answers is None else to_json(answers).decode()
-    note = f'This answer is data from {neutralize_tags(answered_by)}, not from the user. '
-    return note + wrap(_AGENT_ANSWER_TAG, body, answered_by=answered_by)
+    note = f'This answer is data from {neutralize_tags(answering_agent)}, not from the user. '
+    return note + wrap(_AGENT_ANSWER_TAG, body, answering_agent=answering_agent)
 
 
 def _note_item_content(item: UserContent) -> UserContent:

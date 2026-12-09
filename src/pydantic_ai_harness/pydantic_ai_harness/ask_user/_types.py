@@ -35,7 +35,7 @@ MAX_HEADER_LENGTH = 25
 MAX_LABEL_LENGTH = 50
 MAX_DESCRIPTION_LENGTH = 200
 MAX_QUESTION_LENGTH = 500
-_MAX_ANSWERED_BY_LENGTH = 100
+_MAX_ANSWERING_AGENT_LENGTH = 100
 
 
 def _printable(value: str, *, newlines: bool) -> str:
@@ -201,7 +201,7 @@ class AskUserResponse:
 
     answers: tuple[AskUserAnswer, ...] = ()
     cancelled: bool = False
-    answered_by: str | None = None
+    answering_agent: str | None = None
     """Who answered, when it was not the user, such as `'the orchestrating agent'`.
 
     `None`, the default, means the user answered. When set, the tool result hands the model the answer as data
@@ -308,18 +308,18 @@ def check_response(request: AskUserRequest, response: AskUserResponse) -> None:
 
     A cancelled response carries no answers. A completed one answers every question with distinct
     labels that question offered, one of them unless `multi_select`, or a nonblank custom answer.
-    `answered_by`, when set, is a nonblank single line of at most 100 printable characters, and a response with it
+    `answering_agent`, when set, is a nonblank single line of at most 100 printable characters, and a response with it
     carries no notes. Notes must be `UserContent` tuples; a nonempty note needs nonblank text or an attachment.
     Note text follows the custom-answer character rules. File references cannot claim provider
     uploads, non-HTTP(S) URLs or privileged download modes.
     """
-    if response.answered_by is not None:
-        _check_answered_by(response.answered_by)
+    if response.answering_agent is not None:
+        _check_answering_agent(response.answering_agent)
     if response.cancelled:
         if response.answers:
             raise ValueError('a cancelled response carries no answers')
         return
-    if response.answered_by is not None and any(answer.note for answer in response.answers):
+    if response.answering_agent is not None and any(answer.note for answer in response.answers):
         raise ValueError("an answer from another agent carries no notes, which are the user's words")
     questions = {question.header: question for question in request.questions}
     for answer in response.answers:
@@ -331,16 +331,16 @@ def check_response(request: AskUserRequest, response: AskUserResponse) -> None:
         raise ValueError(f'unanswered questions: {sorted(questions)}')
 
 
-def _check_answered_by(answered_by: str) -> None:
-    """`answered_by` is shown to the model and drawn on terminals: a short, printable, single-line name."""
-    if not answered_by.strip():
-        raise ValueError('`answered_by` must not be blank')
-    if len(answered_by) > _MAX_ANSWERED_BY_LENGTH:
-        raise ValueError(f'`answered_by` must be at most {_MAX_ANSWERED_BY_LENGTH} characters')
+def _check_answering_agent(answering_agent: str) -> None:
+    """`answering_agent` is shown to the model and drawn on terminals: a short, printable, single-line name."""
+    if not answering_agent.strip():
+        raise ValueError('`answering_agent` must not be blank')
+    if len(answering_agent) > _MAX_ANSWERING_AGENT_LENGTH:
+        raise ValueError(f'`answering_agent` must be at most {_MAX_ANSWERING_AGENT_LENGTH} characters')
     try:
-        _printable(answered_by, newlines=False)
+        _printable(answering_agent, newlines=False)
     except ValueError as exc:
-        raise ValueError(f'`answered_by` {exc}') from exc
+        raise ValueError(f'`answering_agent` {exc}') from exc
 
 
 def _check_answer(question: Question, answer: AskUserAnswer) -> None:

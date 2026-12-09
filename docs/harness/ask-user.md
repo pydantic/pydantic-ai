@@ -173,9 +173,9 @@ Without notes, the result is the answer dictionary or decline text.
 ### Answers from another agent
 
 When something other than the user answers, such as an orchestrating agent that drives the session, set
-`AskUserResponse.answered_by` to who it was, for example `'the orchestrating agent'`. The default `None` means
+`AskUserResponse.answering_agent` to who it was, for example `'the orchestrating agent'`. The default `None` means
 the user answered, and nothing changes. With it set, the result is a string that frames the answer, or the decline,
-in an `<agent_answer answered_by="...">` tag with a note that it comes from an agent, not the user, so the model
+in an `<agent_answer answering_agent="...">` tag with a note that it comes from an agent, not the user, so the model
 can tell it apart from its user's own answer. Such an answer carries no notes, which are the user's words. The name
 must be a nonblank single line of at most 100 printable characters, and its tags are neutralized wherever it's shown
 to the model.
