@@ -405,6 +405,17 @@ def _copies_by_key(*histories: Sequence[ModelMessage]) -> dict[_ScreeningKey, li
     return copies
 
 
+def _by_text(parts: dict[_ScreeningKey, _Screened]) -> dict[str, dict[_ScreeningKey, _Screened]]:
+    """`parts` grouped by the text the guard screens, to get one verdict for each text.
+
+    The guard reads only the text, so asking once per part would let repeated text cost a guard call each.
+    """
+    grouped: dict[str, dict[_ScreeningKey, _Screened]] = {}
+    for key, part in parts.items():
+        grouped.setdefault(_screened_text(part), {})[key] = part
+    return grouped
+
+
 def _is_lowered_part(part: ModelRequestPart) -> TypeGuard[_Screened]:
     return isinstance(part, InstructionCapabilityPart) and _is_lowered_system_prompt(part)
 
@@ -465,7 +476,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     history. It also screens, once each when it first enters a model request,
     every other part at the user's authority: a message queued for the run, and
     a client's system prompt that `sanitize_messages(max_authority='user')`
-    lowered to it. Operator and system text and data below the user's authority,
+    lowered to it. Parts entering one request with the same text share one
+    verdict. Operator and system text and data below the user's authority,
     such as tool results, are not screened. Model-backed compaction, such as
     `SummarizingCompaction`, runs before this guard and can read those parts
     unscreened. Other requests in the same run
@@ -669,24 +681,29 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if not unscreened:
             return
         copies = _copies_by_key(request_context.messages, ctx.messages)
-        for key, part in unscreened.items():
-            await self._screen_part(ctx, part, copies.get(key, ()))
-            self._screened.add(key)
-            self._screened.add(_screening_key(part))
+        for text, parts in _by_text(unscreened).items():
+            await self._screen_parts(ctx, text, parts, copies)
+            self._screened.update(parts)
+            self._screened.update(_screening_key(part) for part in parts.values())
 
-    async def _screen_part(self, ctx: RunContext[AgentDepsT], part: _Screened, copies: Sequence[_Screened]) -> None:
-        key = _screening_key(part)
-        verdict, position = await self._screen(ctx, _screened_text(part))
+    async def _screen_parts(
+        self,
+        ctx: RunContext[AgentDepsT],
+        text: str,
+        parts: dict[_ScreeningKey, _Screened],
+        copies: dict[_ScreeningKey, list[_Screened]],
+    ) -> None:
+        """Screen `text`, which each of `parts` holds, once, and act on the verdict for them and their `copies`."""
+        verdict, position = await self._screen(ctx, text)
+        targets = {id(screened): screened for key, part in parts.items() for screened in (part, *copies.get(key, ()))}
         if verdict.action != 'replace':
-            for screened in (part, *copies):
+            for screened in targets.values():
                 _keep_only_transcript(screened)
             return
         replacement = _require_prompt_text(verdict.replacement, position)
-        self._replacements[key] = replacement
-        _rewrite_part(part, replacement)
-        for copy in copies:
-            if copy is not part:
-                _rewrite_part(copy, replacement)
+        self._replacements.update(dict.fromkeys(parts, replacement))
+        for screened in targets.values():
+            _rewrite_part(screened, replacement)
         trace_redaction(ctx, direction='input', replacement=replacement)
 
     async def wrap_model_request(
