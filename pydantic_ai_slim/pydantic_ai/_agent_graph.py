@@ -6782,6 +6782,18 @@ def _revealed_tool_names(
     return {name for name in discovered if name in owner_by_name and owner_by_name[name] not in inactive_capability_ids}
 
 
+def _announced_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
+    """Tool names announced by a `ToolAvailabilityDeltaPart` in the post-compaction window."""
+    return {
+        name
+        for message in _messages.post_compaction_window(messages)
+        if isinstance(message, _messages.ModelRequest)
+        for part in message.parts
+        if isinstance(part, _messages.ToolAvailabilityDeltaPart)
+        for name in part.tools_added
+    }
+
+
 def _record_tool_population_changes(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     parameters: models.ModelRequestParameters,
@@ -6832,14 +6844,7 @@ def _record_tool_population_changes(
     established = ctx.deps.established_tool_names
     if established is None:
         # Only a delta makes a newcomer: a tool search hit can also name a tool that was never deferred.
-        announced_before = {
-            name
-            for message in _messages.post_compaction_window(messages)
-            if isinstance(message, _messages.ModelRequest)
-            for part in message.parts
-            if isinstance(part, _messages.ToolAvailabilityDeltaPart)
-            for name in part.tools_added
-        }
+        announced_before = _announced_tool_names(messages)
         established = ctx.deps.established_tool_names = {name for name in immediate if name not in announced_before}
     if established.isdisjoint(immediate) and not parameters.output_tools and not parameters.native_tools:
         # Nothing plainly visible is declared — none yet, or every established tool has since left — so
