@@ -68,6 +68,7 @@ with try_import() as adapters_available:
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.mistral import MistralProvider
 
+needs_openai = pytest.mark.skipif(not openai_available(), reason='openai not installed')
 needs_adapters = pytest.mark.skipif(
     not (openai_available() and adapters_available()), reason='openai, cohere, mistral or anthropic not installed'
 )
@@ -378,7 +379,7 @@ def _chat_model() -> OpenAIChatModel:
     return OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test', base_url='http://localhost/v1'))
 
 
-@needs_adapters
+@needs_openai
 async def test_unsupported_file_raises_feature_error():
     """Not a VCR test: the adapter rejects the `VideoUrl` while mapping, before any request is sent, so there is nothing to record."""
     with pytest.raises(NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions') as exc_info:
@@ -399,7 +400,7 @@ async def test_unsupported_file_raises_feature_error():
     )
 
 
-@needs_adapters
+@needs_openai
 async def test_fallback_model_moves_past_an_unsupported_file():
     """Not a VCR test: the first model rejects the `VideoUrl` while mapping, before any request is sent, and the backup is a `FunctionModel`."""
     seen: list[ModelMessage] = []
@@ -408,7 +409,7 @@ async def test_fallback_model_moves_past_an_unsupported_file():
     _assert_skipped_openai_for_video(result, seen)
 
 
-@needs_adapters
+@needs_openai
 async def test_model_fallback_moves_past_an_unsupported_file():
     """Not a VCR test: the primary model rejects the `VideoUrl` while mapping, before any request is sent, and the backup is a `FunctionModel`."""
     seen: list[ModelMessage] = []
