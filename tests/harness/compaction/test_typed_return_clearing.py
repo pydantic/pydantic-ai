@@ -283,7 +283,7 @@ async def test_clear_tool_results_clears_typed_nested_returns_the_same_way_after
     if round_trip:
         history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
 
-    run_code, own = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    run_code, own = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
 
     if not round_trip:
         assert type(run_code.metadata['tool_returns']['1']) is ToolReturnPart
@@ -308,7 +308,7 @@ async def test_clearing_drops_a_nested_return_dicts_file_digests() -> None:
         ModelResponse(parts=[TextPart('Done')]),
     ]
 
-    [run_code] = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    [run_code] = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
 
     assert run_code.metadata['tool_returns']['1'] == {
         'part_kind': 'tool-return',

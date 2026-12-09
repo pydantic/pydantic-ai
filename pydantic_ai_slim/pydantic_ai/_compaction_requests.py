@@ -7,10 +7,11 @@ import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NotRequired
 
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import CoreSchema, core_schema
+from typing_extensions import TypedDict
 
 from . import messages as _messages
 from .exceptions import UserError
@@ -52,6 +53,18 @@ class RequestedCompaction:
         return cls(reason=reason, focus=focus, handlers=(handler,), fallback=fallback)
 
 
+class _StoredRequest(TypedDict):
+    reason: _messages.CompactionReason
+    focus: NotRequired[str | None]
+
+
+class _StoredRequests(TypedDict, total=False):
+    """How `CompactionRequests` is stored with the run's state."""
+
+    requested: _StoredRequest | None
+    warned_unserved: bool
+
+
 _COMPACTION_REASON_PRIORITY: tuple[str, ...] = (
     'manual',
     'model_requested',
@@ -80,8 +93,39 @@ class CompactionRequests:
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:
-        # Run-local: a serialized run result leaves it out, and a request's `handlers` are live capabilities.
-        return core_schema.is_instance_schema(cls)
+        # Stored with the run's state in the shape it always had: the reason and focus of a request for any capability.
+        stored = handler.generate_schema(_StoredRequests)
+        return core_schema.union_schema(
+            [
+                core_schema.is_instance_schema(cls),
+                core_schema.no_info_after_validator_function(cls._from_stored, stored),
+            ],
+            serialization=core_schema.plain_serializer_function_ser_schema(cls._to_stored, return_schema=stored),
+        )
+
+    @classmethod
+    def _from_stored(cls, stored: _StoredRequests) -> CompactionRequests:
+        requested = stored.get('requested')
+        return cls(
+            requested=None
+            if requested is None
+            else RequestedCompaction(reason=requested['reason'], focus=requested.get('focus')),
+            warned_unserved=stored.get('warned_unserved', False),
+        )
+
+    def _to_stored(self) -> _StoredRequests:
+        """The state to store, without a pending request for a handler.
+
+        A request for a handler is left out: its handlers are live capabilities, and stored for any capability, a capability it was kept from could serve it. The trigger that made it, like a threshold,
+        asks again before the restored run's next model request.
+        """
+        requested = self.requested
+        stored_request = (
+            None
+            if requested is None or requested.handlers is not None
+            else _StoredRequest(reason=requested.reason, focus=requested.focus)
+        )
+        return _StoredRequests(requested=stored_request, warned_unserved=self.warned_unserved)
 
     def request(self, requested: RequestedCompaction) -> None:
         """Make `requested` pending, merged into the request already pending, if any.

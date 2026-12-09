@@ -33,7 +33,9 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _agent_graph,
 )
+from pydantic_ai._compaction_requests import RequestedCompaction
 from pydantic_ai.agent import AgentRunResult
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -2644,3 +2646,26 @@ async def test_an_unserved_compaction_requested_again_later_in_the_run_doesnt_wa
     assert events.events == []
     assert result.compactions == []
     assert len([warning for warning in caught if 'compact_history' in str(warning.message)]) == 1
+
+
+def test_stored_run_state_keeps_a_pending_request_for_any_capability_but_not_one_for_a_handler():
+    """A restarted run gets a pending request for any capability back. One for a handler isn't stored: its handlers
+    are live capabilities, and restored for any capability, one it was kept from could serve it."""
+    adapter = pydantic.TypeAdapter(_agent_graph.GraphAgentState)
+
+    def restored(requested: RequestedCompaction) -> RequestedCompaction | None:
+        state = _agent_graph.GraphAgentState()
+        state.compaction_requests.request(requested)
+        state.compaction_requests.warned_unserved = True
+        loaded = adapter.validate_json(adapter.dump_json(state)).compaction_requests
+        assert loaded.warned_unserved
+        return loaded.requested
+
+    assert restored(RequestedCompaction(reason='manual', focus='the decisions')) == RequestedCompaction(
+        reason='manual', focus='the decisions'
+    )
+    assert restored(RequestedCompaction(reason='threshold', handlers=(Summarize(),))) is None
+    # A state stored before requests had handlers loads too.
+    old = adapter.dump_python(_agent_graph.GraphAgentState(), mode='json')
+    old['compaction_requests'] = {'requested': {'reason': 'manual'}}
+    assert adapter.validate_python(old).compaction_requests.requested == RequestedCompaction(reason='manual')
