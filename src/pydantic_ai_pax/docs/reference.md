@@ -118,8 +118,9 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
+| `display.transcript` | `full` | How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as they arrive; compact folds a turn into a bounded process summary between the prompt and final reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and display.grep_lines while clipping expanded shell output to display.shell_lines. |
 | `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
-| `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
+| `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown, except that display.transcript compact folds them under Ctrl+O. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
 | `display.tool_arg_chars` | `40` | Characters shown per tool argument value; 0 hides arguments. |
@@ -674,7 +675,7 @@ ignored, so a newer file still works with an older Pax. Precedence, lowest
 first: defaults, your user settings, the project file, `PAX_MODEL`, CLI flags.
 
 Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`,
-`footer_fields`, `splash`, `full_screen`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
+`footer_fields`, `splash`, `full_screen`, `transcript`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
 first, as project plugins do: `model`, `request_limit`, `tool_retries`, `code_mode`,
 `speculative_code_mode`, `permissions`, `instructions`, `pool_accounts`, `accounts`, `chains`,
@@ -2090,6 +2091,30 @@ writes still print their summary and diff, which ends the line.
 `/set` previews the headers of both styles when you pick one, without result rows.
 The default is `detailed`, one line per call, except that file reads, searches, and listings
 share one.
+
+To keep each turn compact enough that your prompt stays visible above the final reply, run
+`/set display.transcript compact`. In `compact` mode, `display.transcript` owns the turn's
+process layout (overriding `display.tool_calls` and inline `display.tool_output` / `display.grep_lines`
+streaming):
+
+- Consecutive same-kind actions collapse to one line with brief previews (`Explored 2 files (...)`,
+  `Ran 3 commands (...)`, `Edited 1 file (...)`, `Called 1 MCP tool (...)` for provider-native MCP
+  calls, and `Called 2 tools (...)` for other function tools). The leading dot turns
+  green when all calls in the group succeed and red (with `· N failed` in the summary text) when
+  any call fails or is refused.
+- `run_code` wrapper headers stay hidden while nested sandbox calls render directly.
+- Thinking collapses to one line (`Thought for 15s (...)`, or `Thought (...)` on `/resume`), unless
+  `display.thinking` is off.
+- Intermediate assistant text emitted before tool calls and `edit_file`/`write_file` diffs fold into
+  the turn's process block, leaving strictly `prompt -> bounded process -> final reply`.
+- Turns with more than 7 process rows fold middle actions into `… N more actions (...) …`
+  (naming any failures inside the folded span).
+- In the interactive prompt, Ctrl+O expands the full chronological turn process (thinking,
+  intermediate text, tool headers, shell status and masked output clipped to `display.shell_lines`,
+  and syntax-highlighted diffs) and collapses it again. `/resume` replays saved turns in the same layout.
+
+`/set` previews both `full` and `compact` styles when you pick `display.transcript`. The default is
+`full`, which leaves existing `display.tool_calls` behavior unchanged.
 
 ### Streaming
 

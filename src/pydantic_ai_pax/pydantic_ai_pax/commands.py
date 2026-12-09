@@ -24,6 +24,7 @@ from pydantic_ai_pax.config import (
     SETTING_FIELDS,
     STRING_SETTINGS,
     TOOL_CALL_DISPLAYS,
+    TRANSCRIPT_DISPLAYS,
     UPDATE_CHANNELS,
     PluginSettings,
     Settings,
@@ -438,6 +439,8 @@ def set_completions(args: list[str], *, plugin_models: Iterable[str] = ()) -> It
         return tuple(dict.fromkeys((*providers, *CODEX_MODELS, *names)))
     if len(args) == 2 and args[0] in ('display.thinking', 'display.splash', 'display.full_screen'):
         return ('true', 'false')
+    if len(args) == 2 and args[0] == 'display.transcript':
+        return TRANSCRIPT_DISPLAYS
     if len(args) == 2 and args[0] == 'display.tool_calls':
         return TOOL_CALL_DISPLAYS
     if len(args) == 2 and args[0] == 'updates.channel':

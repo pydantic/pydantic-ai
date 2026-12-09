@@ -169,6 +169,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
@@ -2196,7 +2197,8 @@ def _stream_renderer(
     console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
-    return StreamRenderer(
+    renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
+    return renderer_cls(
         console,
         stop_loading=lambda: None,
         show_thinking=settings.thinking,
@@ -2344,7 +2346,7 @@ async def _run_prompt(
     @asynccontextmanager
     async def take_screen() -> AsyncGenerator[None]:
         async with render_lock:
-            await renderer.finish()
+            await renderer.pause()
         async with status_line.paused():
             yield
 

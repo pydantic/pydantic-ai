@@ -35,6 +35,8 @@ STORED_MAIN_CHANNEL = 'bleeding'
 """`main`'s former name, still what is saved for it: older builds accept only this name."""
 ToolCallDisplay = Literal['detailed', 'grouped']
 TOOL_CALL_DISPLAYS: tuple[ToolCallDisplay, ...] = get_args(ToolCallDisplay)
+TranscriptDisplay = Literal['full', 'compact']
+TRANSCRIPT_DISPLAYS: tuple[TranscriptDisplay, ...] = get_args(TranscriptDisplay)
 TrustLevel = Literal['trusted', 'untrusted']
 FooterField = Literal[
     'model',
@@ -344,6 +346,15 @@ class Settings(BaseModel):
             'and growing as the session needs room. Takes effect next start.'
         ),
     )
+    transcript: TranscriptDisplay = Field(
+        default='full',
+        description=(
+            'How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as '
+            'they arrive; compact folds a turn into a bounded process summary between the prompt and final '
+            'reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and '
+            'display.grep_lines while clipping expanded shell output to display.shell_lines.'
+        ),
+    )
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
@@ -355,7 +366,11 @@ class Settings(BaseModel):
         ),
     )
     tool_output: bool = Field(
-        default=False, description='Show shell and grep output below tool summaries. File diffs are always shown.'
+        default=False,
+        description=(
+            'Show shell and grep output below tool summaries. File diffs are always shown, except that '
+            'display.transcript compact folds them under Ctrl+O.'
+        ),
     )
     shell_lines: int = Field(
         default=20, ge=0, le=1000, description='Shell preview lines when display.tool_output is enabled.'
@@ -454,6 +469,7 @@ SETTING_FIELDS = {
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',
     'display.full_screen': 'full_screen',
+    'display.transcript': 'transcript',
     'display.tool_calls': 'tool_calls',
     'display.tool_output': 'tool_output',
     'display.shell_lines': 'shell_lines',
@@ -516,6 +532,7 @@ STRING_SETTINGS = frozenset(
         'run.permissions',
         'display.theme',
         'display.spinner',
+        'display.transcript',
         'display.tool_calls',
         'updates.channel',
     }

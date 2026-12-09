@@ -3513,8 +3513,11 @@ and `display.grep_lines` then control preview lengths (20 lines each by default)
 setting does not suppress file diffs, plugin renderers, or interactive questions. With
 `/set display.tool_calls grouped`,
 calls no renderer claims are counted by tool on one line instead, except `edit_file` and
-`write_file`, which still print their summary and diff; `display.tool_output`
-has no effect, and anything a renderer draws ends that line.
+`write_file`, which still print their summary and diff; `display.tool_output` has no effect, and anything a renderer draws ends that line. With
+`/set display.transcript compact`, `display.transcript` owns the turn's process layout instead of
+`display.tool_calls`: thinking, intermediate assistant text, tool calls, and file diffs fold into a
+bounded process block between the user prompt and the final reply that Ctrl+O expands in full, while
+plugin renderers still draw their own renderables between process blocks.
 
 Pax shows unknown tool calls as `● tool_name`, with the name in pink. To show something
 better, return a Rich renderable (a `str` is fine). Return `None` to say "not mine,
