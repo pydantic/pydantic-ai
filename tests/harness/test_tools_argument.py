@@ -81,7 +81,7 @@ def test_spend_limits_expose_tools_names_the_tool() -> None:
     assert tuple(SpendLimits[None]().tools) == ()
     with pytest.warns(HarnessDeprecationWarning, match=_flag('SpendLimits', 'expose_tools', 'get_spend')):
         assert tuple(SpendLimits[None](expose_tools=True).tools) == ('get_spend',)
-    with pytest.warns(HarnessDeprecationWarning):
+    with pytest.warns(HarnessDeprecationWarning, match=_flag('SpendLimits', 'expose_tools')):
         assert tuple(SpendLimits[None](expose_tools=False).tools) == ()
     with pytest.raises(TypeError, match='Pass `tools` only: `expose_tools` is its deprecated form'):
         SpendLimits[None](expose_tools=True, tools=[])
