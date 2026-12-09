@@ -6202,3 +6202,44 @@ def test_tool_result_walk_does_not_visit_plain_scalars(
     per_flat_row = count_calls(4) - count_calls(3)
     assert per_flat_row > 0
     assert count_calls(4, nested=True) - count_calls(3, nested=True) == 2 * per_flat_row
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_agent_run_excludes_message_history(capfire: CaptureLogfire):
+    """In an agent run, each model request span records only what was sent since the previous response."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('get_answer', {}, tool_call_id='call_1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_message_history=False))],
+    )
+
+    @agent.tool_plain
+    def get_answer() -> int:
+        return 42
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')]),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+    ]
+    await agent.run('Hello', message_history=history)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    inputs = [span['attributes']['gen_ai.input.messages'] for span in spans if span['name'].startswith('chat ')]
+    assert inputs == snapshot(
+        [
+            [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}],
+            [
+                {
+                    'role': 'user',
+                    'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_answer', 'result': 42}],
+                }
+            ],
+        ]
+    )
+    run_span = next(span for span in spans if span['name'] == 'invoke_agent agent')
+    assert len(run_span['attributes']['pydantic_ai.all_messages']) == 6

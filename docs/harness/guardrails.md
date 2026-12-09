@@ -48,7 +48,7 @@ flowchart TB
 
 ## Usage
 
-`pydantic_ai_harness` exports the four capabilities, `GuardrailResult`, the `InputGuardrailFunc`, `OutputGuardrailFunc` and `StreamGuardrailFunc` aliases, and the `GuardrailError`, `InputBlocked`, and `OutputBlocked` exceptions. Import `ToolCallInfo`, `ToolResultInfo`, `ToolBlocked`, `StreamGuardrailPart`, the tool guard aliases, and `detectors` from `pydantic_ai_harness.guardrails`:
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from `pydantic_ai_harness.guardrails`:
 
 ```python
 from pydantic_ai import Agent
@@ -323,8 +323,7 @@ from pathlib import Path
 
 import httpx2
 from pydantic_ai import Agent
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo, ToolResultInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail, ToolResultInfo
 
 WORKSPACE = Path('/workspace')
 SECRET_RE = re.compile(r'\bsk-[A-Za-z0-9_-]{20,}')
@@ -385,8 +384,7 @@ Both guards get `args` as a read-only `MappingProxyType` over a deep copy made p
 ```python
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def operator_says_yes(call: ToolCallPart) -> bool:
@@ -439,8 +437,7 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 async def operator_approves(name: str, args: Mapping[str, Any]) -> bool:
@@ -464,8 +461,7 @@ Two fields narrow what a guard sees:
 ```python
 from pathlib import Path
 
-from pydantic_ai_harness import ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import ToolCallInfo, ToolGuardrail
 
 
 def stay_in_the_workspace(call: ToolCallInfo) -> bool:
@@ -506,8 +502,7 @@ from dataclasses import replace
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import TextPart
-from pydantic_ai_harness import GuardrailResult, StreamGuardrail
-from pydantic_ai_harness.guardrails import StreamGuardrailPart
+from pydantic_ai_harness import GuardrailResult, StreamGuardrail, StreamGuardrailPart
 
 
 def no_ssn(part: StreamGuardrailPart) -> GuardrailResult:
