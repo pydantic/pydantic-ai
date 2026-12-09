@@ -35,8 +35,14 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
+from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
-from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -105,6 +111,97 @@ def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> N
 
     # One request each for the parent and the delegate: the parent's second request is never sent.
     assert usage.requests == 2
+
+
+async def test_output_tokens_limit_refuses_declined_compact_history() -> None:
+    class DeclineCompaction(AbstractCapability[object]):
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+            return None
+
+    agent = Agent(TestModel(), capabilities=[DeclineCompaction()])
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('a')]), ModelResponse(parts=[TextPart('b')])]
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
+    ):
+        await agent.compact_history(
+            history, usage=RunUsage(output_tokens=11), usage_limits=UsageLimits(output_tokens_limit=5)
+        )
+
+
+class SubmittedValue(BaseModel):
+    value: str
+
+
+class SubmitOutputIn(AbstractCapability[object]):
+    def __init__(self, hook: str):
+        self.hook = hook
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        if self.hook == 'before_run':
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+
+    async def before_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object, object]
+    ) -> AgentNode[object, object]:
+        if self.hook == 'before_node_run' and isinstance(node, UserPromptNode):
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+        return node
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'before_model_request':
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+        return request_context
+
+    async def prepare_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'prepare_model_request':
+            await ctx.submit_output('final_result', {'value': 'submitted'})
+        return request_context
+
+
+@pytest.mark.parametrize(
+    'hook, streamed',
+    [
+        ('before_run', False),
+        ('before_node_run', False),
+        ('before_model_request', False),
+        ('before_model_request', True),
+        ('prepare_model_request', False),
+        ('prepare_model_request', True),
+    ],
+)
+async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, streamed: bool) -> None:
+    sent: list[int] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(1)  # pragma: no cover
+        return ModelResponse(parts=[TextPart('hi')])  # pragma: no cover
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.append(1)  # pragma: no cover
+        yield 'hi'  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream),
+        output_type=SubmittedValue,
+        capabilities=[SubmitOutputIn(hook)],
+    )
+    limits = UsageLimits(output_tokens_limit=5)
+    match = re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)')
+
+    with pytest.raises(UsageLimitExceeded, match=match):
+        if streamed:
+            async with agent.run_stream('go', usage=RunUsage(output_tokens=11), usage_limits=limits) as result:
+                await result.get_output()  # pragma: no cover
+        else:
+            await agent.run('go', usage=RunUsage(output_tokens=11), usage_limits=limits)
+
+    assert sent == []
 
 
 def test_total_token_limit() -> None:
