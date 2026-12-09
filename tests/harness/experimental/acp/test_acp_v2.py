@@ -513,6 +513,7 @@ class TestV2ToolsAndTerminalStreaming:
                 2: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'sleep'}), tool_call_id='c-to'),
                 3: DeltaToolCall(name='custom_exec', json_args=json.dumps({}), tool_call_id='c-lazy'),
                 4: DeltaToolCall(name='custom_out', json_args=json.dumps({}), tool_call_id='c-lazy-out'),
+                5: DeltaToolCall(name='failing_exec', json_args=json.dumps({}), tool_call_id='c-fail'),
             }
 
         toolset = FunctionToolset[None]()
@@ -539,9 +540,14 @@ class TestV2ToolsAndTerminalStreaming:
             return ''
 
         @toolset.tool
-        async def custom_out(ctx: RunContext[None]) -> str:
+        async def custom_out(ctx: RunContext[None]) -> dict[str, bool]:
             await ctx.emit(CommandOutputEvent(text='streamed'))
-            return 'done'
+            return {'ok': True}
+
+        @toolset.tool
+        async def failing_exec(ctx: RunContext[None]) -> str:
+            await ctx.emit(CommandStartedEvent(command='boom', pid=9))
+            raise ModelRetry('command failed')
 
         agent = Agent(
             FunctionModel(stream_function=stream),
@@ -580,6 +586,11 @@ class TestV2ToolsAndTerminalStreaming:
 
         lazy_out_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-lazy-out']
         assert ''.join(lazy_out_chunks) == 'streamed'
+        lazy_out_terms = [u for u in term_updates if u.terminal_id == 'c-lazy-out']
+        assert lazy_out_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=0)
+
+        fail_terms = [u for u in term_updates if u.terminal_id == 'c-fail']
+        assert fail_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
 
     async def test_denied_execute_call_never_opens_terminal(self) -> None:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
