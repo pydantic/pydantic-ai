@@ -653,7 +653,8 @@ def test_both_config_folder_names_are_protected_when_the_old_one_is_a_link(tmp_p
     """Pax uses a linked old folder, but would move to a new one the agent creates on the next start."""
     config_home.parent.mkdir()
     (config_home.parent / 'pydantic-clai2').symlink_to(tmp_path, target_is_directory=True)
-    assert {str(config_home), str(config_home.parent / 'pydantic-clai2')} <= set(protected_paths())
+    linked = {str(config_home), str(config_home.parent / 'pydantic-clai2'), str(tmp_path.resolve())}
+    assert linked <= set(protected_paths())
 
 
 async def test_reads_and_other_writes_run(tmp_path: Path, config_home: Path) -> None:
