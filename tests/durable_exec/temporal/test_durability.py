@@ -30,6 +30,7 @@ import anyio
 import httpx2
 import pytest
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
@@ -39,6 +40,8 @@ from pydantic_ai import (
     CodeExecutionTool,
     DocumentUrl,
     ExternalToolset,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     FunctionToolset,
     ImageGenerationTool,
     ImageGenerator,
@@ -102,7 +105,12 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.durable_exec._operation import ToolsetCallToolId
+from pydantic_ai.durable_exec._operation import (
+    EventStreamHandlerParams,
+    ToolsetCallToolId,
+    event_stream_handler_params,
+    handled_events,
+)
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -218,6 +226,7 @@ try:
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
     from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import _EventStreamHandlerTransport
 
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -278,6 +287,7 @@ with workflow.unsafe.imports_passed_through():
         preamble_text_before_output_tool,
         run_and_stream,
     )
+    from ..streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
     from ._shared import (
@@ -349,6 +359,92 @@ class RunSyncDurableAgentWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         return simple_durable_agent.run_sync(prompt).output
+
+
+_bounded_tool_active = 0
+_bounded_tool_peak = 0
+_bounded_tool_active_by_workflow: dict[str, int] = {}
+_bounded_tool_peak_by_workflow: dict[str, int] = {}
+
+
+def _bounded_tool_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('bounded_work', {'value': value}) for value in range(6)])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def bounded_work(value: int) -> int:
+    global _bounded_tool_active, _bounded_tool_peak
+    workflow_id = activity.info().workflow_id
+    assert workflow_id is not None
+    _bounded_tool_active += 1
+    _bounded_tool_peak = max(_bounded_tool_peak, _bounded_tool_active)
+    active = _bounded_tool_active_by_workflow.get(workflow_id, 0) + 1
+    _bounded_tool_active_by_workflow[workflow_id] = active
+    _bounded_tool_peak_by_workflow[workflow_id] = max(_bounded_tool_peak_by_workflow.get(workflow_id, 0), active)
+    # real-wait: activities from different workflows must overlap for the peak to show the bound is per run
+    await asyncio.sleep(0.05)
+    _bounded_tool_active -= 1
+    _bounded_tool_active_by_workflow[workflow_id] -= 1
+    return value
+
+
+bounded_tool_agent = Agent(
+    FunctionModel(_bounded_tool_model),
+    name='bounded_tool_agent',
+    tools=[bounded_work],
+    max_tool_concurrency=2,
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class BoundedToolDurableAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await bounded_tool_agent.run('run bounded tools')).output
+
+
+async def test_max_tool_concurrency_temporal_replay(client: Client) -> None:
+    """Each workflow gets an independent agent-level bound and replays deterministically."""
+    global _bounded_tool_active, _bounded_tool_peak
+    _bounded_tool_active = 0
+    _bounded_tool_peak = 0
+    _bounded_tool_active_by_workflow.clear()
+    _bounded_tool_peak_by_workflow.clear()
+    workflow_ids = [f'{BoundedToolDurableAgentWorkflow.__name__}-{uuid.uuid4()}' for _ in range(4)]
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BoundedToolDurableAgentWorkflow],
+        plugins=[AgentPlugin(bounded_tool_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        outputs = await asyncio.gather(
+            *[
+                client.execute_workflow(
+                    BoundedToolDurableAgentWorkflow.run,
+                    id=workflow_id,
+                    task_queue=TASK_QUEUE,
+                )
+                for workflow_id in workflow_ids
+            ]
+        )
+        histories = await asyncio.gather(
+            *[client.get_workflow_handle(workflow_id).fetch_history() for workflow_id in workflow_ids]
+        )
+
+    assert outputs == ['done'] * 4
+    assert _bounded_tool_peak_by_workflow == {workflow_id: 2 for workflow_id in workflow_ids}
+    assert _bounded_tool_peak > 2
+    replayer = Replayer(
+        workflows=[BoundedToolDurableAgentWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    )
+    for history in histories:
+        await replayer.replay_workflow(history)
 
 
 async def _submit_output_tool(ctx: RunContext[None]) -> str:
@@ -5072,6 +5168,78 @@ async def test_durability_run_stream_in_workflow(client: Client) -> None:
     )
 
 
+_streamed_deferred_call_agent = streamed_deferred_call_agent(
+    'durability_streamed_deferred_call_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class StreamedDeferredCallWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return await run_stream_output(_streamed_deferred_call_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_run_stream_gives_a_deferred_call_to_handlers_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker has `run_stream()` give a streamed deferred call to the handlers.
+
+    A history recorded before the patch ended the run on the call after the model request activity, so replaying it
+    under this code must end there too, not schedule the tool call and the next model request. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it; without
+    the gate, replaying that history fails. Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:run_stream_deferred_handlers' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StreamedDeferredCallWorkflow],
+        plugins=[AgentPlugin(_streamed_deferred_call_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StreamedDeferredCallWorkflow.run,
+            id=f'{StreamedDeferredCallWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ('done' if patched else 'deferred')
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    model_request = 'agent__durability_streamed_deferred_call_agent__model_request_stream'
+    tool_call = 'agent__durability_streamed_deferred_call_agent__toolset__<agent>__call_tool'
+    assert scheduled_activity_types(history) == (
+        [model_request, tool_call, model_request] if patched else [model_request]
+    )
+
+    def replayer() -> Replayer:
+        return Replayer(
+            workflows=[StreamedDeferredCallWorkflow],
+            plugins=[PydanticAIPlugin()],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        )
+
+    replay = await replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+    if not patched:
+
+        async def ungated(self: TemporalDurability[None], ctx: RunContext[None]) -> bool:
+            return True
+
+        monkeypatch.setattr(TemporalDurability, '_hands_streamed_deferred_calls_to_handlers', ungated)
+        replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
+
+
 _run_stream_events_durable_agent = Agent(
     TestModel(custom_output_text='Streamed events output'),
     name='durability_run_stream_events_agent',
@@ -5693,12 +5861,30 @@ class CompletionOrderWorkflow:
         return (await _completion_order_agent.run(prompt)).output
 
 
-def _completion_order_event_key(data: bytes) -> tuple[str, str]:
-    event = json.loads(data)['event']
-    return event['event_kind'], event['part']['tool_call_id']
+class _CompletionOrderPart(TypedDict):
+    tool_call_id: str
 
 
-_completion_order_replayed_inputs: list[tuple[str, str]] = []
+class _CompletionOrderEvent(TypedDict):
+    event_kind: str
+    part: _CompletionOrderPart
+
+
+class _CompletionOrderActivityInput(TypedDict):
+    event: _CompletionOrderEvent | list[_CompletionOrderEvent]
+
+
+_completion_order_activity_input_ta = TypeAdapter(_CompletionOrderActivityInput)
+
+
+def _completion_order_event_key(data: bytes) -> tuple[tuple[str, str], ...]:
+    """The events one event-handler activity carries: a single event, or a burst of them under batched dispatch."""
+    payload = _completion_order_activity_input_ta.validate_json(data)['event']
+    events = payload if isinstance(payload, list) else [payload]
+    return tuple((event['event_kind'], event['part']['tool_call_id']) for event in events)
+
+
+_completion_order_replayed_inputs: list[tuple[tuple[str, str], ...]] = []
 
 
 class _CompletionOrderInterceptor(Interceptor):
@@ -5818,12 +6004,16 @@ async def test_tool_results_completed_together_replay_in_recorded_order(
         if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED
         and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__event_stream_handler')
     ]
-    assert recorded == [
+    assert [event for burst in recorded for event in burst] == [
         ('function_tool_call', 'call_a'),
         ('function_tool_call', 'call_b'),
         ('function_tool_result', 'call_a'),
         ('function_tool_result', 'call_b'),
     ]
+    # Only call events share an activity; each result keeps one of its own. How the calls group depends on when the
+    # dispatcher wakes, so only their being calls is pinned.
+    assert recorded[-2:] == [(('function_tool_result', 'call_a'),), (('function_tool_result', 'call_b'),)]
+    assert all(kind == 'function_tool_call' for burst in recorded[:-2] for kind, _ in burst)
 
     completion_order_wait.reverse = True
     completion_order_wait.tools_done_together = False
@@ -5946,8 +6136,6 @@ async def test_durability_complex_agent_logfire_span_tree(
 
     def _normalize_json_spans(span: BasicSpan) -> None:
         """Normalize non-deterministic tool_call_ids in JSON event spans."""
-        import json
-
         for child in span.children:
             if child.content.startswith('{'):
                 try:
@@ -6030,16 +6218,6 @@ async def test_durability_complex_agent_logfire_span_tree(
                                         BasicSpan(
                                             content='{"part": {"tool_name": "get_country", "args": "{}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "function_tool_call"}'
                                         ),
-                                    ],
-                                )
-                            ],
-                        ),
-                        BasicSpan(
-                            content='StartActivity:agent__durability_complex_agent_logfire__event_stream_handler',
-                            children=[
-                                BasicSpan(
-                                    content='RunActivity:agent__durability_complex_agent_logfire__event_stream_handler',
-                                    children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
                                             content='{"part": {"tool_name": "get_product_name", "args": "{}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "function_tool_call"}'
@@ -10562,3 +10740,25 @@ async def test_durability_file_understanding_text_downloads_have_the_per_file_li
 
     assert output == 'ok'
     assert len(in_flight) == 12
+
+
+def test_event_transport_keeps_single_event_wire_and_writes_bursts_as_lists() -> None:
+    """Older histories carry single-event payloads, so the transport must still load them; no cassette sees the wire."""
+    agent = Agent(TestModel(), name='event-wire-compat', capabilities=[TemporalDurability()])
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    transport = _EventStreamHandlerTransport(durability)
+    call = FunctionToolCallEvent(ToolCallPart('tool', {}, '0'))
+    result = FunctionToolResultEvent(ToolReturnPart('tool', 0, '0'))
+
+    wire, deps = transport.dump(EventStreamHandlerParams(call, run_context=ctx))
+    assert wire.event == call
+    loaded = transport.load((wire, deps), runtime=object())
+    assert type(loaded) is EventStreamHandlerParams
+    assert loaded.event == call
+
+    burst: list[AgentStreamEvent] = [call, result]
+    wire, deps = transport.dump(event_stream_handler_params(burst, ctx))
+    assert wire.event == burst
+    assert handled_events(transport.load((wire, deps), runtime=object())) == burst

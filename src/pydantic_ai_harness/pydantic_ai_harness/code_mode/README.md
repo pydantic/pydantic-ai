@@ -252,8 +252,10 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | Final assignment or `None` result with no print output | `{}` |
 | Print output with no final expression or a `None` result | `{"output": "<printed text>"}` |
 | Print output with a plain, non-`None` final expression | `{"output": "<printed text>", "result": <last expression>}` |
-| Multimodal final expression with no print output | Returned natively for model processing |
-| Print output with a multimodal final expression | List with printed text followed by native multimodal content |
+| A tool's file as the final expression, with no print output | Returned natively for model processing |
+| Print output with a tool's file as the final expression | List with printed text followed by the native file |
+
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
@@ -851,6 +853,8 @@ for msg in result.all_messages():
             tool_calls = metadata['tool_calls']  # dict[str, ToolCallPart]
             tool_returns = metadata['tool_returns']  # dict[str, ToolReturnPart]
 ```
+
+Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Recognizing `run_code` calls
 

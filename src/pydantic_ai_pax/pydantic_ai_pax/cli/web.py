@@ -90,6 +90,8 @@ async def run_web(
     )
     if (notice := undecided_notice(shell.session.trust)) is not None:
         console.print(notice, markup=False)
+    # Sessions opened from the browser name the input they drop here, as no terminal shows them.
+    shell.process.live.shown_console = console
     with open(os.devnull, 'w', encoding='utf-8') as sink:
         # Sessions opened from the browser log nothing: their output would interleave with this one's.
         shell.process.live.build = lambda directory: _web_session(

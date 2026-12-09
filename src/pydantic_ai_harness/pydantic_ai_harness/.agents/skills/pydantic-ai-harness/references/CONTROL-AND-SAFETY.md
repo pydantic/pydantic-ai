@@ -431,6 +431,9 @@ matching its `tools` selector, `args` globs, and shell `command` words. `'deny'`
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+`parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
+Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
+argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -965,7 +968,8 @@ print([part.content for part in parts if isinstance(part, ToolReturnPart)])
 - Under Temporal, a failed tool activity reaches the workflow as `ActivityError` after its retry policy gives
   up; `ReportToolErrors` leaves it alone, so the run fails as without it.
 - `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, `SkipToolExecution`, `RunCancelled` pass
-  through; `UsageLimitExceeded` and `UserError` still end the run, and so does a tool that exhausts its
+  through; `UsageLimitExceeded`, `UserError` and `WorkspaceUnavailableError` (a lost workspace) still end
+  the run, and so does a tool that exhausts its
   `retries` (`Coder` reports those instead). Output tools and argument validation aren't affected.
 - A `ToolGuardrail` `result_guard` screens the reported text. `on_tool_execute_error` hooks aren't called
   for a reported exception, in any order; narrow `exceptions` to leave a type to such a hook. Under `CodeMode`, a

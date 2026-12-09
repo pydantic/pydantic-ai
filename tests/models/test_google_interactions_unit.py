@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
     CompactionPart,
+    DocumentUrl,
     FilePart,
     ImageUrl,
     InstructionDeltaPart,
@@ -2016,6 +2017,69 @@ async def test_uploaded_file_uri_validation(mock_google: MockGoogle, cloud: bool
         with pytest.raises(UserError, match='UploadedFile for Google Interactions'):
             await model_request(model, messages)
         assert mock_google.requests == []
+
+
+@pytest.mark.parametrize('cloud', [False, True])
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        'https://GENERATIVELANGUAGE.googleapis.com/v1/files/abc123',
+        'files/abc123',
+        'https://storage.googleapis.com/bucket/uploads/u1/report.pdf',
+    ],
+)
+async def test_client_file_urls_naming_provider_files_are_not_sent(
+    mock_google: MockGoogle, cloud: bool, url: str, allow_model_requests: None
+):
+    """The model sends a file URL to Google as a `uri` for Google to resolve, so client history must not carry one that
+    names a file in the application's storage: `sanitize_messages` drops it, and a public URL still goes through."""
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=120)
+    provider = (
+        GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        if cloud
+        else GoogleProvider(api_key='test-key', http_client=http_client)
+    )
+    model = GoogleInteractionsModel('gemini-test', provider=provider)
+    public = 'https://example.com/report.pdf'
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(
+                    [
+                        'Quote these.',
+                        DocumentUrl(url, media_type='application/pdf'),
+                        DocumentUrl(public, media_type='application/pdf'),
+                    ]
+                )
+            ]
+        )
+    ]
+
+    await model_request(model, history)
+    assert mock_google.requests[-1]['input'] == [
+        {
+            'type': 'user_input',
+            'content': [
+                {'type': 'text', 'text': 'Quote these.'},
+                {'type': 'document', 'uri': url, 'mime_type': 'application/pdf'},
+                {'type': 'document', 'uri': public, 'mime_type': 'application/pdf'},
+            ],
+        }
+    ]
+
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = sanitize_messages(history)
+    await model_request(model, sanitized)
+    assert mock_google.requests[-1]['input'] == [
+        {
+            'type': 'user_input',
+            'content': [
+                {'type': 'text', 'text': 'Quote these.'},
+                {'type': 'document', 'uri': public, 'mime_type': 'application/pdf'},
+            ],
+        }
+    ]
 
 
 @pytest.mark.parametrize('strict_profile,strict_tool', [(False, None), (True, False)])
