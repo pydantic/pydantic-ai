@@ -314,7 +314,7 @@ class Settings(BaseModel):
     task_models: bool = Field(
         default=True,
         description=(
-            'Name the model each subagent runs on in its start row, which waits for the child to report it. '
+            'Name the model each sub-agent runs on in its start row, which waits for the child to report it. '
             'Off, the row prints at once without it.'
         ),
     )
