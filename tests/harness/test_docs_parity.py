@@ -447,7 +447,8 @@ def test_capability_readme_links_source(package: Path) -> None:
 _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 
 # Capabilities whose README or docs page has no `## Telemetry` section yet. Each one's telemetry docs change in an open
-# PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces.
+# PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
+# as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
     'ask_user': '#13153',
     'background_tools': '#13152',
@@ -471,19 +472,24 @@ _TELEMETRY_PENDING = {
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
 
 
-def _missing_telemetry(package: Path) -> list[str]:
-    """The README and docs page of `package` that lack a `## Telemetry` heading."""
-    missing: list[str] = []
+def _telemetry_documents(package: Path) -> dict[str, Path]:
+    """The README and docs page of `package`, keyed by their path relative to the repository."""
     readme = package / 'README.md'
-    if not _TELEMETRY_HEADING.search(readme.read_text(encoding='utf-8')):
-        missing.append(str(readme.relative_to(_ROOT)))
+    documents = {str(readme.relative_to(_ROOT)): readme}
     page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
     # The durability engines that re-export core's integrations (`dbos`, `prefect`, `temporal`) have no docs page here.
     if page_name is not None:
-        page = _DOCS_DIR / page_name
-        if not _TELEMETRY_HEADING.search(page.read_text(encoding='utf-8')):
-            missing.append(f'docs/harness/{page_name}')
-    return missing
+        documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
+    return documents
+
+
+def _missing_telemetry(package: Path) -> list[str]:
+    """The README and docs page of `package` that lack a `## Telemetry` heading."""
+    return [
+        name
+        for name, path in _telemetry_documents(package).items()
+        if not _TELEMETRY_HEADING.search(path.read_text(encoding='utf-8'))
+    ]
 
 
 @pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
@@ -502,9 +508,12 @@ def test_capability_documents_its_telemetry(package: Path) -> None:
 def test_telemetry_allowlist_entries_are_still_missing(name: str) -> None:
     package = next((p for p in _CAPABILITY_PACKAGES if p.name == name), None)
     assert package is not None, f'`{name}` is not a capability package: remove it from `_TELEMETRY_PENDING`.'
-    assert _missing_telemetry(package), (
-        f'`{name}` now documents its telemetry: remove it from `_TELEMETRY_PENDING` '
-        f'({_TELEMETRY_PENDING[name]} has merged).'
+    # Both documents stay pending together: one that gains the section while the other doesn't fails here, so the entry
+    # can't keep skipping a surface that is still undocumented.
+    documented = sorted(set(_telemetry_documents(package)) - set(_missing_telemetry(package)))
+    assert not documented, (
+        f'{", ".join(documented)} now documents its telemetry: add the `## Telemetry` section to the README and the '
+        f'docs page alike, then remove `{name}` from `_TELEMETRY_PENDING` ({_TELEMETRY_PENDING[name]}).'
     )
 
 
