@@ -93,6 +93,9 @@ def _relative_patch_path(path: str, cwd: str) -> str:
     return norm_path.lstrip('/')
 
 
+_MAX_PATCH_LINE_PAIRS = 65_536
+
+
 def _git_patch_path(prefix: str, rel: str) -> str:
     """Format a git patch path, C-quoting it when it contains characters that could break patch headers."""
     path = f'{prefix}/{rel}'
@@ -101,8 +104,17 @@ def _git_patch_path(prefix: str, rel: str) -> str:
     return path
 
 
-def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -> str:
-    """Build a unified `git_patch` string for an add or modify file diff."""
+def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -> str | None:
+    """Build a unified `git_patch` string for an add or modify file diff, or `None` when bounds are exceeded."""
+    old_len = 0 if old_text is None else len(old_text)
+    old_line_count = 0 if old_text is None else old_text.count('\n') + 1
+    new_line_count = new_text.count('\n') + 1
+    if (
+        old_len > MAX_TEXT_UPDATE_BYTES
+        or len(new_text) > MAX_TEXT_UPDATE_BYTES
+        or old_line_count * new_line_count > _MAX_PATCH_LINE_PAIRS
+    ):
+        return None
     rel = _relative_patch_path(path, cwd)
     old_lines = [] if old_text is None else old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
@@ -119,7 +131,10 @@ def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -
     header = f'diff --git {a_path} {b_path}\n'
     if old_text is None:
         header += 'new file mode 100644\n'
-    return header + ''.join(formatted_lines)
+    patch_text = header + ''.join(formatted_lines)
+    if len(patch_text.encode('utf-8')) > MAX_TEXT_UPDATE_BYTES:
+        return None
+    return patch_text
 
 
 def _v1_content_block_to_v2(
@@ -170,11 +185,15 @@ def v1_presentation_to_v2_content(content: Sequence[ToolCallContent], cwd: str) 
                     if item.old_text is None
                     else v2_schema.ModifyDiffChange(path=item.path, file_type='text')
                 )
-                patch = v2_schema.DiffPatch(
-                    format='git_patch',
-                    text=_build_git_patch(item.path, item.old_text, item.new_text, cwd),
-                )
-                out.append(v2_schema.DiffToolCallContent(changes=[change], patch=patch))
+                patch_text = _build_git_patch(item.path, item.old_text, item.new_text, cwd)
+                if patch_text is not None:
+                    diff_item = v2_schema.DiffToolCallContent(
+                        changes=[change],
+                        patch=v2_schema.DiffPatch(format='git_patch', text=patch_text),
+                    )
+                else:
+                    diff_item = v2_schema.DiffToolCallContent(changes=[change])
+                out.append(diff_item)
             case v1_schema.TerminalToolCallContent():
                 out.append(v2_schema.TerminalToolCallContent(terminal_id=item.terminal_id))
             case v1_schema.ToolCallContentSession():

@@ -502,6 +502,59 @@ class TestV2ToolsAndTerminalStreaming:
         assert retry_done.status == 'failed'
         assert retry_done.content is not None
 
+    async def test_oversized_or_quadratic_diff_omits_git_patch(self) -> None:
+        many_old = '\n'.join(f'a{i}' for i in range(300)) + '\n'
+        many_new = '\n'.join(f'b{i}' for i in range(300)) + '\n'
+        calls = [
+            DeltaToolCall(
+                name='edit_file',
+                json_args=json.dumps({'path': '/ws/big.txt', 'old_text': 'x' * 50_000, 'new_text': 'y'}),
+                tool_call_id='c-huge',
+            ),
+            DeltaToolCall(
+                name='edit_file',
+                json_args=json.dumps({'path': '/ws/many.txt', 'old_text': many_old, 'new_text': many_new}),
+                tool_call_id='c-pairs',
+            ),
+            DeltaToolCall(
+                name='edit_file',
+                json_args=json.dumps({'path': '/ws/wide.txt', 'old_text': 'a' * 30_000, 'new_text': 'b' * 30_000}),
+                tool_call_id='c-rendered',
+            ),
+        ]
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_has_tool_return(messages):
+                yield 'done'
+                return
+            yield dict(enumerate(calls))
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def edit_file(path: str, old_text: str, new_text: str) -> str:
+            return 'edited'
+
+        adapter = PydanticAIACPv2Agent(agent)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('edit')])
+            idle = await client.wait_for_idle()
+
+        assert idle.stop_reason == 'end_turn'
+        for call_id in ('c-huge', 'c-pairs', 'c-rendered'):
+            start = [
+                u
+                for u in client.updates
+                if isinstance(u, v2_schema.SessionToolCallUpdate) and u.tool_call_id == call_id
+            ][0]
+            assert start.content is not None
+            [diff] = start.content
+            assert isinstance(diff, v2_schema.DiffToolCallContent)
+            assert isinstance(diff.changes[0], v2_schema.ModifyDiffChange)
+            assert diff.patch is None
+
     async def test_shell_events_stream_v2_terminal_updates_and_base64_chunks(self) -> None:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
             if _last_has_tool_return(messages):

@@ -29,7 +29,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
-from tests.harness.experimental.acp._wire import wire_agent, wire_router_v2
+from tests.harness.experimental.acp._wire import wire_agent, wire_router_v1, wire_router_v2
 from tests.pax.cli_runner import CliRunner
 
 
@@ -754,6 +754,40 @@ async def test_v2_terminal_auth_is_offered_through_open_acp_router(
         }
     ]
     assert methods == (expected if terminal else [])
+
+
+async def test_open_acp_router_serves_v1_clients_with_pax_session_config(tmp_path: Path) -> None:
+    """`open_acp_router` serves v1 clients through `PaxACPAgent` with Pax's prompt capabilities and repo context."""
+    folder = tmp_path / 'project'
+    folder.mkdir()
+    (folder / 'AGENTS.md').write_text('Trusted v1 router rule.\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(folder, trusted=True)
+
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_instructions.append(info.instructions or '')
+        yield 'v1 ok'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v1(router) as (conn, client):
+            init = await conn.initialize(protocol_version=1)
+            session = await conn.new_session(cwd=str(folder), mcp_servers=[])
+            res = await conn.prompt(
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(type='text', text='hi')],
+            )
+
+    assert init.protocol_version == 1
+    assert init.agent_capabilities is not None
+    assert init.agent_capabilities.prompt_capabilities is not None
+    assert init.agent_capabilities.prompt_capabilities.image is True
+    assert init.agent_capabilities.prompt_capabilities.embedded_context is True
+    assert res.stop_reason == 'end_turn'
+    assert client.texts() == 'v1 ok'
+    assert seen_instructions and 'Trusted v1 router rule.' in seen_instructions[0]
 
 
 @pytest.mark.subprocess(reason='verifies real dual-stack ACP v2 stdio negotiation end-to-end')
