@@ -487,7 +487,11 @@ class ModelRequestParameters:
     which tool visibility reads. Change both together.
     """
 
-    may_add_deferred_tools: bool = field(default=False, repr=False)
+    # Left out of serialized parameters while `False`, so durable engines that compare a task's input on replay, such
+    # as Hatchet, see the same input as before the field was added for every run without a deferred capability.
+    may_add_deferred_tools: Annotated[bool, Field(exclude_if=lambda value: not value)] = field(
+        default=False, repr=False
+    )
     """Whether the run can reveal deferred tools that this request's `tools` don't declare yet.
 
     `True` on every request of a run that has a [deferred capability](../../capabilities/on-demand.md) that may

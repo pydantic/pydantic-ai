@@ -494,7 +494,6 @@ def test_logfire(
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
-                        'may_add_deferred_tools': False,
                         'output_mode': 'text',
                         'output_tools': [],
                         'output_object': None,
@@ -1294,7 +1293,6 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
-                        'may_add_deferred_tools': False,
                         'output_mode': 'tool',
                         'output_object': None,
                         'output_tools': [
@@ -1613,7 +1611,6 @@ async def test_feedback(capfire: CaptureLogfire) -> None:
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
-                        'may_add_deferred_tools': False,
                         'output_mode': 'text',
                         'output_object': None,
                         'output_tools': [],
