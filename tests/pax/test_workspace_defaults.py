@@ -193,3 +193,17 @@ def test_a_workspaceless_capability_keeps_the_session_directory_up_front(tmp_pat
     # A plain function might supply the workspace, so the session directory defers to it.
     assert isinstance(plain, DynamicCapability)
     assert isinstance(workspaceless, LocalWorkspace | WindowsWorkspace)
+
+
+@pytest.mark.parametrize('own', [False, True])
+async def test_an_agent_from_pax_agent_gets_only_its_own_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    capabilities: list[AgentCapability[None]] = [LocalWorkspace('.')] if own else []
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=capabilities)
+    session = Session(agent, deps=None)
+    session.agent_folder = tmp_path.resolve()
+    result = await session.prompt('hi')
+    expected = WorkspaceRef(provider='local', id=str(tmp_path.resolve())) if own else None
+    assert result.response.workspace_ref == expected

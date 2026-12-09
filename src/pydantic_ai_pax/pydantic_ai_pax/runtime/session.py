@@ -933,7 +933,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.agent_folder: Path | None = None
-        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to."""
+        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
+
+        Set, Pax adds no workspace of its own: the agent's runs use only the one it supplies.
+        """
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -1726,7 +1729,8 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
+        None is added for an `--agent` agent. It reads `trust` once, for that workspace and for the run's
+        `folder_authority`, inside `_folder_authority`.
         """
         configured = self.configured_capabilities
         authority = self._authority()
@@ -1741,10 +1745,14 @@ class Session(Generic[DepsT, OutputT]):
         )
         set_folder_authority(self.workspace, authority, path_authority)
         if (
-            local := local_workspace(
-                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+            self.agent_folder is not None
+            or (
+                local := local_workspace(
+                    configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+                )
             )
-        ) is None:
+            is None
+        ):
             return False
         capabilities.append(local)
         return True

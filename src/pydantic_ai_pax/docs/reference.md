@@ -4865,6 +4865,12 @@ asks in the browser about each call that needs approval, such as a call to a
 reason tells the model it was denied. With `web`'s `ask_user` setting off, such
 calls are denied without asking.
 
+Pax gives your agent no workspace of its own: its file and shell tools use the workspace the agent
+supplies, such as `capabilities=[LocalWorkspace('.')]` for the folder you start Pax in, and an agent
+without one runs with none. Earlier versions gave every agent the session's folder when it had no
+workspace; to keep that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
+spec's `capabilities`).
+
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 `capabilities=[LocalWorkspace(root), Coder()]`), passing it with `-a` does not confine
