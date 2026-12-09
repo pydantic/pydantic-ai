@@ -280,8 +280,8 @@ async def test_repeated_loads_check_chromium_once(
 @needs_playwright
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('failure', ['driver error', 'no driver process', 'hangs'])
-async def test_a_chromium_check_that_fails_stays_quiet_and_the_capability_loads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+async def test_a_chromium_check_that_fails_stays_quiet_and_is_checked_again(
+    tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     import anyio
     import playwright.async_api
@@ -295,7 +295,15 @@ async def test_a_chromium_check_that_fails_stays_quiet_and_the_capability_loads(
         await anyio.sleep_forever()
         yield _Driver(_Chromium(''))  # pragma: no cover
 
-    monkeypatch.setattr(playwright.async_api, 'async_playwright', broken)
+    driver_calls = 0
+    working = driver_reporting(chromium)
+
+    def driver() -> AbstractAsyncContextManager[_Driver]:
+        nonlocal driver_calls
+        driver_calls += 1
+        return broken() if driver_calls == 1 else working()
+
+    monkeypatch.setattr(playwright.async_api, 'async_playwright', driver)
     # A check that never answers is cut off at once rather than after the real deadline.
     monkeypatch.setattr(browser_module, 'CHECK_TIMEOUT', 0)
     output = io.StringIO()
@@ -303,17 +311,30 @@ async def test_a_chromium_check_that_fails_stays_quiet_and_the_capability_loads(
     await plugins.load_all()
     await plugins.enable('browser')
     seen_tools: list[set[str]] = []
+    load = ToolCallPart('load_capability', {'id': 'playwright_browser'})
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen_tools.append({tool.name for tool in info.function_tools})
         if len(seen_tools) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'playwright_browser'})])
+            return ModelResponse(parts=[load])
+        if len(seen_tools) == 2:
+            # The failed check isn't remembered: the next load checks again and finds the installed Chromium.
+            monkeypatch.setattr(browser_module, 'CHECK_TIMEOUT', 3)
+            return ModelResponse(parts=[load])
         return ModelResponse(parts=[TextPart('loaded')])
 
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=plugins.capabilities()).run('open')
     assert result.output == 'loaded'
     assert output.getvalue() == ''
-    assert {'navigate', 'click', 'snapshot'} <= seen_tools[-1]
+    assert driver_calls == 2
+    returns = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+    ]
+    assert [part.outcome for part in returns] == ['success', 'success']
+    assert {'navigate', 'click', 'snapshot'} <= seen_tools[1]
     await plugins.close('exit')
 
 

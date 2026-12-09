@@ -10,22 +10,18 @@ Chromium runs where Pax runs, also for a conversation in a `/sandbox`. Like `cdp
 browser calls for approval outside `full` mode or while plan mode is on.
 """
 
-import dataclasses
 import sys
 from collections.abc import Sequence
 from importlib.util import find_spec
-from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness.cdp_browser import EgressPolicy, EgressRequest
 from pydantic_ai_pax.plugins import DepsT, Plugin
 from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
-
-if TYPE_CHECKING:
-    from pydantic_ai_harness.playwright import EgressPolicy
 
 CAPABILITY_ID = 'playwright_browser'
 DESCRIPTION = (
@@ -102,39 +98,31 @@ class BrowserSettings(BaseModel):
     )
 
 
-def _egress_policy(settings: BrowserSettings) -> 'EgressPolicy':
-    """Build an `EgressPolicy` that always refuses `file:` and non-HTTP(S) navigation URLs."""
-    from pydantic_ai_harness.playwright import EgressPolicy, EgressRequest
+class _BrowserEgressPolicy(EgressPolicy):
+    """An `EgressPolicy` that always refuses `file:` and non-HTTP(S) navigation URLs."""
 
-    class _BrowserEgressPolicy(EgressPolicy):
-        def enforced(self) -> bool:
-            return True
+    def enforced(self) -> bool:
+        return True
 
-        def _scheme_reason(self, request: EgressRequest) -> str | None:
-            if request.url == 'about:blank':
-                return None
-            scheme = urlsplit(request.url).scheme.lower()
-            if scheme == 'file':
-                return 'file: URLs are not allowed'
-            if request.kind == 'navigation' and scheme not in ('http', 'https'):
-                return f'unsupported URL scheme: {scheme or "none"}'
+    def _scheme_reason(self, request: EgressRequest) -> str | None:
+        if request.url == 'about:blank':
             return None
+        scheme = urlsplit(request.url).scheme.lower()
+        if scheme == 'file':
+            return 'file: URLs are not allowed'
+        if request.kind == 'navigation' and scheme not in ('http', 'https'):
+            return f'unsupported URL scheme: {scheme or "none"}'
+        return None
 
-        def refuse(self, request: EgressRequest) -> str | None:
-            return self._scheme_reason(request) or super().refuse(request)
+    def refuse(self, request: EgressRequest) -> str | None:
+        return self._scheme_reason(request) or super().refuse(request)
 
-        def needs_resolution(self, request: EgressRequest) -> bool:
-            if self._scheme_reason(request) is not None:
-                return False
-            # Plain `EgressPolicy` skips the base class's `refuse`-override fallback so domain-refused hosts aren't resolved.
-            return EgressPolicy(
-                **{f.name: getattr(self, f.name) for f in dataclasses.fields(EgressPolicy)}
-            ).needs_resolution(request)
-
-    return _BrowserEgressPolicy(
-        allowed_domains=settings.allowed_domains,
-        block_private_addresses=settings.block_private_addresses,
-    )
+    def needs_resolution(self, request: EgressRequest) -> bool:
+        if self._scheme_reason(request) is not None:
+            return False
+        # Plain `EgressPolicy` skips the base class's `refuse`-override fallback so domain-refused hosts aren't resolved.
+        plain = EgressPolicy(allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses)
+        return plain.needs_resolution(request)
 
 
 class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
@@ -158,7 +146,10 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
                 id=CAPABILITY_ID,
                 headless=settings.headless,
                 chromium_sandbox=settings.chromium_sandbox,
-                policy=_egress_policy(settings),
+                policy=_BrowserEgressPolicy(
+                    allowed_domains=settings.allowed_domains,
+                    block_private_addresses=settings.block_private_addresses,
+                ),
                 defer_loading=True,
                 description=DESCRIPTION,
             ),
