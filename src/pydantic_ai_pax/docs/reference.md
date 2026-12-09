@@ -156,6 +156,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory; MCP server sign-in starts it through FastMCP without that lookup |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -4434,6 +4435,9 @@ it is used, keeps that one browser for every prompt of the session, delegated
 and background tasks included, which share its tab one command at a time (closing it
 when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
 load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
+path: a file inside the workspace goes through, and one outside it asks first in every
+permission mode, since a page can send an uploaded file to any site it may reach.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
@@ -4492,6 +4496,12 @@ when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-pl
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
+On Windows, a stdio server's command and the editor's program come from absolute
+`PATH` directories other than Pax's working directory, as for
+[hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
+is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
+servers working. A `.cmd` server runs through `cmd.exe`, which looks for the
+programs it starts in the server's working directory before `PATH`.
 `/mcp edit NAME` reopens the same form. `/mcp start NAME`, `stop NAME`,
 `restart NAME`, `status NAME`, `logs NAME [LINES]`, `auth NAME [logout]`,
 `remove NAME`, and `trust [status|accept|revoke]` manage servers, and `/mcp help`
