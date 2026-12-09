@@ -178,8 +178,7 @@ class RequireWorkspace(AbstractCapability[AgentDepsT]):
 
 def _host_workspace(working_dir: str | Path) -> LocalWorkspace[AgentDepsT]:
     """This machine's workspace capability at `working_dir`."""
-    # The Windows job runs this.
-    if sys.platform == 'win32':  # pragma: no cover
+    if sys.platform == 'win32':
         return WindowsWorkspace[AgentDepsT](working_dir, id=None)
     return LocalWorkspace[AgentDepsT](working_dir, id=None)
 
