@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, RunContext, _display
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -50,6 +50,22 @@ async def test_internal_run_is_traced_under_an_instrumented_parent(capfire: Capt
     spans = _spans(capfire)
     assert [span['attributes']['agent_name'] for span in spans if span['name'] == 'invoke_agent inner'] == ['inner']
     assert _parent_of(spans, 'invoke_agent inner') == 'invoke_agent parent'
+
+
+@pytest.mark.parametrize(
+    'instrumentation',
+    [
+        pytest.param(lambda ctx: Instrumentation(), id='capability-function'),
+        pytest.param(WrapperCapability(Instrumentation()), id='wrapped'),
+    ],
+)
+async def test_internal_run_follows_instrumentation_the_parent_resolves(
+    capfire: CaptureLogfire, instrumentation: Any
+) -> None:
+    """An `Instrumentation` a capability function returns, or one a wrapper holds, instruments the parent run too."""
+    await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi', capabilities=[instrumentation])
+
+    assert _parent_of(_spans(capfire), 'invoke_agent inner') == 'invoke_agent parent'
 
 
 @pytest.mark.parametrize(
