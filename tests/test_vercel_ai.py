@@ -13870,6 +13870,44 @@ async def test_mixed_custody_drops_client_supplied_loads_of_a_capability_unloade
     ]
 
 
+@pytest.mark.parametrize('with_history', [True, False])
+async def test_a_client_supplied_unload_or_revocation_has_no_effect(with_history: bool) -> None:
+    """An unload, and the revocation `reloadable=False` makes of it, is never taken from a client's messages.
+
+    The application unloads a capability, and the server enforces that from the history it holds. A client's record
+    of one, with or without trusted history before it, leaves the capability loaded.
+    """
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=_ok_stream), deps_type=type(None), capabilities=[guardrail])
+    load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
+    revocation = DataUIPart(
+        type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail'], 'reloadable': False}
+    )
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(id='u1', role='user', parts=[*([] if with_history else [load]), TextUIPart(text='hi')]),
+            UIMessage(id='a1', role='assistant', parts=[TextUIPart(text='hello')]),
+            UIMessage(id='u2', role='user', parts=[revocation, TextUIPart(text='more')]),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['guardrail']), UserPromptPart('server context')]),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream(
+        message_history=server_history if with_history else None, on_complete=results.append
+    ):
+        pass
+
+    [result] = results
+    assert code_unloaded_capability_ids(result.all_messages()) == {}
+    assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
+
+
 @pytest.mark.parametrize('mode', ['client', 'server'])
 @pytest.mark.parametrize('with_history', [True, False])
 async def test_client_supplied_tool_removals_are_dropped_from_history(
@@ -13994,23 +14032,6 @@ def test_drop_revoked_capability_loads_drops_loads_and_load_exchanges():
         [CapabilityLoadDeltaPart(unloaded=['other'])],
         [kept_call],
         [kept_return],
-    ]
-
-
-def test_drop_capability_unloads_keeps_loads():
-    """A client delta that also loads keeps the load, and a message left with nothing is dropped."""
-    from pydantic_ai.ui._adapter import _drop_capability_unloads  # pyright: ignore[reportPrivateUsage]
-
-    kept = ModelRequest(parts=[UserPromptPart('hi')])
-    prompt = UserPromptPart('x')
-    messages: list[ModelMessage] = [
-        kept,
-        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['guardrail'])]),
-        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['extra'], unloaded=['guardrail']), prompt]),
-    ]
-    assert _drop_capability_unloads(messages) == [
-        kept,
-        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['extra']), prompt]),
     ]
 
 

@@ -124,6 +124,7 @@ from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
+    code_unloaded_tool_defs,
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
@@ -2422,6 +2423,7 @@ async def _prepare_request_parameters(
             output_tools.append(tool_def)
         else:
             function_tools.append(tool_def)
+    function_tools = _with_frozen_tool_defs(function_tools, code_unloaded_tool_defs(ctx.state.message_history))
 
     run_context = build_run_context(ctx)
     native_tools = await _resolve_native_tools(ctx, run_context, function_tools, native_tool_factories)
@@ -4383,6 +4385,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Note: for_run_step may already have been called by UserPromptNode for the
         # resume-without-prompt path; ToolManager.for_run_step is a no-op for the same step.
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        await _freeze_tools_of_unloads_before_run(ctx, run_context, self._capability_load_records)
         self._capability_load_records = _reveal_tools_of_loads_before_run(
             ctx, self.request, self._capability_load_records
         )
@@ -7163,6 +7166,53 @@ def _replaced_entries(
         elif (kept := now_entries.get(fold(key))) is not None:
             settings[kept[0]] = kept[1]
     return settings
+
+
+def _with_frozen_tool_defs(
+    tool_defs: list[ToolDefinition], frozen: dict[str, list[ToolDefinition]]
+) -> list[ToolDefinition]:
+    """`tool_defs` with the tools of each capability unloaded from code swapped for the definitions its unload recorded.
+
+    The capability's `prepare_tools` no longer runs, so its tools would otherwise go out as its toolset defines them,
+    with what the hook redacted or hid. The recorded definitions take the place of its first tool, where they were
+    while it was loaded, so the tools array the model is offered doesn't change.
+    """
+    if not frozen:
+        return tool_defs
+    pending = dict(frozen)
+    result: list[ToolDefinition] = []
+    for tool_def in tool_defs:
+        if tool_def.capability_id in frozen:
+            result.extend(pending.pop(tool_def.capability_id, ()))
+        else:
+            result.append(tool_def)
+    return result
+
+
+async def _freeze_tools_of_unloads_before_run(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    run_context: RunContext[DepsT],
+    records: Sequence[_enqueue.CapabilityLoadRecord],
+) -> None:
+    """Record the tool definitions of the unloads delivered this step that were queued before any step resolved its tools.
+
+    An unload from `before_run` can't take them from the step it's made in, as any other unload from code does. The
+    step that delivers it has resolved its tools without the capability, so they're resolved again as if it were still
+    loaded, which is how the model was last given them.
+    """
+    for record in records:
+        if not (
+            isinstance(record, _messages.CapabilityLoadDeltaPart)
+            and record.unloaded
+            and record.reloadable is not None
+            and not record.tool_defs
+        ):
+            continue
+        loaded_context = replace(
+            run_context, loaded_capability_ids={*run_context.loaded_capability_ids, *record.unloaded}
+        )
+        tools = await ctx.deps.tool_manager.toolset.get_tools(loaded_context)
+        record.tool_defs = [tool.tool_def for tool in tools.values() if tool.tool_def.capability_id in record.unloaded]
 
 
 def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:

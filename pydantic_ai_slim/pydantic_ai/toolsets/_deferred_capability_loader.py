@@ -315,7 +315,9 @@ def unload_capability(
         capability_id,
         loaded=capability_id in ctx.loaded_capability_ids,
         reloadable=reloadable,
-        tools=capability_tool_names(ctx.tools, capability_id),
+        # As the model was last given them: the capability's `prepare_tools`, which stops running with the unload,
+        # had its say over the step's tools.
+        tool_defs=[ctx.tools[name] for name in capability_tool_names(ctx.tools, capability_id)],
     )
 
 

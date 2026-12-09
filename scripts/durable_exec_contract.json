@@ -5008,6 +5008,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_delta_fields"
       ]
     },
+    "CapabilityLoadDeltaPart.tool_defs": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_delta_fields"
+      ]
+    },
     "CapabilityLoadDeltaPart.unloaded": {
       "engines": [
         "prefect"

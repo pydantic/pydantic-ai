@@ -1527,7 +1527,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] recording its tools as removed.
         It takes effect on the model request that follows: the capability's instructions are withdrawn, the model is
         told in a note that it was unloaded, its tools are refused with an error, and its model settings and hooks stop
-        applying. Nothing already in history is edited, so the unload survives
+        applying. Its tools keep the definitions the model was last given, as its `prepare_tools` left them, which the
+        record holds in `tool_defs`. Nothing already in history is edited, so the unload survives
         [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays intact.
 
         With `reloadable=True`, the capability stays in the catalog, and the model can load it again with
