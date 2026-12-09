@@ -101,7 +101,7 @@ class InstrumentationSettings:
     include_message_history: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
-    span_metadata_keys: Sequence[str] = ()
+    span_metadata_keys: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -173,13 +173,13 @@ class InstrumentationSettings:
                 attributes across parent and child spans.
                 Note: `gen_ai.aggregated_usage.*` is a custom namespace, not part of the OpenTelemetry
                 Semantic Conventions. It may be updated if OTel introduces an official convention.
-            span_metadata_keys: Keys of the agent run's metadata to record on every span the run creates, as
-                `pydantic_ai.run.metadata.<key>` attributes set when the span starts: the run span and each of
-                its model request and tool execution spans. This lets you filter or group model and tool
+            span_metadata_keys: Keys of the agent run's metadata to record on the run span and each of its model
+                request and tool execution spans, as `pydantic_ai.run.metadata.<key>` attributes set when the
+                span starts. Other spans of the run, such as `model request attempt` spans, don't get them. This lets you filter or group model and tool
                 calls by, for example, a tenant ID without joining on the run span. Only top-level keys of
                 dictionary metadata are read, and keys the run's metadata doesn't have are left out. Strings,
                 numbers and booleans are recorded as-is, other values as JSON. Defaults to no keys. You choose
-                which keys are safe to record on every span: they are recorded regardless of `include_content`.
+                which keys are safe to record on these spans: they are recorded regardless of `include_content`.
                 A single string raises a `TypeError`, as it would otherwise be read as one key per character.
                 Only spans of an agent run have run metadata, so this has no effect on an
                 `InstrumentedModel` used outside one.

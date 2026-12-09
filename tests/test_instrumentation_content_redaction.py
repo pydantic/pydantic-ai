@@ -203,12 +203,6 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
 
 
-def test_span_metadata_keys_rejects_a_single_string() -> None:
-    """A string is a sequence of characters, so it would silently record nothing: it raises instead."""
-    with pytest.raises(TypeError, match=r"not a single string: use `\('tenant',\)`"):
-        InstrumentationSettings(span_metadata_keys='tenant')
-
-
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()

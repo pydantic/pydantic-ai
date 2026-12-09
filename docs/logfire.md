@@ -485,11 +485,11 @@ Agent.instrument_all(instrumentation_settings)
 
 This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
 
-### Run metadata on every span
+### Run metadata on model and tool spans
 
-[Run metadata](agent.md#run-metadata) is recorded on the agent run span only, so finding the model requests and tool calls of, say, one tenant means joining on the run. Name the metadata keys to record on every span of the run with `span_metadata_keys`: each is set as a `pydantic_ai.run.metadata.<key>` attribute when the run, model request or tool execution span starts, so it is there even while the run is still going or paused. Only top-level keys of dictionary metadata are read, keys the run doesn't have are left out, and values that aren't strings, numbers or booleans are recorded as JSON.
+[Run metadata](agent.md#run-metadata) is recorded on the agent run span only, so finding the model requests and tool calls of, say, one tenant means joining on the run. Name the metadata keys to record on the run span and its model request and tool execution spans with `span_metadata_keys`: each is set as a `pydantic_ai.run.metadata.<key>` attribute when one of those spans starts, so it is there even while the run is still going or paused. Only top-level keys of dictionary metadata are read, keys the run doesn't have are left out, and values that aren't strings, numbers or booleans are recorded as JSON. Other spans of the run, such as a model request's `model request attempt` spans, don't get them: group those by their parent span.
 
-You choose the keys, so pick ones that are safe to record on every span: they are recorded regardless of [`include_content`](#excluding-prompts-and-completions). A sub-agent run records its own metadata under its own instrumentation settings.
+You choose the keys, so pick ones that are safe to record on these spans: they are recorded regardless of [`include_content`](#excluding-prompts-and-completions). A sub-agent run records its own metadata under its own instrumentation settings.
 
 ```python {title="span_metadata_keys.py"}
 from pydantic_ai import Agent

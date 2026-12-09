@@ -646,6 +646,12 @@ def test_span_metadata_keys_honor_include_binary_content(capfire: CaptureLogfire
             assert (encoded in value) is include_binary_content
 
 
+def test_span_metadata_keys_rejects_a_single_string() -> None:
+    """A string is a sequence of characters, so it would silently record nothing: it raises instead."""
+    with pytest.raises(TypeError, match=r"not a single string: use `\('tenant',\)`"):
+        InstrumentationSettings(span_metadata_keys='tenant')
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_span_metadata_keys_default_records_nothing(capfire: CaptureLogfire) -> None:
     by_operation = _run_with_span_metadata_keys(capfire, InstrumentationSettings(), {'tenant': 'acme'})
