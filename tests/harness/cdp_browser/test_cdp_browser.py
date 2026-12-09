@@ -1584,6 +1584,11 @@ class TestCDPBrowserProfile:
             # The first run has ended and waits for this one before it closes Chrome.
             await anyio.wait_all_tasks_blocked()
             assert 'Browser.close' not in commands(chrome, None)
+            # It still answers what its sessions pause, such as this run's navigation.
+            navigation = {'url': 'https://example.com/', 'resourceType': 'Document', 'frameId': 'TAB-2'}
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                verdict = await chrome.pause({**navigation, 'sessionId': 'session-TAB-2'}, chrome.connections[0])
+            assert verdict == 'continue'
             return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
 
         async def run_second() -> None:
@@ -1614,6 +1619,36 @@ class TestCDPBrowserProfile:
         assert 'Runtime.evaluate' not in commands(chrome, PAGE_SESSION)
         assert 'Runtime.evaluate' not in commands(chrome, 'session-TAB-1')
         assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-2')
+
+    async def test_a_cancelled_launching_run_closes_chrome_without_waiting(self, chrome: FakeChrome, tmp_path: Path):
+        """Its peer then leaves the launch it counted in, so a Chrome launched since closes without waiting for it."""
+        profile = tmp_path / 'shared'
+        peer_attached, release = anyio.Event(), anyio.Event()
+
+        async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            peer_attached.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def launch(scope: anyio.CancelScope) -> None:
+            with scope:
+                async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    await peer_attached.wait()
+
+        scope = anyio.CancelScope()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(launch, scope)
+                await anyio.wait_all_tasks_blocked()
+                tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+                await anyio.wait_all_tasks_blocked()
+                assert 'Browser.close' not in commands(chrome, None)
+                scope.cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert 'Browser.close' in commands(chrome, None)
+                async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    release.set()
+        assert len(chrome.launches) == 2
 
     async def test_agent_scoped_sessions_on_one_profile_share_its_chrome(self, chrome: FakeChrome, tmp_path: Path):
         """A second `'agent'`-scoped session on a kept profile opens a tab in the running Chrome, not a second Chrome."""
@@ -1924,7 +1959,7 @@ class TestCDPBrowserProfile:
         monkeypatch.setattr(sys, 'platform', 'win32')
         alive = client_module._launcher_alive  # pyright: ignore[reportPrivateUsage]
         assert not alive({'launcher': os.getpid()}, tmp_path)
-        monkeypatch.setitem(client_module.PROFILE_PEERS, tmp_path, 0)
+        monkeypatch.setitem(client_module.PROFILE_LAUNCHES, tmp_path, client_module.ProfileLaunch())
         assert alive({'launcher': os.getpid()}, tmp_path)
         assert not alive({'launcher': os.getpid() + 1}, tmp_path)
 

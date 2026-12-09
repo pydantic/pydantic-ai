@@ -121,8 +121,16 @@ complete list."""
 PROFILE_LOCKS: dict[Path, anyio.Condition] = {}
 """One lock per kept profile, held while a run finds, launches or closes its Chrome."""
 
-PROFILE_PEERS: dict[Path, int] = {}
-"""How many runs are attached to each Chrome this process launched on a kept profile and has not closed."""
+
+@dataclass
+class ProfileLaunch:
+    """A Chrome this process launched on a kept profile, and how many runs are attached to it."""
+
+    peers: int = 0
+
+
+PROFILE_LAUNCHES: dict[Path, ProfileLaunch] = {}
+"""The Chrome this process launched on each kept profile and has not closed."""
 
 CLOSED_ERRORS = (ConnectionError, ConnectionClosed)
 """What a command raises when the DevTools connection is gone."""
@@ -263,12 +271,12 @@ async def connect_or_launch_chrome(
         except BaseException:
             await stack.aclose()
             raise
-        # A run attached to a Chrome this process launched is that launching run's peer.
-        peer = attached and profile in PROFILE_PEERS
-        if peer:
-            PROFILE_PEERS[profile] += 1
+        # A run attached to a Chrome this process launched is that launch's peer, and keeps the launch it counts in.
+        launch = PROFILE_LAUNCHES.get(profile) if attached else None
+        if launch is not None:
+            launch.peers += 1
         elif not attached:
-            PROFILE_PEERS[profile] = 0
+            launch = PROFILE_LAUNCHES[profile] = ProfileLaunch()
     try:
         yield client, attached
     finally:
@@ -276,17 +284,18 @@ async def connect_or_launch_chrome(
         with anyio.CancelScope(shield=True):
             await lock.acquire()
         try:
-            if peer:
-                PROFILE_PEERS[profile] -= 1
+            if attached and launch is not None:
+                launch.peers -= 1
                 lock.notify_all()
-            elif not attached:
-                # The launching run keeps Chrome, and the egress guard its caller holds, until its peers leave.
-                while PROFILE_PEERS[profile]:
+            elif launch is not None:
+                # The launching run keeps Chrome, and the egress guard its caller holds, until its peers leave. Not
+                # shielded: a cancelled launching run closes Chrome under them rather than hang.
+                while launch.peers > 0:
                     await lock.wait()
         finally:
             try:
-                if not attached:
-                    del PROFILE_PEERS[profile]
+                if not attached and PROFILE_LAUNCHES.get(profile) is launch:
+                    del PROFILE_LAUNCHES[profile]
                 await stack.aclose()
             finally:
                 lock.release()
@@ -522,7 +531,7 @@ def _launcher_alive(record: Mapping[str, object], profile: Path) -> bool:
     """Whether a recorded Chrome's launching run still runs: its egress proxies and download denial live there."""
     launcher = record.get('launcher')
     if launcher == os.getpid():
-        return profile in PROFILE_PEERS
+        return profile in PROFILE_LAUNCHES
     return isinstance(launcher, int) and process_alive(launcher)
 
 

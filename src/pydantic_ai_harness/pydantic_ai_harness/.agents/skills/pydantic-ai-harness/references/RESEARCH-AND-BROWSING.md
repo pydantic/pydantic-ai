@@ -508,8 +508,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - `user_data_dir` keeps a Chrome profile (cookies, sign-ins, storage) across runs; `None` uses a throwaway one. It must
   be new or empty on first use, never an existing Chrome profile: one `CDPBrowser` did not create fails the run with
   `RuntimeError`, and each launch resets the profile's site settings. A run whose profile a running Chrome already uses
-  opens its own tab in that Chrome, under that Chrome's launch options, and loses it when the run that launched Chrome
-  ends. It attaches only to a Chrome `CDPBrowser` launched with the same egress settings; any other Chrome on the
+  opens its own tab in that Chrome, under that Chrome's launch options. The launching run's end (or its `'agent'`
+  capability's close) waits for the runs in its process attached to that Chrome; a run in another process loses its
+  tab when the launching run ends. It attaches only to a Chrome `CDPBrowser` launched with the same egress settings; any other Chrome on the
   profile fails the run with `RuntimeError`.
 - `extra_args` adds Chrome flags after the ones `CDPBrowser` always passes; flags it sets itself, such as
   `--proxy-server`, raise `UserError`.

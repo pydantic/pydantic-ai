@@ -177,8 +177,12 @@ Chrome runs one process per profile. A run whose `user_data_dir` a running Chrom
 concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
 opened, when it ends. It finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new
 one when the file is missing or nothing answers on its port. The shared Chrome keeps the launch options
-(`headless`, `chrome_path`, `chrome_sandbox`, `extra_args`) and the egress proxies of the run that started it, and
-closes when that run ends (in `'agent'` scope, when its capability is closed), taking the other runs' tabs with it.
+(`headless`, `chrome_path`, `chrome_sandbox`, `extra_args`) and the egress proxies of the run that started it.
+
+The launching run keeps Chrome open until the runs in its process that attached to it have ended: its `agent.run()`
+(in `'agent'` scope, its capability's `aclose()` or `async with` exit) returns only then. A Pax session that launched
+Chrome, for example, finishes closing only once the other sessions on its profile have. A run in another process
+loses its tab when the launching run ends, and every run loses it if the launching run is cancelled.
 
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
 `headless` and `extra_args`, whose launching process is still running, since the egress proxies are the launching

@@ -458,10 +458,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _close_browser(self) -> None:
         stack, self._exit_stack = self._exit_stack, None
         await self._close_own_tab()
-        self._client, self._tab = None, None
-        self._targets.clear()
-        if stack is not None:
-            await stack.aclose()
+        self._tab = None
+        try:
+            if stack is not None:
+                # Its events are still handled while it closes: a launching run waits there for the runs attached to
+                # its Chrome, whose requests and new targets its sessions pause too.
+                await stack.aclose()
+        finally:
+            self._client = None
+            self._targets.clear()
 
     async def _close_own_tab(self) -> None:
         """Close the tab this toolset opened, and the popups it led to, since they can outlive its connection."""

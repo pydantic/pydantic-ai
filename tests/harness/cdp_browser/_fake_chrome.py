@@ -146,6 +146,8 @@ class FakeChrome:
     killed_groups: list[int] = field(default_factory=list[int])
     signalled_groups: list[int] = field(default_factory=list[int])
     """Every `killpg` call, including those for a group already gone."""
+    connections: list[ServerConnection] = field(default_factory=list[ServerConnection])
+    """Every DevTools connection opened, in order."""
     _ws: ServerConnection | None = None
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     _verdict_events: dict[str, tuple[anyio.Event, list[str]]] = field(
@@ -192,20 +194,23 @@ class FakeChrome:
 
     async def handle(self, ws: ServerConnection) -> None:
         self._ws = ws
+        self.connections.append(ws)
         CONNECTION.set(ws)
         async with anyio.create_task_group() as tg:
             async for raw in ws:
                 message: dict[str, object] = json.loads(raw)
                 tg.start_soon(self._answer, message)
 
-    async def send_raw(self, message: object) -> None:
-        await self.ws.send(json.dumps(message))
+    async def send_raw(self, message: object, ws: ServerConnection | None = None) -> None:
+        await (ws or self.ws).send(json.dumps(message))
 
-    async def _event(self, method: str, params: dict[str, object], session_id: str | None) -> None:
+    async def _event(
+        self, method: str, params: dict[str, object], session_id: str | None, ws: ServerConnection | None = None
+    ) -> None:
         message: dict[str, object] = {'method': method, 'params': params}
         if session_id is not None:
             message['sessionId'] = session_id
-        await self.send_raw(message)
+        await self.send_raw(message, ws)
 
     async def _reply(self, message: dict[str, object], result: dict[str, object]) -> None:
         reply: dict[str, object] = {'id': message['id'], 'result': result}
@@ -222,7 +227,8 @@ class FakeChrome:
             parent,
         )
 
-    async def _pause(self, request: dict[str, object]) -> str:
+    async def pause(self, request: dict[str, object], ws: ServerConnection | None = None) -> str:
+        """Pause a request on `ws` (the connection being answered by default) and return how it was answered."""
         request_id = f'request-{next(self._ids)}'
         decided = anyio.Event()
         verdict: list[str] = []
@@ -236,6 +242,7 @@ class FakeChrome:
                 'resourceType': request['resourceType'],
             },
             str(request['sessionId']),
+            ws,
         )
         await decided.wait()
         self.verdicts.append((str(request['url']), verdict[0]))
@@ -286,11 +293,11 @@ class FakeChrome:
             await self._reply(message, {})
         elif method == 'Page.navigate':
             url = str(params['url'])
-            outcome = await self._pause(
+            outcome = await self.pause(
                 {'url': url, 'resourceType': 'Document', 'frameId': PAGE_TARGET_ID, 'sessionId': PAGE_SESSION}
             )
             if outcome == 'continue' and url in self.redirects:
-                outcome = await self._pause(
+                outcome = await self.pause(
                     {
                         'url': self.redirects[url],
                         'resourceType': 'Document',
@@ -408,7 +415,7 @@ class FakeChrome:
         if expression.startswith('{'):
             script: dict[str, object] = json.loads(expression)
             if is_object_dict(pause := script.get('pause')):
-                outcome = await self._pause(pause)
+                outcome = await self.pause(pause)
                 await self._reply(message, {'result': {'type': 'string', 'value': outcome}})
                 return
             answered, accepted = self._dialog_answer = (anyio.Event(), [])

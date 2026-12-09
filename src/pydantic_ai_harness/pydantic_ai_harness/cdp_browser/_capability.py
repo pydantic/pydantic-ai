@@ -84,8 +84,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
     `None` (default) gives each run a throwaway profile, removed when the run ends. Chrome runs one process per profile,
     so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
-    tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with,
-    and closes when the run that launched it ends, or in `'agent'` scope when its capability is closed.
+    tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with.
+    The run that launched it (in `'agent'` scope, its capability's close) waits for the runs in its process attached to
+    it before closing it; a run in another process loses its tab when the launching run ends.
     """
 
     extra_args: Sequence[str] = ()
