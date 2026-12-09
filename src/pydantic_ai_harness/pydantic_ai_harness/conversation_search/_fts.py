@@ -116,12 +116,8 @@ _SCHEMA_OBJECTS = (
 )
 
 
-def _fts5_available() -> bool:
-    with closing(sqlite3.connect(':memory:')) as conn:
-        return bool(conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
-
-
-_FTS5_AVAILABLE = _fts5_available()
+with closing(sqlite3.connect(':memory:')) as _conn:
+    _FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
 """Read once at import, so building a source inside a running event loop does no SQLite work."""
 
 
@@ -278,23 +274,18 @@ class _SqliteSearchIndex:
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
         with self._store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
-            self._prepare(conn)
+            if not self._ready:
+                (present,) = conn.execute(
+                    'SELECT COUNT(*) FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?))',
+                    (_ids(_SCHEMA_OBJECTS),),
+                ).fetchone()
+                # Checked first so a reader takes no write lock once the index exists.
+                if present != len(_SCHEMA_OBJECTS):
+                    with _transaction(conn, 'BEGIN IMMEDIATE'):
+                        for statement in (*_TABLES, _CREATE_FTS_TABLE, *_TRIGGERS):
+                            conn.execute(statement)
+                self._ready = True
             yield conn
-
-    def _prepare(self, conn: sqlite3.Connection) -> None:
-        """Create the index on first use."""
-        if self._ready:
-            return
-        (present,) = conn.execute(
-            'SELECT COUNT(*) FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?))',
-            (_ids(_SCHEMA_OBJECTS),),
-        ).fetchone()
-        # Checked first so a reader takes no write lock once the index exists.
-        if present != len(_SCHEMA_OBJECTS):
-            with _transaction(conn, 'BEGIN IMMEDIATE'):
-                for statement in (*_TABLES, _CREATE_FTS_TABLE, *_TRIGGERS):
-                    conn.execute(statement)
-        self._ready = True
 
     async def refresh(self, run_ids: Sequence[str], load: Callable[[str], Awaitable[list[_IndexedMessage]]]) -> None:
         """Re-index each of `run_ids` whose registration or `complete` snapshots changed since it was indexed.

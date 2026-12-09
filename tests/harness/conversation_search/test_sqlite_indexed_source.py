@@ -228,6 +228,20 @@ class TestSqliteIndexedHistorySource:
         indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
         assert indexed_runs == [('decomposed',), ('empty',), ('other',), ('r1',), ('r2',), ('r3',)]
 
+    async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        message = ModelRequest(
+            parts=[ToolReturnPart(tool_name='finish', content='the DENIED detail', tool_call_id='t1', outcome='denied')]
+        )
+        await _seed_run(store, 'r1', [message])
+
+        matches = await SqliteIndexedHistorySource(store).search(
+            'denied', conversation_id=None, run_id='r1', limit=1, context_lines=0
+        )
+
+        assert len(matches) == 1
+        assert matches[0].messages == [message]
+
     async def test_searches_past_the_scan_limit(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
         await _seed_run(store, 'r1', [_user('the OKAPI note'), *[_user(f'turn {i}') for i in range(2_000)]])
