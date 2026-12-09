@@ -232,7 +232,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             store = SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run)
         else:
             raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
-        return cls(store, **kwargs)
+        return cls(store=store, **kwargs)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

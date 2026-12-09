@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, ParamSpec, cast
@@ -1370,6 +1370,16 @@ class TestStepPersistenceCapability:
         loaded = Mine.from_spec(backend='file', directory=tmp_path, **{'extra': 3})  # pyright: ignore[reportArgumentType]
         assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
         assert (loaded.extra, loaded.capture_frontier) == (3, True)
+
+    def test_a_subclass_with_a_keyword_only_store_gets_the_spec_backend(self, tmp_path: Path) -> None:
+        @dataclass
+        class KwStore(StepPersistence[None]):
+            label: str = 'x'
+            store: StepStore = field(default_factory=lambda: FileStepStore(tmp_path), kw_only=True)
+
+        loaded = KwStore.from_spec(backend='memory')
+        assert isinstance(loaded, KwStore) and isinstance(loaded.store, InMemoryStepStore)
+        assert loaded.label == 'x'
 
     def test_a_subclass_keeps_its_own_from_spec(self) -> None:
         class Own(StepPersistence[None]):
