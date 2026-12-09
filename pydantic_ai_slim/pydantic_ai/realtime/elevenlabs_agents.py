@@ -538,15 +538,26 @@ class _DependentAgent(BaseModel):
     id: str | None = None
 
 
+class _DependentBranch(BaseModel):
+    """One agent branch referencing a tool (verified live: an agent's main branch is listed too)."""
+
+    model_config = ConfigDict(extra='allow')
+
+    agent_id: str | None = None
+    is_main: bool | None = None
+
+
 class _DependentAgentsResponse(BaseModel):
     """One page of `GET /v1/convai/tools/{tool_id}/dependent-agents` (verified live).
 
-    Only who is listed is read: any agent but this one, or a further page, means the tool is shared.
+    Only who is listed is read: any agent but this one, any branch but its main one, or a further page, means the
+    tool is shared.
     """
 
     model_config = ConfigDict(extra='allow')
 
     agents: list[_DependentAgent] = []
+    branches: list[_DependentBranch] = []
     has_more: bool = False
 
 
@@ -942,15 +953,18 @@ def _tool_config(tool: ToolDefinition, remote: _AgentToolConfig | None = None) -
         # expects a response. A created tool gets the server's default `response_timeout_secs` (20s); an updated one
         # keeps its own, with its other ElevenLabs-side settings (see below).
         'expects_response': True,
-        'parameters': _elevenlabs_parameters(tool.name, _prepared_parameters(tool.parameters_json_schema)),
     }
+    if remote is not None and remote.parameters is not None and not _tool_mismatches([tool], [remote]):
+        # Updated only for its pre-tool speech: the stored schema stays, with the parameter bindings
+        # (`dynamic_variable`, `constant_value`) that `_schemas_match` doesn't compare and a rebuilt one would drop.
+        # It's never rebuilt either, so a matching tool whose parameters lack the descriptions the dialect requires
+        # still syncs.
+        config['parameters'] = remote.parameters
+    else:
+        config['parameters'] = _elevenlabs_parameters(tool.name, _prepared_parameters(tool.parameters_json_schema))
     if remote is not None:
         remote_config = remote.model_dump(exclude_none=True)
         config.update((key, remote_config[key]) for key in _ELEVENLABS_TOOL_SETTINGS if key in remote_config)
-        if remote.parameters is not None and not _tool_mismatches([tool], [remote]):
-            # Updated only for its pre-tool speech: the stored schema stays, with the parameter bindings
-            # (`dynamic_variable`, `constant_value`) that `_schemas_match` doesn't compare and a rebuilt one would drop.
-            config['parameters'] = remote.parameters
     if _forces_pre_tool_speech(tool, remote):
         config['pre_tool_speech'] = 'force'
     return config
@@ -965,6 +979,18 @@ def _forces_pre_tool_speech(tool: ToolDefinition, remote: _AgentToolConfig | Non
     if tool.annotations is None or not tool.annotations.long_running:
         return False
     return remote is None or remote.pre_tool_speech in (None, 'auto')
+
+
+def _parameter_bindings(schema: Any, path: str = '') -> set[tuple[str, str, Any]]:
+    """The ElevenLabs-side parameter bindings (`dynamic_variable`, `constant_value`) set anywhere in a stored schema."""
+    if not isinstance(schema, dict):
+        return set()
+    schema = cast('dict[str, Any]', schema)
+    bindings = {(path, key, value) for key in ('dynamic_variable', 'constant_value') if (value := schema.get(key))}
+    if isinstance(properties := schema.get('properties'), dict):
+        for name, prop in cast('dict[str, Any]', properties).items():
+            bindings |= _parameter_bindings(prop, f'{path}.{name}')
+    return bindings | _parameter_bindings(schema.get('items'), f'{path}[]')
 
 
 def _client_tool_configs(
@@ -1353,10 +1379,10 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         return workspace_tools
 
     async def _tool_used_elsewhere(self, tool_id: str) -> bool:
-        """Whether an agent other than this one references the tool.
+        """Whether an agent other than this one, or a branch other than its main one, references the tool.
 
-        Workspace tools are shared: changing one changes every agent it is attached to. So an attached
-        tool is only updated in place, and an unattached one only adopted, when no other agent uses it.
+        Workspace tools are shared: changing one changes every agent and branch it is attached to. So an attached
+        tool is only updated in place, and an unattached one only adopted, when nothing else uses it.
         A `has_more` page counts as shared, erring toward a fresh create over a shared mutation.
         """
         with _map_rest_errors(self.agent_id):
@@ -1366,7 +1392,11 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
             )
         _raise_for_status(response, self.agent_id)
         page = _DependentAgentsResponse.model_validate_json(response.content)
-        return page.has_more or any(agent.id != self.agent_id for agent in page.agents)
+        return (
+            page.has_more
+            or any(agent.id != self.agent_id for agent in page.agents)
+            or any(branch.agent_id != self.agent_id or not branch.is_main for branch in page.branches)
+        )
 
     async def _create_tool(self, config: dict[str, Any]) -> str:
         """Create a workspace client tool, returning its id."""
@@ -1496,6 +1526,9 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
             if (
                 not _tool_mismatches([tool], [candidate.tool_config])
                 and not _forces_pre_tool_speech(tool, candidate.tool_config)
+                # `_tool_mismatches` doesn't compare parameter bindings: a tool bound differently (say, to another
+                # tenant's id, kept by a sync that copied it) would hand this agent's calls the wrong values.
+                and _parameter_bindings(candidate.tool_config.parameters) == _parameter_bindings(config['parameters'])
                 and not await self._tool_used_elsewhere(candidate.id)
             ):
                 return candidate.id

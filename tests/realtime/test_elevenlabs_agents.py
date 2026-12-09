@@ -1461,6 +1461,99 @@ async def test_tool_sync_keeps_parameter_bindings_when_only_forcing_pre_tool_spe
     assert tool_config['parameters'] == parameters
 
 
+async def test_tool_sync_forces_pre_tool_speech_for_a_tool_without_parameter_descriptions() -> None:
+    # The local schema has no parameter descriptions, which a rebuilt ElevenLabs schema requires, but it matches the
+    # stored one: the update keeps the stored schema, so it never needs rebuilding.
+    tool = ToolDefinition(
+        name=WEATHER_TOOL.name,
+        description=WEATHER_TOOL.description,
+        parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']},
+        annotations=ToolAnnotations(long_running=True),
+    )
+    recorder = RestRecorder(
+        agent_json(tools=[WEATHER_TOOL_REMOTE], tool_ids=['tool_1']),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(200, json=tools_listing(('tool_1', 'client', 'get_weather'))),
+            ('PATCH', '/v1/convai/tools/tool_1'): httpx2.Response(200, json={'id': 'tool_1'}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[tool], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries()[3] == 'PATCH /v1/convai/tools/tool_1'
+    tool_config = json.loads(recorder.requests[3].content)['tool_config']
+    assert tool_config['pre_tool_speech'] == 'force'
+    assert tool_config['parameters'] == WEATHER_TOOL_REMOTE['parameters']
+
+
+async def test_tool_sync_copies_a_tool_another_branch_depends_on() -> None:
+    # A branch of this agent other than its main one also uses the tool: updating it in place would change that
+    # branch's tool too, so this agent gets one of its own.
+    recorder = RestRecorder(
+        agent_json(tools=[WEATHER_TOOL_REMOTE], tool_ids=['tool_1']),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(200, json=tools_listing(('tool_1', 'client', 'get_weather'))),
+            ('GET', '/v1/convai/tools/tool_1/dependent-agents'): httpx2.Response(
+                200,
+                json={
+                    'agents': [{'type': 'available', 'id': AGENT_ID}],
+                    'branches': [
+                        {'agent_id': AGENT_ID, 'branch_id': 'branch_main', 'is_main': True},
+                        {'agent_id': AGENT_ID, 'branch_id': 'branch_draft', 'is_main': False},
+                    ],
+                    'has_more': False,
+                },
+            ),
+            ('POST', '/v1/convai/tools'): httpx2.Response(200, json={'id': 'tool_2'}),
+            ('PATCH', f'/v1/convai/agents/{AGENT_ID}'): httpx2.Response(200, json={}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/tools',
+        'GET /v1/convai/tools/tool_1/dependent-agents',
+        'POST /v1/convai/tools',
+        f'PATCH /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+
+
+async def test_tool_sync_does_not_adopt_a_tool_with_parameter_bindings() -> None:
+    # An unattached tool that matches but binds a parameter on the ElevenLabs side (say, a copy another agent's sync
+    # made of its tenant-bound tool) would hand this agent's calls that value: a fresh tool is created instead.
+    parameters = copy.deepcopy(WEATHER_TOOL_REMOTE['parameters'])
+    parameters['properties']['city']['constant_value'] = 'tenant-a-city'
+    recorder = RestRecorder(
+        agent_json(),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(
+                200,
+                json={'tools': [{'id': 'tool_bound', 'tool_config': dict(WEATHER_TOOL_REMOTE, parameters=parameters)}]},
+            ),
+            ('POST', '/v1/convai/tools'): httpx2.Response(200, json={'id': 'tool_new'}),
+            ('PATCH', f'/v1/convai/agents/{AGENT_ID}'): httpx2.Response(200, json={}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/tools',
+        'POST /v1/convai/tools',
+        f'PATCH /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+    created = json.loads(recorder.requests[2].content)['tool_config']['parameters']
+    assert 'constant_value' not in created['properties']['city']
+
+
 @pytest.mark.parametrize('pre_tool_speech', ['off', 'force'])
 async def test_tool_sync_keeps_a_pre_tool_speech_set_on_elevenlabs(pre_tool_speech: str) -> None:
     # A value other than the default was set on the ElevenLabs side, and wins over the tool's `long_running`.
