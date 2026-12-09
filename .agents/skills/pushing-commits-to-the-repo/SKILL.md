@@ -33,6 +33,11 @@ Set the light model's effort from the PR's complexity.
 ## Merge bar
 
 [Who merges](#who-merges) says who merges a PR that meets this bar.
+Read the bar from main's copy of this skill, not your branch's: main's workflows enforce main's bar.
+Run `git fetch upstream main || git fetch origin main`, then `git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/SKILL.md`.
+A body edit re-runs the PR gates, so make every title, body and label edit before you report the PR mergeable.
+While https://github.com/pydantic/pydantic-ai/issues/13322 is open, resolving the last review thread does not re-run `PR Review Gates`.
+Make a real PR body edit to re-run it.
 
 | Size label | Needs |
 |---|---|
@@ -615,6 +620,7 @@ if the head changes, capture the new SHA and restart the loop.
      Dismissal is not approval and never satisfies a required fresh review.
    - A human `REQUEST_CHANGES` remains blocking until that human re-reviews or a maintainer
      dismisses it. Do not dismiss a human request.
+     After you fix what it asks, request that person's review of the current head.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
      without a reply.
 
