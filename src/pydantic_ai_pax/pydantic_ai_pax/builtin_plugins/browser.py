@@ -40,11 +40,11 @@ CHECK_TIMEOUT = 3
 
 def install_chromium_command() -> str:
     """Playwright's installer run by Pax's own interpreter: a `playwright` command on `PATH` may be another one."""
-    return f'{sys.executable} -m playwright install chromium'
+    return f'{sys.executable} -E -P -m playwright install chromium'
 
 
-async def _check_chromium_available() -> str | None:
-    """Return an install hint if Playwright's Chromium binary is missing, else `None`."""
+async def _chromium_installed() -> bool | None:
+    """Whether Playwright's Chromium binary exists, or `None` if the check could not tell."""
     from playwright.async_api import Error as PlaywrightError, async_playwright
 
     try:
@@ -56,11 +56,11 @@ async def _check_chromium_available() -> str | None:
         # A driver that fails to start, or that `fail_after` cut off (its `TimeoutError` is an `OSError`): let the
         # capability load so the browser tools report a browser that cannot start themselves.
         return None
-    return None if installed else f'The browser plugin needs Chromium. Run {install_chromium_command()}'
+    return installed
 
 
 class _ChromiumCheck:
-    """Run the Chromium check one load at a time and skip it once Chromium is found, so repeat loads start no driver."""
+    """Return an install hint if Chromium is missing; checks one load at a time and stops once Chromium is found."""
 
     def __init__(self) -> None:
         self._lock = anyio.Lock()
@@ -70,9 +70,11 @@ class _ChromiumCheck:
         async with self._lock:
             if self._found:
                 return None
-            error = await _check_chromium_available()
-            self._found = error is None
-            return error
+            installed = await _chromium_installed()
+            self._found = installed is True
+            if installed is False:
+                return f'The browser plugin needs Chromium. Run {install_chromium_command()}'
+            return None
 
 
 class BrowserSettings(BaseModel):

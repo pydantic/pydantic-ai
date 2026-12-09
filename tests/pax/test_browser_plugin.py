@@ -165,7 +165,7 @@ async def test_without_the_extra_enabling_names_the_install_command_and_the_laun
 
     monkeypatch.setattr(browser_module, 'find_spec', not_installed)
     # Pax's own interpreter, which has the Playwright whose Chromium build the browser uses.
-    assert install_chromium_command() == f'{sys.executable} -m playwright install chromium'
+    assert install_chromium_command() == f'{sys.executable} -E -P -m playwright install chromium'
     install = (
         f"Install Pax with it: uv tool install 'pydantic-ai-pax[playwright]', then run {install_chromium_command()}."
     )

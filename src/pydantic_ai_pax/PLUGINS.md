@@ -2777,7 +2777,7 @@ It starts disabled, and needs two installs that Pax does not make for you: the
 
 ```sh
 uv tool install 'pydantic-ai-pax[playwright]'
-"$(uv tool dir)/pydantic-ai-pax/bin/python" -m playwright install chromium
+"$(uv tool dir)/pydantic-ai-pax/bin/python" -E -P -m playwright install chromium
 ```
 
 Run the installer with Pax's own Python, as above: a `playwright` command on your
