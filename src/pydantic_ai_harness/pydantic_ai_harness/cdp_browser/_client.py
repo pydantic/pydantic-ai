@@ -285,7 +285,7 @@ async def _attach_or_launch(
                 pids = ', '.join(map(str, await browser_pids(client)))
                 raise RuntimeError(
                     f'Chrome (PID {pids}) on {profile} was started by a CDPBrowser process that has ended (on Windows, '
-                    'by any other CDPBrowser process), and is not used without the egress controls that process held: '
+                    'by any other process), and is not used without the egress controls that process held: '
                     'stop it, or use another user_data_dir.'
                 )
             if record is None or record.get('owner') != owner:
@@ -302,16 +302,14 @@ async def _attach_or_launch(
 
 def process_alive(pid: int) -> bool:
     """Whether a process with this id is running."""
-    if sys.platform == 'win32':  # pragma: no cover
-        # `os.kill` ends the process on Windows rather than probing it, so no process counts as running there, and
-        # runs on Windows never attach to another run's Chrome.
+    if sys.platform == 'win32':
+        # `os.kill` ends the process on Windows rather than probing it, so no other process counts as running there.
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # Another user's process holds a reused id: the launcher ran as us, since `check_private` passed.
         return False
-    except PermissionError:  # pragma: no cover
-        return True
     return True
 
 
@@ -494,7 +492,7 @@ async def _launch_record(profile: Path, ws_url: str) -> dict[str, object] | None
 def _launcher_alive(record: Mapping[str, object]) -> bool:
     """Whether a recorded Chrome's launcher still runs: its egress proxies and download denial live there."""
     launcher = record.get('launcher')
-    return isinstance(launcher, int) and process_alive(launcher)
+    return isinstance(launcher, int) and (launcher == os.getpid() or process_alive(launcher))
 
 
 async def existing_devtools_url(profile: Path) -> str | None:

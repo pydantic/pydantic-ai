@@ -1850,8 +1850,9 @@ class TestCDPBrowserProfile:
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'new')]).run('hi')
         assert chrome.launches == []
 
+    @pytest.mark.parametrize('reused_by_another_user', [False, True])
     async def test_a_chrome_whose_launching_process_ended_is_not_adopted(
-        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reused_by_another_user: bool
     ):
         """Its WebSocket proxy and download denial ended with that process, so attaching would run without them."""
         profile = tmp_path / 'shared'
@@ -1861,10 +1862,25 @@ class TestCDPBrowserProfile:
         monkeypatch.setattr(os, 'getpid', lambda: 2**22 + 1)
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
         monkeypatch.undo()
+        if reused_by_another_user:
+            # The launcher's id now belongs to another user's process, which `os.kill` may not signal.
+            kill = os.kill
+
+            def probe(pid: int, sig: int) -> None:
+                if sig == 0:
+                    raise PermissionError
+                kill(pid, sig)
+
+            monkeypatch.setattr(os, 'kill', probe)
         with pytest.raises(
             RuntimeError, match=r'Chrome \(PID \d+\) on .* was started by a CDPBrowser process that has ended'
         ):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    def test_a_chrome_launched_by_this_process_counts_as_alive_on_windows(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(sys, 'platform', 'win32')
+        assert client_module._launcher_alive({'launcher': os.getpid()})  # pyright: ignore[reportPrivateUsage]
+        assert not client_module._launcher_alive({'launcher': os.getpid() + 1})  # pyright: ignore[reportPrivateUsage]
 
     async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
         self, chrome: FakeChrome, tmp_path: Path
