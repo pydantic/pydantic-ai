@@ -37,6 +37,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard, assert_never
 
 import anyio
+from pydantic_core import to_json
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.capabilities import (
@@ -57,6 +58,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     OperatorText,
     SpeechPart,
+    StructuredContent,
     TextContent,
     TextPart,
     UserContent,
@@ -248,10 +250,20 @@ def _prompt_text(content: str | Sequence[UserContent]) -> str:
         return str(content)
     # A text item is the text the model is sent, not its Python repr (which would escape line breaks and carry
     # application-only `TextContent.metadata`). Any other item, such as an image or a document, keeps its repr.
-    return ' '.join(
-        item if isinstance(item, str) else item.content if isinstance(item, TextContent) else str(item)
-        for item in content
-    )
+    return ' '.join(_item_text(item) for item in content)
+
+
+def _item_text(item: UserContent) -> str:
+    """The text a guard sees for one item of a prompt.
+
+    A structured item is its text followed by its value as JSON: a model that takes structured input is sent the
+    value rather than the text, so the guard reads both. Its application-only `metadata` is left out, as for text.
+    """
+    if isinstance(item, StructuredContent):
+        return f'{item.content} {to_json(item.value, fallback=str).decode()}'
+    if isinstance(item, TextContent):
+        return item.content
+    return item if isinstance(item, str) else str(item)
 
 
 def _replace_prompt(part: UserPromptPart, new_content: str) -> None:

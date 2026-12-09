@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
     PartStartEvent,
     SpeechPart,
     SpeechTimestamp,
+    StructuredContent,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -2372,6 +2373,24 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         await agent.run('hello')
 
         assert seen == ['hello', 'line1\nline2']
+
+    async def test_a_structured_prompt_reaches_the_guard_with_its_value(self) -> None:
+        """A model that takes structured input is sent the value, not the text, so the guard reads both."""
+        seen, guard = self._guard()
+        calls = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1  # pragma: no cover - a blocked request never reaches the model
+            return ModelResponse(parts=[TextPart('sent')])  # pragma: no cover
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+        item = StructuredContent({'note': 'FORBIDDEN'}, content='benign', metadata={'app': 'x'})
+
+        result = await agent.run([item])
+
+        assert seen == ['benign {"note":"FORBIDDEN"}'], 'the value as JSON, without the metadata'
+        assert calls == 0 and result.output == 'no'
 
     async def test_a_client_system_prompt_lowered_to_user_is_screened(self) -> None:
         seen, guard = self._guard()
