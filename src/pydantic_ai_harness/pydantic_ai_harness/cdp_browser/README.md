@@ -108,6 +108,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
 | `overlay` | `False` | Draw a cursor and labelled box on each action for a viewer; requires `headless=False` (see [Overlay](#overlay)). |
 | `driver` | `None` | Decision model or `CDPDriver` that adds `browser_drive` (see [Driving toward a goal](#driving-toward-a-goal)). |
+| `session_scope` | `'run'` | `'agent'` keeps one Chrome across the agent's runs (see [Session reuse](#session-reuse)). |
 
 ## Driving toward a goal
 
@@ -233,8 +234,12 @@ With `defer_loading=False` (default), Chrome launches at run start before the fi
 it cannot start; unlike Playwright Browser, runs that never call the tool still launch Chrome. With
 `defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
 capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
-both modes, when the run ends, Chrome is asked to close, its process group is killed, and its profile directory is
-removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+`'run'` scope (the default), in both modes, when the run ends, Chrome is asked to close, its process group is killed,
+and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome; for
+`'agent'` scope see [Session reuse](#session-reuse).
+
+If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
+otherwise resume without the egress guard.
 
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
@@ -250,6 +255,31 @@ Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browse
 Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
 using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
 write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
+
+## Session reuse
+
+`session_scope` controls how long a Chrome lives:
+
+- `'run'` (the default): each run launches its own Chrome and closes it when the run ends.
+- `'agent'`: every run of the agent, concurrent ones included, shares one Chrome and its tab, sign-ins and page state,
+  one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits,
+  such as a window someone closed, is relaunched by the next call, which asks the model to retry since its page is
+  gone. (In `'run'` scope, calls after Chrome exits fail.) Closing is final, as for `BrowserUse`: a run started later
+  raises, even if none had started Chrome, and runs already in progress keep Chrome until the last of them ends. As
+  every run shares the sign-ins, a page one run visits can act on accounts another signed in to, so use `'agent'` scope
+  on an agent that serves a single user.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser
+
+
+async def main():
+    async with CDPBrowser(session_scope='agent') as browser:
+        agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[browser])
+        first = await agent.run('Sign in to app.example.com with the test account.')
+        await agent.run('Now open the latest report.', message_history=first.all_messages())
+```
 
 ## Choosing a browser capability
 
@@ -291,8 +321,9 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - On Windows, which has no process groups, teardown kills Chrome's own process only.
 - The capability does not bound Chrome's memory or CPU use. Where that matters, run it under container or cgroup
   limits.
-- Chrome's DevTools endpoint listens on a 127.0.0.1 port for the whole run and takes no authentication. Any local
-  process can drive the browser through it, outside `allowed_methods`, the egress policy and the download denial.
+- Chrome's DevTools endpoint listens on a 127.0.0.1 port for the whole run (in `'agent'` scope, until `aclose()`) and
+  takes no authentication. Any local process can drive the browser through it, outside `allowed_methods`, the egress
+  policy and the download denial.
   Don't run it on a host shared with untrusted users, and don't give the same agent a tool that reaches the host's
   loopback, such as `Shell` on `BubblewrapWorkspace(network=True)`. The pipe transport is tracked in
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).

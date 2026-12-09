@@ -13,7 +13,7 @@ precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 | --- | --- |
 | General coding agent: investigate, edit, test, delegate | `Coder()` + a workspace |
 | Narrower agent: file tools and/or commands with policy (allowlists, patterns, read-only) | `FileSystem()` and/or `Shell()` + a workspace |
-| Files and commands start in a specific directory | `LocalWorkspace('./repo')`, or `working_dir=` on a sandbox |
+| Files and commands start in a specific directory | `FileSystem` / `Shell` / `Coder(working_dir='./repo')`, `LocalWorkspace('./repo')` (for `env`, `read_only`, `authority`), or `working_dir=` on a sandbox |
 | Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority` and `path_authority`, like `LocalWorkspace`) |
 | Isolation without a cloud account | `SmolSandbox()`: a smolvm microVM on this machine (macOS Apple silicon, Linux x86_64/aarch64 with KVM) |
 | Local microVM with an egress allow-list, or host mounts/ports/secrets | `BoxLiteSandbox(allow_internet_access=True, allowed_hosts=[...])`: a BoxLite micro-VM; `box_options` passes other `boxlite.BoxOptions` |
@@ -42,9 +42,10 @@ except UserError as e:
     #> `Shell` needs a workspace, but none is attached to this run
 ```
 
-- Add `LocalWorkspace('.')` (from `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec)
-  or a sandbox capability, or pass `workspace=` to `run()`.
-- Set the directory **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
+- Pass `working_dir='.'` to `FileSystem`, `Shell` or `Coder`, add `LocalWorkspace('.')` (from
+  `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
+  `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
+- Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
   `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
@@ -371,10 +372,13 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Extra | `[modal]` | `[e2b]` | `[render]` | `[sprites]` | `[daytona]` | `[boxd]` | `[bedrock-agentcore]` |
 | Credentials | `modal token new`, or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` | `E2B_API_KEY` | `RENDER_API_KEY` + `RENDER_WORKSPACE_ID` | `SPRITE_TOKEN` | `DAYTONA_API_KEY` | `BOXD_API_KEY` | AWS credentials and region, as boto3 finds them |
-| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=3_600` (up to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `auto_stop_interval` idle minutes (default 15), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `auto_suspend_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
+| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=3_600` (up to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `idle_timeout` idle seconds (default 15 minutes), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `idle_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
 | Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` | `/opt/amazon/genesis1p-tools/var`, `genesis1ptools` |
 | `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
-| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `auto_stop_interval`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `auto_suspend_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
+| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
+
+`idle_timeout=None` means no idle limit on Modal and E2B (both reject `0`), but the provider default on Daytona
+(15 minutes) and boxd (the organization's), where `0` turns the limit off.
 
 All take `working_dir` (absolute; created on a new sandbox, must exist on an attached one) and `env`
 (nothing from your machine is passed through). All reject `defer_loading=True`, and all but `BedrockAgentCoreSandbox`
