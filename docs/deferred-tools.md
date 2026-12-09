@@ -602,6 +602,10 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
+## Calls a tool makes
+
+A tool whose definition sets [`calls_tools`][pydantic_ai.tools.ToolDefinition.calls_tools], such as the [gate tool](toolsets.md#definition-authority) for definitions written below the operator, calls other tools with [`RunContext.call_tool`][pydantic_ai.tools.RunContext.call_tool]. A call it makes that needs approval or is deferred, and that no [handler](#resolving-deferred-calls-with-a-handler) resolves, is listed in `DeferredToolRequests` in place of the calling tool's call, under the calling call's ID and its own number joined by `:` (`'call_abc:1'`), with its tool name, arguments, validated arguments and metadata. Answer it under that ID: the resumed run calls the calling tool again, which makes the same call under the same ID and gets your result.
+
 ## See Also
 
 - [Function Tools](tools.md) - Basic tool concepts and registration
