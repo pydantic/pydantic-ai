@@ -104,6 +104,13 @@ def _git_patch_path(prefix: str, rel: str) -> str:
     return path
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split on LF only while keeping line terminators so form feeds and Unicode separators stay intact."""
+    parts = text.split('\n')
+    last = parts.pop()
+    return [f'{part}\n' for part in parts] + ([last] if last else [])
+
+
 def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -> str | None:
     """Build a unified `git_patch` string for an add or modify file diff, or `None` when bounds are exceeded."""
     old_len = 0 if old_text is None else len(old_text)
@@ -116,8 +123,8 @@ def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -
     ):
         return None
     rel = _relative_patch_path(path, cwd)
-    old_lines = [] if old_text is None else old_text.splitlines(keepends=True)
-    new_lines = new_text.splitlines(keepends=True)
+    old_lines = [] if old_text is None else _split_lf_lines(old_text)
+    new_lines = _split_lf_lines(new_text)
     a_path = _git_patch_path('a', rel)
     b_path = _git_patch_path('b', rel)
     fromfile = '/dev/null' if old_text is None else a_path

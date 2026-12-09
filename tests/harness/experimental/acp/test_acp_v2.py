@@ -378,7 +378,7 @@ class TestV2ToolsAndTerminalStreaming:
         calls = [
             DeltaToolCall(
                 name='edit_file',
-                json_args=json.dumps({'path': '/ws/src/a.py', 'old_text': 'a = 1', 'new_text': 'a = 2'}),
+                json_args=json.dumps({'path': '/ws/src/a.py', 'old_text': 'a\fb = 1', 'new_text': 'a\fb = 2'}),
                 tool_call_id='c-edit',
             ),
             DeltaToolCall(
@@ -521,7 +521,7 @@ class TestV2ToolsAndTerminalStreaming:
         assert isinstance(diff, v2_schema.DiffToolCallContent)
         assert isinstance(diff.changes[0], v2_schema.ModifyDiffChange)
         assert diff.patch is not None and diff.patch.format == 'git_patch'
-        assert '-a = 1\n\\ No newline at end of file\n+a = 2\n\\ No newline at end of file\n' in diff.patch.text
+        assert '-a\fb = 1\n\\ No newline at end of file\n+a\fb = 2\n\\ No newline at end of file\n' in diff.patch.text
         # Completion patch must NOT set `title` or `content` (patch semantics).
         assert 'title' not in edit_updates[1].model_fields_set
         assert 'content' not in edit_updates[1].model_fields_set

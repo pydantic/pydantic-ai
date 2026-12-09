@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import acp
+import anyio
 import pytest
 from acp import schema
 from acp.experimental.negotiation import AgentProtocolRouter
@@ -786,6 +787,63 @@ async def test_open_acp_router_serves_v1_clients_with_pax_session_config(tmp_pat
     assert res.stop_reason == 'end_turn'
     assert client.texts() == 'v1 ok'
     assert seen_instructions and 'Trusted v1 router rule.' in seen_instructions[0]
+
+
+async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`open_acp_router` wires Pax's session config on v2 and awaits `aclose()` on exit, including under cancellation."""
+    folder = tmp_path / 'project-v2'
+    folder.mkdir()
+    (folder / 'AGENTS.md').write_text('Trusted v2 router rule.\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(folder, trusted=True)
+
+    seen_instructions: list[str] = []
+    closed_count = 0
+    orig_aclose = pax_acp.PaxACPv2Agent.aclose
+
+    async def track_aclose(self: pax_acp.PaxACPv2Agent) -> None:
+        nonlocal closed_count
+        closed_count += 1
+        await orig_aclose(self)
+
+    monkeypatch.setattr(pax_acp.PaxACPv2Agent, 'aclose', track_aclose)
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_instructions.append(info.instructions or '')
+        yield 'v2 ok'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, client):
+            init = await conn.initialize(
+                protocol_version=2,
+                info=v2_schema.Implementation(name='zed', version='1.0.0'),
+            )
+            session = await conn.new_session(cwd=str(folder))
+            await conn.prompt(
+                session_id=session.session_id,
+                prompt=[v2_schema.TextContentBlock(text='hi')],
+            )
+            idle = await client.wait_for_idle()
+
+    assert init.protocol_version == 2
+    assert idle.stop_reason == 'end_turn'
+    assert client.texts() == 'v2 ok'
+    assert seen_instructions and 'Trusted v2 router rule.' in seen_instructions[0]
+    assert closed_count == 1
+
+    # Also verify `aclose()` still runs under a cancelled outer scope when exiting `open_acp_router`.
+    with anyio.CancelScope() as scope:
+        async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
+            async with wire_router_v2(router) as (conn, _client):
+                await conn.initialize(
+                    protocol_version=2,
+                    info=v2_schema.Implementation(name='zed', version='1.0.0'),
+                )
+            scope.cancel()
+    assert closed_count == 2
 
 
 @pytest.mark.subprocess(reason='verifies real dual-stack ACP v2 stdio negotiation end-to-end')
