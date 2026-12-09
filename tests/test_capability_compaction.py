@@ -869,13 +869,51 @@ async def test_a_scoped_request_is_served_only_by_its_handler():
     """Only the handler compacts, even after a capability ahead of it that would; the record names it."""
     asked: list[str] = []
     second = Ordered('second', asked)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
     agent = Agent(
-        FunctionModel(_done),
+        FunctionModel(model),
         capabilities=[RequestFor([(second, False)]), Ordered('first', asked), second, Ordered('third', asked)],
     )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
     result = await agent.run('hi')
+    # Requested before the first of the run's two model requests only, so compacted once.
     assert asked == ['second']
     assert [record.handler for record in result.compactions] == ['second']
+    assert result.usage.requests == 2
+
+
+async def test_a_capability_that_is_not_loaded_does_not_serve_a_scoped_request():
+    """A deferred capability not loaded yet isn't asked, as a fallback either, and a request for it is dropped."""
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    compacted: list[str] = []
+    deferred = Ordered('deferred', compacted, id='deferred', defer_loading=True)
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(scoped, True)]), deferred, scoped, Ordered('after', compacted)],
+    )
+    await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), True)]
+    assert compacted == ['after']
+
+    compacted.clear()
+    agent = Agent(
+        FunctionModel(_done),
+        capabilities=[RequestFor([(deferred, False)]), deferred, Ordered('other', compacted)],
+    )
+    with pytest.warns(UserWarning, match=r'for Ordered only, but no capability of this run is or holds it'):
+        result = await agent.run('hi')
+    assert compacted == []
+    assert result.compactions == []
 
 
 async def test_a_scoped_request_the_handler_declines_leaves_the_history():

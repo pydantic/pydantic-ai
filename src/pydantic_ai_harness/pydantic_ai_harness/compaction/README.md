@@ -109,7 +109,10 @@ so a cheap tier can clear old tool results at 70% while a summarizer on the same
 for its own threshold. A threshold with a `handler` has no default `id`, so it stays next to the
 agent's other `CompactionThreshold`; `fallback=True` lets the other strategies compact when the
 handler has nothing to do. A strategy that a `FallbackCompaction` or `TieredCompaction` holds isn't
-one of the run's capabilities, so name the chain. See [requesting
+one of the run's capabilities, so name the chain.
+The handler is matched by identity, so pass the capability object the agent was given: if a
+capability's `for_run` returns a new object, a request scoped to the original finds no handler and
+is dropped with a warning. See [requesting
 compaction](https://pydantic.dev/docs/ai/capabilities/compaction/#requesting-compaction) for how
 scoped requests merge.
 
