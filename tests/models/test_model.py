@@ -359,6 +359,7 @@ def test_infer_model_allows_unknown_name_for_known_provider():
 
 
 def test_infer_model_retired_github_models():
+    # Not a VCR test: inference fails before any provider request is built.
     with pytest.raises(ValueError) as exc_info:
         infer_model('github:openai/gpt-5')
     assert str(exc_info.value) == snapshot(
