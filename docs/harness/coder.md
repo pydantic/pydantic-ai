@@ -63,6 +63,8 @@ result = agent.run_sync('Find out why tests/test_parser.py fails and fix the bug
 print(result.output)
 ```
 
+`Coder(working_dir='.')` is shorthand for the same, without a separate `LocalWorkspace`.
+
 File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](../workspace.md#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, boxd, or Bedrock AgentCore); the rest of the code stays the same.
 
 With [Modal](modal-sandbox.md), for example:

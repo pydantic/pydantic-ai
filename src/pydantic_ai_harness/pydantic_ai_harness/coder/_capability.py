@@ -15,7 +15,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._warn import warn_argument_ignored
-from pydantic_ai_harness._workspace import RequireWorkspace
+from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
     Autonomy,
@@ -245,9 +245,8 @@ class Coder(CombinedCapability[AgentDepsT]):
     """Autonomous coding with six tools, delegation, and context management, in the run's workspace.
 
     Files and commands go through `ctx.workspace`, and the project directory is
-    its working directory: attach `LocalWorkspace('.')` (or `WindowsWorkspace('.')`
-    on Windows) for a local checkout, or a sandbox provider's capability for
-    untrusted work, alongside `Coder()`. A run without a workspace fails at its
+    its working directory: pass `working_dir` for a local checkout, or attach a
+    sandbox provider's capability for untrusted work alongside `Coder()`. A run without a workspace fails at its
     start. Only the file tools stay inside the workspace root (unless
     `unrestricted_filesystem=True`); `shell` commands are unrestricted, not
     confined to the workspace root, and can outlive runs. When you need
@@ -255,7 +254,10 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; attach a workspace capability instead.
+        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
+        working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
+            on Windows) of its own. For when the agent has no other workspace: a run whose workspace comes
+            from elsewhere fails at its start.
         instructions: Appended to the default instructions.
         autonomy: How far the agent works on its own. This is guidance to the model, not a
             limit on its tools: nothing stops it from editing if it ignores the sentence.
@@ -316,6 +318,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         self,
         workspace: str | Path | None = None,
         *,
+        working_dir: str | Path | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
@@ -336,8 +339,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             warn_argument_ignored(
                 'Coder',
                 'workspace',
-                "the project directory is the workspace's working directory; attach "
-                f'`LocalWorkspace({str(workspace)!r})` (or a sandbox) alongside `Coder()`.',
+                "the project directory is the workspace's working directory; pass "
+                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
                 stacklevel=3,
             )
         bundled_repo_context = (
@@ -353,7 +356,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             repo_context=bundled_repo_context,
         )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
-            RequireWorkspace[AgentDepsT]('Coder'),
+            RequireWorkspace[AgentDepsT]('Coder')
+            if working_dir is None
+            else WorkingDirWorkspace[AgentDepsT]('Coder', working_dir),
             _CoderGuidance[AgentDepsT](
                 guidance,
                 delegated_guidance,

@@ -46,7 +46,7 @@ def _repo_context(elsewhere: str, fake_cli: Path) -> AbstractCapability[None]:
     [
         (
             _coder,
-            r"`Coder\(workspace=\.\.\.\)` is deprecated and ignored: .* attach `LocalWorkspace\('elsewhere'\)`",
+            r"`Coder\(workspace=\.\.\.\)` is deprecated and ignored: .* pass `working_dir='elsewhere'`",
             'shell',
             {'command': 'ls marker.txt'},
             'marker.txt',

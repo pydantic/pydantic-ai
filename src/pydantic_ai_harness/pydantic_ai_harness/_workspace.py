@@ -6,11 +6,11 @@ import posixpath
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WindowsWorkspace
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -169,6 +169,45 @@ class RequireWorkspace(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         require_workspace(ctx.workspace, self.owner, ctx.messages)
+
+
+_HOST_WORKSPACES: Mapping[str, type[LocalWorkspace[Any]]] = {'win32': WindowsWorkspace}
+"""This machine's workspace capability by `sys.platform`, where it isn't `LocalWorkspace`."""
+
+
+@dataclass
+class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
+    """This machine's workspace at the `working_dir` given to `owner`, which fails a run whose workspace is another.
+
+    Placed before `owner` in a combined capability, like `RequireWorkspace`. It has no `id`, so it neither replaces
+    nor is replaced by another workspace capability, and capabilities given the same directory share it.
+    """
+
+    owner: str
+    working_dir: str | Path
+    _workspace: LocalWorkspace[AgentDepsT] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._workspace = _HOST_WORKSPACES.get(sys.platform, LocalWorkspace)(self.working_dir, id=None)
+        self.working_dir = self._workspace.working_dir
+
+    def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return self._workspace.get_workspace(ctx, ref=ref)
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        require_workspace(ctx.workspace, self.owner, ctx.messages)
+        own = self._workspace.get_workspace(ctx, ref=None)
+        if own is None or ctx.workspace.ref != own.ref:
+            raise UserError(
+                f'`{self.owner}(working_dir={str(self.working_dir)!r})` brings its own workspace, but the run uses '
+                f'another: {ctx.workspace.ref!r}, from another workspace capability or `workspace=`. '
+                f'Pass the directory once: drop `working_dir`, or the other workspace.'
+            )
+
+
+def working_dir_workspace(owner: str, working_dir: str | Path | None) -> WorkingDirWorkspace[AgentDepsT] | None:
+    """The `WorkingDirWorkspace` for `owner`'s `working_dir`, or `None` without one."""
+    return None if working_dir is None else WorkingDirWorkspace[AgentDepsT](owner, working_dir)
 
 
 def secondary_workspace(value: WorkspaceBackend | None, owner: str) -> Workspace | None:
