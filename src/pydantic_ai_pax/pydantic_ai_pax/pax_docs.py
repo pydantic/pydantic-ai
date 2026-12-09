@@ -69,6 +69,7 @@ _HARNESS_DOCS = (
     'permissions',
     'plan_mode',
     'planning',
+    'playwright',
     'posthog',
     'pylon',
     'refine_output',

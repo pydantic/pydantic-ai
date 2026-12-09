@@ -69,6 +69,7 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'browser',
     'web',
     'web_search',
     'sandbox',
@@ -76,6 +77,7 @@ CURATED = {
 }
 OPT_IN = {
     'aoe',
+    'browser',
     'cdp_browser',
     'day_ai',
     'github',

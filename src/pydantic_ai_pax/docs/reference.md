@@ -2780,8 +2780,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` and `browser` plugins holding their browser
+calls for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `auto` and `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -4377,6 +4377,17 @@ Keenable's API. Every model gets these tools, including one with its own native
 search, since Pax turns on no provider search. See
 [PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
 
+`/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
+`snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium,
+as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
+Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
+and Playwright's Chromium; enabling without the extra prints the install command, and a
+missing Chromium is reported when the model loads the capability. It holds calls for
+approval outside `full` mode and in plan mode, refuses private and loopback addresses
+by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
+`block_private_addresses` settings. See
+[PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
+
 ### Plugins for one launch
 
 ```sh
@@ -4453,10 +4464,10 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
-Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and `web_search` load on
-demand: the model sees one catalog line for each enabled one and loads its tools
-with `load_capability` when a task needs them; see
-[the built-in plugins](../PLUGINS.md#the-built-in-plugins).
+Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
+`web_search`, and the `cdp_browser` and `browser` plugins, load on demand: the model
+sees one catalog line for each enabled one and loads its tools with `load_capability`
+when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
 ### MCP servers: `/mcp`
 

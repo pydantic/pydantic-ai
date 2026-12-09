@@ -6,28 +6,19 @@ or Chromium is unavailable, loading the capability returns a clear, actionable e
 """
 
 import shutil
-from collections.abc import Callable, Sequence
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Generic
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
-from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.messages import ToolCallPart
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
-from pydantic_ai_harness.permissions import Permissions
-from pydantic_ai_harness.plan_mode import PlanModeGuard
-from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
-from pydantic_ai_pax.runtime.permissions import require_tool_approval
+from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
@@ -113,53 +104,18 @@ def _check_chrome_available(chrome_path: str | None) -> None:
         )
 
 
-@dataclass
-class _CDPBrowserGuard(AbstractCapability[DepsT]):
-    """Check Chrome availability on load, and hold `browser_cdp` for approval outside `full` or while planning."""
-
-    capability_id: str
-    chrome_path: str | None
-    permission_mode: Callable[[], str]
-
-    async def before_tool_execute(
-        self,
-        ctx: RunContext[DepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-    ) -> ValidatedToolArgs:
-        if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
-            try:
-                await anyio.to_thread.run_sync(_check_chrome_available, self.chrome_path)
-            except FileNotFoundError as exc:
-                raise ModelRetry(str(exc)) from None
-        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved and self._holds(ctx):
-            raise require_tool_approval('Browser access can reach external hosts.')
-        return args
-
-    def _holds(self, ctx: RunContext[DepsT]) -> bool:
-        """Whether `browser_cdp` asks first: while plan mode is on, or when the run's permission mode isn't `full`.
-
-        The run's `Permissions` modes win over the saved setting, so a mode the session narrows for a turn, such as
-        read-only after plan mode is switched on mid-turn, applies here too. When more than one `Permissions` is
-        bound, any mode narrower than `full` holds the call.
-        """
-        bound = list(ctx.capabilities.values())
-        if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
-            return True
-        modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
-        return any(mode != 'full' for mode in modes or [self.permission_mode()])
-
-
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check."""
 
     def _permission_mode(self) -> str:
-        with suppress(KeyError):
-            return str(self.host.setting(PERMISSIONS_SETTING))
-        # Fail closed when a host does not expose `run.permissions`.
-        return 'read-only'
+        return host_permission_mode(self.host.setting)
+
+    async def _check_available(self) -> str | None:
+        try:
+            await anyio.to_thread.run_sync(_check_chrome_available, self.settings.chrome_path)
+        except FileNotFoundError as exc:
+            return str(exc)
+        return None
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
@@ -174,10 +130,10 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
             ),
-            _CDPBrowserGuard[DepsT](
+            BrowserGuard[DepsT](
                 capability_id=CAPABILITY_ID,
-                chrome_path=settings.chrome_path,
                 permission_mode=self._permission_mode,
+                check_available=self._check_available,
             ),
         )
 

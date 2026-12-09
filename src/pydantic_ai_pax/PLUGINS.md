@@ -1343,6 +1343,7 @@ settings using the former import paths are redirected to the new modules.
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, and reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
@@ -1368,8 +1369,9 @@ deferred-capability catalog instead of its tools and instructions. The model
 loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
-[`web_search`](#web_search-keyless-web-search-through-keenable) is deferred the
-same way.
+[`web_search`](#web_search-keyless-web-search-through-keenable) and
+[`browser`](#browser-a-headless-chromium-the-model-drives) are deferred the same
+way.
 
 ### Other harness capabilities
 
@@ -2821,6 +2823,107 @@ That declaration is not deferred: its tools are in every request.
 `/plugins remove web_search` brings the built-in back. Enable one web search
 plugin at a time: `ExaSearch`, `YouSearch`, and core's `WebSearch` also name their
 tool `web_search`, and an agent with two tools of the same name fails its run.
+
+### `browser`: a headless Chromium the model drives
+
+`browser` (`pydantic_ai_pax.builtin_plugins.browser`) gives the agent harness's
+[`PlaywrightBrowser`](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md):
+a real Chromium, without a window, that the model drives with high-level tools
+(`navigate`, `snapshot`, `click`, `type_text`, `screenshot`, and the rest). Pick
+`browser` when you want high-level Playwright actions and a Playwright-managed
+Chromium; `cdp_browser`, also off until enabled, sends raw DevTools Protocol
+commands to your installed Chrome or Chromium without the `playwright` extra.
+Like `cdp_browser` and the hosted integrations, `browser` is deferred: the model
+sees one catalog line, `playwright_browser`, and loads the tools when a task
+needs them.
+
+It starts disabled, and needs two installs that Pax does not make for you: the
+`playwright` extra, and Playwright's own Chromium build.
+
+```sh
+uv tool install 'pydantic-ai-pax[playwright]'
+"$(uv tool dir)/pydantic-ai-pax/bin/python" -E -P -m playwright install chromium
+```
+
+On Windows, that Python is `Scripts\python.exe` under `uv tool dir`'s
+`pydantic-ai-pax` folder. Run the installer with Pax's own Python, as above: a `playwright` command on your
+`PATH` may belong to another Playwright version, whose Chromium build this one does
+not use. On a fresh Linux machine, `install --with-deps chromium` also installs the
+system libraries Chromium needs.
+
+`/plugins enable browser` turns it on for the next prompt, and `/plugins disable
+browser` turns it off. There is no `/browser on|off`: a plugin's commands exist only
+while it is loaded, so a `/browser` command could not turn on a browser that is
+off. Without the `playwright` extra, enabling it fails with the command that
+installs it, and Pax carries on without the plugin; it stays enabled, so each
+launch says the same until you install the extra or disable it. With the extra
+installed, enabling starts nothing at launch: Playwright is checked only when the
+model loads `playwright_browser` (skipped after 3 seconds if the driver does not
+answer). If Chromium is missing, loading returns the install command to the model
+as a retryable error, so it can install Chromium or tell you, and retry.
+
+The browser lasts one turn. Chromium starts at the turn's first browser call and
+closes when the turn ends, so each turn starts on a blank page with no cookies,
+and the browser is signed in to nothing of yours. Downloads are refused, and no
+tool puts a file into a page.
+
+**Where it can go.** The browser checks the requests Playwright routes to it, and
+refuses private, loopback, link-local and other reserved addresses, including the
+cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
+also when a hostname resolves to one; so are `file:` URLs. By default, this also
+means the browser cannot open a local development server (see
+`block_private_addresses` below). `allowed_domains`
+narrows it further, to the sites you list and their subdomains:
+
+```text
+/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
+```
+
+Neither is a security boundary. The allowlist bounds navigation and the requests a
+page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the
+images, scripts, styles and frames a page loads, so a page can still send data out
+in those URLs. A name is checked on the address this process gets, and Chromium
+looks it up again before it connects, so DNS rebinding gets past the
+private-address block. See
+[Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md#egress-and-ssrf)
+for everything the guard covers and what it leaves open.
+
+**Untrusted pages.** Page text, snapshots and screenshots reach the model as tool
+output, and a page can carry instructions meant for it. Matching `cdp_browser`,
+[`/permissions`](docs/reference.md#permissions) holds every browser tool call for
+approval outside `full` mode and while plan mode is on. Set `allowed_domains` when
+the model reads pages you do not control and you want it kept to known sites.
+
+**In a sandbox.** Chromium runs where Pax runs, also for a
+[`/sandbox`](docs/reference.md#sandboxes-sandbox) conversation: pages load over
+this machine's network, not the sandbox's, and a server the model starts in the
+sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
+unless you set `chromium_sandbox: false`.
+
+Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
+note that a visible window lets the model paste from your desktop clipboard,
+lets `mailto:` and other app links open desktop apps, and lets Chromium send
+Reporting API reports outside `allowed_domains`, see
+[#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
+`block_private_addresses` (set `false` to reach a local dev server; that lifts
+the check for every private address, cloud metadata included, so pair it with
+`allowed_domains`; `file:` URLs remain refused either way, so pages still lose
+WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, speculation rules
+and worker WebSockets, which the guard cannot check), and
+`chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
+cannot start and pages are trusted, as it removes the isolation around a
+compromised renderer), keeping Pax's approval hold, deferred loading, and
+Chromium check:
+
+```text
+/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"headless": false}'
+```
+
+For other `PlaywrightBrowser` knobs (such as `screenshot_on_navigate` or custom
+timeouts), you can declare `pydantic_ai_harness.playwright:PlaywrightBrowser` under
+the same id, which takes the built-in's place. Replacing the built-in bypasses
+Pax's approval hold and Chromium check, and puts its tools in every request unless
+you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
 
 ## Managing plugins
 
