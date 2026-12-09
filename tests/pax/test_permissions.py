@@ -1,6 +1,7 @@
 """`/permissions`: the `run.permissions` mode on every run, its approval question, and the denial of last resort."""
 
 import io
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import get_args
@@ -28,6 +29,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
+from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
@@ -392,6 +394,11 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     denial = results.approvals['x']
     assert isinstance(denial, ToolDenied) and denial.message == DEFAULT_MESSAGE
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
+
+
+def test_auto_holds_the_chromium_installer() -> None:
+    [permissions, _, _] = session_permissions(lambda: 'auto')
+    assert any(re.search(pattern, install_chromium_command()) for pattern in permissions.ask_commands)
 
 
 async def test_code_mode_holds_a_shell_call_from_run_code(tmp_path: Path) -> None:

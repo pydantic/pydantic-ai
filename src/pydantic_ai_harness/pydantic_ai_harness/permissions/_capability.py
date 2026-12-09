@@ -50,7 +50,6 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
     r'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get)\s+(install|add)\b',
     r'\buv\s+(add|pip\s+install|tool\s+install)\b',
-    r'\bplaywright\s+install\b',
     r'\b(mkfs|dd)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and

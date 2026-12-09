@@ -456,7 +456,6 @@ class TestPermissions:
             ('curl https://example.com', True),
             ('uv add httpx', True),
             ('npm install', True),
-            ('/usr/bin/python3 -E -P -m playwright install chromium', True),
             ('git add -A', False),
             ('ls -la', False),
         ],

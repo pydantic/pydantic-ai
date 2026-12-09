@@ -39,6 +39,7 @@ from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
+    DEFAULT_ASK_COMMANDS,
     Approver,
     PermissionDecision,
     PermissionMode,
@@ -83,6 +84,10 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
 
 
+ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
+"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+
+
 def session_permissions(
     mode: Callable[[], PermissionMode],
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
@@ -91,7 +96,7 @@ def session_permissions(
     The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
     `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode())
+    permissions = Permissions[AgentDepsT](lambda ctx: mode(), ask_commands=ASK_COMMANDS)
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
