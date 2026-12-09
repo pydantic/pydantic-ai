@@ -392,10 +392,12 @@ your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/a
 your home skills are in the catalog and your home instruction file is in the instructions. The folders
 between the repository and your home are not on that list: their instruction files are still the
 repository's. The same holds for `pax acp`, with the stock `coder` settings. In your home folder
-itself, an untrusted session therefore treats these files as yours too. The read-only Review specialist keeps the authority
+itself, an untrusted session therefore treats these files as yours too. A file of yours inside a
+`workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets no authority, as it would in a
+trusted folder. A `/sandbox` conversation does not keep these files yours: its workspace is a copy of the folder, and
+takes only the folder's trust. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
-cases. A `/sandbox` conversation works in the sandbox's own workspace, which does not take the
-decision yet.
+cases.
 
 ### Code in a trusted folder that is not yours
 

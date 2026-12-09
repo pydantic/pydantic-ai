@@ -24,12 +24,7 @@ from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.runtime.session import (
-    local_workspace,
-    personal_files_authority,
-    set_folder_authority,
-    workspace_path_authority,
-)
+from pydantic_ai_pax.runtime.session import local_workspace, set_folder_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -111,21 +106,18 @@ async def _session_config(
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None]:
-        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
+        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt. Your own files, from
+        # the stock `coder` settings `open_stock_agent` loads, stay `'operator'` in an untrusted folder unless one holds them.
         path_authority = await to_thread.run_sync(
             lambda: workspace_path_authority(
-                global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
+                global_file_paths,
+                store.load().workspace_untrusted_paths,
+                working_dir=folder,
+                authority=trust.authority,
+                trust=trust,
+                operator_paths=operator_paths(CoderSettings(), home=Path.home()),
             )
         )
-        # The stock `coder`'s settings, which `open_stock_agent` loads: yours stay at `'operator'` in an untrusted folder.
-        personal_files = personal_files_authority(
-            operator_paths(CoderSettings(), home=Path.home()),
-            workspace=folder,
-            scope=trust.scope,
-            authority=trust.authority,
-            decided_for=trust.decided_for,
-        )
-        path_authority = {**(path_authority or {}), **personal_files} or None
         # For `folder_authority` and Review, as `Session` sets it in the terminal.
         set_folder_authority(resolved, trust.authority, path_authority)
         # With nothing configured beside it, this is the folder's `LocalWorkspace` (a `WindowsWorkspace` on Windows),

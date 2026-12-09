@@ -730,7 +730,11 @@ def untrusted_paths_authority(
     """
     if authority == 'none':
         return None
-    root = Path(working_dir).resolve()
+    return _untrusted_entries(extra, Path(working_dir).resolve()) or None
+
+
+def _untrusted_entries(extra: Sequence[str], root: Path) -> dict[str, Authority]:
+    """`untrusted_paths_authority`'s entries for the resolved folder `root`, whatever its own authority."""
 
     def inside(path: str) -> bool:
         return Path(os.path.normpath(root / path)).is_relative_to(root)
@@ -742,28 +746,51 @@ def untrusted_paths_authority(
         with suppress(RuntimeError):  # An unknown `~user`.
             if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
                 entries[str(path)] = 'none'
-    return entries or None
+    return entries
 
 
 def workspace_path_authority(
-    global_files: Sequence[str], untrusted: Sequence[str], *, working_dir: str | Path, authority: Authority
+    global_files: Sequence[str],
+    untrusted: Sequence[str],
+    *,
+    working_dir: str | Path,
+    authority: Authority,
+    trust: WorkspaceTrust | None = None,
+    operator_paths: Sequence[str] = (),
 ) -> dict[str, Authority] | None:
-    """Pax's `path_authority` for `working_dir`: `global_files_authority` and `untrusted_paths_authority` together.
+    """Pax's `path_authority` for `working_dir`: `global_files_authority`, `untrusted_paths_authority`, and your own files.
 
-    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match.
+    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match. With
+    `trust`, your own `operator_paths` keep `'operator'` where it lowers the folder (see `personal_files_authority`),
+    and only where no `'none'` entry contains them: an untrusted path caps your own files as it caps the folder's, also
+    in an untrusted folder, and a `'none'` entry inside one of them is the longer match. Authority is never raised.
     Reads `.gitmodules` and resolves paths, so call it off the event loop.
     """
-    lowered: dict[str, Authority] = (
-        untrusted_paths_authority(untrusted, working_dir=working_dir, authority=authority) or {}
-    )
     root = Path(working_dir).resolve()
+    personal: dict[str, Authority] = (
+        {}
+        if trust is None
+        else personal_files_authority(
+            operator_paths, workspace=root, scope=trust.scope, authority=authority, decided_for=trust.decided_for
+        )
+    )
+    # An untrusted folder needs its untrusted paths only to cap your own files beside it.
+    lowered = _untrusted_entries(untrusted, root) if authority != 'none' or personal else {}
     caps = [cap for path in lowered if (cap := _resolved(root / path))]
     granted: dict[str, Authority] = {
         path: level
         for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
-        if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
+        if not _inside_any(path, caps)
     }
-    return {**granted, **lowered} or None
+    own: dict[str, Authority] = {
+        path: level for path, level in personal.items() if level == 'none' or not _inside_any(path, caps)
+    }
+    return {**granted, **own, **lowered} or None
+
+
+def _inside_any(path: str, caps: Sequence[Path]) -> bool:
+    """Whether `path`, as written or where its links lead, is in one of the resolved `caps`, whatever its case."""
+    return any(_reaches_into(path, cap) for cap in caps)
 
 
 def local_workspace(
@@ -776,7 +803,7 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-     That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, except the
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, except the
     paths `path_authority` gives their own level, in what each `ConversationWorkspace.local_wrapper` wraps it in.
     None is added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
     sandbox. When only a capability function might, the local one defers to it.
@@ -1787,6 +1814,8 @@ class Session(Generic[DepsT, OutputT]):
         """
         configured = self.configured_capabilities
         authority = self._authority()
+        # Your own files keep `'operator'` only in this `LocalWorkspace`, for the folder `trust` lowers. A `/sandbox`
+        # copy takes the folder's `authority` alone, and `set_folder_authority` keeps only the lowered paths.
         path_authority = await to_thread.run_sync(
             partial(
                 workspace_path_authority,
@@ -1794,25 +1823,14 @@ class Session(Generic[DepsT, OutputT]):
                 self.untrusted_paths(),
                 working_dir=self.workspace,
                 authority=authority,
+                trust=self.trust,
+                operator_paths=self.operator_paths(),
             )
         )
-        # Only files below the folder's level need naming: a trusted folder's are all `'operator'` already.
-        personal_files: dict[str, Authority] = (
-            {}
-            if self.trust is None
-            else personal_files_authority(
-                self.operator_paths(),
-                workspace=self.workspace,
-                scope=self.trust.scope,
-                authority=authority,
-                decided_for=self.trust.decided_for,
-            )
-        )
-        path_authority = {**(path_authority or {}), **personal_files} or None
         set_folder_authority(self.workspace, authority, path_authority)
         if (
             local := local_workspace(
-                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority or None
+                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
             )
         ) is None:
             return False

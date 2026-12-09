@@ -1,7 +1,7 @@
 """Your own home files keep `'operator'` authority in a folder you do not trust."""
 
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import acp
@@ -15,16 +15,17 @@ from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.experimental.acp import ACPSession
 from pydantic_ai_harness.repo_context import ContextFilePart
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
-from pydantic_ai_pax.cli.acp import open_acp_agent
+from pydantic_ai_pax.cli.acp import _session_config, open_acp_agent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, collect
-from pydantic_ai_pax.runtime.session import Session, personal_files_authority
+from pydantic_ai_pax.runtime.session import Session, personal_files_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -57,7 +58,9 @@ def repo(home: Path) -> Path:
     return directory
 
 
-async def run_in(repo: Path, *, trusted: bool, decided_for: Path | None = None) -> tuple[list[ModelMessage], str]:
+async def run_in(
+    repo: Path, *, trusted: bool, decided_for: Path | None = None, untrusted: Sequence[str] = ()
+) -> tuple[list[ModelMessage], str]:
     """Run once in `repo` with the coder and repo_context plugins: the messages the run kept, and the instructions."""
     instructions: list[str] = []
 
@@ -86,6 +89,7 @@ async def run_in(repo: Path, *, trusted: bool, decided_for: Path | None = None) 
     )
     session.trust = WorkspaceTrust(scope=trust_scope(repo), trusted=trusted, decided_for=decided_for)
     session.operator_paths = lambda: operator_paths(CoderSettings(), home=Path.home())
+    session.untrusted_paths = lambda: untrusted
     result = await session.prompt('go')
     return result.all_messages(), instructions[0]
 
@@ -381,3 +385,79 @@ async def test_a_subfolder_of_a_clone_in_your_skills_folder_keeps_the_repository
 
     assert 'Clone sentinel.' not in instructions
     assert 'Home sentinel.' in instructions
+
+
+async def test_an_untrusted_path_holding_your_home_files_keeps_them_the_repositorys(repo: Path) -> None:
+    """`workspace.untrusted_paths` caps your own files as it caps the folder's: the grant never raises them."""
+    _, instructions = await run_in(repo, trusted=False, untrusted=['~/.agents', '~/AGENTS.md'])
+
+    assert '- mine: Your skill.' not in instructions
+    assert 'Home sentinel.' not in instructions
+
+
+async def test_an_untrusted_path_in_another_case_still_caps_your_skills_folder(repo: Path, home: Path) -> None:
+    """On a case-insensitive filesystem `~/.AGENTS` is `~/.agents`, so it caps your skills folder too."""
+    _, instructions = await run_in(repo, trusted=False, untrusted=[str(home / '.AGENTS')])
+
+    assert '- mine: Your skill.' not in instructions
+    assert 'Home sentinel.' in instructions
+
+
+def test_an_untrusted_path_inside_your_skills_folder_is_the_longer_match(repo: Path, home: Path) -> None:
+    skills = home / '.agents' / 'skills'
+    paths = workspace_path_authority(
+        [],
+        [str(skills / 'thirdparty')],
+        working_dir=repo,
+        authority='none',
+        trust=WorkspaceTrust(scope=trust_scope(repo), trusted=False),
+        operator_paths=[str(skills)],
+    )
+
+    assert paths is not None
+    assert (paths[str(skills)], paths[str(skills / 'thirdparty')]) == ('operator', 'none')
+
+
+async def test_a_forked_session_keeps_exactly_its_parents_home_files(tmp_path: Path, repo: Path, home: Path) -> None:
+    """A fork reads the parent's own files and untrusted paths, so its grant is never more than the parent's."""
+    probe = AuthorityProbe(home / 'AGENTS.md')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(probe,),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder'],
+        project=ProjectSettings(),
+        headless=True,
+        workspace=repo,
+    )
+    await shell.loader.load_all()
+    try:
+        assert shell.session.trust is not None and not shell.session.trust.trusted
+        await (await shell.fork_session(None, ())).prompt('one')
+        assert probe.seen[home / 'AGENTS.md'] == 'operator'
+        await shell.commands.execute_async('/set workspace.untrusted_paths \'["~/AGENTS.md"]\'')
+        await (await shell.fork_session(None, ())).prompt('two')
+        assert probe.seen[home / 'AGENTS.md'] == 'none'
+    finally:
+        await shell.close('exit')
+
+
+async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Path, tmp_path: Path) -> None:
+    """The per-turn workspace caps your own files with the `workspace.untrusted_paths` saved at that turn."""
+    store = SettingsStore(tmp_path / 'config.db')
+    acp_session = ACPSession(
+        cwd=str(repo), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
+    )
+    config = await _session_config(acp_session, store=store, global_file_paths=())
+    probe = AuthorityProbe(home / 'AGENTS.md')
+    agent = Agent(TestModel())
+
+    await agent.run('one', capabilities=[*config.capabilities, probe])
+    assert probe.seen[home / 'AGENTS.md'] == 'operator'
+    store.set('workspace.untrusted_paths', ['~/AGENTS.md'])
+    await agent.run('two', capabilities=[*config.capabilities, probe])
+    assert probe.seen[home / 'AGENTS.md'] == 'none'

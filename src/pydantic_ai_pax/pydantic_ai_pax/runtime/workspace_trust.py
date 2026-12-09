@@ -14,9 +14,11 @@ home folder, or the filesystem root, it holds for the session only, so Pax asks 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
 reach the model as the repository's, not in the instructions, except your own files in your home (your `~` skill and
 agent folders, `~/AGENTS.md`, `~/CLAUDE.md`), which `Session.operator_paths` keeps at `'operator'` through the
-workspace's `path_authority`. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. A `/sandbox` conversation's workspace takes the same decision, never
-higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
+workspace's `path_authority`, unless an untrusted path holds them. TODO(#11839): disk sub-agents don't read it yet, so
+an untrusted folder's agents still load as before. A `/sandbox` conversation's workspace takes the same decision, never
+higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder
+it came from; nor does it keep your home files at `'operator'`. A forked session keeps exactly its parent's home files
+and untrusted paths.
 """
 
 import contextlib
