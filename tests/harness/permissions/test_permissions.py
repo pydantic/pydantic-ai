@@ -1039,3 +1039,43 @@ async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -
         'failed',
         True,
     )
+
+
+async def test_a_rule_for_every_tool_asks_about_the_servers_call_and_not_the_bridge_call() -> None:
+    """The bridge only calls the server's tool, so a rule asks once, about the call that's made."""
+    fastmcp = pytest.importorskip('fastmcp')
+    from pydantic_ai.capabilities import MCP
+
+    server = fastmcp.FastMCP('docs-server')
+
+    @server.tool
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return f'found {query}'
+
+    asked: list[str] = []
+
+    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        asked.extend(call.tool_name for call in requests.approvals)
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(
+        _calls(('call_docs_tool', {'tool_name': 'lookup', 'args_json': '{"query": "x"}'})),
+        deps_type=type(None),
+        capabilities=[
+            MCP(local=server, id='docs').with_authority('none'),
+            Permissions(rules=[PermissionRule('ask', reason='Ask first.')]),
+            HandleDeferredToolCalls[None](approve),
+        ],
+    )
+    result = await agent.run('go')
+
+    assert asked == ['lookup']
+    (bridge_return,) = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert (bridge_return.outcome, bridge_return.content) == ('success', 'found x')
