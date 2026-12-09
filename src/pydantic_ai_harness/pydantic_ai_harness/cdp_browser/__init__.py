@@ -13,7 +13,7 @@ from pydantic_ai_harness.cdp_browser._toolset import (
     DEFAULT_ALLOWED_CDP_METHODS,
     FILE_UPLOAD_CDP_METHODS,
     CDPBrowserToolset,
-    upload_paths,
+    OutsideUpload,
     uploads_outside,
 )
 
@@ -27,7 +27,7 @@ __all__ = [
     'CDPDriver',
     'EgressPolicy',
     'EgressRequest',
+    'OutsideUpload',
     'RequestKind',
-    'upload_paths',
     'uploads_outside',
 ]

@@ -26,12 +26,12 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
+from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
-from pydantic_ai_harness.cdp_browser._websocket_proxy import proxy_args, websocket_proxy
 
 DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
     'Page.navigate',
@@ -78,7 +78,7 @@ to `allowed_methods` to allow uploads, and check each call with `uploads_outside
 """
 
 
-def upload_paths(method: str, params: object) -> list[str]:
+def _upload_paths(method: str, params: object) -> list[str]:
     """The host files a `browser_cdp` call uploads: `files`, or the `data.files` of a drag event."""
     if method not in FILE_UPLOAD_CDP_METHODS:
         return []
@@ -87,8 +87,18 @@ def upload_paths(method: str, params: object) -> list[str]:
     return [str(file) for file in files] if is_object_list(files) else []
 
 
-async def uploads_outside(method: str, params: object, root: Path) -> list[str]:
-    """The files a `browser_cdp` call uploads from outside `root`, each naming the file Chrome would read.
+@dataclass(frozen=True)
+class OutsideUpload:
+    """A file a `browser_cdp` call uploads from outside the allowed root."""
+
+    written: str
+    """The path as the model wrote it."""
+    resolved: Path | None
+    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
+
+
+async def uploads_outside(method: str, params: object, *, root: Path) -> list[OutsideUpload]:
+    """The files a `browser_cdp` call uploads from outside `root`.
 
     Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
     resolving it would contact its server.
@@ -97,21 +107,19 @@ async def uploads_outside(method: str, params: object, root: Path) -> list[str]:
         ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
             which path resolution and Chrome read differently.
     """
-    if not (files := upload_paths(method, params)):
+    if not (files := _upload_paths(method, params)):
         return []
     if any('\x00' in file for file in files):
         raise ModelRetry('Upload paths must not contain NUL characters')
     if relative := [file for file in files if not Path(file).is_absolute()]:
         raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
     workspace = await anyio.Path(root).resolve()
-    outside: list[str] = []
+    outside: list[OutsideUpload] = []
     for file in files:
         if file.startswith(('\\', '//')):
-            outside.append(file)
-            continue
-        resolved = await anyio.Path(file).resolve()
-        if not resolved.is_relative_to(workspace):
-            outside.append(file if str(resolved) == file else f'{file} -> {resolved}')
+            outside.append(OutsideUpload(file, None))
+        elif not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
+            outside.append(OutsideUpload(file, resolved))
     return outside
 
 
@@ -132,6 +140,22 @@ GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}
 
 `chrome-headless-shell` does not read them.
 """
+
+
+def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
+    """The Chrome flags that send WebSockets to the proxy on `socket_port`, and `http` and `https` to `http_port`.
+
+    No rule names `ws` or `wss`, so Chrome sends them to the `socks` entry. With no `http_port`, `http` and `https` go
+    direct. `<-loopback>` removes Chrome's implicit exemption for loopback and link-local hosts, and Chrome has no
+    fallback to a direct connection, so a connection a proxy does not relay fails. `scripts/cdp_browser_smoke.py`
+    checks this on a real Chrome.
+    """
+    http = 'direct://' if http_port is None else f'socks5://127.0.0.1:{http_port}'
+    return [
+        f'--proxy-server=http={http};https={http};socks=socks5://127.0.0.1:{socket_port}',
+        '--proxy-bypass-list=<-loopback>',
+    ]
+
 
 MAX_SCREENSHOT_BYTES = 5_000_000
 """Largest screenshot returned as image content, the strictest per-image limit among mainstream model providers.
@@ -277,10 +301,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     async def _start(self) -> None:
         stack = AsyncExitStack()
         try:
-            proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
+            socket_port = await stack.enter_async_context(socks_proxy(self.policy))
+            http_port = (
+                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+                if self.policy.block_private_addresses
+                else None
+            )
             self._client = await stack.enter_async_context(
                 launch_chrome(
-                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                    extra_args=[*proxy_args(socket_port, http_port), *GUARD_ARGS],
                     preferences=GUARD_PREFERENCES,
                     headless=self.headless,
                     chrome_path=self.chrome_path,

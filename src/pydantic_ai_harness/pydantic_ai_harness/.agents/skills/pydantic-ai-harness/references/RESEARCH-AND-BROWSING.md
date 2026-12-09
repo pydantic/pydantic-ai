@@ -447,6 +447,10 @@ Gotchas:
   `resolved_addresses`, as above.
 - `policy` together with `allowed_domains` or `block_private_addresses=False` raises `UserError`; put
   those on the `EgressPolicy` instead. A wildcard entry like `'*.example.com'` raises.
+- With `block_private_addresses=True`, a launched Chromium connects through a local proxy that applies the
+  private-address block to the address it dials, so DNS rebinding cannot reach a private address and a `refuse`
+  override cannot admit one. A browser reached over `cdp_url`, or launched where a proxy is already set (`http_proxy`,
+  `https_proxy`, `all_proxy`, or the macOS or Windows system proxy), gets no local proxy.
 - Chromium starts lazily on the first browser tool call. At run end a local browser closes and a CDP
   connection disconnects; runs using `cdp_context='default'` on one browser share its pages. A missing
   binary returns an install hint as the tool result and emits `BrowserUnavailableWarning`.
@@ -480,19 +484,20 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 
 - Uploads are off by default: `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`, `Page.setInterceptFileChooserDialog`,
   `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods` and
-  check each call with `await uploads_outside(method, params, root)` (e.g. in `before_tool_execute`), since a page can
-  send an uploaded file anywhere it may reach. Don't check the raw `upload_paths` yourself: it misses symlinks out of
-  `root`, relative paths (Chrome resolves them against its own directory), NULs on Windows, and network paths (resolving
-  one contacts its server).
+  check each call with `await uploads_outside(method, params, root=root)` (e.g. in `before_tool_execute`), since a page
+  can send an uploaded file anywhere it may reach. It returns an `OutsideUpload` per file from outside `root`, following
+  symlinks, retrying relative and NUL paths, and counting network paths as outside without resolving them.
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`
-  interception, including navigations page scripts start. DNS rebinding on HTTP requests is not covered, and neither
-  are the preloads or connections that a permitted server's `103 Early Hints` response triggers. Traffic other than
-  HTTP requests and WebSockets is not covered: block it with an egress firewall.
+  interception, including navigations page scripts start. With `block_private_addresses=True`, `http` and `https`
+  connections go through a local proxy that applies the private-address block to the address it dials, so DNS
+  rebinding cannot reach a private address; the domain lists stay with the `Fetch` guard. The preloads or connections
+  that a permitted server's `103 Early Hints` response triggers are not covered, and neither is traffic other than
+  HTTP requests and WebSockets: block it with an egress firewall.
 - Under any policy, pages lose FedCM, the Reporting API, Network Error Logging, Web Payments and network prediction
   (prefetch, prerender, preconnect), whose requests the guard does not see. `<link rel="prefetch">` still loads, under
   the egress policy. `chrome-headless-shell` keeps network prediction on, so set `chrome_path` only to Chrome or
