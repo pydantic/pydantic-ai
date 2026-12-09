@@ -42,7 +42,7 @@ def _ctx() -> RunContext[None]:
 async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona) -> None:
     capability = DaytonaSandbox(
         snapshot='python',
-        idle_timeout=0,
+        idle_timeout=1800,
         working_dir='/work',
         env={'A': 'b'},
         secrets={'GH_TOKEN': 'github-token'},
@@ -59,7 +59,7 @@ async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona
         params.env_vars,
         params.secrets,
         params.network_block_all,
-    ) == ('python', 0, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
+    ) == ('python', 30, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
 
 
 @pytest.mark.parametrize(

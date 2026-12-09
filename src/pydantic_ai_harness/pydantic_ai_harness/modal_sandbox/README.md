@@ -67,7 +67,7 @@ result = agent.run_sync('Clone https://github.com/pydantic/pydantic-ai and summa
 - The first use can take several minutes while Modal builds or pulls the image.
 - Commands run as `root` in `/root`. Pass `working_dir='/root/project'` to keep the project out of the home directory. It is created on a new sandbox.
 - The default image has Python 3.12, `git` and `rg`, but not your project's dependencies. Bake them into a custom `image`, or install them [before the run](#prepare-a-sandbox-before-the-run).
-- It can reach the internet. For network restrictions such as Modal's `block_network`, create the `modal.Sandbox` yourself and [pass it to the run](#continue-in-the-same-sandbox). The model can read every `env` value you pass.
+- It can reach the internet. Pass `allow_internet_access=False` to block it (Modal's `block_network`); that applies to new sandboxes only, not one a run attaches to or resumes. The model can read every `env` value you pass.
 
 ## Continue in the same sandbox
 
