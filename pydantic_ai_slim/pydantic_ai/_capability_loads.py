@@ -7,8 +7,8 @@ code leaves. A strategy that summarizes or drops the record therefore unloads th
 leave the request and its instructions stop being delivered, while a summary of the same turns may still
 say it is loaded. So every shipped strategy that removes history records each such load again after what
 replaced it, as a `CapabilityLoadDeltaPart` rather than an exchange the model never made, and core then
-delivers the capability's current instructions again. With `preserve_loaded_capabilities=False`, it leaves
-them unloaded and says so instead.
+states the capability's instructions again, on the request that offers its tools again. With
+`preserve_loaded_capabilities=False`, it leaves them unloaded and says so instead.
 
 Core's compaction step calls `keep_loaded_state` once per attempt, after whichever `compact_history` hook
 compacted, a provider's included. Harness strategies that compact in their own hooks call it too, which is a no-op
@@ -22,6 +22,7 @@ from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
 from pydantic_ai._deferred_capabilities import LoadExchanges
+from pydantic_ai._instructions import restated_lowered_instructions
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -269,6 +270,21 @@ def keep_loaded_state(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_ids, preserve=preserve
     )
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
+
+
+def keep_lowered_instructions(
+    original: Sequence[ModelMessage], compacted: list[ModelMessage], *, kept_from: int
+) -> list[ModelMessage]:
+    """State again in *compacted* the instructions below `'operator'` authority its compaction of *original* dropped.
+
+    See `restated_lowered_instructions`. They go where the load records go, in a request of their own. A no-op when
+    nothing was dropped, including on its own result.
+    """
+    statements = restated_lowered_instructions(original, compacted)
+    if not statements:
+        return compacted
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*statements]), *compacted[index:]]
 
 
 def is_load_part(part: ModelRequestPart | ModelResponsePart) -> bool:

@@ -109,7 +109,7 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state
+from ._capability_loads import deferred_capability_ids, keep_loaded_state, keep_lowered_instructions
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -133,6 +133,7 @@ from ._instructions import (
     loaded_part_capability_id,
     lowered_block_id,
     recorded_prefix,
+    restate_loaded_instructions,
     update_instruction_history,
     update_loaded_instruction_history,
     update_lowered_instruction_history,
@@ -1265,9 +1266,9 @@ def _compaction_timestamp(holder: _messages.ModelMessage, step_request: _message
 
 
 def _is_empty_summary(part: _messages.CompactionPart) -> bool:
-    """Whether `part` stands for nothing: it has neither a summary nor a provider's encrypted content."""
+    """Whether `part` stands for nothing: it has neither a summary (or a truncation's note) nor encrypted content."""
     has_summary = bool(part.content and part.content.strip())
-    return not has_summary and not (part.provider_details and 'encrypted_content' in part.provider_details)
+    return not has_summary and not part.encrypted_content
 
 
 def _default_kept_from(
@@ -1307,18 +1308,23 @@ def _keep_capability_loads(
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
     them, which ends the kept tail after them.
+
+    The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
+    compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
+    would otherwise go without them (#16742).
     """
     messages = keep_loaded_state(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
-    if messages is compacted:
-        return compacted, kept_from
-    inserted = len(messages) - len(compacted)
-    index = next(
-        (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
-        len(compacted),
-    )
-    return messages, (kept_from + inserted if index <= kept_from else index + inserted)
+    messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
+    if messages is not compacted:
+        inserted = len(messages) - len(compacted)
+        index = next(
+            (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
+            len(compacted),
+        )
+        kept_from = kept_from + inserted if index <= kept_from else index + inserted
+    return restate_loaded_instructions(original, messages), kept_from
 
 
 def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | None:
