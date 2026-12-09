@@ -25,6 +25,6 @@ def test_spec_timeout_ms_is_a_deprecated_form_of_timeout() -> None:
 
 def test_old_positional_arguments_keep_their_slots() -> None:
     with pytest.warns(HarnessDeprecationWarning) as caught:
-        agent = ExaAgent[None](None, 'inline', None, None, 1000, 3_600_000, 'guide')
+        agent = ExaAgent[None](None, 'inline', None, None, 1000, 3_600_000, 'guide')  # pyright: ignore[reportCallIssue]
     assert (agent.timeout, agent.guidance) == (3600, 'guide')
     assert any('timeout_ms' in str(w.message) for w in caught)
