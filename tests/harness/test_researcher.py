@@ -123,6 +123,21 @@ def test_researcher_instructions_with_the_defaults_prefix_warns_and_drops_it() -
     assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Answer in French.\n']
 
 
+def test_researcher_instructions_none_warns_that_the_defaults_stay() -> None:
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`Researcher(instructions=None)` no longer drops `DEFAULT_RESEARCHER_INSTRUCTIONS`: the defaults are now '
+            'always included. To run without them, compose the capabilities yourself, as in the blown-out equivalent '
+            'in the `Researcher` docs.'
+        ),
+    ):
+        researcher = Researcher(instructions=None)
+
+    capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS]
+
+
 def test_researcher_empty_sub_agents_disables_delegation() -> None:
     researcher = Researcher(sub_agents=[])
 

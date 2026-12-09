@@ -46,7 +46,7 @@ class Researcher(CombinedCapability[AgentDepsT]):
     overflow store such as `LocalFileOverflowStore()`.
 
     Args:
-        instructions: Appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`.
+        instructions: Appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`. `None` is deprecated: it no longer drops the defaults.
         sub_agents: Delegates for `SubAgents`. `None` uses a focused web `researcher`
             delegate; an empty sequence leaves delegation out.
         store: Where oversized tool results are spilled, for `Researcher` and its
@@ -57,7 +57,7 @@ class Researcher(CombinedCapability[AgentDepsT]):
     def __init__(
         self,
         *,
-        instructions: str | None = None,
+        instructions: str | None = '',
         sub_agents: Sequence[SubAgent[AgentDepsT]] | None = None,
         store: OverflowStore | WorkspaceOverflowStore | None = None,
         subagents: Sequence[SubAgent[AgentDepsT]] | None = None,
@@ -67,6 +67,14 @@ class Researcher(CombinedCapability[AgentDepsT]):
                 raise TypeError('Pass `sub_agents` only: `subagents` is its deprecated name.')
             warn_argument_renamed('Researcher', 'subagents', 'sub_agents')
             sub_agents = subagents
+        if instructions is None:
+            warnings.warn(
+                '`Researcher(instructions=None)` no longer drops `DEFAULT_RESEARCHER_INSTRUCTIONS`: the defaults are now '
+                'always included. To run without them, compose the capabilities yourself, as in the blown-out equivalent '
+                'in the `Researcher` docs.',
+                HarnessDeprecationWarning,
+                stacklevel=2,
+            )
         if instructions and instructions.startswith(DEFAULT_RESEARCHER_INSTRUCTIONS):
             warnings.warn(
                 '`Researcher` now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`: pass only your extra text as '
