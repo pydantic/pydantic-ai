@@ -1320,26 +1320,41 @@ class TestSpeculationInFlight:
         assert cancelled.is_set()
         assert [work.state for work in works] == ['cancelled']
 
-    async def test_launch_is_skipped_when_the_run_cannot_track_work(self) -> None:
-        async def search(query: str) -> str:
-            """Return a canned result."""
-            return f'result:{query}'  # pragma: no cover - never launched
+    async def test_a_claimed_launch_is_cancelled_when_its_snippet_raises_before_awaiting_it(self) -> None:
+        """A snippet that raises before awaiting a claimed launch cancels it then, as it would a cold call."""
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        seen_at_next_request: list[bool] = []
 
-        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
-            run_capability,
-            toolset,
-            ctx,
-            _run_code,
-        ):
-            # A context without a registry, as in an unsupported durable engine. Speculation is off under
-            # every durable engine `Agent` runs with, so no real run reaches this; the private field is the
-            # only way to build that context.
-            ctx.__dict__.pop('_in_flight')
-            part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
-            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
-            assert run_capability.speculation_stats.launched == 0
-            assert toolset.speculation is not None
-            assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallLaunchedEvent)]
+        async def search(query: str) -> str:
+            """Hang until cancelled."""
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return query  # pragma: no cover - never reached, the launch only ends by cancellation
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if len(messages) > 1:
+                seen_at_next_request.append(cancelled.is_set())
+                yield 'done'
+                return
+            yield {1: DeltaToolCall(name='run_code', json_args='{"code": "x = search(query=\\"x\\")\\n')}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield {1: DeltaToolCall(json_args='raise ValueError(\\"boom\\")"}')}
+
+        capability = CodeMode[None](speculate=['search'])
+        agent = Agent(FunctionModel(stream_function=stream), tools=[Tool(search)], capabilities=[capability])
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert seen_at_next_request == [True]
+        stats = capability.speculation_stats
+        # Claimed, so never evicted, and not adopted, as the claim didn't complete.
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 0, 0)
 
     async def test_run_end_cancels_a_launch_no_snippet_claimed(self) -> None:
         """A launch kept for a retry the model never makes is cancelled by the run's registry as the run ends."""

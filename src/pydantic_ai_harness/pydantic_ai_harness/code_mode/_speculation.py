@@ -770,7 +770,8 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 id=launch_id,
                 on_end='cancel',
             )
-        except UserError:
+        except UserError:  # pragma: no cover - speculation is off under every durable engine, and a run's stream
+            # events arrive before its registry closes, so no run reaches this
             return
         watch.launched += 1
         self.stats.launched += 1
@@ -924,7 +925,13 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         """
         execution.nested_calls[call_part.tool_call_id] = call_part
         ready_at_claim = claimed.done()
-        await claimed.work.result()
+        try:
+            await claimed.work.result()
+        except asyncio.CancelledError:
+            # The dispatch was cancelled, e.g. by a snippet that raised before awaiting it: stop the launch as a
+            # cold call would be stopped. The claim took it off every queue, so nothing else would.
+            claimed.work.cancel()
+            raise
         self.stats.adopted += 1
         watch = self._watch_for(ctx, execution)
         watch.hits += 1
