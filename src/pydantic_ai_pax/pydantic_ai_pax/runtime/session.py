@@ -130,10 +130,24 @@ async def folder_authority(directory: str | Path) -> Authority:
 
     `'operator'` for any other directory, a subfolder included, and outside a session's run.
     """
+    return await _run_folder_authority(directory, elsewhere='operator')
+
+
+async def workspace_authority(directory: str | Path) -> Authority:
+    """The `authority` the running session gives the files in its folder, `directory`.
+
+    `'none'` if `directory` no longer resolves to the session's folder, as when a folder is replaced by a symlink
+    during the session: its files are no longer the ones the session's trust was decided for. `'operator'` outside a
+    session's run.
+    """
+    return await _run_folder_authority(directory, elsewhere='none')
+
+
+async def _run_folder_authority(directory: str | Path, *, elsewhere: Authority) -> Authority:
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
     resolved = await to_thread.run_sync(Path(directory).resolve)
-    return folder.authority if str(resolved) == folder.folder else 'operator'
+    return folder.authority if str(resolved) == folder.folder else elsewhere
 
 
 async def scope_authority(directory: Path) -> Authority:

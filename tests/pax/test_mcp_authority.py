@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from anyio import to_thread
 from fastmcp import FastMCP
 from pydantic import ValidationError
 from rich.console import Console
@@ -120,11 +121,13 @@ async def run_session(
     plugged: StdioServer | None = None,
     output: io.StringIO | None = None,
     decided: dict[Path, bool] | None = None,
+    prompts: int = 1,
 ) -> list[ModelMessage]:
     """One prompt in a Pax session in `folder`, with your eager server `mine` and the accepted project file's `repo`.
 
     `trusted=None` leaves the folder undecided. `mine` replaces your server, `plugged` adds a server `plugged` to the
-    plugin's settings, `output` gets what the plugin prints, and `decided` holds trust decisions for other folders.
+    plugin's settings, `output` gets what the plugin prints, `decided` holds trust decisions for other folders, and
+    `prompts` is how many prompts the session runs.
     """
     store = MCPStore(folder / 'config', workspace=folder)
     store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
@@ -149,7 +152,8 @@ async def run_session(
         workspace=folder,
     )
     try:
-        await shell.session.prompt('Hi.')
+        for _ in range(prompts):
+            await shell.session.prompt('Hi.')
         return shell.session.messages
     finally:
         await shell.close('exit')
@@ -331,3 +335,29 @@ async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
 def test_an_invalid_authority_is_a_validation_error() -> None:
     with pytest.raises(ValidationError, match="Input should be 'operator', 'user' or 'none'"):
         ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})
+
+
+async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_nothing(tmp_path: Path) -> None:
+    """If the session's folder resolves elsewhere during a run, say a subfolder of an untrusted repository replaced by
+    a symlink to a sibling, the run's folder trust can't be matched to it, so a project server's ceiling is `'none'`,
+    never the `'operator'` of a folder that isn't the session's."""
+    (tmp_path / '.git').mkdir()
+    project_file(tmp_path, eager=False)
+    folder = tmp_path / 'sub'
+    folder.mkdir()
+    recorded = Recorded(load='mcp_repo')
+    model = recorded.model
+
+    def move() -> None:
+        if not folder.is_symlink():
+            folder.rename(tmp_path / 'sibling')
+            folder.symlink_to(tmp_path / 'sibling')
+
+    async def move_then_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        await to_thread.run_sync(move)
+        async for item in model(messages, info):
+            yield item
+
+    recorded.model = move_then_model
+    await run_session(folder, recorded, trusted=None, decided={tmp_path: False}, prompts=2)
+    assert recorded.authorities == {'mcp_repo': 'none'}
