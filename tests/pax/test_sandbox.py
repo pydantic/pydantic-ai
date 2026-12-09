@@ -49,7 +49,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -3294,70 +3294,61 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     A run that fails before the model responds records nothing in the history, but its trust is saved all the same,
     as is the trust a `!` line held the sandbox to before the folder was trusted.
     """
+    database = tmp_path / 'settings.db'
+    session, plugin, _ = trust_session(
+        checkout, database, trusted=False, stream=_respond if ending == 'responded' else _fail
+    )
+    await plugin.command(['fake'])
+    started = len(session.messages)
+    if ending == 'failed after a shell line':
+        # A `!` line held the sandbox to the untrusted folder's trust, then the user trusted the folder.
+        ref = history_sandbox(session.messages)
+        assert ref is not None
+        plugin.sandbox(ref).hold('none')
+        session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    with contextlib.suppress(RuntimeError):
+        await session.prompt('go')
+
+    assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
+
+
+async def _respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'done'
+
+
+async def _fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise RuntimeError('failed')
+    yield  # pragma: no cover
+
+
+def trust_session(
+    checkout: Path,
+    database: Path | None,
+    *,
+    trusted: bool,
+    messages: list[ModelMessage] | None = None,
+    stream: StreamFunctionDef = _respond,
+) -> tuple[Session[None, str], SandboxPlugin, list[Authority]]:
+    """A session in `checkout` with the sandbox plugin loaded on `database`, and the trust each run's workspace had."""
     seen: list[Authority] = []
 
     class Probe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
             seen.append(await ctx.workspace.authority_of('AGENTS.md'))
 
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('failed')
-        yield  # pragma: no cover
-
-    database = tmp_path / 'settings.db'
-    first = load(checkout, database=database)
-    first_session = Session(
-        Agent(FunctionModel(stream_function=respond if ending == 'responded' else fail), deps_type=type(None)),
-        deps=None,
-        plugins=first.capabilities,
-        workspace=checkout,
-    )
-    first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
-    first.host.conversation = first_session
-    await plugin_of(first).command(['fake'])
-    started = len(first_session.messages)
-    if ending == 'failed after a shell line':
-        # A `!` line held the sandbox to the untrusted folder's trust, then the user trusted the folder.
-        ref = history_sandbox(first_session.messages)
-        assert ref is not None
-        plugin_of(first).sandbox(ref).hold('none')
-        first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
-    with contextlib.suppress(RuntimeError):
-        await first_session.prompt('go')
-
-    restarted = load(checkout, database=database)
-    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
-    session = Session(agent, deps=None, plugins=[*restarted.capabilities, Probe()], workspace=checkout)
-    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
-    session.replace_messages(first_session.messages[:started])
-    restarted.host.conversation = session
-    await plugin_of(restarted).on_session_start(SessionStart(agent=agent))
-    await session.prompt('again')
-
-    assert seen == ['none']
+    loaded = load(checkout, database=database)
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    session.replace_messages(messages or [])
+    loaded.host.conversation = session
+    return session, plugin_of(loaded), seen
 
 
 async def _trusted_run(checkout: Path, messages: list[ModelMessage], database: Path | None) -> list[Authority]:
     """The trust a run sees from a trusted `checkout`, after a fresh Pax loads with `messages` and `database`."""
-    seen: list[Authority] = []
-
-    class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    loaded = load(checkout, database=database)
-    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
-    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
-    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
-    session.replace_messages(messages)
-    loaded.host.conversation = session
-    await plugin_of(loaded).on_session_start(SessionStart(agent=agent))
+    session, plugin, seen = trust_session(checkout, database, trusted=True, messages=messages)
+    await plugin.on_session_start(SessionStart(agent=session.agent))
     await session.prompt('again')
     return seen
 
@@ -3367,20 +3358,8 @@ async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can
     checkout: Path, provider: FakeProvider, tmp_path: Path
 ) -> None:
     """A history from a build that saved no trust has it saved when it is resumed, before it can be rewound."""
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    older = load(checkout)
-    older_session = Session(
-        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
-        deps=None,
-        plugins=older.capabilities,
-        workspace=checkout,
-    )
-    older_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
-    older.host.conversation = older_session
-    await plugin_of(older).command(['fake'])
+    older_session, older, _ = trust_session(checkout, None, trusted=False)
+    await older.command(['fake'])
     started = len(older_session.messages)
     await older_session.prompt('go')
 
@@ -3397,16 +3376,9 @@ async def test_a_recorded_trust_that_could_not_be_saved_on_resume_survives_a_rew
     checkout: Path, provider: FakeProvider, tmp_path: Path
 ) -> None:
     """A failed save on resume keeps the history's trust for the next save, so rewinding past it can't raise it."""
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    older = load(checkout)
-    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
-    older_session = Session(agent, deps=None, plugins=older.capabilities, workspace=checkout)
-    older_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
-    older.host.conversation = older_session
-    await plugin_of(older).command(['fake'])
+    older_session, older, _ = trust_session(checkout, None, trusted=False)
+    agent = older_session.agent
+    await older.command(['fake'])
     started = len(older_session.messages)
     await older_session.prompt('go')
 
@@ -3433,31 +3405,11 @@ async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
 
     The unknown trust is never saved or recorded as if a run had it: once the database answers, runs get what it says.
     """
-    seen: list[Authority] = []
-
-    class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    def start(
-        messages: list[ModelMessage], trusted: bool
-    ) -> tuple[Session[None, str], Agent[None, str], SandboxPlugin]:
-        loaded = load(checkout, database=tmp_path / 'settings.db')
-        agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
-        session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
-        session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
-        session.replace_messages(messages)
-        loaded.host.conversation = session
-        return session, agent, plugin_of(loaded)
-
     (tmp_path / 'sessions.db').mkdir()
-    session, agent, plugin = start([], trusted)
+    session, plugin, seen = trust_session(checkout, tmp_path / 'settings.db', trusted=trusted)
     await plugin.command(['fake'])
     started = len(session.messages)
-    await plugin.on_session_start(SessionStart(agent=agent))
+    await plugin.on_session_start(SessionStart(agent=session.agent))
     with pytest.raises(UserError, match="Could not read or save this sandbox's trust"):
         await session.prompt('go')
 
@@ -3467,9 +3419,12 @@ async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
     await session.prompt('again')
     await session.prompt('once more')
     # Rewound past every run, so only `sessions.db` can say what trust they had.
-    restarted, agent, plugin = start(session.messages[:started], True)
-    await plugin.on_session_start(SessionStart(agent=agent))
+    restarted, plugin, restarted_seen = trust_session(
+        checkout, tmp_path / 'settings.db', trusted=True, messages=session.messages[:started]
+    )
+    await plugin.on_session_start(SessionStart(agent=restarted.agent))
     await restarted.prompt('after a restart')
+    seen += restarted_seen
 
     expected: Authority = 'operator' if trusted else 'none'
     # The run that finds the database again had its workspace attached while its trust was still unknown.
@@ -3522,33 +3477,12 @@ async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
     assert seen == ['operator', 'operator']
 
 
-def trust_session(
-    checkout: Path, tmp_path: Path, *, trusted: bool
-) -> tuple[Session[None, str], SandboxPlugin, list[Authority]]:
-    """A session running in the `fake` sandbox, with `sessions.db` in `tmp_path`, and the authority each run's workspace had."""
-    seen: list[Authority] = []
-
-    class Probe(AbstractCapability[None]):
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.append(ctx.workspace.authority)
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'done'
-
-    loaded = load(checkout, database=tmp_path / 'settings.db')
-    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
-    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
-    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
-    loaded.host.conversation = session
-    return session, plugin_of(loaded), seen
-
-
 @pytest.mark.parametrize('stored', [-1, 3, 'operator'])
 async def test_a_saved_trust_that_is_not_a_level_stops_the_run(
     checkout: Path, provider: FakeProvider, tmp_path: Path, stored: object
 ) -> None:
     """A hand-edited `sessions.db` can't grant trust: a value that isn't a level stops the run."""
-    session, plugin, _ = trust_session(checkout, tmp_path, trusted=True)
+    session, plugin, _ = trust_session(checkout, tmp_path / 'settings.db', trusted=True)
     await plugin.command(['fake'])
     await session.prompt('go')
     ref = history_sandbox(session.messages)
@@ -3564,7 +3498,7 @@ async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
     checkout: Path, provider: FakeProvider, tmp_path: Path
 ) -> None:
     """A workspace attached before another session saved a lower trust isn't run with: the next run gets the lower one."""
-    session, plugin, seen = trust_session(checkout, tmp_path, trusted=True)
+    session, plugin, seen = trust_session(checkout, tmp_path / 'settings.db', trusted=True)
     await plugin.command(['fake'])
     await session.prompt('go')
     ref = history_sandbox(session.messages)
