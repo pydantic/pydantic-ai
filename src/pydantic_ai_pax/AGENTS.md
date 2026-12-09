@@ -116,7 +116,14 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   mid-turn, but the run keeps the snapshot `run_turn` bound. `SessionPlugins.turn()`
   defers `on_session_end` of plugins unloaded meanwhile until the run is over,
   shielded from cancellation. Do not swap capabilities inside a run; that needs
-  core support.
+  core support. One exception: the model's `load_plugin` (`runtime/plugin_loading.py`)
+  serves, from the next step, the tools of a capability `is_plain` accepts that has
+  operator authority, no `id`, isn't deferred and has no `requires`; everything else
+  waits for the next prompt, where a model-loaded plugin's plain capabilities bind
+  their instructions through `AppendedInstructions`; one that hooks the run binds as
+  itself, and its instructions rewrite the prompt. `load_plugin` won't reload a plugin
+  this turn didn't load itself that hooks the run or handles `turn_start`; that's left to
+  `/plugins reload`. Served tools are withdrawn once their plugin unloads.
 - **Plugins are per live session; declarations are per process.** Each live
   session's `SessionPlugins` (`plugins/loader.py`) holds its loaded instances,
   guards, and deferred ends, and is its `host.plugins`. They all join the
@@ -126,6 +133,9 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   they came from under that lock (`ProcessPlugins.change`), then every other live
   session `follow`s them, also when the origin failed; `/plugins add` and settings
   edits are followed once saved. Each session follows under the `turn()` rule above.
+  The exception is `reload_here`, the model's `load_plugin`: it reloads under the lock
+  in its own session only, with no `follow`, and refuses a process-scoped plugin
+  (`_session_only`) before it is registered or shared.
   `PluginLoader` is the former name of `SessionPlugins`, kept for tests; built with
   `store=` and no `process=`, it gets a process of its own, as one-session hosts do.
 - **`Plugin.scope = 'process'` builds a plugin once per process.** `observability`,
@@ -212,7 +222,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `config/builtins.py` lists the library's built-ins (re-exported by `app.py`,
   kept apart so `pax plugins` can toggle one without importing the shell); `STOCK_PLUGINS` opts the CLI-owned
   agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `repo_context`,
-  `compaction`, `persistence`, `observability`, `hooks`). The loader treats them like drop-ins with the lowest
+  `compaction`, `persistence`, `observability`, `hooks`, `plugin_loading`). The loader treats them like drop-ins with the lowest
   precedence: a store declaration with the same id replaces one, `disable`
   persists an override, `remove` resets it. Do not special-case `Coder`
   anywhere else; the agent from `create_agent()` has no coding tools of its

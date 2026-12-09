@@ -127,8 +127,9 @@ class Search(Plugin):
         )
 ```
 
-Restart Pax to discover the drop-in, or use /plugins enable search while running.
-/greet Ada prints Hello Ada. Use /plugins reload search after editing. Or
+The model loads a drop-in it wrote with load_plugin(name), asking unless
+/permissions full, plan mode off; or restart, or /plugins enable|reload search. /greet Ada
+prints Hello Ada. Or
 install a package in Pax's Python environment and run /plugins add search
 my_package.search. A module defining exactly one public Plugin subclass can be
 named on its own; module:Class names one Plugin subclass or a bare capability

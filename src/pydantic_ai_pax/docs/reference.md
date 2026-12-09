@@ -2999,6 +2999,32 @@ page:
 /plugins add detect_loops pydantic_ai_harness.detect_loops:DetectLoops '{"repeated_result_threshold": 5, "stream_channels": ["thinking"]}'
 ```
 
+### Loading a plugin the model wrote
+
+The built-in `plugin_loading` plugin is on by default. It gives the model `load_plugin(name)`, so when you ask
+Pax for a new tool it can write a plugin file into the plugins folder and use it in the same turn, without a
+restart or `/plugins reload`.
+
+- Only plugin files in the plugins folder qualify, not symlinks. Plugins from elsewhere (a project's, a package's)
+  and process-scoped plugins are left to you, with `/plugins reload NAME`. So is a plugin this turn didn't load
+  itself that may enforce a policy: its capabilities hook the run or build themselves per run, or it handles
+  `turn_start`, which can rewrite or refuse a prompt. A new drop-in's scope is only known once its file is imported, so a
+  process-scoped one has run its module-level code before it is refused.
+- The plugin loads through the `/plugins reload` path, in this session only. A file that fails to import or set up
+  loads nothing, and the model is told why; a plugin that rejects its settings is reported without them.
+- Its tools are callable from the model's next step, until the plugin is unloaded (`/plugins disable` or `/plugins
+  reload`): from then on they are withdrawn, and a call to one comes back as no longer available. A new version of
+  a plugin the turn started with applies from the next prompt. Its instructions and hooks apply from the next
+  prompt: a capability with only tools and instructions has them appended to the conversation, so the cached prompt
+  stays as it was; one that hooks the run binds as itself, and its instructions rewrite the prompt. A capability
+  that hooks the run, builds itself per run, lowers its authority, has an `id`, loads on demand or requires another
+  capability keeps its tools for the next prompt too, bound as its own.
+- Plugin code runs as you, so the call asks for approval unless `/permissions` is `full` and plan mode is off. A
+  headless run, which nobody can ask, denies a call that needs approval; under `full` with plan mode off it loads
+  without asking.
+
+`/plugins disable plugin_loading` turns it off.
+
 ### Task delegation
 
 The stock `coder` plugin exposes `delegate_task`, which starts a fresh conversation
