@@ -16,6 +16,7 @@ import warnings
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import pydantic_core
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
@@ -433,6 +434,16 @@ def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Aut
     ):
         assert dumped['authority'] == authority and 'source' in dumped
     assert TypeAdapter(ModelRequestPart).validate_json(TypeAdapter(ModelRequestPart).dump_json(part)) == part
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+def test_serializing_by_inference_carries_the_derived_authority(authority: Authority):
+    """`pydantic_core.to_json`, which Temporal's converter calls, writes `authority` too, so an older worker reads it."""
+    source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+    part = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp')), content='Note.', source=source)
+
+    assert json.loads(pydantic_core.to_json(part))['authority'] == authority
+    assert json.loads(pydantic_core.to_json(ModelRequest(parts=[part])))['parts'][0]['authority'] == authority
 
 
 @pytest.mark.parametrize(

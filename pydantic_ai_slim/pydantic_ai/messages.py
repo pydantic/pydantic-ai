@@ -3655,7 +3655,7 @@ class InstructionPart:
 
 
 @dataclass(repr=False, kw_only=True)
-class InstructionDeltaPart:
+class InstructionDeltaPart(_SerializesItself):
     """Replace or withdraw one instruction block from this point in history onward.
 
     Earlier statements remain in history; the latest statement for an id is effective. History holding it is
