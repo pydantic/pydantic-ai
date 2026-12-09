@@ -19,7 +19,17 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, ModelRetry, TextPart, ToolCallPart, __version__, _display
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelResponse,
+    ModelRetry,
+    TextPart,
+    ToolCallPart,
+    __version__,
+    _display,
+    _version_check,
+)
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.messages import ToolReturnPart
@@ -27,6 +37,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsInstance, IsStr, TestEnv, try_import
@@ -187,6 +198,20 @@ def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker:
     assert 'Could not load agent from bad_path' in capfd.readouterr().out
 
 
+@pytest.fixture
+def patient_mcp_config_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `load_mcp_toolsets` has no timeout setting, and a slow runner can take over the default 5s to start the server.
+    from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
+
+    # A subclass, because the library passes the `MCPToolset` module global to `isinstance`.
+    class PatientMCPToolset(MCPToolset[None]):
+        def __init__(self, client: MCPToolsetClient, *, id: str | None = None):
+            super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
+
+
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 @pytest.mark.parametrize('stream', [False, True])
 def test_mcp_config(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path, stream: bool):
@@ -214,6 +239,7 @@ def test_mcp_config(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path, st
     assert ('Called tool temp_get_weather_forecast' in output) is stream
 
 
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 def test_mcp_config_interactive(capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv, tmp_path: Path):
     """Interactive `clai --mcp-config` can invoke a configured server tool before exiting."""
@@ -237,6 +263,7 @@ def test_mcp_config_interactive(capfd: CaptureFixture[str], mocker: MockerFixtur
     assert 'The weather in a is sunny and 26 degrees Celsius.' in ' '.join(output.split())
 
 
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 def test_mcp_config_banner_omits_the_tool_count(
     capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv, tmp_path: Path
@@ -350,6 +377,7 @@ def test_list_models(capfd: CaptureFixture[str]):
         'anthropic',
         'bedrock',
         'cerebras',
+        'cloudflare',
         'crusoe',
         'google',
         'google-cloud',
@@ -934,11 +962,15 @@ async def test_ask_agent_counts_usage_on_failed_turn(env: TestEnv):
     assert session_usage == snapshot(RunUsage(input_tokens=51, output_tokens=2, requests=1))
 
 
-async def test_ask_agent_streaming_leaves_the_name_to_the_caller():
-    """A streaming turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name."""
+@pytest.mark.parametrize('stream', [True, False])
+async def test_ask_agent_leaves_the_name_to_the_caller(stream: bool):
+    """A turn doesn't name the agent after `ask_agent`'s own parameter, so a later run infers the caller's name.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
     cli_agent_var = Agent(TestModel())
 
-    await ask_agent(cli_agent_var, 'hello', True, Console(file=StringIO()), 'monokai')
+    await ask_agent(cli_agent_var, 'hello', stream, Console(file=StringIO()), 'monokai')
     assert cli_agent_var.name is None
 
     await cli_agent_var.run('later')
@@ -1509,6 +1541,7 @@ async def test_ask_agent_non_stream_forwards_run_kwargs(mocker: MockerFixture):
         usage_limits=usage_limits,
         toolsets=None,
         usage=IsInstance(RunUsage),
+        infer_name=False,
     )
     assert messages == []
 
@@ -1576,12 +1609,16 @@ LOGO_MARKER = _display._LOGO_LINES[-1]  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.fixture
-def terminal_clai(env: TestEnv) -> Iterator[None]:
+def terminal_clai(env: TestEnv, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A `clai` session that believes it owns a terminal, and starts with the banner unclaimed."""
     env.set('FORCE_COLOR', '1')
+    # Rich ignores an explicit width on a dumb terminal, so the suite owns this signal too.
+    env.set('TERM', 'xterm-256color')
     env.remove('CI')
     env.remove('COLUMNS')
     env.remove('PYDANTIC_AI_NO_BANNER')
+    # `monkeypatch`, so a test's own `monkeypatch.delenv` is undone before this.
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
     # The suite that asserts on the banner is the one place a test run is allowed to show one.
     env.remove('PYTEST_VERSION')
     _display._banner_displayed = False  # pyright: ignore[reportPrivateUsage]
@@ -1592,12 +1629,13 @@ def terminal_clai(env: TestEnv) -> Iterator[None]:
 
 
 @pytest.fixture
-def agent_clai(env: TestEnv) -> Iterator[None]:
+def agent_clai(env: TestEnv, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A `clai` a coding agent started, whose output is a pipe it reads back rather than a terminal."""
     env.set('AI_AGENT', 'some-harness')
     env.remove('CI')
     env.remove('COLUMNS')
     env.remove('PYDANTIC_AI_NO_BANNER')
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
     env.remove('PYTEST_VERSION')
     _display._banner_displayed = False  # pyright: ignore[reportPrivateUsage]
     try:
@@ -1644,6 +1682,52 @@ def test_clai_intro_shows_banner(
     assert 'observability:' in output
     assert expected in output
     assert 'with openai:gpt-6.1-sol' not in output
+
+
+def test_clai_intro_shows_cached_updates_then_starts_the_check(
+    capfd: CaptureFixture[str],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    env: TestEnv,
+    terminal_clai: None,
+):
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
+    monkeypatch.delenv('DO_NOT_TRACK', raising=False)
+    env.set('OPENAI_API_KEY', 'test')
+    mocker.patch('pydantic_ai._cli.ask_agent')
+    cache: _version_check.VersionCache = {'checked_at': 0, 'latest': {'pydantic-ai': '2.46.0'}}
+    read_cache = mocker.patch.object(_version_check, 'read_cache', return_value=cache)
+    cached_updates = mocker.patch.object(_version_check, 'cached_updates', return_value=[('pydantic-ai', '2.46.0')])
+    start = mocker.patch.object(_version_check, 'start_version_check')
+
+    assert cli(['hello']) == 0
+
+    output = _plain(capfd.readouterr().out)
+    assert 'update available: pydantic-ai v2.46.0' in output
+    assert 'checks for updates daily' not in output
+    read_cache.assert_called_once_with()
+    cached_updates.assert_called_once_with(cache)
+    start.assert_called_once_with(cache)
+
+
+def test_clai_intro_announces_the_check_before_the_first_one(
+    capfd: CaptureFixture[str],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    env: TestEnv,
+    terminal_clai: None,
+):
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
+    monkeypatch.delenv('DO_NOT_TRACK', raising=False)
+    env.set('OPENAI_API_KEY', 'test')
+    mocker.patch('pydantic_ai._cli.ask_agent')
+    mocker.patch.object(_version_check, 'read_cache', return_value=None)
+    start = mocker.patch.object(_version_check, 'start_version_check')
+
+    assert cli(['hello']) == 0
+
+    assert 'checks for updates daily from the next run' in _plain(capfd.readouterr().out)
+    start.assert_called_once_with(None)
 
 
 def test_clai_nested_in_an_agent_still_opens_with_a_banner(

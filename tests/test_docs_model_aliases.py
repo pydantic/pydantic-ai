@@ -31,6 +31,7 @@ DOCS = Path(__file__).parent.parent / 'docs'
 EXEMPT_PAGES = {
     'changelog.md': 'release notes name the models of their time',
     'migration.md': 'migration notes name the models of their version',
+    'capabilities/model-instructions.md': 'matches model names, so its patterns and examples name specific models',
     'capabilities/thinking.md': 'thinking support and settings differ per model',
     'evals/evaluators/built-in.md': "documents the judge's default model",
     'harness/cdp-browser.md': 'reports a benchmark run of the models it measured',
@@ -69,7 +70,7 @@ _KINDS = {
     )
 }
 # Models the providers serve that Pydantic AI doesn't list as known yet; drop each once it does.
-_NOT_YET_KNOWN = {'openai:gpt-image-2.5-flare'}
+_NOT_YET_KNOWN: frozenset[str] = frozenset()
 # Chat models the tiers don't cover, such as audio and research models, may be named directly.
 _UNTIERED = re.compile(r'image|audio|tts|whisper|guard|moderation|computer-use|research|codex|multi-agent|^o\d')
 

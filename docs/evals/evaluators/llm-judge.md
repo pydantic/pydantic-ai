@@ -113,6 +113,8 @@ dataset = Dataset(
 )
 ```
 
+The judge sees each part in its own section: `<Input>`, `<Output>`, `<ExpectedOutput>` and `<Rubric>`. When the input, output or expected output contains section tags, the section tags get a number, such as `<Output_1>`, and the content goes in as written. The rubric goes in as written too, so a rubric that names a section by its tag, such as `<Output>`, then refers to whatever in the content uses that tag.
+
 ### Model Selection
 
 The examples on this page call `dataset.evaluate_sync()` without naming a model, so they use the
@@ -291,7 +293,7 @@ dataset = Dataset(
 
 This example shows how to use both dataset-level and case-specific evaluators:
 
-```python {title="recipe_evaluation.py" test="skip"}
+```python {title="recipe_evaluation.py" test="skip - the LLM judge and the recipe agent need real models to produce this report"}
 from __future__ import annotations
 
 from typing import Any
