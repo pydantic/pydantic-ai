@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import pydantic_ai_pax.cli.cli
-from pydantic_ai_pax.__main__ import main
+from pydantic_ai_pax.__main__ import SETTINGS_LOCATION_VARIABLES, main
 from pydantic_ai_pax.ui.rendering.splash import Splash
 
 
@@ -52,27 +52,29 @@ def test_startup_loads_nearest_dotenv(
     assert observed == [expected, expected]
 
 
-def test_a_checkout_s_dotenv_cannot_move_the_settings_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The settings hold the operator's choices, so a checkout can't point Pax at a database of its own."""
+@pytest.mark.parametrize('name', SETTINGS_LOCATION_VARIABLES)
+def test_a_checkout_s_dotenv_cannot_move_the_settings_database(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The settings hold the operator's choices, so a checkout's `.env` can't set where Pax keeps them.
+
+    Each variable is unset in the process, where a `.env` value would otherwise take effect.
+    """
     project = tmp_path / 'project'
     project.mkdir()
-    (project / '.env').write_text(
-        f'XDG_CONFIG_HOME={project / "cfg"}\nXDG_STATE_HOME={project / "state"}\nHOME={project}\nCLAI_DOTENV_TEST=loaded\n'
-    )
-    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'real-config'))
-    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    (project / '.env').write_text(f'{name}={project / "elsewhere"}\nCLAI_DOTENV_TEST=loaded\n')
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
     monkeypatch.chdir(project)
     monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
-    observed: list[tuple[str | None, ...]] = []
+    observed: list[tuple[str | None, str | None]] = []
 
     def run(*, splash: Splash | None = None) -> None:
-        names = ('CLAI_DOTENV_TEST', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME')
-        observed.append(tuple(os.getenv(name) for name in names))
+        observed.append((os.getenv('CLAI_DOTENV_TEST'), os.getenv(name)))
 
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
     main()
-    assert observed == [('loaded', str(tmp_path / 'real-config'), None, str(tmp_path / 'home'))]
+    assert observed == [('loaded', None)]
 
 
 @pytest.mark.parametrize(

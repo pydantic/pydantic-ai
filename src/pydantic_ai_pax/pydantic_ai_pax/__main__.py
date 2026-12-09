@@ -34,8 +34,11 @@ def quiet_telemetry_logs() -> Generator[None]:
             logger.removeHandler(handler)
 
 
-SETTINGS_LOCATION_VARIABLES = ('HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME')
-"""The variables that decide where Pax keeps the settings database and its state."""
+SETTINGS_LOCATION_VARIABLES = ('HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME')
+"""The variables that decide where Pax keeps the settings database and its state.
+
+`HOMEDRIVE` and `HOMEPATH` are where Windows' home directory comes from when `USERPROFILE` isn't set.
+"""
 
 
 @contextmanager
