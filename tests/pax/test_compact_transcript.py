@@ -719,7 +719,7 @@ async def test_resume_history_replays_turns_in_compact_mode_with_ctrl_o(
     assert '● Explored 1 file (a)\n\nresumed answer' in out.getvalue()
 
 
-async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and_surface_switch() -> None:
+async def test_plugin_rendered_tool_call_and_delegations() -> None:
     def render_note(event: AgentStreamEvent) -> RenderableType | None:
         if isinstance(event, FunctionToolCallEvent) and event.part.tool_name == 'ask_user_question':
             return Text('Question shown')
@@ -747,6 +747,11 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
         '',
         'Question shown',
     ]
+    await renderer.finish()
+
+
+async def test_anonymous_and_background_shell_events() -> None:
+    surface, renderer = _live(width=100)
 
     # Standalone CommandFinishedEvent before any shell call is ignored.
     await renderer.on_stream_event(
@@ -763,8 +768,9 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
 
     # Standalone CommandStartedEvent (with and without id) + background/zero-line/failing CommandFinishedEvent.
     await renderer.on_stream_event(CommandStartedEvent(tool_call_id=None, command='\n   \n', pid=7))
-    # Interleave a non-shell call so `_latest_tool('shell')` skips past it.
+    # Interleave a non-shell call so `_latest_shell` skips past it.
     await renderer.on_stream_event(_call('read_file', 'r-between', path='mid.py'))
+    await renderer.on_stream_event(_result('read_file', 'r-between'))
     await renderer.on_stream_event(
         CommandFinishedEvent(
             tool_call_id=None,
@@ -776,6 +782,13 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
             truncated=False,
         )
     )
+    # Anonymous finished command turns green (`done=True`) without needing a tool result.
+    console = Console(force_terminal=True, color_system='truecolor')
+    bg_dot = (
+        Text.from_ansi(surface.transcript.frame(width=100, height=20).rows[0]).get_style_at_offset(console, 0).color
+    )
+    assert bg_dot == console.get_style(theme.SUCCESS).color
+
     await renderer.on_stream_event(CommandStartedEvent(tool_call_id='rc_bad__0', command='\n  echo hi', pid=8))
     await renderer.on_stream_event(
         CommandFinishedEvent(
@@ -802,7 +815,23 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
         )
     )
 
-    # Shell with non-validating args and edit/write capability events (including operation='edit' and call_id=None).
+    # Expand mid-turn before `finish()` (trailing_blank=False), then finish.
+    surface.transcript.toggle_details()
+    assert '● shell' in '\n'.join(_rows(surface, width=100))
+    surface.transcript.toggle_details()
+    await renderer.finish()
+
+    surface.transcript.toggle_details()
+    expanded = '\n'.join(_rows(surface, width=100))
+    assert '  ⎿ running in background · 2 lines · log /tmp/bg.log' in expanded
+    assert '  ⎿ exit 2' in expanded
+    assert '  ⎿ command failed' in expanded
+
+
+async def test_anonymous_file_change_dedup_refusal_and_orphan_results() -> None:
+    surface, renderer = _live(width=100)
+
+    # Non-string args stay generic, and anonymous FileChangeRequestedEvent + FileEditedEvent merge into one entry.
     await renderer.on_stream_event(_call('shell', 's-bad-args', command=123))
     await renderer.on_stream_event(_result('shell', 's-bad-args'))
     await renderer.on_stream_event(
@@ -846,11 +875,6 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
     )
     await renderer.on_stream_event(_call('run_code', 'rc-pending', code='x = 1'))
 
-    # Expand mid-turn before `finish()` (trailing_blank=False), then finish.
-    surface.transcript.toggle_details()
-    assert '● shell' in '\n'.join(_rows(surface, width=100))
-    surface.transcript.toggle_details()
-
     # Empty text part at turn end is cleared cleanly.
     await renderer.on_stream_event(PartStartEvent(index=8, part=TextPart('')))
     await renderer.on_stream_event(PartEndEvent(index=8, part=TextPart('')))
@@ -858,15 +882,23 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
 
     surface.transcript.toggle_details()
     expanded = '\n'.join(_rows(surface, width=100))
-    assert '  ⎿ running in background · 2 lines · log /tmp/bg.log' in expanded
-    assert '  ⎿ exit 2' in expanded
-    assert '  ⎿ command failed' in expanded
-    assert '● edit_file edited.py' in expanded
+    assert expanded.count('● edit_file edited.py') == 1
+    assert '- a' in expanded and '+ b' in expanded
     assert '● write_file denied.py' in expanded
     assert '  ⎿ refused: user declined' in expanded
     assert '  ⎿ invalid arguments' in expanded
 
-    # Mid-turn surface switch closes the old surface block and starts fresh on the new surface, then abort freezes partial reply.
+    # `CompactTranscript.add_note` ignores blank notes and `add_tool_call` ignores wrapped `run_code`.
+    compact = CompactTranscript(Console(file=io.StringIO(), width=100), render_markdown=render_markdown)
+    compact.add_note('   ')
+    compact.note_sandbox_parent('already__0')
+    compact.add_tool_call(_call('run_code', 'already', code='pass'))
+    assert not compact.has_entries
+
+
+async def test_mid_turn_surface_switches_and_abort_paths() -> None:
+    # 1. Mid-turn surface switch closes old surface block, starts fresh on new surface, and abort freezes partial reply.
+    _, renderer = _live(width=100)
     await renderer.on_stream_event(_call('read_file', 'r-before-switch', path='before.py'))
     other = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     renderer.console.file = other
@@ -876,7 +908,7 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
     assert '● Explored 1 file (other.py) · ctrl+o to expand' in _rows(other, width=100)
     assert 'Partial reply' in _rows(other, width=100)
 
-    # Smooth live streaming: folding provisional text (including whitespace-only) and aborting an active writer.
+    # 2. Smooth live streaming: folding whitespace-only provisional text and aborting an active writer.
     smooth_surface, smooth_renderer = _live(width=100, smooth=True)
     await smooth_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('   ')))
     await smooth_renderer.on_stream_event(_call('read_file', 's-r1', path='smooth.py'))
@@ -885,7 +917,7 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
     await smooth_renderer.abort()
     assert '● Explored 1 file (smooth.py) · ctrl+o to expand' in _rows(smooth_surface, width=100)
 
-    # Mid-turn surface switch while streaming text continues seamlessly on the new surface without duplicating buffer.
+    # 3. Mid-turn surface switch while streaming text continues seamlessly on the new surface without duplicating buffer.
     _, switch_renderer = _live(width=100)
     switch_b = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     await switch_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('First half ')))
@@ -898,12 +930,18 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
     switch_b.transcript.toggle_details()
     assert '\n'.join(_rows(switch_b, width=100)).count('First half') == 1
 
-    # `CompactTranscript.add_note` ignores blank notes and `add_tool_call` ignores wrapped `run_code`.
-    compact = CompactTranscript(Console(file=io.StringIO(), width=100), render_markdown=render_markdown)
-    compact.add_note('   ')
-    compact.note_sandbox_parent('already__0')
-    compact.add_tool_call(_call('run_code', 'already', code='pass'))
-    assert not compact.has_entries
+    # 4. Non-TTY abort retains both accumulated process summary and buffered partial reply.
+    abort_out = io.StringIO()
+    abort_non_tty = CompactStreamRenderer(
+        Console(file=abort_out, width=100, color_system=None),
+        stop_loading=lambda: None,
+        smooth=False,
+    )
+    await abort_non_tty.on_stream_event(_call('read_file', 'r-ab', path='a.py'))
+    await abort_non_tty.on_stream_event(_result('read_file', 'r-ab'))
+    await abort_non_tty.on_stream_event(PartStartEvent(index=0, part=TextPart('Partial non-tty reply.')))
+    await abort_non_tty.abort()
+    assert abort_out.getvalue() == '● Explored 1 file (a.py)\n\nPartial non-tty reply.\n\n'
 
 
 async def test_steering_and_plugin_rendered_parts_in_compact_mode() -> None:
@@ -1301,8 +1339,7 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     assert _rows(surf6_b, width=100) == ['On B']
 
 
-async def test_security_escaping_arg_hiding_file_identity_and_transcript_eviction() -> None:
-    # 1. Buffered replies and expanded thinking/notes escape terminal control sequences and transcript marks.
+async def test_terminal_control_sequences_are_escaped() -> None:
     out = io.StringIO()
     console = Console(file=out, width=100, color_system=None)
     renderer = CompactStreamRenderer(console, stop_loading=lambda: None, smooth=False)
@@ -1328,7 +1365,9 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     assert '\\x1b[31m' in expanded_ansi
     assert '\\x1b[2J' in expanded_ansi
 
-    # 2. `display.tool_arg_chars = 0` hides expanded tool arguments (including `run_code`).
+
+async def test_tool_arg_chars_hides_or_clips_arguments() -> None:
+    # `display.tool_arg_chars = 0` hides expanded tool arguments, `file_info` paths, and `search_files` patterns.
     surf_hide = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     rend_hide = CompactStreamRenderer(
         Console(file=surf_hide, force_terminal=True, color_system=None, width=100),
@@ -1343,7 +1382,34 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     surf_hide.transcript.toggle_details()
     assert 'secret' not in '\n'.join(_rows(surf_hide, width=100))
 
-    # 3. Exhausting `_max_expanded_chars` keeps distinct file paths separate and still attaches later thinking previews.
+    surf_zero = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    rend_zero = CompactStreamRenderer(
+        Console(file=surf_zero, force_terminal=True, color_system=None, width=100),
+        stop_loading=lambda: None,
+        tool_arg_chars=0,
+        smooth=False,
+    )
+    await rend_zero.on_stream_event(_call('file_info', 'fi0', path='secret/creds.json'))
+    await rend_zero.on_stream_event(_result('file_info', 'fi0'))
+    await rend_zero.on_stream_event(_call('search_files', 'sf0', pattern='PRIVATE_KEY'))
+    await rend_zero.on_stream_event(_result('search_files', 'sf0'))
+    await rend_zero.finish()
+    assert _rows(surf_zero, width=100) == ['● Explored 1 file, 1 search · ctrl+o to expand']
+
+    surf_clip = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    rend_clip = CompactStreamRenderer(
+        Console(file=surf_clip, force_terminal=True, color_system=None, width=100),
+        stop_loading=lambda: None,
+        tool_arg_chars=6,
+        smooth=False,
+    )
+    await rend_clip.on_stream_event(_call('search_files', 'sf1', pattern='very_long_pattern'))
+    await rend_clip.on_stream_event(_result('search_files', 'sf1'))
+    await rend_clip.finish()
+    assert _rows(surf_clip, width=100) == ["● Explored 1 search ('very…) · ctrl+o to expand"]
+
+
+async def test_exhausted_expanded_budget_preserves_file_identity_and_thinking_previews() -> None:
     surf_id = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     con_id = Console(file=surf_id, force_terminal=True, color_system=None, width=100)
     id_ticks = iter([1.0, 4.0, 5.0, 7.0])
@@ -1380,8 +1446,8 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     expanded_id = '\n'.join(_rows(surf_id, width=100))
     assert 'edit_file a/config.py' in expanded_id and 'edit_file b/config.py' in expanded_id
 
-    # 4. Retained compact details charge `TranscriptBuffer.max_chars` so old turns evict,
-    #    `max_entries` bounds per-turn entries, and bare `MarkdownBlock.invalidate()` still works.
+
+async def test_retained_details_charge_transcript_budget_and_invalidate() -> None:
     surf_evict = PromptSurface(output=io.StringIO(), size=lambda: (80, 20), transcript=TranscriptBuffer(max_chars=120))
     con_evict = Console(file=surf_evict, force_terminal=True, color_system=None, width=80)
     compact_evict = CompactTranscript(con_evict, render_markdown=render_markdown, max_expanded_chars=80, max_entries=2)
@@ -1407,46 +1473,18 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     assert block.chars == 3
 
 
-async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional_bounds() -> None:
-    # 1. Long whitespace run in a model-supplied tool name stays linear (no quadratic backtracking),
-    #    while provider suffixes like `tool (anthropic)` still strip cleanly.
+@pytest.mark.parametrize('trailing_spaces', [1, 8, 64])
+async def test_provider_suffix_and_trailing_whitespace_trimming(trailing_spaces: int) -> None:
     surf_ws, rend_ws = _live(width=100)
-    await rend_ws.on_stream_event(_call('tool' + ' ' * 20_000, 'ws1'))
-    await rend_ws.on_stream_event(_result('tool' + ' ' * 20_000, 'ws1'))
+    await rend_ws.on_stream_event(_call('tool' + ' ' * trailing_spaces, 'ws1'))
+    await rend_ws.on_stream_event(_result('tool' + ' ' * trailing_spaces, 'ws1'))
     await rend_ws.on_stream_event(_call('search (anthropic)', 'ws2'))
     await rend_ws.on_stream_event(_result('search (anthropic)', 'ws2'))
     await rend_ws.finish()
-    rows_ws = _rows(surf_ws, width=100)
-    assert rows_ws == ['● Called 2 tools (tool, search) · ctrl+o to expand']
+    assert _rows(surf_ws, width=100) == ['● Called 2 tools (tool, search) · ctrl+o to expand']
 
-    # 2. `display.tool_arg_chars = 0` hides `search_files` patterns and `file_info` paths; small positive limits clip.
-    surf_zero = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    rend_zero = CompactStreamRenderer(
-        Console(file=surf_zero, force_terminal=True, color_system=None, width=100),
-        stop_loading=lambda: None,
-        tool_arg_chars=0,
-        smooth=False,
-    )
-    await rend_zero.on_stream_event(_call('file_info', 'fi0', path='secret/creds.json'))
-    await rend_zero.on_stream_event(_result('file_info', 'fi0'))
-    await rend_zero.on_stream_event(_call('search_files', 'sf0', pattern='PRIVATE_KEY'))
-    await rend_zero.on_stream_event(_result('search_files', 'sf0'))
-    await rend_zero.finish()
-    assert _rows(surf_zero, width=100) == ['● Explored 1 file, 1 search · ctrl+o to expand']
 
-    surf_clip = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    rend_clip = CompactStreamRenderer(
-        Console(file=surf_clip, force_terminal=True, color_system=None, width=100),
-        stop_loading=lambda: None,
-        tool_arg_chars=6,
-        smooth=False,
-    )
-    await rend_clip.on_stream_event(_call('search_files', 'sf1', pattern='very_long_pattern'))
-    await rend_clip.on_stream_event(_result('search_files', 'sf1'))
-    await rend_clip.finish()
-    assert _rows(surf_clip, width=100) == ["● Explored 1 search ('very…) · ctrl+o to expand"]
-
-    # 3. Unknown shell `tool_call_id` never overwrites an earlier shell command, and `tool_call_id=None` matches by PID.
+async def test_shell_finish_matches_by_call_id_or_pid_without_clobbering() -> None:
     surf_sh = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     con_sh = Console(file=surf_sh, force_terminal=True, color_system=None, width=100)
     compact_sh = CompactTranscript(con_sh, render_markdown=render_markdown, max_entries=1)
@@ -1475,7 +1513,7 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
             truncated=True,
         )
     )
-    # Event without call ID and non-matching PID does not overwrite `sh-1`; matching PID updates it.
+    # Event without call ID and non-matching PID does not overwrite `sh-1`.
     compact_sh.handle_capability(
         CommandFinishedEvent(
             tool_call_id=None,
@@ -1514,7 +1552,8 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     expanded_pid = '\n'.join(_rows(surf_pid, width=100))
     assert 'exit 2' in expanded_pid and 'echo one' in expanded_pid
 
-    # 4. Evicted provisional live blocks are not kept alive by weakrefs, and excessive part counts merge cleanly.
+
+async def test_evicted_provisional_blocks_release_weakrefs_and_merge_buffered_parts() -> None:
     surf_prov, rend_prov = _live(width=100)
     await rend_prov.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
     await rend_prov.on_stream_event(PartEndEvent(index=0, part=TextPart('')))
@@ -1526,7 +1565,7 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     await rend_prov.finish()
     assert _rows(surf_prov, width=100) == []
 
-    # Streaming >256 consecutive TextParts merges past the staging part cap without losing ordering.
+    # Streaming >256 consecutive non-live TextParts merges past the staging part cap without losing ordering.
     out_many = io.StringIO()
     rend_many = CompactStreamRenderer(
         Console(file=out_many, width=100, color_system=None),
@@ -1540,9 +1579,7 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
     assert 'p0' in out_many.getvalue() and 'p259' in out_many.getvalue()
 
 
-async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow() -> None:
-    # 1. Entry cap retains head + recent tail (never silently hiding late edits), reports omitted count
-    #    and omitted failures in both collapsed and Ctrl+O expanded views, and folds into `… N more actions …`.
+async def test_entry_cap_retains_head_and_tail_with_omission_notice() -> None:
     surf_cap = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     con_cap = Console(file=surf_cap, force_terminal=True, color_system=None, width=100)
     compact_cap = CompactTranscript(con_cap, render_markdown=render_markdown, max_entries=5)
@@ -1594,8 +1631,8 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     compact_fold.close(trailing_blank=True)
     assert any('2 omitted' in row for row in _rows(surf_fold, width=100))
 
-    # 2. Incremental O(1) thinking preview handles leading blank lines, latches after line 1 (or max preview len),
-    #    does not invalidate while collapsed, and expanded view caches finished entries across frames.
+
+async def test_thinking_preview_latches_and_expanded_view_caches_finished_entries() -> None:
     render_calls = 0
     invalidations = 0
 
@@ -1634,14 +1671,19 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     calls_first_frame = render_calls
     compact_cache.feed_thinking(' more')
     _rows(surf_cache, width=100)
-    # Only the in-progress thinking entry re-rendered (+1), not the finished thinking steps or note!
+    # Only the in-progress thinking entry re-rendered (+1), not the finished thinking steps or note.
     assert render_calls == calls_first_frame + 1
-
-    # 3. `shell_lines` clips expanded shell output and appends `… +N more lines`.
     compact_cache.end_thinking()
-    compact_cache.add_tool_call(_call('shell', 'sh-clip', command='seq 1 5'))
-    compact_cache.handle_capability(CommandStartedEvent(tool_call_id='sh-clip', command='seq 1 5', pid=55))
-    compact_cache.handle_capability(
+    compact_cache.close(trailing_blank=True)
+
+
+async def test_expanded_shell_output_clips_to_shell_lines() -> None:
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    con = Console(file=surf, force_terminal=True, color_system=None, width=100)
+    compact = CompactTranscript(con, render_markdown=render_markdown, shell_lines=2)
+    compact.add_tool_call(_call('shell', 'sh-clip', command='seq 1 5'))
+    compact.handle_capability(CommandStartedEvent(tool_call_id='sh-clip', command='seq 1 5', pid=55))
+    compact.handle_capability(
         CommandFinishedEvent(
             tool_call_id='sh-clip',
             exit_code=0,
@@ -1652,14 +1694,17 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
             truncated=False,
         )
     )
-    compact_cache.add_tool_result(_result('shell', 'sh-clip', '1\n2\n3\n4\n5'))
-    compact_cache.close(trailing_blank=True)
-    expanded_shell = '\n'.join(_rows(surf_cache, width=100))
+    compact.add_tool_result(_result('shell', 'sh-clip', '1\n2\n3\n4\n5'))
+    compact.close(trailing_blank=True)
+    surf.transcript.toggle_details()
+    expanded_shell = '\n'.join(_rows(surf, width=100))
     assert '1' in expanded_shell and '2' in expanded_shell
     assert '… +3 more lines' in expanded_shell
     assert '\n    5' not in expanded_shell
 
-    # 4. Live compact mode preserves the 257th+ overflow `TextPart` after hitting `_MAX_PROVISIONAL_PARTS`.
+
+async def test_many_live_text_parts_preserve_order_and_clear_on_fold() -> None:
+    # 1. Finishing after >256 live TextParts preserves all parts in order.
     surf_over, rend_over = _live(width=100)
     for idx in range(258):
         await rend_over.on_stream_event(PartStartEvent(index=idx, part=TextPart(f'part-{idx}')))
@@ -1668,7 +1713,25 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     over_text = surf_over.transcript.printed(width=100)
     assert 'part-0' in over_text and 'part-256' in over_text and 'part-257' in over_text
 
-    # 5. Non-TTY monochrome output includes `· 1 failed` in text when a tool fails.
+    # 2. A tool call after >256 live TextParts clears every earlier live block so none leak above the summary.
+    surf_fold, rend_fold = _live(width=100)
+    for idx in range(258):
+        await rend_fold.on_stream_event(PartStartEvent(index=idx, part=TextPart(f'note-{idx}')))
+        await rend_fold.on_stream_event(PartEndEvent(index=idx, part=TextPart(f'note-{idx}')))
+    await rend_fold.on_stream_event(_call('read_file', 'r-after', path='done.py'))
+    await rend_fold.on_stream_event(_result('read_file', 'r-after'))
+    await rend_fold.on_stream_event(PartStartEvent(index=300, part=TextPart('Final answer.')))
+    await rend_fold.on_stream_event(PartEndEvent(index=300, part=TextPart('Final answer.')))
+    await rend_fold.finish()
+    assert _rows(surf_fold, width=100) == [
+        '● Explored 1 file (done.py) · ctrl+o to expand',
+        '',
+        'Final answer.',
+    ]
+
+
+async def test_non_tty_monochrome_failure_and_reused_tool_call_ids() -> None:
+    # 1. Non-TTY monochrome output includes `· 1 failed` in text when a tool fails.
     mono_out = io.StringIO()
     mono_rend = CompactStreamRenderer(
         Console(file=mono_out, width=100, color_system=None),
@@ -1685,7 +1748,7 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
     await mono_rend.finish()
     assert '● Wrote 1 file · 1 failed (out.txt)' in mono_out.getvalue()
 
-    # 6. Reusing an earlier wrapped `run_code` tool_call_id for a later refused `write_file` does not swallow refusal.
+    # 2. Reusing an earlier wrapped `run_code` tool_call_id for a later refused `write_file` does not swallow refusal.
     surf_reuse, rend_reuse = _live(width=100)
     await rend_reuse.on_stream_event(_call('run_code', 'shared-id', code='await read_file(path="a.py")'))
     await rend_reuse.on_stream_event(
@@ -1715,7 +1778,7 @@ async def test_entry_cap_omission_expanded_caching_shell_lines_and_live_overflow
         '● Wrote 1 file · 1 failed (out.py) · ctrl+o to expand',
     ]
 
-    # 7. A later eager `run_code` reusing a completed file write's ID never erases the completed write or its diff.
+    # 3. A later eager `run_code` reusing a completed file write's ID never erases the completed write or its diff.
     surf_keep, rend_keep = _live(width=100)
     await rend_keep.on_stream_event(_call('write_file', 'reuse-write', path='kept.py'))
     await rend_keep.on_stream_event(

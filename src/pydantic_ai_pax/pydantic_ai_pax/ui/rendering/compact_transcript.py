@@ -880,6 +880,7 @@ class CompactTranscript:
         if tracked is None:
             return
         entry = tracked.entry
+        entry.done = True
         entry.rendered_cache = None
         entry.shell_finished = True
         entry.shell_exit_code = event.exit_code
@@ -896,6 +897,7 @@ class CompactTranscript:
     def _file_edited(self, event: FileEditedEvent) -> None:
         tracked = self._ensure_file_entry(event.tool_call_id, op='edit', path=event.path)
         diff = self._bound_text(tracked.state, event.diff)
+        tracked.entry.done = True
         tracked.entry.diff = diff
         tracked.entry.diff_truncated = event.truncated or len(diff) < len(event.diff)
         tracked.entry.rendered_cache = None
@@ -903,12 +905,13 @@ class CompactTranscript:
 
     def _file_written(self, event: FileWrittenEvent) -> None:
         tracked = self._ensure_file_entry(event.tool_call_id, op='write', path=event.path)
+        tracked.entry.done = True
         if (request := self._file_changes.take_write(event)) is not None:
             diff = self._bound_text(tracked.state, request.diff)
             tracked.entry.diff = diff
             tracked.entry.diff_truncated = request.truncated or len(diff) < len(request.diff)
-            tracked.entry.rendered_cache = None
-            self._touch_block(tracked.state)
+        tracked.entry.rendered_cache = None
+        self._touch_block(tracked.state)
 
     def _ensure_file_entry(self, call_id: str | None, *, op: Literal['edit', 'write'], path: str) -> _TrackedCall:
         preview = _basename(path)[:_MAX_PREVIEW_CHARS]
@@ -928,6 +931,17 @@ class CompactTranscript:
                 entry.rendered_cache = None
                 tracked.state.overhead_chars += len(preview) + len(file_path)
             return tracked
+        if call_id is None:
+            for existing in reversed(self._state.entries):
+                if (
+                    isinstance(existing, _ToolEntry)
+                    and existing.tool_call_id is None
+                    and existing.kind == 'file_change'
+                    and existing.file_path == file_path
+                    and existing.file_op == op
+                    and not existing.done
+                ):
+                    return _TrackedCall(entry=existing, state=self._state)
         entry = _ToolEntry(
             tool_call_id=call_id,
             tool_name='write_file' if op == 'write' else 'edit_file',

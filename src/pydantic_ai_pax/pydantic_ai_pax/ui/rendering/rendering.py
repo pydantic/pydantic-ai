@@ -477,8 +477,28 @@ class StreamRenderer:
         self._index: int | None = None
         self.rendered_text = False
 
+    def _before_event(self) -> None:
+        """Hook called at the start of every stream event before dispatch."""
+
+    def _owns_delta(self, index: int) -> bool:
+        """Whether a `PartDeltaEvent` for `index` belongs to the open part."""
+        return index == self._index
+
+    async def _end_non_text_part(self) -> None:
+        """Finalize open text or thinking when a non-text part starts."""
+        await self._drain()
+
+    async def _end_part(self, index: int) -> None:
+        """Finalize the open part if `index` matches it."""
+        if index == self._index:
+            await self._drain()
+
+    async def _before_plugin_renderable(self, event: AgentStreamEvent) -> None:
+        """Hook called right before a plugin-rendered event prints."""
+
     async def on_stream_event(self, event: AgentStreamEvent) -> None:
         """Bind this callback to `Session.on_stream_event`."""
+        self._before_event()
         if self._markdown is not None and self.console.file is not self._output:
             await self._follow_console(self._markdown)
         if await self._render_sandbox_call(event):
@@ -492,12 +512,12 @@ class StreamRenderer:
         match event:
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
                 await self._stream_part(event.index, event.part)
-            case PartDeltaEvent() if event.index == self._index:
+            case PartDeltaEvent() if self._owns_delta(event.index):
                 self._feed_delta(event)
             case PartStartEvent():
-                await self._drain()
-            case PartEndEvent() if event.index == self._index:
-                await self._drain()
+                await self._end_non_text_part()
+            case PartEndEvent():
+                await self._end_part(event.index)
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
             case _:
@@ -609,6 +629,7 @@ class StreamRenderer:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
+                await self._before_plugin_renderable(event)
                 await self.print_renderable(renderable)
                 return True
         return False
@@ -686,6 +707,15 @@ class StreamRenderer:
         assert self._markdown is not None
         self._markdown.line(line)
 
+    async def _finish_for_echo(self) -> None:
+        await self.finish()
+
+    def _resume_after_echo(self, *, index: int | None, thinking: bool, continuation: tuple[Parser, str] | None) -> None:
+        if index is not None:
+            self._index = index
+            self._thinking = thinking
+            self._start_part(continuation)
+
     async def echo_prompt(self, text: str) -> None:
         """Print a steering prompt between streamed chunks without ending the active part."""
         index, thinking = self._index, self._thinking
@@ -693,12 +723,9 @@ class StreamRenderer:
             self._line(self._buffer)
             self._buffer = ''
         continuation = self._markdown.continuation() if self._markdown is not None else None
-        await self.finish()
+        await self._finish_for_echo()
         print_prompt(self.console, text)
-        if index is not None:
-            self._index = index
-            self._thinking = thinking
-            self._start_part(continuation)
+        self._resume_after_echo(index=index, thinking=thinking, continuation=continuation)
 
     async def finish(self) -> None:
         """Drain rendered Markdown and end any tool-call group before a plugin rendering, a widget, or the prompt appears."""

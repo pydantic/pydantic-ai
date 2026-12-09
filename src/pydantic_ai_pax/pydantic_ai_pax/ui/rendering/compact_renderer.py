@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import anyio
 from rich.console import Console, RenderableType
+from termflow import Parser
 
 from pydantic_ai import (
     AgentStreamEvent,
@@ -16,7 +17,6 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
-    PartEndEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
@@ -28,8 +28,7 @@ from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, Sandb
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
-from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
-from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, StreamRenderer, print_prompt, render_markdown
+from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, StreamRenderer, render_markdown
 from pydantic_ai_pax.ui.rendering.tool_output import color_system
 
 _MAX_PROVISIONAL_CHARS = 4_000_000
@@ -89,38 +88,29 @@ class CompactStreamRenderer(StreamRenderer):
             render_markdown=render_markdown,
         )
         self._compact_thinking_index: int | None = None
+        self._steered_thinking: int | None = None
         self._provisional_texts: list[_ProvisionalText] = []
         self._provisional_chars = 0
 
-    async def on_stream_event(self, event: AgentStreamEvent) -> None:
-        """Bind this callback to `Session.on_stream_event`."""
+    def _before_event(self) -> None:
         self._compact.follow_console()
-        if self._markdown is not None and self.console.file is not self._output:
-            await self._follow_console(self._markdown)
-        if await self._render_sandbox_call(event):
-            return
-        if await self._render_with_plugins(event):
-            self._open_plugin_rendered_part(event)
-            return
-        if isinstance(event, CapabilityEvent) and await self._render_capability(event):
-            return
-        event = native_stream_event(event) or event
-        match event:
-            case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
-                await self._stream_part(event.index, event.part)
-            case PartDeltaEvent() if event.index == self._index or event.index == self._compact_thinking_index:
-                self._feed_delta(event)
-            case PartStartEvent():
-                self._end_compact_thinking()
-                await self._drain()
-            case PartEndEvent() if event.index == self._compact_thinking_index:
-                self._end_compact_thinking()
-            case PartEndEvent() if event.index == self._index:
-                await self._drain()
-            case FunctionToolCallEvent() | FunctionToolResultEvent():
-                await self._render_tool(event)
-            case _:
-                pass
+
+    def _owns_delta(self, index: int) -> bool:
+        return index == self._index or index == self._compact_thinking_index
+
+    async def _end_non_text_part(self) -> None:
+        self._end_compact_thinking()
+        await self._drain()
+
+    async def _end_part(self, index: int) -> None:
+        if index == self._compact_thinking_index:
+            self._end_compact_thinking()
+        elif index == self._index:
+            await self._drain()
+
+    async def _before_plugin_renderable(self, event: AgentStreamEvent) -> None:
+        if not (isinstance(event, PartStartEvent) and isinstance(event.part, TextPart)):
+            await self._fold_provisional_text()
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -213,16 +203,6 @@ class CompactStreamRenderer(StreamRenderer):
         """Drain active text before a full-screen widget borrows the screen without dropping in-flight compact state."""
         await self._drain()
 
-    async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
-        for renderer in self._renderers:
-            renderable = renderer(event)
-            if renderable is not None:
-                if not (isinstance(event, PartStartEvent) and isinstance(event.part, TextPart)):
-                    await self._fold_provisional_text()
-                await self.print_renderable(renderable)
-                return True
-        return False
-
     async def _follow_console(self, markdown: MarkdownPipeline) -> None:
         """Move an open provisional text part to the console's new output without losing its buffered text."""
         index, thinking, buffer = self._index, self._thinking, self._buffer
@@ -242,19 +222,17 @@ class CompactStreamRenderer(StreamRenderer):
         else:
             self._append_provisional(buffer)
 
-    async def echo_prompt(self, text: str) -> None:
-        """Print a steering prompt between streamed chunks while preserving in-flight compact correlation."""
-        index, compact_thinking = self._index, self._compact_thinking_index
-        if self._buffer:
-            self._line(self._buffer)
-            self._buffer = ''
-        continuation = self._markdown.continuation() if self._markdown is not None else None
+    async def _finish_for_echo(self) -> None:
+        self._steered_thinking = self._compact_thinking_index
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=True)
-        print_prompt(self.console, text)
-        if compact_thinking is not None:
-            self._compact_thinking_index = compact_thinking
+
+    def _resume_after_echo(self, *, index: int | None, thinking: bool, continuation: tuple[Parser, str] | None) -> None:
+        del thinking
+        if self._steered_thinking is not None:
+            self._compact_thinking_index = self._steered_thinking
+            self._steered_thinking = None
             self._compact.start_thinking('')
         elif index is not None:
             self._index, self._thinking = index, False
@@ -275,7 +253,7 @@ class CompactStreamRenderer(StreamRenderer):
         self.console.file.flush()
 
     async def abort(self) -> None:
-        """Freeze partial output on cancellation and close the compact process block."""
+        """Freeze partial output on cancellation and flush the compact process block and any buffered reply."""
         self._end_compact_thinking()
         if self._block is not None:
             self._block.abort()
@@ -283,8 +261,7 @@ class CompactStreamRenderer(StreamRenderer):
         self._reset()
         if writer is not None:
             writer.abort()
-        self._compact.close(trailing_blank=True)
-        self._clear_provisional()
+        self._flush_compact_segment(break_only=False)
         await anyio.sleep(0)
 
     def _end_compact_thinking(self) -> None:
@@ -310,12 +287,14 @@ class CompactStreamRenderer(StreamRenderer):
 
     def _append_provisional(self, text: str, *, block: MarkdownBlock | None = None) -> None:
         kept = self._bound_provisional(text, live=block is not None)
-        if len(self._provisional_texts) >= _MAX_PROVISIONAL_PARTS:
-            if block is None and self._provisional_texts[-1].block_ref is None:
-                self._provisional_texts[-1].text += kept
-                self._provisional_texts[-1].has_text = self._provisional_texts[-1].has_text or bool(text)
-                return
-            self._provisional_texts.pop(0)
+        if (
+            block is None
+            and len(self._provisional_texts) >= _MAX_PROVISIONAL_PARTS
+            and self._provisional_texts[-1].block_ref is None
+        ):
+            self._provisional_texts[-1].text += kept
+            self._provisional_texts[-1].has_text = self._provisional_texts[-1].has_text or bool(text)
+            return
         self._provisional_texts.append(
             _ProvisionalText(
                 text=kept,
