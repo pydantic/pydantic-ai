@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -14,7 +15,7 @@ from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.direct import model_request_batch
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
-from pydantic_ai.models.batch import Batch, BatchRequest
+from pydantic_ai.models.batch import Batch, BatchRequest, BatchResult
 from pydantic_ai.settings import ModelSettings
 from tests.batch_vcr_utils import batch_poll_interval, wait_for_batch
 from tests.conftest import IsStr, RequestCapture, try_import
@@ -250,3 +251,25 @@ async def test_gemini_batch_usage_has_thinking_and_cached_tokens(
     # On Gemini 2.5, the cache discount replaces the batch discount for cached tokens rather than adding to it.
     assert _batch_priced(first)
     assert second.cost().total_price < _standard_price(second)
+
+
+@pytest.mark.parametrize(
+    'usage_metadata',
+    [
+        {'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_STANDARD'},
+        {'promptTokenCount': 6, 'serviceTier': 'standard'},
+        {'promptTokenCount': 6},
+        None,
+    ],
+)
+def test_gemini_batch_decode_service_tier_spellings(usage_metadata: dict[str, object] | None) -> None:
+    """The batch output file's `SERVICE_TIER_<NAME>` spelling decodes without google-genai's `ServiceTier` warning."""
+    model = GoogleModel(MODEL_NAME, provider=GoogleProvider(api_key='unused'))
+    body: dict[str, object] = {
+        'candidates': [{'content': {'parts': [{'text': 'OK'}], 'role': 'model'}, 'finishReason': 'STOP', 'index': 0}],
+        'modelVersion': MODEL_NAME,
+    }
+    if usage_metadata is not None:
+        body['usageMetadata'] = usage_metadata
+    result = BatchResult(custom_id='one', status='succeeded', body=json.dumps(body))
+    assert model.batch_decode(result, _request('one')).text == 'OK'
