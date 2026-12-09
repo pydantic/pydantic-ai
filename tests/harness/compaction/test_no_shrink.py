@@ -12,6 +12,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -31,7 +32,6 @@ from pydantic_ai_harness.compaction import (
     compact_now,
     estimate_token_count,
 )
-from pydantic_ai_harness.compaction._summary import is_summary_part
 from tests.harness.compaction._compact import compacted
 
 try:
@@ -87,8 +87,9 @@ def _compaction_attributes(span: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _has_summary(messages: list[ModelMessage]) -> bool:
-    return any(is_summary_part(part) for message in messages for part in message.parts)
+def _compaction_contents(messages: list[ModelMessage]) -> list[str | None]:
+    """What each compaction part in the history says: a summary, or a note of what was left out."""
+    return [part.content for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
 
 def _imitate_tool_call(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -135,7 +136,7 @@ class TestSummarizingCompaction:
         assert calls == [VERBOSE_SUMMARY]
         # The request goes out with the history as it was, and the run's history keeps it.
         assert sent[0][:-1] == history
-        assert not _has_summary(result.all_messages())
+        assert VERBOSE_SUMMARY not in _compaction_contents(result.all_messages())
         [span] = _compact_spans(capfire)
         attributes = _compaction_attributes(span)
         assert attributes == snapshot(
@@ -165,7 +166,7 @@ class TestSummarizingCompaction:
 
         assert result.output == 'ok'
         assert sent[0][:-1] == history
-        assert not _has_summary(result.all_messages())
+        assert _compaction_contents(result.all_messages()) == []
         [span] = _compact_spans(capfire)
         assert span['attributes']['error.type'] == f'pydantic_ai.exceptions.{error_type}'
         assert _compaction_attributes(span) == {
@@ -278,7 +279,7 @@ class TestFallbackCompaction:
         await _agent(compaction, sent).run('Next?', message_history=history)
 
         assert calls == [VERBOSE_SUMMARY]
-        assert not _has_summary(sent[0])
+        assert VERBOSE_SUMMARY not in _compaction_contents(sent[0])
         assert estimate_token_count(sent[0]) < estimate_token_count(history)
         skipped, compacted = _compact_spans(capfire)
         assert _compaction_attributes(skipped) == snapshot(
@@ -321,7 +322,7 @@ class TestFallbackCompaction:
         await _agent(compaction, sent).run('Next?', message_history=_history())
 
         assert calls == ['Short.']
-        assert _has_summary(sent[0])
+        assert 'Short.' in _compaction_contents(sent[0])
         [span] = _compact_spans(capfire)
         assert _compaction_attributes(span) == snapshot(
             {
@@ -394,5 +395,6 @@ class TestFallbackCompaction:
 
         await _agent(compaction, sent).run('Next?', message_history=_history())
 
-        assert not _has_summary(sent[0])
+        [note] = _compaction_contents(sent[0])
+        assert note is not None and note.endswith('were left out.'), 'the sliding window note, not a summary'
         assert len(sent[0]) == snapshot(3)

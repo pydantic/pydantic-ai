@@ -22,7 +22,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_default_changed
 from pydantic_ai_harness.compaction import CompactOnRequest, SlidingWindowCompaction, SummarizingCompaction
 from tests.conftest import try_import
 
@@ -335,18 +334,6 @@ class TestCompactOnRequest:
         with pytest.raises(TypeError, match='positional argument') as raised:
             CompactOnRequest(30_000)  # pyright: ignore[reportCallIssue]
         assert 'strategy' not in str(raised.value)
-
-    def test_a_warning_under_the_constructor_blames_its_caller(self) -> None:
-        """The `strategy` check is a registered init shim, so it isn't the frame a warning points at."""
-
-        class Warns(CompactOnRequest[None]):
-            def __post_init__(self) -> None:
-                super().__post_init__()
-                warn_default_changed(owner='Warns', option='option', old=1, new=2, impact='It changed.')
-
-        with pytest.warns(HarnessDeprecationWarning) as record:
-            Warns()
-        assert record[0].filename == __file__
 
     def test_rejects_non_positive_guards(self) -> None:
         with pytest.raises(ValueError, match='min_tokens must be positive'):

@@ -87,7 +87,7 @@ def _ctx(model: Any = None) -> Any:
 
     @dataclasses.dataclass
     class _FakeCtx:
-        model: Any = None
+        model: Model | _FakeModel | None = None
         usage: RunUsage = dataclasses.field(default_factory=RunUsage)
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
@@ -693,13 +693,13 @@ class TestReportContextUsage:
 
 
 @dataclasses.dataclass
-class _Recording(AbstractCapability[Any]):
+class _Recording(AbstractCapability[None]):
     """A handler keeping the last two messages after a note, recording the context and request it was handed."""
 
-    contexts: list[RunContext[Any]] = dataclasses.field(default_factory=list[RunContext[Any]])
+    contexts: list[RunContext[None]] = dataclasses.field(default_factory=list[RunContext[None]])
     requests: list[CompactionRequest] = dataclasses.field(default_factory=list[CompactionRequest])
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.contexts.append(ctx)
         self.requests.append(request)
         part = CompactionPart(content='Earlier messages were left out.')
@@ -720,11 +720,6 @@ def _summarizer(prompts: list[str] | None = None, summary: str = 'the summary') 
 
 class TestCompactNow:
     """`compact_now` compacts with one strategy on a throwaway agent, as a `/compact` command does."""
-
-    @pytest.fixture
-    def anyio_backend(self) -> str:
-        # These run a real agent; trio hits a TestModel event-loop quirk in core unrelated to compaction.
-        return 'asyncio'
 
     async def test_runs_a_manual_compaction_without_an_agent_run(self):
         strategy = _Recording()
@@ -837,10 +832,6 @@ class TestCompactNow:
 class TestManualCompactionSemantics:
     """`compact_now` asks for a compaction by hand: the strategy runs, and its summary failures surface."""
 
-    @pytest.fixture
-    def anyio_backend(self) -> str:
-        return 'asyncio'
-
     async def test_a_strategy_runs_whatever_the_size(self):
         history = _history(3, filler='x' * 40)
 
@@ -872,10 +863,6 @@ class TestManualCompactionSemantics:
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 class TestCompactNowSpan:
     """An out-of-run compaction emits the same span the in-run path does."""
-
-    @pytest.fixture
-    def anyio_backend(self) -> str:
-        return 'asyncio'
 
     def _spans(self, capfire: CaptureLogfire) -> list[dict[str, Any]]:
         return [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']

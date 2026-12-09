@@ -7,6 +7,7 @@ import importlib
 import warnings
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 
 import pytest
 from inline_snapshot import snapshot
@@ -36,6 +37,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
     CompactOnRequest,
@@ -47,7 +49,6 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
-from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
@@ -592,19 +593,18 @@ class TestTargetWindow:
         assert [record.handler for record in result.compactions] == ['tiered']
 
     @pytest.mark.parametrize(('recorded', 'compacts'), [(None, False), (1_000, True)])
-    async def test_the_fallback_window_threshold_reads_the_recorded_window_first(
-        self, recorded: int | None, compacts: bool
+    async def test_coders_threshold_reads_the_recorded_window_first(
+        self, tmp_path: Path, recorded: int | None, compacts: bool
     ) -> None:
         """A replay whose model no longer reports a window decides with the recorded one, not the 200k fallback."""
         history = _tool_turns(4)
         response = history[-1]
         assert isinstance(response, ModelResponse)
-        model = TestModel()
+        model = FunctionModel(lambda messages, info: _reply('done'), model_name='windowless')
         assert model.context_window is None
         response.model_name = model.model_name
         mark_context_window(response, model.model_name, recorded)
-        agent = Agent(
-            model, capabilities=[FallbackWindowThreshold(fraction=0.7), SlidingWindowCompaction(keep_messages=2)]
-        )
+        agent = Agent(model, capabilities=[Coder(working_dir=tmp_path, repo_context=False, sub_agents=False)])
         result = await agent.run('next', message_history=history)
-        assert [record.handler for record in result.compactions] == (['sliding_window'] if compacts else [])
+        # Coder's threshold compacts with its own `ClearToolResults`, past 70% of the recorded 1,000 tokens.
+        assert [record.handler for record in result.compactions] == (['clear_tool_results'] if compacts else [])

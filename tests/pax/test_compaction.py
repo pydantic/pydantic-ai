@@ -22,6 +22,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai import Agent, ModelHTTPError, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    AgentCapability,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
@@ -58,8 +59,6 @@ from pydantic_ai_harness.compaction import (
     estimate_message_tokens,
     resolve_context_window,
 )
-from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
-from pydantic_ai_harness.compaction._summary import is_summary_part
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
@@ -97,6 +96,7 @@ from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.compaction_triggers import compacts_past_share
 from tests.pax.decision_models import (
     NAME,
     BrokenDecisionModel,
@@ -272,9 +272,7 @@ async def test_compact_counts_tokens_the_provider_reported() -> None:
     assert notice == 'Compacted 13 messages down to 5; about 39,999 of 59,002 tokens saved.'
     summary, *tail = transcript.messages
     assert isinstance(summary.parts[0], CompactionPart)
-    assert [message.parts for message in tail] == [message.parts for message in history[-4:]], (
-        'at least the last 15,000 reported tokens are kept verbatim'
-    )
+    assert tail == history[-4:], 'at least the last 15,000 reported tokens are kept verbatim'
 
 
 def cleared_tool_results(input_tokens: int) -> list[ModelMessage]:
@@ -338,11 +336,20 @@ async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None
     assert compacted.attributes['compaction.reason'] == 'manual'
 
 
+def _has_summary(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the history holds a summary: a compaction part other than a note of what was left out."""
+    return any(
+        isinstance(part, CompactionPart) and not (part.content or '').endswith('were left out.')
+        for message in messages
+        for part in message.parts
+    )
+
+
 def assert_truncated_without_a_summary(transcript: Transcript) -> None:
     note, request, response = transcript.messages
     assert isinstance(note, ModelRequest) and isinstance(request, ModelRequest) and isinstance(response, ModelResponse)
     [note_part] = note.parts
-    assert isinstance(note_part, CompactionPart) and not is_summary_part(note_part)
+    assert isinstance(note_part, CompactionPart)
     assert note_part.content.endswith('were left out.'), 'a note of what was dropped, not a summary'
     assert all(isinstance(part, UserPromptPart) for part in request.parts)
 
@@ -399,7 +406,7 @@ async def test_automatic_compaction_truncates_when_the_summary_fails() -> None:
         for message in session.messages
         for part in message.parts
     )
-    assert not any(is_summary_part(part) for message in session.messages for part in message.parts)
+    assert not _has_summary(session.messages)
 
 
 async def test_compact_raises_when_the_summary_fails() -> None:
@@ -474,13 +481,13 @@ async def test_threshold_measures_the_window_or_200k(
 
 
 @pytest.mark.parametrize(('strategy', 'strategies'), [('summarization', 2), ('truncation', 1)])
-def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, strategies: int) -> None:
+async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, strategies: int) -> None:
     """Unset, it compacts at 85% and keeps the last 50,000 tokens; set, it uses the chosen values."""
     default = CompactionSettings.model_validate({'strategy': strategy})
-    assert build_threshold(default) == FallbackWindowThreshold(fraction=0.85)
+    assert await compacts_past_share(build_threshold(default), 0.85)
     assert protected_tails(build_chain(default)) == [50_000] * strategies
     chosen = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'protected_tokens': 0})
-    assert build_threshold(chosen) == FallbackWindowThreshold(fraction=0.6)
+    assert await compacts_past_share(build_threshold(chosen), 0.6)
     assert protected_tails(build_chain(chosen)) == [0] * strategies
     tokens = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'threshold_tokens': 120_000})
     assert build_threshold(tokens) == CompactionThreshold(tokens=120_000), 'a token count replaces the fraction'
@@ -545,9 +552,7 @@ async def test_direct_fallback_capability_compacts_before_gauging(strategy: str)
         for message in session.messages
         for part in message.parts
     )
-    assert any(is_summary_part(part) for message in session.messages for part in message.parts) == (
-        strategy == 'summarization'
-    )
+    assert _has_summary(session.messages) == (strategy == 'summarization')
     assert not plugin.host.status.context_alert, 'the gauge measures the compacted request'
     assert plugin.host.status.context_tokens is not None and plugin.host.status.context_tokens < 850
     assert plugin.host.status.context_window == 1000
@@ -906,7 +911,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         await plugins.load_all()
         assert [entry.state for entry in plugins.entries()] == ['enabled, loaded', 'enabled, loaded']
         before = plugins.entries()[1].loaded
-        assert before is not None and before.capabilities[0] == FallbackWindowThreshold(fraction=0.85)
+        assert before is not None and await compacts_past_share(before.capabilities[0], 0.85)
         assert isinstance(before.capabilities[1], FallbackCompaction)
         assert isinstance(before.plugin, CompactionPlugin) and protected_tails(before.plugin.chain) == [50_000, 50_000]
 
@@ -918,7 +923,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         assert await plugins.configure('compaction') == 'saved'
         after = plugins.entries()[1].loaded
         assert after is not None and after is not before
-        assert after.capabilities[0] == FallbackWindowThreshold(fraction=0.6)
+        assert await compacts_past_share(after.capabilities[0], 0.6)
         assert isinstance(after.capabilities[1], FallbackCompaction)
         assert isinstance(after.plugin, CompactionPlugin) and protected_tails(after.plugin.chain) == [1000, 1000]
         assert store.plugins()[0].settings == {'threshold': 0.6, 'protected_tokens': 1000}
@@ -939,10 +944,9 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         builtin=(compaction,),
     )
 
-    def threshold() -> CompactionThreshold | FallbackWindowThreshold:
+    def threshold() -> AgentCapability[None]:
         loaded = plugins.entries()[0].loaded
         assert loaded is not None
-        assert isinstance(loaded.capabilities[0], CompactionThreshold | FallbackWindowThreshold)
         return loaded.capabilities[0]
 
     try:
@@ -970,7 +974,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         assert await commands.execute_async('/auto-compact 70%') == (
             'Auto-compaction now runs above 70% of the context window.'
         )
-        assert threshold() == FallbackWindowThreshold(fraction=0.7)
+        assert await compacts_past_share(threshold(), 0.7)
         assert store.plugins()[0].settings == {'threshold': 0.7}
         assert await commands.execute_async('/auto-compact 85%') == (
             'Auto-compaction now runs above 85% of the context window.'
@@ -983,7 +987,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         assert await commands.execute_async('/auto-compact RESET') == (
             'Auto-compaction now runs above 85% of the context window.'
         )
-        assert threshold() == FallbackWindowThreshold(fraction=0.85)
+        assert await compacts_past_share(threshold(), 0.85)
         assert store.plugins()[0].settings == {}
     finally:
         await plugins.close('exit')
@@ -1037,10 +1041,9 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         builtin=(compaction,),
     )
 
-    def threshold() -> CompactionThreshold | FallbackWindowThreshold:
+    def threshold() -> AgentCapability[None]:
         loaded = plugins.entries()[0].loaded
         assert loaded is not None
-        assert isinstance(loaded.capabilities[0], CompactionThreshold | FallbackWindowThreshold)
         return loaded.capabilities[0]
 
     try:
@@ -1049,7 +1052,7 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert await commands.execute_async('/auto-compact') == 'Saved Compact at.'
         assert script.opened == ['list', 'choice', 'list']
-        assert threshold().fraction == 0.7 and store.plugins()[0].settings == {'threshold': 0.7}
+        assert await compacts_past_share(threshold(), 0.7) and store.plugins()[0].settings == {'threshold': 0.7}
 
         monkeypatch.setattr(dialogs, 'RUNNERS', Script([MenuResult(cancelled=True)], [], []).runners)
         assert await commands.execute_async('/auto-compact') == (
@@ -1613,7 +1616,7 @@ async def test_a_failed_judgment_falls_back_to_the_rest_of_the_chain(strategy: s
     chain = build_chain(settings, judge=judge)
     after = await compact_now(chain, before, model=TestModel(custom_output_text='the gist'))
     assert judge.judged and len(after) < len(before)
-    summarized = any(is_summary_part(part) for message in after for part in message.parts)
+    summarized = _has_summary(after)
     assert summarized == (strategy == 'summarization')
 
 

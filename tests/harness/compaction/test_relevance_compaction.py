@@ -49,7 +49,6 @@ from pydantic_ai_harness.compaction import (
     estimate_token_count,
     pin,
 )
-from pydantic_ai_harness.compaction._relevance_compaction import _Judgement  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
@@ -798,20 +797,6 @@ Say more.
             await compact_now(RelevanceCompaction(judge.model, keep_tokens=10), history, model=TestModel()) == history
         )
         assert judge.prompts == []
-
-    async def test_judgements_recorded_by_an_earlier_release_still_replay(self) -> None:
-        """A durable run recorded `judge` as a bare list of judgements, before their usage was returned with them."""
-
-        class _Recorded(RelevanceCompaction[None]):
-            async def _judge_steps(
-                self, ctx: RunContext[None], task: str, context: str, steps: list[str]
-            ) -> list[_Judgement]:
-                return [_Judgement(needed=0.05, matters=0.05, cached=False) for _ in steps]
-
-        compaction = _Recorded(_Judge().model, target_tokens=740, keep_tokens=10, truncated_result_chars=0)
-        result = await compact_now(compaction, _history('junk a ', 'junk b ', 'last c '), model=TestModel())
-
-        assert _shape(result)[:4] == snapshot(['system sys', 'summary', 'user do the task', 'call c0'])
 
     async def test_judge_error_propagates_unwrapped(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

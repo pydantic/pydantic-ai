@@ -15,7 +15,6 @@ from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import FallbackCompaction
-from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
@@ -52,6 +51,7 @@ from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
+from tests.pax.compaction_triggers import compacts_past_share
 from tests.pax.dialog_script import Pick, ScriptedDialogs, Type
 from tests.pax.test_logfire import Recorder, observability_loader, recorder as recorder
 
@@ -1393,7 +1393,7 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
     threshold, chain, *_ = entry.loaded.capabilities
-    assert threshold == FallbackWindowThreshold(fraction=0.7)
+    assert await compacts_past_share(threshold, 0.7)
     assert isinstance(chain, FallbackCompaction) and chain.background_start == background_start
     assert entry.ignored == (
         None
@@ -1408,9 +1408,9 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 @pytest.mark.parametrize(
     ('stored', 'supported', 'trigger'),
     [
-        ('{"threshold": 0.7}', True, FallbackWindowThreshold(fraction=0.7)),
+        ('{"threshold": 0.7}', True, 0.7),
         ('{"threshold": 0.7, "threshold_tokens": 150000}', True, CompactionThreshold(tokens=150_000)),
-        ('{"threshold": 0.7, "threshold_tokens": 150000}', False, FallbackWindowThreshold(fraction=0.7)),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', False, 0.7),
     ],
     ids=['saved-before-threshold-tokens', 'this-build', 'build-without-threshold-tokens'],
 )
@@ -1419,7 +1419,7 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
     monkeypatch: pytest.MonkeyPatch,
     stored: str,
     supported: bool,
-    trigger: CompactionThreshold | FallbackWindowThreshold,
+    trigger: CompactionThreshold | float,
 ) -> None:
     """A build lacking the feature drops a saved `threshold_tokens` and compacts at `threshold` again."""
     store = SettingsStore(tmp_path / 'settings.db')
@@ -1450,7 +1450,12 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.capabilities[0] == trigger
+    threshold = entry.loaded.capabilities[0]
+    if isinstance(trigger, float):
+        # Of the model's window, or of 200k for a model without one.
+        assert await compacts_past_share(threshold, trigger)
+    else:
+        assert threshold == trigger
     assert entry.ignored == (
         None
         if supported
