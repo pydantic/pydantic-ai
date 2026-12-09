@@ -1983,12 +1983,8 @@ class TestCDPBrowserProfile:
         monkeypatch.undo()
         if reused_by_another_user:
             # The launcher's id now belongs to another user's process, which `os.kill` may not signal.
-            kill = os.kill
-
             def probe(pid: int, sig: int) -> None:
-                if sig == 0:
-                    raise PermissionError
-                kill(pid, sig)
+                raise PermissionError
 
             monkeypatch.setattr(os, 'kill', probe)
         with pytest.raises(
