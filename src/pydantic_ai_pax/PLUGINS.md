@@ -2860,8 +2860,9 @@ tool puts a file into a page.
 **Where it can go.** The browser checks the requests Playwright routes to it, and
 refuses private, loopback, link-local and other reserved addresses, including the
 cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
-also when a hostname resolves to one; so are `file:` URLs. This also means the
-browser cannot open a local development server. `allowed_domains`
+also when a hostname resolves to one; so are `file:` URLs. By default, this also
+means the browser cannot open a local development server (see
+`block_private_addresses` below). `allowed_domains`
 narrows it further, to the sites you list and their subdomains:
 
 ```text
