@@ -82,8 +82,10 @@ Every part of a capability bundle activates together as a single unit:
 | Instructions (static or dynamic) | Not sent | Stated in a system message after the `load_capability` tool result; included in subsequent requests |
 | Function tools | Not exposed | Exposed on the next request |
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
-| Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire | Fire after the capability is loaded |
+| Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire, except `prepare_tools` (below) | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
+
+A capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] shapes its own tools before the load too. Where the deferred definitions are offered before the load (Anthropic, see [Cross-provider behavior](#cross-provider-behavior)), they're the ones the capability exposes once loaded: a tool its `prepare_tools` hides isn't offered and a description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions don't change when it loads. Before the load, the hook receives only the capability's own tools, with `ctx.capability_active` set to `False`; once loaded, it receives every function tool.
 
 ## When to use it
 

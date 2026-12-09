@@ -603,6 +603,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
+            else:
+                tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
     async def prepare_output_tools(
@@ -1419,6 +1421,31 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+async def _prepare_unloaded_capability_tools(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+
+    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
+    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
+    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    """
+    own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
+    if own_position is None:
+        return tool_defs
+    others = [d for d in tool_defs if d.capability_id != capability.id]
+    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
+    prepared = await capability.prepare_tools(cap_ctx, [d for d in tool_defs if d.capability_id == capability.id])
+    # Whatever it returns stays gated by the capability until it's loaded.
+    prepared = [
+        d
+        if d.capability_id == capability.id and d.defer_loading
+        else replace(d, capability_id=capability.id, defer_loading=True)
+        for d in prepared
+    ]
+    return [*others[:own_position], *prepared, *others[own_position:]]
 
 
 def _replace_capability_context(
