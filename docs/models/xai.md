@@ -128,6 +128,8 @@ tenant_agent = Agent(
 keyless_agent = Agent(model, model_settings=XaiModelSettings(xai_prompt_cache_key=False))
 ```
 
+If a client can supply the system prompt, as a [UI integration](../ui/overview.md) with `manage_system_prompt='client'` lets it, set `xai_prompt_cache_key` yourself, to a key of your own or `False`. Otherwise the derived key follows whatever system prompt each client sends, so varying it gives every request a new key, and so a new gRPC client (see below).
+
 The key is a routing hint: xAI sends requests with the same key to the same server, but doesn't promise that different keys get different servers or separate caches, so it isn't a tenant isolation control. Omitting the key doesn't turn off xAI's automatic prompt caching.
 
 The xAI SDK only sets gRPC metadata for a whole client, so the provider sends each key through a client of its own, built from its `api_key`, `api_host`, `timeout` and `metadata`. Each of those clients has its own gRPC channel; the provider keeps them for the 32 most recently used keys, and gRPC closes an evicted one's channel once no request is using it.
