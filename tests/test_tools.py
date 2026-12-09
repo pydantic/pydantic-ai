@@ -64,7 +64,13 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, Instrumentation, PrepareTools
+from pydantic_ai.capabilities import (
+    Capability,
+    HandleDeferredToolCalls,
+    IncludeToolReturnSchemas,
+    Instrumentation,
+    PrepareTools,
+)
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
