@@ -145,10 +145,21 @@ def _find_prompt_part(
     if not latest:
         return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
     if _screened_separately(latest):
-        return _sent_copies(messages, latest) or latest, None
+        return [copy for copy, _ in _sent_copies(messages, latest)] or latest, None
     prompt = latest[0]
+    copies = _request_copies(prompt, messages)
+    if copies:
+        return copies, None if copies[0] is prompt else prompt
+    return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+
+
+def _request_copies(prompt: _PromptPart, messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """`prompt` itself if `messages` carries it, else its copies in the most recent message holding its timestamp.
+
+    Returns none when no part can be told to be a copy (see `_find_copies`).
+    """
     if any(part is prompt for request in messages for part in request.parts):
-        return [prompt], None
+        return [prompt]
     holder = next(
         (
             message
@@ -157,10 +168,7 @@ def _find_prompt_part(
         ),
         None,
     )
-    copies = [] if holder is None else _find_copies(prompt, holder.parts)
-    if copies:
-        return copies, prompt
-    return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+    return [] if holder is None else _find_copies(prompt, holder.parts)
 
 
 def _find_copies(prompt: _PromptPart, parts: Sequence[object]) -> list[_PromptPart]:
@@ -258,18 +266,31 @@ def _delegated_in_latest_request(messages: Sequence[ModelMessage]) -> list[_Prom
     return [part for part in messages[-1].parts if isinstance(part, delegated)] if messages else []
 
 
-def _sent_copies(messages: Sequence[ModelMessage], held: Sequence[_PromptPart]) -> list[_PromptPart]:
-    """What this request sends for each part of `held`: its copies in `messages`, found by `record_id`, else the part itself.
+def _sent_copies(
+    messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
+) -> list[tuple[_PromptPart, _PromptPart]]:
+    """What this request sends for each part of `held`, paired with that part: its copies in `messages`, else itself.
 
-    A copy keeps the record id of the part it was made from, also across a save and load of the history, which an
-    object's identity doesn't survive; a held part no request carries is still screened.
+    A delegating agent's message is matched by `record_id`: a copy keeps the record id of the part it was made from,
+    also across a save and load of the history, which an object's identity doesn't survive. A user prompt has no record
+    id, so its copies are found by `_request_copies`, as the prompt's are. A held part no request carries is still
+    screened.
     """
     sent: dict[str, list[_PromptPart]] = {}
     for request in messages:
         for part in request.parts:
             if (record_id := getattr(part, 'record_id', None)) is not None:
                 sent.setdefault(record_id, []).append(cast('_PromptPart', part))
-    return [copy for part in held for copy in sent.get(getattr(part, 'record_id', ''), [part])]
+    return [(copy, part) for part in held for copy in _copies_of(part, messages, sent) or [part]]
+
+
+def _copies_of(
+    part: _PromptPart, messages: Sequence[ModelMessage], by_record_id: dict[str, list[_PromptPart]]
+) -> list[_PromptPart]:
+    """The copies of the held `part` that `messages` sends, or none."""
+    if isinstance(part, UserPromptPart):
+        return _request_copies(part, messages)
+    return by_record_id.get(part.record_id, [])
 
 
 def _screened_separately(parts: Sequence[object]) -> bool:
@@ -508,10 +529,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[Any], messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
     ) -> None:
         """Screen each of `held`, as `messages` sends it, on its own, and redact the history part it was made from too."""
-        history = {getattr(part, 'record_id', ''): part for part in held}
-        for part in _sent_copies(messages, held):
+        for part, original in _sent_copies(messages, held):
             # A copy sent to the model is screened as sent, and the part in the history it was made from is redacted too.
-            original = history.get(getattr(part, 'record_id', ''))
             await self._run_guard(
                 ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
             )
