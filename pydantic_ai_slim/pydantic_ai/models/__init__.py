@@ -4205,6 +4205,13 @@ def _decisions_model(
             assert_never(model_kind)
 
 
+def _unknown_model_message(model: str, model_name: str) -> str:
+    message = f'Unknown model: {model}'
+    if suggested_name := _suggest_known_model_name(model, model_name):
+        message += f". Did you mean '{suggested_name}'?"
+    return message
+
+
 def _check_known_provider(model: str, provider_name: str, model_name: str) -> None:
     try:
         infer_provider_class(provider_name)
@@ -4212,10 +4219,7 @@ def _check_known_provider(model: str, provider_name: str, model_name: str) -> No
         # A removed provider's error says why it's gone, which "Unknown model" would hide.
         if provider_name == 'github':
             raise
-        message = f'Unknown model: {model}'
-        if suggested_name := _suggest_known_model_name(model, model_name):
-            message += f". Did you mean '{suggested_name}'?"
-        raise UserError(message) from None
+        raise UserError(_unknown_model_message(model, model_name)) from None
 
 
 def infer_model(  # noqa: C901
@@ -4238,10 +4242,7 @@ def infer_model(  # noqa: C901
 
     provider_name, model_name = parse_model_id(model)
     if provider_name is None:
-        message = f'Unknown model: {model}'
-        if suggested_name := _suggest_known_model_name(model, model_name):
-            message += f". Did you mean '{suggested_name}'?"
-        raise UserError(message)
+        raise UserError(_unknown_model_message(model, model_name))
 
     if provider_factory is infer_provider:
         _check_known_provider(model, provider_name, model_name)
