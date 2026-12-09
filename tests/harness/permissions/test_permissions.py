@@ -635,6 +635,8 @@ class TestPermissionRules:
             ("'rm' -rf /\ntrue", [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('r\\m -rf /\ntrue', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('git commit -m "push the fix"', [PermissionRule('ask', command='git push')], 'allow'),
+            ('git log --grep=push', [PermissionRule('ask', command='git push')], 'allow'),
+            ('git log --grep=push "$X"', [PermissionRule('deny', command='git push')], 'ask'),
             ('git commit -m "stop using rm -rf in CI"', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('grep -rn "rm -rf" .', [PermissionRule('deny', command='rm -rf')], 'ask'),
             (
