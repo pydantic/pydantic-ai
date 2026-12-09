@@ -19,8 +19,6 @@ try:
     from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
     from pydantic_ai.durable_exec.temporal import AgentPlugin, TemporalDurability
-
-    from ..mcp_app_scenario import mcp_app_model, mcp_app_toolset
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
@@ -31,6 +29,11 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
         '(remove when https://github.com/temporalio/sdk-python/issues/1326 closes)',
         allow_module_level=True,
     )
+
+try:
+    from ..mcp_app_scenario import mcp_app_model, mcp_app_toolset
+except ImportError:  # pragma: lax no cover
+    pytest.skip('mcp not installed', allow_module_level=True)
 
 with workflow.unsafe.imports_passed_through():
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
