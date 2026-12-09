@@ -3027,11 +3027,15 @@ async def _ambient_event_stream_handler(ctx: RunContext[None], stream: AsyncIter
 
 ambient_legacy_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
     Agent(
-        AmbientRecordingTestModel(call_tools=['ambient_run_id', 'ambient_mcp_tool']),
+        AmbientRecordingTestModel(call_tools=['ambient_run_id', 'ambient_run_id_dynamic', 'ambient_mcp_tool']),
         deps_type=type(None),
         name='ambient_run_context_legacy',
         tools=[ambient_run_id],
-        toolsets=[AmbientRecordingMCPToolset(ambient_mcp_server, id='ambient_mcp', include_instructions=True)],
+        toolsets=[
+            AmbientRecordingMCPToolset(ambient_mcp_server, id='ambient_mcp', include_instructions=True),
+            # A dynamic toolset has to be registered at construction to run under Temporal.
+            DynamicToolset(ambient_dynamic_toolset, id='ambient_dynamic_legacy'),
+        ],
     ),
     activity_config=BASE_ACTIVITY_CONFIG,
     event_stream_handler=_ambient_event_stream_handler,
@@ -3047,12 +3051,13 @@ class AmbientRunContextLegacyWorkflow:
             str(part.content)
             for message in result.all_messages()
             for part in message.parts
-            if isinstance(part, ToolReturnPart) and part.tool_name == 'ambient_run_id'
+            if isinstance(part, ToolReturnPart) and part.tool_name in ('ambient_run_id', 'ambient_run_id_dynamic')
         ]
 
 
 async def test_every_activity_of_a_temporal_agent_sees_the_current_run_context(client: Client):
-    """The deprecated `TemporalAgent`'s tool, MCP and event stream handler activities install the run context too."""
+    """The deprecated `TemporalAgent`'s tool, dynamic toolset, MCP and event stream handler activities install the run
+    context too."""
     ambient_sites.clear()
     async with Worker(
         client,
@@ -3067,8 +3072,10 @@ async def test_every_activity_of_a_temporal_agent_sees_the_current_run_context(c
             task_queue=TASK_QUEUE,
         )
 
-    assert tool_returns == [run_id]
+    assert tool_returns == [run_id, run_id]
     assert {site: set(run_ids) for site, run_ids in ambient_sites.items()} == {
+        'dynamic toolset': {run_id},
+        'dynamic tool validation': {run_id},
         'mcp get_tools': {run_id},
         'mcp get_instructions': {run_id},
         'mcp call_tool': {run_id},
