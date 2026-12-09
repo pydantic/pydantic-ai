@@ -89,6 +89,7 @@ class Harness:
         self.commands = Commands()
         self.commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
         self.conversation = Transcript()
+        self.name = name
         self.sessions = cast(SessionCatalog, SimpleNamespace(name=name))
         self.loader: PluginLoader[None] = PluginLoader(
             store=None if process is not None else self.store,
@@ -101,8 +102,13 @@ class Harness:
             builtin=builtin,
             project=project,
             session_id=lambda: f'conversation-{name}',
+            default_model=lambda: self.model(),
+            default_model_name=lambda: self.model(),
             live_id=name,
         )
+
+    async def model(self) -> str:
+        return f'model-{self.name}'
 
     def write(
         self,
@@ -1317,6 +1323,7 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     assert (c.text, d.text, off.text) == ('turn in d for conversation-d\n', '', ''), 'older holder c, not d or off'
     assert host.status is c.loader.live_session.host.status, 'the status row follows the adopting session'
     assert host.conversation is c.conversation and host.sessions is c.sessions
+    assert (await host.default_model(), await host.default_model_name()) == ('model-c', 'model-c')
     await c.loader.close('exit')
     await d.loader.close('exit')
     host.console.print('fallback')
@@ -1325,13 +1332,14 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     assert (await host.complete('/'), host.command_menu('help'), host.sessions) == ([], None, None), (
         'nor commands or catalog'
     )
+    assert await host.default_model() == 'model-off', 'routed attributes fall back to the oldest live session'
     e = Harness(tmp_path, process=process, name='e')
     await e.loader.load_all()
     host.console.print('back')
     assert (e.text, off.text) == ('back\n', ''), 'a session that loads it takes the host back'
     assert host.conversation is e.conversation
     assert [completion.text for completion in await host.complete('/he')] == ['help']
-    assert host.sessions is e.sessions
+    assert host.sessions is e.sessions and await host.default_model() == 'model-e'
     closed = tuple(weakref.ref(s.loader) for s in (c, d, off2, off, e))
     for s in (off2, off, e):
         await s.loader.close('eof')
