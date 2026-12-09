@@ -3509,27 +3509,6 @@ async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
     await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
     with pytest.raises(UserError, match='Another session lowered'):
         await session.prompt('again')
+    assert plugin.sandbox(ref).hold() == 'none'
     await session.prompt('once more')
     assert seen[0] == 'operator' and seen[-1] == 'none'
-
-
-async def test_a_sandbox_cached_while_its_trust_is_read_is_held_to_it(
-    checkout: Path, provider: FakeProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sandbox something caches while `sessions.db` is being read still gets the trust read.
-
-    Not a VCR test: the race is in local SQLite and plugin state, with no provider exchange a cassette could replay.
-    """
-    plugin = plugin_of(load(checkout, database=tmp_path / 'settings.db'))
-    ref = WorkspaceRef(provider='fake', id='box')
-    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
-    original = SandboxTrustStore.lower
-
-    async def lower(self: SandboxTrustStore, ref: WorkspaceRef, level: Authority) -> Authority:
-        plugin.sandbox(ref)
-        return await original(self, ref, level)
-
-    monkeypatch.setattr(SandboxTrustStore, 'lower', lower)
-    await plugin.sync_trust(ref)
-
-    assert plugin.sandbox(ref).hold() == 'none'

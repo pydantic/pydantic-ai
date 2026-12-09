@@ -3606,7 +3606,8 @@ earlier checkpoint, and a tool whose completion was skipped is listed under
 unknown effects. Saving the conversation waits up to 30 seconds too. If it is
 still locked out when a turn ends, the turn still finishes, and Pax saves it with
 your next prompt, before switching conversations, or when the session closes.
-A [sandbox](#sandboxes-sandbox) run reads its saved trust there too, and stops if it is still locked out.
+A [sandbox](#sandboxes-sandbox) run reads its saved trust there too, and stops
+if it is still locked out.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
 newest available step checkpoint and warns you to inspect external effects. A
