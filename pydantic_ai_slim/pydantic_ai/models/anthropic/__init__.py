@@ -313,6 +313,7 @@ try:
         build_extra_body,
         default_max_tokens,
         extra_body_thinking,
+        fit_thinking_budget,
         resolve_anthropic_service_tier,
         resolve_effective_thinking,
         with_max_retries_keeping_aws_profile,
@@ -1143,6 +1144,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Vertex AI and Foundry clients, which aren't verified to reject an unpaired tool call, unless the provider's
         profile already sets it.
 
+        `anthropic_fits_thinking_budget_to_max_tokens` is on for Claude models on the `AsyncAnthropic` client itself,
+        where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
+        other models served over the same API, unless the provider's profile already sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1213,6 +1218,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 profile,
                 AnthropicModelProfile(
                     rejects_unpaired_tool_calls=not isinstance(client, _UNPAIRED_TOOL_CALLS_UNVERIFIED_CLIENTS)
+                ),
+            )
+        if 'anthropic_fits_thinking_budget_to_max_tokens' not in profile:
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    anthropic_fits_thinking_budget_to_max_tokens=type(client) is AsyncAnthropic
+                    and self._model_name.startswith('claude-')
                 ),
             )
         if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
@@ -2160,6 +2173,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         betas.update(native_tool_betas)
         context_management = self._add_compaction_params(messages, betas, model_settings)
+        # Only the budget unified `thinking` picked is lowered, never one the user set.
+        if (
+            anthropic_profile.get('anthropic_fits_thinking_budget_to_max_tokens', False)
+            and (explicit_max_tokens := model_settings.get('max_tokens')) is not None
+            and not model_settings.get('anthropic_thinking')
+        ):
+            thinking = fit_thinking_budget(thinking, explicit_max_tokens, betas)
+            effective_thinking = resolve_effective_thinking(model_settings, thinking)
         stop_sequences = model_settings.get('stop_sequences', OMIT)
         if compaction is not None:
             betas.add(ON_DEMAND_COMPACTION_BETA)

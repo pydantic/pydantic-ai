@@ -126,6 +126,12 @@ _LEGACY_DEFAULT_MAX_TOKENS = 4096
 _MIN_TOKENS_AFTER_THINKING_BUDGET = 4096
 """The room the default `max_tokens` leaves beyond an extended thinking `budget_tokens`."""
 
+_MIN_THINKING_BUDGET = 1024
+"""The smallest extended thinking `budget_tokens` Anthropic accepts."""
+
+_INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14'
+"""With this beta, `budget_tokens` spans a whole turn, so Anthropic accepts one above `max_tokens`."""
+
 
 class MessagesCreateArgs(TypedDict):
     max_tokens: int
@@ -222,6 +228,25 @@ def default_max_tokens(thinking: dict[str, object] | Omit, profile: AnthropicMod
     wire_thinking: dict[str, object] = {} if isinstance(thinking, Omit) else thinking
     budget = wire_thinking.get('budget_tokens') if wire_thinking.get('type') == 'enabled' else None
     return max(default, (budget if isinstance(budget, int) else 0) + _MIN_TOKENS_AFTER_THINKING_BUDGET)
+
+
+def fit_thinking_budget(
+    thinking: BetaThinkingConfigParam | Omit, max_tokens: int, betas: set[str]
+) -> BetaThinkingConfigParam | Omit:
+    """Lower an extended thinking `budget_tokens` that Anthropic would reject next to `max_tokens`.
+
+    The new budget leaves the answer the same room the default `max_tokens` does, down to the minimum budget. A request
+    Anthropic accepts, or one whose `max_tokens` has no room for the minimum budget, keeps its budget.
+    """
+    if (
+        isinstance(thinking, Omit)
+        or thinking['type'] != 'enabled'
+        or not _MIN_THINKING_BUDGET < max_tokens <= thinking['budget_tokens']
+        or _INTERLEAVED_THINKING_BETA in betas
+    ):
+        return thinking
+    budget_tokens = max(_MIN_THINKING_BUDGET, max_tokens - _MIN_TOKENS_AFTER_THINKING_BUDGET)
+    return {**thinking, 'budget_tokens': budget_tokens}
 
 
 def resolve_anthropic_service_tier(
