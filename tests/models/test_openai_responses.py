@@ -20345,7 +20345,11 @@ async def test_chained_client_tool_search_result_promotes_only_for_a_held_call(
 
 
 async def test_chained_client_tool_search_result_needs_active_tool_search(allow_model_requests: None) -> None:
-    """Without tool search on the request, a result whose call the server holds stays a `function_call_output`."""
+    """Without tool search on the request, a result whose call the server holds stays a `function_call_output`.
+
+    A unit test because no single recorded run holds a `tool_search_call` yet sends no tool search tool: it takes
+    history from a run that had one, continued on a request that doesn't.
+    """
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
     history: list[ModelMessage] = [
