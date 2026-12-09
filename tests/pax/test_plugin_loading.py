@@ -582,6 +582,9 @@ async def test_reloading_a_plugin_bound_at_the_start_of_the_run_applies_from_the
     ]
     # The run keeps the tool it started with, with no clash from the new instance's.
     assert returns(script.requests[3]) == ['Hello, Douwe!']
+    # Bound as itself again, not appended: the next prompt keeps the instructions prefix.
+    assert script.instructions[-1] == script.instructions[0]
+    assert not any(isinstance(c, AppendedInstructions) for c in drop_ins(loader))
     await loader.close('exit')
 
 

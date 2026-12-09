@@ -316,9 +316,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except ValueError as exc:
             # Refused as it stands (off, shared): the file isn't the problem.
             return f'{exc} Nothing was loaded.'
-        self.plugins.append_instructions(name)
         if name in self._bound_at_start.get(run, ()):
             return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'
+        self.plugins.append_instructions(name)
         toolsets = self._toolsets(name)
         plugin = self.plugins.loaded(name)
         loaded[name] = (
