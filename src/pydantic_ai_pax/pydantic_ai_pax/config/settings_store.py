@@ -56,7 +56,7 @@ _LEGACY_BINDABLE_KEYS: frozenset[str] = frozenset(
 
 def _split_stored_bindings(bindings: InputBindings) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
     """Split bindings into a v2.78/v2.79-compatible dict and extended overrides older builds ignore."""
-    legacy: dict[str, str] = {
+    legacy: dict[str, JsonValue] = {
         action: key
         for action in _LEGACY_BINDING_ACTIONS
         if (key := canonical_key(bindings.key(action))) in _LEGACY_BINDABLE_KEYS
@@ -73,7 +73,7 @@ def _split_stored_bindings(bindings: InputBindings) -> tuple[dict[str, JsonValue
     for action in ('question', 'queue'):
         if (key := canonical_key(bindings.key(action))) != defaults.key(action):
             extended[action] = key
-    return {action: key for action, key in legacy.items()}, extended
+    return legacy, extended
 
 
 def canonical_plugin_id(plugin_id: str) -> str:
@@ -213,17 +213,16 @@ class SettingsStore:
 
     def overrides(self) -> dict[str, JsonValue]:
         """Read recognized preferences without modifying unknown stored entries."""
-        has_bindings = 'input.bindings' in SETTING_FIELDS
         with self._connect() as connection:
             rows = {
                 key: _JSON.validate_json(value)
                 for key, value in connection.execute('SELECT key, value_json FROM settings')
-                if key in SETTING_FIELDS or (has_bindings and key == _EXTENDED_BINDINGS_KEY)
+                if key in SETTING_FIELDS or key == _EXTENDED_BINDINGS_KEY
             }
         extended = rows.pop(_EXTENDED_BINDINGS_KEY, None)
-        if isinstance(extended, dict):
-            base = rows.get('input.bindings')
-            rows['input.bindings'] = {**base, **extended} if isinstance(base, dict) else dict(extended)
+        # Main `input.bindings` is always written alongside `.v2`; missing means an older build reset it, and its keys win.
+        if isinstance(extended, dict) and isinstance(base := rows.get('input.bindings'), dict):
+            rows['input.bindings'] = {**extended, **base}
         return rows
 
     def load(self) -> Settings:

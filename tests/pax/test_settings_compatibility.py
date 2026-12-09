@@ -2411,13 +2411,29 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
     with closing(sqlite3.connect(store.path)) as connection:
         assert connection.execute("SELECT key FROM settings WHERE key LIKE 'input.bindings%'").fetchall() == []
 
-    # An extended companion row without a base `input.bindings` row still loads its overrides.
+    # An older build resetting `input.bindings` deletes only the main row; ignore the stale companion row.
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
             ('{"question": "alt-a", "queue": "alt-q"}',),
         )
-    assert SettingsStore(store.path).load().input_bindings == InputBindings(question='alt-a', queue='alt-q')
+    assert store.overrides() == {}
+    assert SettingsStore(store.path).load().input_bindings == InputBindings()
+
+    # An older build editing `input.bindings` wins over stale legacy keys in `.v2`, while `.v2` question/queue survive.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"send": "f3", "steer": "alt-enter", "newline": "shift-enter"}',),
+        )
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"send": "ctrl-t", "question": "alt-a", "queue": "alt-q"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='f3', steer='alt-enter', newline='shift-enter', question='alt-a', queue='alt-q'
+    )
 
     # A future build saving unknown action names, unknown keys, or cross-version collisions loads gracefully here.
     with closing(sqlite3.connect(store.path)) as connection, connection:
