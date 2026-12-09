@@ -292,7 +292,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     poll_interval: int = 1000
     """Milliseconds between polls while resolving a run inline. Must be positive."""
 
-    timeout_ms: int | None = None
+    timeout_ms: int | None = field(default=None, repr=False)
     """Deprecated: pass `timeout`, in seconds, instead."""
 
     guidance: str | None = None
