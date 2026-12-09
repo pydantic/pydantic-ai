@@ -32,7 +32,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/login [NAME[@PROFILE]]` | Sign in: `openai-codex`, `github-copilot`, or one a plugin adds; `@PROFILE` adds another account |
 | `/accounts` | Add, rename, reorder, and sign out of accounts |
 | `/keys` | Manage saved API keys |
-| `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline bindings and question routing |
+| `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline/question/queue bindings and question routing |
 | `/permissions [full\|auto\|read-only]` | Show or set what runs without asking |
 | `/plan [on\|off\|status]` | Toggle plan mode (read-only tools and planning until you approve); `Shift+Tab` toggles it too |
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |

@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, model_validator
 from rich.console import Console
 
 from pydantic_ai import Agent, FunctionToolCallEvent, FunctionToolResultEvent
@@ -46,9 +46,10 @@ from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
+from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
-from tests.pax.dialog_script import ScriptedDialogs, Type
+from tests.pax.dialog_script import Pick, ScriptedDialogs, Type
 from tests.pax.test_logfire import Recorder, observability_loader, recorder as recorder
 
 
@@ -2335,6 +2336,114 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+async def test_extended_input_bindings_stay_compatible_with_v278_and_future_builds(tmp_path: Path) -> None:
+    """Saving question/queue or new keys keeps `input.bindings` valid for v2.78/v2.79 and tolerates future fields."""
+    legacy_keys = {
+        'enter',
+        'alt-enter',
+        'shift-enter',
+        'super-enter',
+        'alt-shift-enter',
+        'super-shift-enter',
+        'ctrl-s',
+        'alt-s',
+        'alt-n',
+        'f3',
+    }
+    legacy_aliases = {
+        'ctrl-m': 'enter',
+        'ctrl-enter': 'enter',
+        'ctrl-shift-enter': 'enter',
+        'option-enter': 'alt-enter',
+        'cmd-enter': 'super-enter',
+    }
+
+    class LegacyInputBindings(BaseModel):
+        """Exact `InputBindings` schema shipped in v2.78.0 / v2.79.0."""
+
+        model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+        send: str = 'enter'
+        steer: str = 'alt-enter'
+        newline: str = 'shift-enter'
+
+        @model_validator(mode='after')
+        def distinct_actions(self) -> 'LegacyInputBindings':
+            keys = tuple(legacy_aliases.get(k.lower(), k.lower()) for k in (self.send, self.steer, self.newline))
+            assert all(k in legacy_keys for k in keys) and len(set(keys)) == len(keys)
+            return self
+
+    def load_as_v278(path: Path) -> LegacyInputBindings:
+        with closing(sqlite3.connect(path)) as connection:
+            row = connection.execute("SELECT value_json FROM settings WHERE key = 'input.bindings'").fetchone()
+        return LegacyInputBindings.model_validate_json(row[0]) if row is not None else LegacyInputBindings()
+
+    store = SettingsStore(tmp_path / 'settings.db')
+    context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
+    menu = input_menu(context, start_test=lambda: None)
+
+    # Rebinding send via `/input` keeps the database clean for v2.78/v2.79 and removes any unneeded companion row.
+    await menu.actions['send'](ScriptedDialogs([Pick(value='ctrl-s')]))
+    assert load_as_v278(store.path) == LegacyInputBindings(send='ctrl-s')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(send='ctrl-s')
+
+    # Rebinding question/queue via `/input` keeps `input.bindings` v2.78-safe while restoring all five keys here.
+    await menu.actions['question'](ScriptedDialogs([Pick(value='f2')]))
+    await menu.actions['queue'](ScriptedDialogs([Pick(value='ctrl-t')]))
+    assert load_as_v278(store.path) == LegacyInputBindings(send='ctrl-s')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-s', question='f2', queue='ctrl-t'
+    )
+
+    # Binding send to a new key (`ctrl-t`) and newline to `enter` (which collides with v2.78's default send)
+    # must omit both from the legacy row so v2.78 does not crash on collision, while this build restores all five.
+    store.set('input.bindings', {'send': 'ctrl-t', 'newline': 'enter', 'question': 'f2', 'queue': 'f4'})
+    assert load_as_v278(store.path) == LegacyInputBindings(steer='alt-enter')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-t', steer='alt-enter', newline='enter', question='f2', queue='f4'
+    )
+
+    # Resetting `input.bindings` clears both the legacy row and the companion row.
+    store.reset('input.bindings')
+    assert store.overrides() == {}
+    assert load_as_v278(store.path) == LegacyInputBindings()
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute("SELECT key FROM settings WHERE key LIKE 'input.bindings%'").fetchall() == []
+
+    # An extended companion row without a base `input.bindings` row still loads its overrides.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"question": "f2", "queue": "f4"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(question='f2', queue='f4')
+
+    # A future build saving unknown action names, unknown keys, or cross-version collisions loads gracefully here.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"send": "f3", "steer": 123}',),
+        )
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"question": "f3", "queue": "f9", "future_action": "alt-p"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(send='f3')
+
+    # Dropping an unknown future key back to its default resolves any collision with another explicit action.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"send": "alt-enter"}',),
+        )
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"steer": "f9"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings()
 
 
 @pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-stale-files'])
