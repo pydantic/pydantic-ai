@@ -146,7 +146,11 @@ def _from_factory(path: str, attr: str, factory: Callable[[], object]) -> Import
 
 
 def _call_factory(path: str, attr: str, factory: Callable[[], object]) -> object:
-    """Call the `--agent` factory, naming it in any error it raises, and refuse an `async def` one."""
+    """Call the `--agent` factory, naming it in any error it raises, and refuse one that takes arguments or is async."""
+    try:
+        inspect.signature(factory).bind()
+    except TypeError as exc:
+        raise TypeError(f'--agent {path}: {attr}() must take no arguments ({exc})') from None
     try:
         result = factory()
     except Exception as exc:

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeAlias, cast, get_args
+from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -269,16 +269,12 @@ def _agent_folder(args: argparse.Namespace) -> Path | None:
 
 
 def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, object] | None, object, str | None]':
-    """The `--agent` agent, its deps and its spec file's model name; `--web` refuses deps for now."""
+    """The `--agent` agent, its deps and its spec file's model name."""
     if args.agent is None:
         return None, None, None
     from pydantic_ai_pax.cli.agent_import import import_agent
 
     imported = import_agent(args.agent)
-    if args.web and imported.deps is not None:
-        raise ValueError(
-            f'--agent {args.agent}: --web does not pass deps yet; run the agent in the terminal or with -p'
-        )
     return imported.agent, imported.deps, imported.spec_model
 
 
@@ -369,8 +365,8 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     store=store,
                     project=project,
                     console=Console(force_terminal=False, highlight=False),
-                    # Without deps, checked above, so its deps type is moot.
-                    agent=cast('AbstractAgent[None, object] | None', agent),
+                    agent=agent,
+                    deps=deps,
                     resume=args.resume,
                     resume_from=args.resume_from,
                     session_id=args.session_id,

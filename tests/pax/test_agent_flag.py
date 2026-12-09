@@ -73,6 +73,8 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         '    return agent, None, None\n'
         'def make_without_key():\n'
         "    return {}['API_KEY']\n"
+        'def make_with_name(name):\n'
+        '    return agent\n'
         'async def make_async():\n'
         '    return agent\n'
         'tool_agent = Agent(TestModel())\n'
@@ -191,6 +193,11 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
             ValueError,
             rf'^--agent {_MODULE}:make_without_key: make_without_key\(\) raised KeyError$',
         ),
+        (
+            f'{_MODULE}:make_with_name',
+            TypeError,
+            r"make_with_name\(\) must take no arguments \(missing a required argument: 'name'\)",
+        ),
         (f'{_MODULE}:make_async', TypeError, "'make_async' is async; the factory must be a synchronous function"),
         (f'{_MODULE}:deps_agent', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:deps_agent_alone', TypeError, 'the agent needs deps of type Deps'),
@@ -243,7 +250,6 @@ def test_import_agent_accepts_an_agent_whose_deps_may_be_none(attr: str) -> None
         ['--agent', 'no_colon'],
         ['-a', f'{_MODULE}:number'],
         ['-a', f'{_MODULE}:make_without_key'],
-        ['-a', f'{_MODULE}:with_deps', '--web'],
         ['-a', 'missing.yml'],
         ['-a', 'empty.yml'],
         ['-a', 'needs_deps.yml'],
@@ -339,6 +345,20 @@ def test_cli_prompt_passes_agent_to_headless(fixture_module: Path, monkeypatch: 
         cli.run()
     assert error.value.code == 0
     assert seen == [sys.modules[_MODULE].agent]
+
+
+@pytest.mark.usefixtures('fixture_module')
+def test_cli_web_runs_factory_agent_with_deps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '-a', f'{_MODULE}:with_deps', '--web'])
+    seen: list[tuple[object, object]] = []
+
+    async def run_web(*, agent: object, deps: object, **_: object) -> None:
+        seen.append((agent, deps))
+
+    monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', run_web)
+    cli.run()
+    module = sys.modules[_MODULE]
+    assert seen == [(module.deps_agent, module.Deps(api_key='secret'))]
 
 
 @pytest.mark.parametrize(
