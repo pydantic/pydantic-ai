@@ -406,8 +406,9 @@ def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_val
     direct = TypeAdapter(InstructionDeltaPart).validate_python(stored)
     from_json = TypeAdapter(InstructionDeltaPart).validate_json(json.dumps(stored))
     in_union = TypeAdapter(ModelRequestPart).validate_python(stored)
+    assert isinstance(in_union, InstructionDeltaPart)
 
-    assert direct.source == from_json.source == in_union.source == source  # pyright: ignore[reportAttributeAccessIssue]
+    assert direct.source == from_json.source == in_union.source == source
     assert direct.authority == authority
 
 
@@ -472,7 +473,9 @@ def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
     }
 
     assert TypeAdapter(InstructionDeltaPart).validate_python(stored).authority == expected
-    assert TypeAdapter(ModelRequestPart).validate_json(json.dumps(stored)).authority == expected  # pyright: ignore[reportAttributeAccessIssue]
+    in_union = TypeAdapter(ModelRequestPart).validate_json(json.dumps(stored))
+    assert isinstance(in_union, InstructionDeltaPart)
+    assert in_union.authority == expected
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
