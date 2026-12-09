@@ -39,9 +39,9 @@ def _ctx() -> RunContext[None]:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
-@pytest.mark.parametrize(('idle_timeout', 'auto_stop_interval'), [(1800, 30), (0, 0)])
+@pytest.mark.parametrize(('idle_timeout', 'auto_stop_interval'), [(1800, 30), (0, 0), (None, None)])
 async def test_capability_is_lazy_and_forwards_options(
-    fake_daytona: FakeDaytona, idle_timeout: int, auto_stop_interval: int
+    fake_daytona: FakeDaytona, idle_timeout: int | None, auto_stop_interval: int | None
 ) -> None:
     capability = DaytonaSandbox(
         snapshot='python',
