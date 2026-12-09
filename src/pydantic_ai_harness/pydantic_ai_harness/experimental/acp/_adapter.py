@@ -65,7 +65,12 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     absolutize,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._serialize import bounded_jsonable, chunk_text, jsonable
+from pydantic_ai_harness.experimental.acp._serialize import (
+    MAX_RAW_FIELD_CHARS,
+    bounded_jsonable,
+    chunk_text,
+    jsonable,
+)
 from pydantic_ai_harness.experimental.acp._session import (
     ACPSession,
     ACPSessionConfig,
@@ -75,12 +80,58 @@ from pydantic_ai_harness.experimental.acp._session import (
     SessionUpdate,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 
 # Version advertised to the client when the caller does not supply one.
 DEFAULT_VERSION = '0.1.0'
 
 _logger = logging.getLogger(__name__)
 _MODEL_CONFIG_ID = 'model'
+_EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]', re.MULTILINE)
+
+
+def _raw_input(call: ToolCallPart) -> object:
+    """Canonicalize JSON-string tool arguments to a dict so clients receive structured `raw_input`."""
+    if isinstance(call.args, str):
+        try:
+            return call.args_as_dict(raise_if_invalid=True)
+        except (ValueError, AssertionError):
+            return call.args
+    return call.args
+
+
+def _supports_terminal_output(capabilities: schema.ClientCapabilities | None) -> bool:
+    """Whether the client supports display-only terminal metadata (`_meta.terminal_output`)."""
+    return capabilities is not None and (capabilities.field_meta or {}).get('terminal_output') is True
+
+
+def _output_text(raw_output: object) -> str | None:
+    """Render a tool result as bounded text for ACP `content` or fallback `terminal_output`."""
+    if raw_output is None:
+        return None
+    text = raw_output if isinstance(raw_output, str) else json.dumps(jsonable(raw_output), indent=2)
+    if not text:
+        return None
+    chunk = next(chunk_text(text, budget=MAX_RAW_FIELD_CHARS))
+    if len(chunk) < len(text):
+        return f'{chunk}\n... (truncated, {len(text)} chars total)'
+    return text
+
+
+def _terminal_exit_code(
+    tool_call_id: str,
+    status: schema.ToolCallStatus,
+    raw_output: object,
+    recorded: dict[str, int | None],
+) -> int | None:
+    """Return the exit code for a display terminal: recorded event code, parsed trailer, or status default."""
+    if tool_call_id in recorded:
+        return recorded[tool_call_id]
+    if status != 'completed':
+        return None
+    if isinstance(raw_output, str) and (match := _EXIT_CODE_RE.search(raw_output)):
+        return int(match.group(1))
+    return 0
 
 
 def _finish_reason_to_stop_reason(finish_reason: FinishReason | None) -> schema.StopReason:
@@ -220,6 +271,13 @@ class _TurnState:
     started: set[str] = field(default_factory=set[str])
     denied: set[str] = field(default_factory=set[str])
     resulted: set[str] = field(default_factory=set[str])
+    # Tool-call ids that already attached start-time `content` (e.g. file-edit diffs), so result
+    # updates do not overwrite it with plain text, and display-terminal ids registered via
+    # `_meta.terminal_info` along with their live-streaming state.
+    calls_with_content: set[str] = field(default_factory=set[str])
+    terminal_calls: set[str] = field(default_factory=set[str])
+    streamed_terminal_calls: set[str] = field(default_factory=set[str])
+    terminal_exit_codes: dict[str, int | None] = field(default_factory=dict[str, int | None])
     # The status each announced tool call started with, keyed by tool call id, so `_resolve_approvals`
     # can downgrade a call that paused for approval after being announced as already running.
     announced_status: dict[str, schema.ToolCallStatus] = field(default_factory=dict[str, schema.ToolCallStatus])
@@ -802,7 +860,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         by a usage limit); a cancelled or failed turn's transcript is never persisted.
         """
         for tool_call_id in turn.started - turn.resulted:
-            update = acp.update_tool_call(tool_call_id=tool_call_id, status='failed')
+            field_meta: dict[str, object] | None = (
+                {'terminal_exit': {'terminal_id': tool_call_id, 'exit_code': None}}
+                if tool_call_id in turn.terminal_calls
+                else None
+            )
+            update = schema.ToolCallProgress(
+                session_update='tool_call_update',
+                tool_call_id=tool_call_id,
+                status='failed',
+                field_meta=field_meta,
+            )
             if record:
                 turn.updates.append(update)
             with contextlib.suppress(Exception):
@@ -847,8 +915,48 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 await self._emit_tool_call(turn, event.part)
             case FunctionToolResultEvent():
                 await self._emit_tool_result(turn, event.part)
+            case CommandOutputEvent():
+                await self._emit_command_output(turn, event)
+            case CommandFinishedEvent():
+                if event.tool_call_id in turn.terminal_calls:
+                    turn.terminal_exit_codes[event.tool_call_id] = event.exit_code
             case _:
                 pass
+
+    async def _emit_command_output(self, turn: _TurnState, event: CommandOutputEvent) -> None:
+        if event.tool_call_id not in turn.terminal_calls or not event.text:
+            return
+        turn.streamed_terminal_calls.add(event.tool_call_id)
+        for chunk in chunk_text(event.text):
+            await self._send_update(
+                turn,
+                schema.ToolCallProgress(
+                    session_update='tool_call_update',
+                    tool_call_id=event.tool_call_id,
+                    field_meta={'terminal_output': {'terminal_id': event.tool_call_id, 'data': chunk}},
+                ),
+            )
+
+    def _terminal_result_meta(
+        self,
+        turn: _TurnState,
+        tool_call_id: str,
+        status: schema.ToolCallStatus,
+        raw_output: object,
+    ) -> dict[str, object]:
+        meta: dict[str, object] = {}
+        # Persistent `shell` already streamed output (possibly empty) via `CommandOutputEvent` /
+        # `CommandFinishedEvent`; only populate `terminal_output` from the tool return when no
+        # command events ran (e.g. `run_command`, denied calls, or retried calls).
+        if (
+            tool_call_id not in turn.streamed_terminal_calls
+            and tool_call_id not in turn.terminal_exit_codes
+            and (text := _output_text(raw_output)) is not None
+        ):
+            meta['terminal_output'] = {'terminal_id': tool_call_id, 'data': text}
+        exit_code = _terminal_exit_code(tool_call_id, status, raw_output, turn.terminal_exit_codes)
+        meta['terminal_exit'] = {'terminal_id': tool_call_id, 'exit_code': exit_code}
+        return meta
 
     async def _emit_part_start(self, turn: _TurnState, part: ModelResponsePart) -> None:
         if isinstance(part, TextPart) and part.content:
@@ -871,16 +979,26 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         # `_resolve_approvals` promotes it once approved. Any other call is already executing.
         status: schema.ToolCallStatus = 'pending' if call.tool_name in turn.approval_names else 'in_progress'
         turn.announced_status[call.tool_call_id] = status
+        content: list[ToolCallContent] | None = fields.content
+        field_meta: dict[str, object] | None = None
+        if fields.kind == 'execute' and content is None and _supports_terminal_output(self._client_capabilities):
+            turn.terminal_calls.add(call.tool_call_id)
+            content = [acp.tool_terminal_ref(call.tool_call_id)]
+            field_meta = {'terminal_info': {'terminal_id': call.tool_call_id, 'cwd': turn.cwd}}
+        elif content:
+            turn.calls_with_content.add(call.tool_call_id)
         await self._send_update(
             turn,
-            acp.start_tool_call(
+            schema.ToolCallStart(
+                session_update='tool_call',
                 tool_call_id=call.tool_call_id,
                 title=fields.title,
                 kind=fields.kind,
                 status=status,
-                content=fields.content,
+                content=content,
                 locations=fields.locations,
-                raw_input=bounded_jsonable(call.args),
+                raw_input=bounded_jsonable(_raw_input(call)),
+                field_meta=field_meta,
             ),
         )
 
@@ -889,18 +1007,29 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             # The call has to be made again, which is a failure from the client's point of
             # view. `model_response_str` reports the feedback the model itself was handed,
             # unwrapped because the `{"error": ...}` envelope is a wire detail.
-            status, raw_output = 'failed', part.model_response_str(wrap_if_error=False)
+            status: schema.ToolCallStatus = 'failed'
+            raw_output: object = part.model_response_str(wrap_if_error=False)
         elif part.tool_call_id in turn.denied:
             status, raw_output = 'failed', part.content
         else:
             status, raw_output = 'completed', part.content
         turn.resulted.add(part.tool_call_id)
+        content: list[ToolCallContent] | None = None
+        field_meta: dict[str, object] | None = None
+        if part.tool_call_id in turn.terminal_calls:
+            field_meta = self._terminal_result_meta(turn, part.tool_call_id, status, raw_output)
+        elif part.tool_call_id not in turn.calls_with_content:
+            if (text := _output_text(raw_output)) is not None:
+                content = [acp.tool_content(acp.text_block(text))]
         await self._send_update(
             turn,
-            acp.update_tool_call(
+            schema.ToolCallProgress(
+                session_update='tool_call_update',
                 tool_call_id=part.tool_call_id,
                 status=status,
+                content=content,
                 raw_output=bounded_jsonable(raw_output),
+                field_meta=field_meta,
             ),
         )
 
@@ -1006,7 +1135,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 status='pending',
                 content=fields.content,
                 locations=fields.locations,
-                raw_input=bounded_jsonable(call.args),
+                raw_input=bounded_jsonable(_raw_input(call)),
             ),
             options=[
                 schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
