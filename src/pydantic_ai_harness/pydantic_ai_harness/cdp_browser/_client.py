@@ -113,6 +113,7 @@ async def launch_chrome(
         if not sandbox:
             args.insert(1, '--no-sandbox')
         process = await start_process(args)
+        watchdog: asyncio.Task[None] | None = None
         try:
             ws_url = await read_devtools_url(Path(profile), process)
             async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
@@ -128,7 +129,9 @@ async def launch_chrome(
                             await asyncio.gather(watchdog, return_exceptions=True)
                         await close_browser(client, process)
         finally:
-            await kill_process_group(process)
+            # A watchdog that finished killed and reaped Chrome, whose PID another process may hold by now.
+            if watchdog is None or watchdog.cancelled() or watchdog.exception() is not None:
+                await kill_process_group(process)
     finally:
         await remove_profile(Path(profile))
 

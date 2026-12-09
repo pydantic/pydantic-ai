@@ -215,6 +215,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        if self._closed:
+            raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
         if self.session_scope == 'agent':
             return self
         toolset = CDPBrowserToolset[AgentDepsT](

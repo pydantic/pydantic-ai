@@ -108,6 +108,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
 | `overlay` | `False` | Draw a cursor and labelled box on each action for a viewer; requires `headless=False` (see [Overlay](#overlay)). |
 | `driver` | `None` | Decision model or `CDPDriver` that adds `browser_drive` (see [Driving toward a goal](#driving-toward-a-goal)). |
+| `session_scope` | `'run'` | `'agent'` keeps one Chrome across the agent's runs (see [Session reuse](#session-reuse)). |
 
 ## Driving toward a goal
 
@@ -229,12 +230,6 @@ capability start no browser, and a launch failure is returned to the model as a 
 both modes, when the run ends, Chrome is asked to close, its process group is killed, and its profile directory is
 removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
-With `session_scope='agent'`, every run of the agent, concurrent ones included, shares one Chrome and its tab, sign-ins
-and page state, one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome
-that exits between runs, such as a window someone closed, is relaunched by the next call. `aclose()` closes the
-capability for good, like `BrowserUse`'s: a run started later raises, even if none had started Chrome, and runs already
-in progress keep Chrome until the last of them ends.
-
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.
 
@@ -252,6 +247,29 @@ Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browse
 Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
 using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
 write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
+
+## Session reuse
+
+`session_scope` controls how long a Chrome lives:
+
+- `'run'` (the default): each run launches its own Chrome and closes it when the run ends.
+- `'agent'`: every run of the agent, concurrent ones included, shares one Chrome and its tab, sign-ins and page state,
+  one command at a time, until `aclose()` is called or the capability's `async with` block ends. A Chrome that exits
+  between runs, such as a window someone closed, is relaunched by the next call. Closing is final, as for `BrowserUse`:
+  a run started later raises, even if none had started Chrome, and runs already in progress keep Chrome until the last
+  of them ends.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser
+
+
+async def main():
+    async with CDPBrowser(session_scope='agent') as browser:
+        agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[browser])
+        first = await agent.run('Sign in to app.example.com with the test account.')
+        await agent.run('Now open the latest report.', message_history=first.all_messages())
+```
 
 ## Choosing a browser capability
 

@@ -548,6 +548,15 @@ class TestCDPBrowser:
                 pass  # pragma: no cover
         assert len(chrome.launches) == 1
 
+    async def test_a_closed_run_scoped_toolset_starts_no_chrome(self, chrome: FakeChrome):
+        toolset = CDPBrowserToolset[None]()
+        await toolset.aclose()
+        with pytest.raises(RuntimeError, match='is closed'):
+            await Agent(calls_then_reply(evaluate('document.title')), deps_type=type(None), toolsets=[toolset]).run(
+                'after closing'
+            )
+        assert chrome.launches == []
+
     async def test_aclose_before_a_browser_starts_still_closes(self, chrome: FakeChrome):
         async with CDPBrowser[None]():
             pass
@@ -584,6 +593,8 @@ class TestCDPBrowser:
             result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[browser]).run('again')
             assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
             assert len(chrome.launches) == 2
+        # The reaped first Chrome's PID is never signalled again: another process may hold it by then.
+        assert chrome.signalled_groups == [chrome.processes[0].pid, chrome.processes[1].pid]
 
     @pytest.mark.parametrize(
         ('allowed_domains', 'block_private_addresses'),
