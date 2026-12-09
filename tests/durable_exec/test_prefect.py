@@ -3061,7 +3061,11 @@ def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
 
     def key_for(*, authority: Authority, duration: timedelta, run_id: str) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         history: list[ModelMessage] = [
             ModelRequest(parts=[change]),
