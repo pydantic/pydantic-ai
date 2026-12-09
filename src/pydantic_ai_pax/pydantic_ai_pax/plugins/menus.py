@@ -6,9 +6,42 @@ An action asks the user through `Dialogs`, which the terminal shows as full-scre
 web UI as dialogs in the page, so one declaration serves both.
 """
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Protocol
+import json
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, field, is_dataclass
+from enum import Enum
+from types import NoneType, UnionType
+from typing import Annotated, Generic, Literal, Protocol, TypeVar, Union, get_args, get_origin, is_typeddict
+
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
+
+__all__ = (
+    'Action',
+    'ChoicePreview',
+    'CloseMenu',
+    'Dialogs',
+    'FieldRow',
+    'FieldSource',
+    'ModelFieldSource',
+    'Option',
+    'SettingsMenu',
+)
+
+_SettingsT = TypeVar('_SettingsT', bound=BaseModel)
+_ModelT = TypeVar('_ModelT', bound=BaseModel)
+_JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+
+NOT_SET = '(not set)'
+"""Placeholder displayed for a field whose value is not set; the typed editor starts empty instead."""
+
+
+class _SettingsHost(Protocol):
+    """The `PluginHost` surface `ModelFieldSource` reads and writes settings through."""
+
+    def settings(self, model: type[_ModelT], /) -> _ModelT: ...
+
+    def save_settings(self, settings: BaseModel, /) -> None: ...
 
 
 class ChoicePreview(Protocol):
@@ -71,6 +104,127 @@ class FieldSource(Protocol):
     def reset(self, row: FieldRow) -> str:
         """Forget the override; return the message to show."""
         ...
+
+
+def first_error(exc: ValueError) -> str:
+    """The first validation message, which is all a one-line hint has room for."""
+    return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
+
+
+def _type_needs_json(annotation: object) -> bool:
+    """Whether a single non-union, non-`Literal` annotation accepts a non-string JSON value."""
+    if is_typeddict(annotation) or is_dataclass(annotation):
+        return True
+    target = get_origin(annotation) or annotation
+    if not isinstance(target, type) or issubclass(target, (str, bytes)):
+        return False
+    if issubclass(target, Enum):
+        return any(not isinstance(member.value, str) for member in target)
+    return issubclass(target, (int, float, Sequence, Mapping, AbstractSet, BaseModel))
+
+
+def _needs_json(annotation: object) -> bool:
+    """Whether `annotation` accepts a non-string JSON value (`bool`, number, array, or object)."""
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _needs_json(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return any(_needs_json(arg) for arg in get_args(annotation))
+    if origin is Literal:
+        return any(not isinstance(value, (str, NoneType)) for value in get_args(annotation))
+    return _type_needs_json(annotation)
+
+
+class ModelFieldSource(Generic[_SettingsT]):
+    """A `FieldSource` backed by a Pydantic settings model, reading and saving through `PluginHost`.
+
+    Handles `settings`, `current`, `problem`, `apply`, `reset`, and `bool`/JSON coercion automatically.
+    Use directly with static or dynamic `rows`, or subclass to customize individual rows via `rows`,
+    `current`, `parse`, `updated`, `apply`, `reset`, or `save`.
+    """
+
+    def __init__(
+        self,
+        host: _SettingsHost,
+        model: type[_SettingsT],
+        *,
+        title: str,
+        rows: Sequence[FieldRow] | Callable[[], Sequence[FieldRow]] = (),
+    ) -> None:
+        """Read and save `model` through `host`; `rows` may be a sequence or a zero-argument callable."""
+        self._host = host
+        self._model = model
+        self.title = title
+        self._rows = rows
+
+    @property
+    def settings(self) -> _SettingsT:
+        """The saved settings, including edits made earlier in this menu."""
+        return self._host.settings(self._model)
+
+    def rows(self) -> Sequence[FieldRow]:
+        """Every editable field, in display order."""
+        return self._rows() if callable(self._rows) else self._rows
+
+    def current(self, row: FieldRow) -> str:
+        """The active value as the user would type it.
+
+        Returns `row.default` for `None` when the model field defaults to `None` (otherwise `NOT_SET`),
+        `(hidden)` for a non-`None` `secret=True` row, string values as-is, and all other values as JSON.
+        """
+        value: object = getattr(self.settings, row.key)
+        if value is None:
+            field_info = self._model.model_fields.get(row.key)
+            return row.default if field_info is not None and field_info.default is None else NOT_SET
+        if row.secret:
+            return '(hidden)'
+        jsonable = to_jsonable_python(value)
+        if isinstance(jsonable, str):
+            return jsonable
+        return json.dumps(jsonable)
+
+    def parse(self, row: FieldRow, raw: str) -> JsonValue:
+        """Convert typed text `raw` into the JSON value for `row`, matching the model field's type."""
+        field_info = self._model.model_fields.get(row.key)
+        if field_info is None or not _needs_json(field_info.annotation):
+            return raw
+        try:
+            parsed = _JSON.validate_json(raw)
+        except ValidationError:
+            return raw
+        return raw if isinstance(parsed, str) else parsed
+
+    def updated(self, row: FieldRow, raw: str) -> _SettingsT:
+        """Validate the settings with `row` changed to `raw`, without saving."""
+        current = self.settings
+        data: dict[str, object] = {name: getattr(current, name) for name in current.model_fields_set}
+        data[row.key] = self.parse(row, raw)
+        return self._model.model_validate(data, by_name=True)
+
+    def problem(self, row: FieldRow, text: str) -> str | None:
+        """Validate against the whole settings model, as saving would."""
+        try:
+            self.updated(row, text)
+        except ValueError as exc:
+            return first_error(exc)
+        return None
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        """Save immediately; the loader loads the plugin again when the menu closes."""
+        self.save(self.updated(row, raw))
+        return f'Saved {row.label or row.key}.'
+
+    def reset(self, row: FieldRow) -> str:
+        """Restore one option's default."""
+        current = self.settings
+        data: dict[str, object] = {name: getattr(current, name) for name in current.model_fields_set}
+        data.pop(row.key, None)
+        self.save(self._model.model_validate(data, by_name=True))
+        return f'Reset {row.label or row.key}.'
+
+    def save(self, settings: _SettingsT) -> None:
+        """Persist `settings` to the plugin's declaration."""
+        self._host.save_settings(settings)
 
 
 @dataclass(frozen=True, kw_only=True)

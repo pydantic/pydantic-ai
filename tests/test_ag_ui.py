@@ -79,6 +79,7 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -155,6 +156,7 @@ with try_import() as imports_successful:
         RunAgentInput,
         RunErrorEvent,
         RunStartedEvent,
+        StateDeltaEvent,
         StateSnapshotEvent,
         SystemMessage,
         TextInputContent,
@@ -217,8 +219,8 @@ with try_import():
 
 with try_import() as interrupts_imports_successful:
     # `ResumeEntry` and the interrupt-aware run lifecycle were added in ag-ui-protocol 0.1.19
-    # (PR #1569). On older installs, the dedicated interrupt tests below are skipped.
-    from ag_ui.core import ActivitySnapshotEvent, ResumeEntry
+    # (PR #1569), as were the activity events. On older installs, the tests using them are skipped.
+    from ag_ui.core import ActivityDeltaEvent, ActivitySnapshotEvent, ResumeEntry
 
 with try_import():
     # Retired in 1.0 and kept importable for one release; every test using it is `skip_if_ag_ui_1_0`.
@@ -2243,6 +2245,241 @@ async def test_tool_local_parts() -> None:
     )
 
 
+def _send_events_model() -> FunctionModel:
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='send_events', json_args='{}', tool_call_id='call_1')}
+        else:
+            yield 'Done'
+
+    return FunctionModel(stream_function=stream_function)
+
+
+@pytest.mark.parametrize('durable_round_trip', [False, True], ids=['in-memory', 'durable'])
+async def test_tool_metadata_events_survive_json_round_trip(durable_round_trip: bool) -> None:
+    """State and custom metadata events, extra keys included, are sent both directly and after the `JSON_CODEC` round trip a durable engine journals them through."""
+    agent = Agent(model=_send_events_model())
+
+    @agent.tool_plain
+    async def send_events() -> ToolReturn:
+        result = ToolReturn(
+            return_value='Events sent',
+            metadata=[
+                StateSnapshotEvent.model_validate(
+                    {'type': 'STATE_SNAPSHOT', 'snapshot': {'rows': 3}, 'source': 'tool'}
+                ),
+                StateDeltaEvent.model_validate(
+                    {'type': 'STATE_DELTA', 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]}
+                ),
+                CustomEvent(type=EventType.CUSTOM, name='progress', value={'done': 1}),
+            ],
+        )
+        if durable_round_trip:
+            result = JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+        return result
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg_1', content='Send events')))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': (thread_id := IsSameStr()),
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (parent_message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': parent_message_id},
+            {
+                'type': 'TOOL_CALL_START',
+                'timestamp': IsInt(),
+                'toolCallId': 'call_1',
+                'toolCallName': 'send_events',
+                'parentMessageId': parent_message_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'timestamp': IsInt(), 'toolCallId': 'call_1', 'delta': '{}'},
+            {'type': 'TOOL_CALL_END', 'timestamp': IsInt(), 'toolCallId': 'call_1'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'timestamp': IsInt(),
+                'messageId': IsStr(),
+                'toolCallId': 'call_1',
+                'content': 'Events sent',
+                'role': 'tool',
+            },
+            {'type': 'STATE_SNAPSHOT', 'timestamp': IsInt(), 'snapshot': {'rows': 3}, 'source': 'tool'},
+            {'type': 'STATE_DELTA', 'timestamp': IsInt(), 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]},
+            {'type': 'CUSTOM', 'timestamp': IsInt(), 'name': 'progress', 'value': {'done': 1}},
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {'type': 'TEXT_MESSAGE_CONTENT', 'timestamp': IsInt(), 'messageId': message_id, 'delta': 'Done'},
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': message_id},
+            {'type': 'RUN_FINISHED', 'timestamp': IsInt(), 'threadId': thread_id, 'runId': run_id},
+        ]
+    )
+
+
+@requires_ag_ui('0.1.19')
+async def test_tool_metadata_activity_events_survive_json_round_trip() -> None:
+    """Activity metadata events are sent after a `JSON_CODEC` round trip when the stream targets AG-UI 0.1.19 or later."""
+    agent = Agent(model=_send_events_model())
+
+    @agent.tool_plain
+    async def send_events() -> ToolReturn:
+        result = ToolReturn(
+            return_value='Events sent',
+            metadata=[
+                ActivitySnapshotEvent(message_id='activity_1', activity_type='progress', content={'done': 0}),
+                ActivityDeltaEvent.model_validate(
+                    {
+                        'type': 'ACTIVITY_DELTA',
+                        'messageId': 'activity_1',
+                        'activityType': 'progress',
+                        'patch': [{'op': 'replace', 'path': '/done', 'value': 1}],
+                    }
+                ),
+            ],
+        )
+        return JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Send events')))
+    events = [json.loads(event.removeprefix('data: ')) async for event in adapter.encode_stream(adapter.run_stream())]
+
+    assert [event for event in events if event['type'].startswith('ACTIVITY_')] == snapshot(
+        [
+            {
+                'type': 'ACTIVITY_SNAPSHOT',
+                'timestamp': IsInt(),
+                'messageId': 'activity_1',
+                'activityType': 'progress',
+                'content': {'done': 0},
+                **activity_replace(),
+            },
+            {
+                'type': 'ACTIVITY_DELTA',
+                'timestamp': IsInt(),
+                'messageId': 'activity_1',
+                'activityType': 'progress',
+                'patch': [{'op': 'replace', 'path': '/done', 'value': 1}],
+            },
+        ]
+    )
+
+
+_STATE_SNAPSHOT_DICT: dict[str, Any] = {'type': 'STATE_SNAPSHOT', 'snapshot': {'rows': 3}}
+_ACTIVITY_SNAPSHOT_DICT: dict[str, Any] = {
+    'type': 'ACTIVITY_SNAPSHOT',
+    'messageId': 'a',
+    'activityType': 'progress',
+    'content': {},
+}
+
+
+@pytest.mark.parametrize(
+    'part,ag_ui_version,expected',
+    [
+        pytest.param(
+            ToolReturnPart(tool_name='send_events', content='ok', tool_call_id='call_1', metadata=_STATE_SNAPSHOT_DICT),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='event-shaped-dict',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[
+                    _STATE_SNAPSHOT_DICT,
+                    {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+                    {'type': 'TEXT_MESSAGE_START', 'messageId': 'msg_1', 'role': 'assistant'},
+                    {'type': 'TOOL_CALL_START', 'toolCallId': 'call_2', 'toolCallName': 'other'},
+                ],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='lifecycle-dicts',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[
+                    _STATE_SNAPSHOT_DICT,
+                    {'type': 'MESSAGES_SNAPSHOT', 'messages': [{'id': 'msg_1', 'role': 'user', 'content': 'hi'}]},
+                ],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='messages-snapshot',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[_STATE_SNAPSHOT_DICT, _ACTIVITY_SNAPSHOT_DICT],
+            ),
+            '0.1.18',
+            ['STATE_SNAPSHOT'],
+            id='activity-before-0.1.19',
+            marks=requires_ag_ui('0.1.18'),
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[_STATE_SNAPSHOT_DICT, {'type': 'CUSTOM'}, {'type': ['CUSTOM']}, {'snapshot': {}}],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='invalid-dicts',
+        ),
+        pytest.param(
+            ToolReturnPart(tool_name='send_events', content=_STATE_SNAPSHOT_DICT, tool_call_id='call_1'),
+            '0.1.10',
+            [],
+            id='event-shaped-content',
+        ),
+    ],
+)
+async def test_tool_metadata_dicts_rebuild_only_allowlisted_events(
+    part: ToolReturnPart, ag_ui_version: str, expected: list[str]
+) -> None:
+    """A metadata dict is sent only when it validates as a state, custom or (from AG-UI 0.1.19) activity event.
+
+    Lifecycle and message events, dicts that don't validate, and event-shaped tool content are never rebuilt.
+    Each case is decided by the event stream alone, with no model exchange involved, so the tool result is
+    fed to the stream directly; every metadata case carries a valid `STATE_SNAPSHOT` dict so it fails on a
+    stream that rebuilds nothing.
+    """
+
+    async def event_generator():
+        yield FunctionToolResultEvent(part=part)
+
+    run_input = create_input(UserMessage(id='msg_1', content='Send events'))
+    event_stream = AGUIEventStream(run_input=run_input, ag_ui_version=ag_ui_version)
+    events = [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+    ]
+
+    assert [event['type'] for event in events] == ['RUN_STARTED', 'TOOL_CALL_RESULT', *expected, 'RUN_FINISHED']
+
+
 async def test_output_tool() -> None:
     """Output tool calls emit `TOOL_CALL_RESULT` via `handle_output_tool_result`."""
 
@@ -3591,10 +3828,11 @@ def test_dump_load_roundtrip_native_tool_search() -> None:
         # assertion below can only hold from 0.1.11 on; `'failed'` also rides `ToolMessage.error`.
         pytest.param('denied', 'failed', marks=requires_ag_ui('0.1.11')),
         pytest.param('interrupted', 'success', marks=requires_ag_ui('0.1.11')),
+        pytest.param('skipped', 'success', marks=requires_ag_ui('0.1.11')),
     ],
 )
 def test_dump_load_roundtrip_non_success_outcome(
-    outcome: Literal['failed', 'denied', 'interrupted'], old_outcome: Literal['success', 'failed']
+    outcome: Literal['failed', 'denied', 'interrupted', 'skipped'], old_outcome: Literal['success', 'failed']
 ) -> None:
     """A tool return keeps its non-`'success'` outcome through dump/load on >= 0.1.11.
 
@@ -7778,16 +8016,24 @@ async def test_stream_skipped_tool_returns_roundtrip(frontend_tool: bool) -> Non
 
     reloaded = AGUIAdapter.load_messages(_client_messages_from_tool_events(events))
 
-    def tool_returns(messages: list[ModelMessage]) -> list[tuple[str, Any]]:
+    def tool_returns(messages: list[ModelMessage]) -> list[tuple[str, Any, str]]:
         return [
-            (part.tool_call_id, part.content) for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
+            (part.tool_call_id, part.content, part.outcome)
+            for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
         ]
 
-    assert tool_returns(reloaded) == tool_returns(server_history)
+    # The `'skipped'` outcome rides the live stream's `encrypted_value` carrier (ag-ui-protocol 0.1.11+), so the
+    # reloaded history matches. Below that there is no carrier and it reloads as `'success'`, which the model is sent
+    # identically, so the prompt prefix still holds.
+    carried = _has_ag_ui('0.1.11')
+    assert tool_returns(reloaded) == [
+        (call_id, content, outcome if carried or outcome != 'skipped' else 'success')
+        for call_id, content, outcome in tool_returns(server_history)
+    ]
     assert tool_returns(server_history) == snapshot(
         [
-            ('call-output', 'Final result processed.'),
-            ('call-weather', 'Tool not executed - a final result was already processed.'),
+            ('call-output', 'Final result processed.', 'success'),
+            ('call-weather', 'Tool not executed - a final result was already processed.', 'skipped'),
         ]
     )
 
@@ -10889,6 +11135,63 @@ def test_tool_message_uploaded_file_is_dropped_by_sanitize_messages() -> None:
     with pytest.warns(UserWarning, match='uploaded file'):
         sanitized = adapter.sanitize_messages(adapter.messages)
     assert message_part(sanitized, ToolReturnPart, message_index=1).content is None
+
+
+_PROVIDER_FILE_URL = 'https://generativelanguage.googleapis.com/v1/files/abc123'
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize('allow_uploaded_files', [False, True])
+def test_user_document_url_naming_a_provider_file_follows_allow_uploaded_files(allow_uploaded_files: bool) -> None:
+    """A user message URL source naming a file the model provider resolves with the application's credentials is
+    dropped unless `allow_uploaded_files` is set; a public URL next to it is kept either way."""
+    user = UserMessage(
+        id='m1',
+        content=[
+            DocumentInputContent(
+                source=InputContentUrlSource(type='url', value=_PROVIDER_FILE_URL, mime_type='application/pdf')
+            ),
+            DocumentInputContent(
+                source=InputContentUrlSource(
+                    type='url', value='https://example.com/report.pdf', mime_type='application/pdf'
+                )
+            ),
+        ],
+    )
+    adapter = AGUIAdapter(Agent(TestModel()), create_input(user), allow_uploaded_files=allow_uploaded_files)
+
+    if allow_uploaded_files:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    content = message_part(sanitized, UserPromptPart).content
+    assert isinstance(content, list)
+    urls = [item.url for item in content if isinstance(item, DocumentUrl)]
+    public = 'https://example.com/report.pdf'
+    assert urls == ([_PROVIDER_FILE_URL, public] if allow_uploaded_files else [public])
+
+
+@requires_ag_ui('1.0.0')
+def test_tool_message_url_naming_a_provider_file_is_dropped_by_sanitize_messages() -> None:
+    """Media in a tool message's parts passes the same checks as a user message's, so a URL naming a provider-held
+    file is dropped unless `allow_uploaded_files` is set."""
+    part = {'type': 'document', 'source': {'type': 'url', 'value': 'files/abc123', 'mimeType': 'application/pdf'}}
+    adapter = AGUIAdapter(Agent(TestModel()), create_input(*_tool_call_with_result([part])))
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+    assert message_part(sanitized, ToolReturnPart, message_index=1).content is None
+
+    allowing = AGUIAdapter(Agent(TestModel()), create_input(*_tool_call_with_result([part])), allow_uploaded_files=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        kept = allowing.sanitize_messages(allowing.messages)
+    assert message_part(kept, ToolReturnPart, message_index=1).content == DocumentUrl(
+        'files/abc123', media_type='application/pdf'
+    )
 
 
 @pytestmark_interrupts

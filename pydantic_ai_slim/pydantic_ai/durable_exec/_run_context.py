@@ -274,14 +274,19 @@ class DurableRunContext(RunContext[AgentDepsT]):
     async def emit(self, event: CapabilityEventT, /) -> CapabilityEventT: ...
 
     async def emit(self, event: CustomEvent | CapabilityEvent, /) -> CustomEvent | CapabilityEvent:
-        """Reject `emit` from inside a durable unit, where the run's event stream isn't reachable.
+        """Record the event in the durable unit's result, or reject it where nothing carries it back.
 
-        Raising beats silently dropping the event. Engines that can carry events back to the
-        container override this.
+        The run's event stream isn't reachable from inside the unit, so a unit whose result carries its side
+        effects records the event, and the container emits it when it gets the result. Elsewhere, and for an
+        event dispatched immediately, raising beats silently dropping the event.
         """
+        if self._record_in_durable_unit(event, attributed=False):
+            return event
         raise UserError(
-            'Emitting events from a tool or event stream handler is not supported inside a durable unit that runs '
-            'outside the run, as it cannot reach the run event stream. Emit events from capability hooks instead.'
+            'Emitting events inside a durable unit that runs outside the run is only supported from a tool call or '
+            'a capability durable operation that a durability capability runs, whose result carries them to the '
+            "run, and not for an event that's dispatched immediately or from a deprecated wrapper agent's units. "
+            'Emit events from capability hooks instead.'
         )
 
     @classmethod

@@ -3,7 +3,7 @@
 Harness capabilities that touch files or run commands (`Coder`, `FileSystem`, `Shell`, `RepoContext`,
 `Macroscope`) act in the run's **workspace**, never on a path they pick themselves. Attach the
 workspace as its own capability: `LocalWorkspace` for this machine, or `ModalSandbox` / `E2BSandbox` /
-`RenderSandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
+`RenderSandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
 precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 `building-pydantic-ai-agents` skill's WORKSPACES.md reference; this file covers the harness side.
 
@@ -13,8 +13,8 @@ precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 | --- | --- |
 | General coding agent: investigate, edit, test, delegate | `Coder()` + a workspace |
 | Narrower agent: file tools and/or commands with policy (allowlists, patterns, read-only) | `FileSystem()` and/or `Shell()` + a workspace |
-| Files and commands start in a specific directory | `LocalWorkspace('./repo')`, or `working_dir=` on a sandbox |
-| Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority` and `path_authority`, like `LocalWorkspace`) |
+| Files and commands start in a specific directory | `FileSystem` / `Shell` / `Coder(working_dir='./repo')`, `LocalWorkspace('./repo')` (for `env`, `read_only`, `authority`), or `working_dir=` on a sandbox |
+| Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority` and `path_authority`, like `LocalWorkspace`) |
 | Isolation without a cloud account | `SmolSandbox()`: a smolvm microVM on this machine (macOS Apple silicon, Linux x86_64/aarch64 with KVM) |
 | Local microVM with an egress allow-list, or host mounts/ports/secrets | `BoxLiteSandbox(allow_internet_access=True, allowed_hosts=[...])`: a BoxLite micro-VM; `box_options` passes other `boxlite.BoxOptions` |
 | A disposable environment on this machine with Docker or Podman, not a security boundary | `DockerContainer(image='python:3.13-slim')`: a local container on your kernel |
@@ -42,9 +42,10 @@ except UserError as e:
     #> `Shell` needs a workspace, but none is attached to this run
 ```
 
-- Add `LocalWorkspace('.')` (from `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec)
-  or a sandbox capability, or pass `workspace=` to `run()`.
-- Set the directory **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
+- Pass `working_dir='.'` to `FileSystem`, `Shell` or `Coder`, add `LocalWorkspace('.')` (from
+  `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
+  `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
+- Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
   `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
@@ -120,7 +121,7 @@ files as the agent reads, inlining up to 32,000 characters of them per conversat
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
-`strict=False`.
+`strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
@@ -156,9 +157,22 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   `strict=None` leaves it to the provider. Tools bound next to Coder keep their own `strict`, but on
   Gemini a `strict=False` tool keeps the whole request on `AUTO`. See
   <https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode>.
+- **`DetectLoops` and `WrapUpAtLimits` are on by default**: `Coder` bundles
+  `DetectLoops(repeated_call_threshold=None)` (`action='nudge'`; `repeated_call_threshold` is off so
+  edit-then-rerun test cycles don't false-positive while `repeated_result` still catches stalled calls)
+  and `WrapUpAtLimits()`, so a stalled call or repeating response gets a nudge to change approach and
+  the last request a usage limit or `timeout=` allows gives a final answer instead of raising
+  `UsageLimitExceeded` (a `delegate_task` child shares the parent's budget, so reaching a limit inside a
+  delegation still raises on the parent). Neither adds anything to a request until it acts.
+  `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)` leave one out; pass an instance
+  (`detect_loops=DetectLoops(action='error')`) to configure it (`DetectLoops` has no default `id`, so a second copy next
+  to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
+  the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. List your `ToolOutputLimits` **after** `Coder` so it sees raw returns;
-  listed before, it sees Coder's 64,000-char result. For `shell`, bands must sit under ~16,000 chars.
+  clash), each at its own trigger. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
+  result. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:
@@ -354,17 +368,18 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 
 ## Sandbox workspaces
 
-| | `ModalSandbox` | `E2BSandbox` | `RenderSandbox` | `SpritesSandbox` | `DaytonaSandbox` | `BoxdSandbox` |
-| --- | --- | --- | --- | --- | --- | --- |
-| Extra | `[modal]` | `[e2b]` | `[render]` | `[sprites]` | `[daytona]` | `[boxd]` |
-| Credentials | `modal token new`, or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` | `E2B_API_KEY` | `RENDER_API_KEY` + `RENDER_WORKSPACE_ID` | `SPRITE_TOKEN` | `DAYTONA_API_KEY` | `BOXD_API_KEY` |
-| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=3_600` (up to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `auto_stop_interval` idle minutes (default 15), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `auto_suspend_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one |
-| Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` |
-| `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes |
-| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `auto_stop_interval`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `auto_suspend_timeout`, `secrets`, `client` |
+| | `ModalSandbox` | `E2BSandbox` | `RenderSandbox` | `SpritesSandbox` | `DaytonaSandbox` | `BoxdSandbox` | `BedrockAgentCoreSandbox` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Extra | `[modal]` | `[e2b]` | `[render]` | `[sprites]` | `[daytona]` | `[boxd]` | `[bedrock-agentcore]` |
+| Credentials | `modal token new`, or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` | `E2B_API_KEY` | `RENDER_API_KEY` + `RENDER_WORKSPACE_ID` | `SPRITE_TOKEN` | `DAYTONA_API_KEY` | `BOXD_API_KEY` | AWS credentials and region, as boto3 finds them |
+| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=3_600` (up to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `auto_stop_interval` idle minutes (default 15), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `auto_suspend_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
+| Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` | `/opt/amazon/genesis1p-tools/var`, `genesis1ptools` |
+| `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
+| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `auto_stop_interval`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `auto_suspend_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
 
 All take `working_dir` (absolute; created on a new sandbox, must exist on an attached one) and `env`
-(nothing from your machine is passed through). All are asyncio-only and reject `defer_loading=True`.
+(nothing from your machine is passed through). All reject `defer_loading=True`, and all but `BedrockAgentCoreSandbox`
+(which runs boto3 in worker threads, so Trio works too) are asyncio-only.
 
 One sandbox per conversation in a web service: store the ref and the history, reattach each turn,
 destroy at the end.
@@ -442,11 +457,14 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
   sets another size. It needs a machine on boxd's current default image, not a fork or snapshot of an older one. A
   top panel's Terminal button opens `xterm` and its Chromium button opens agent-browser's Chromium; from a shell,
   `agent-browser open <url>` opens a URL in it. The agent can type any text, emoji included. Anyone in the boxd organization can watch the desktop in the console.
+- A `BedrockAgentCoreSandbox` session cannot outlive `session_timeout`: when it ends its files are gone, and
+  attaching raises `WorkspaceUnavailableError`. The ref does not record the region, so reattach and `destroy`
+  with the same `region_name`.
 - `workspace=` wins over the ref in `message_history`, and UI adapters strip refs from client-sent
   history, so keep the ref server-side. Attaching to a gone sandbox raises `WorkspaceUnavailableError`
   (so do rejected credentials); no empty replacement is created unless you pass `workspace='new'`.
 - Default images lack project dependencies (even `pytest`). To prepare one up front, build
-  `ModalSandboxBackend(working_dir=...)` (or E2B/Render/Sprites/Daytona/boxd), use `Workspace(backend)` (`write_text`,
+  `ModalSandboxBackend(working_dir=...)` (or E2B/Render/Sprites/Daytona/boxd/AgentCore), use `Workspace(backend)` (`write_text`,
   `run([...], timeout=300)`), pass `workspace=backend`, destroy `backend.ref` in `finally`; a Sprites,
   Daytona or boxd backend you build needs `await backend.aclose()`.
 - `E2BSandbox(desktop=True)` gives a new sandbox a 1280x800 screen for `ComputerUse()`, from E2B's `desktop`
@@ -472,7 +490,7 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
 - For an existing native sandbox pass `workspace=ModalSandboxBackend(sandbox=...)` (same for E2B,
   Sprites and Daytona); the capability's settings don't apply to it.
 - On E2B and Sprites, a background child that inherits stdout/stderr keeps `run()` waiting: redirect
-  its output (`start_command` already does). On Daytona and boxd, `run()` returns when the command exits, without
+  its output (`start_command` already does). On Daytona, boxd and AgentCore, `run()` returns when the command exits, without
   what the child prints later.
 - `DaytonaSandbox(desktop=True)` gives a new sandbox a 1280x800 XFCE desktop for `ComputerUse()`; `desktop=(w, h)`
   sets another size, fixed at creation. It can't press print screen, pause, scroll lock or the menu key, or type
@@ -804,6 +822,7 @@ and write host files (`file://`, `s3 cp`), but gets its own empty AWS config and
 - https://pydantic.dev/docs/ai/harness/sprites-sandbox/
 - https://pydantic.dev/docs/ai/harness/daytona-sandbox/
 - https://pydantic.dev/docs/ai/harness/boxd-sandbox/
+- https://pydantic.dev/docs/ai/harness/bedrock-agentcore-sandbox/
 - https://pydantic.dev/docs/ai/harness/smol-sandbox/
 - https://pydantic.dev/docs/ai/harness/boxlite-sandbox/
 - https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution

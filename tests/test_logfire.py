@@ -6,7 +6,7 @@ import json
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, Literal, NotRequired, Self
+from typing import Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
 import pytest
 from dirty_equals import IsJson, IsList
@@ -29,6 +29,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _otel_messages,
 )
 from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -480,6 +481,7 @@ def test_logfire(
                                 'sequential': False,
                                 'kind': 'function',
                                 'metadata': None,
+                                'annotations': None,
                                 'timeout': None,
                                 'durable': None,
                                 'ui_visibility': None,
@@ -589,8 +591,9 @@ def test_logfire_metadata_override(get_logfire_summary: Callable[[], LogfireSumm
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_logfire_streaming_records_time_to_first_chunk(capfire: CaptureLogfire) -> None:
-    """A streaming agent run records `gen_ai.client.operation.time_to_first_chunk` on the
-    model-request span and as a histogram metric (value is non-deterministic, so assert shape)."""
+    """A streaming agent run records `gen_ai.response.time_to_first_chunk` (and the deprecated
+    `gen_ai.client.operation.time_to_first_chunk`) on the model-request span, and
+    `gen_ai.client.operation.time_to_first_chunk` as a histogram metric (value is non-deterministic, so assert shape)."""
     agent = Agent(
         model=TestModel(),
         capabilities=[Instrumentation(settings=InstrumentationSettings())],
@@ -604,8 +607,9 @@ async def test_logfire_streaming_records_time_to_first_chunk(capfire: CaptureLog
     ]
     assert chat_spans
     for span in chat_spans:
-        ttft = span['attributes'].get('gen_ai.client.operation.time_to_first_chunk')
+        ttft = span['attributes'].get('gen_ai.response.time_to_first_chunk')
         assert isinstance(ttft, float)
+        assert span['attributes'].get('gen_ai.client.operation.time_to_first_chunk') == ttft
 
     # Pin the histogram emission through the agent-flow path (capability handler -> req_ctx ->
     # finish), not just the metric name, so a regression that drops the value between the handler
@@ -1070,7 +1074,7 @@ async def test_streaming_ttft_does_not_leak_to_nested_non_streaming_request(capf
 
     chat_spans = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
     assert len(chat_spans) == 2
-    ttfts = [span['attributes'].get('gen_ai.client.operation.time_to_first_chunk') for span in chat_spans]
+    ttfts = [span['attributes'].get('gen_ai.response.time_to_first_chunk') for span in chat_spans]
     assert sum(isinstance(value, float) for value in ttfts) == 1
 
 
@@ -1314,6 +1318,7 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                                 'sequential': False,
                                 'kind': 'output',
                                 'metadata': None,
+                                'annotations': None,
                                 'timeout': None,
                                 'durable': None,
                                 'ui_visibility': None,
@@ -6214,3 +6219,179 @@ def test_run_span_new_message_index(
     index = run_span.get('pydantic_ai.new_message_index')
     assert index == case.expected_index
     assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run span converts its history once, not again for the new messages it counts for the index.
+
+    Each conversion walks every tool result, which for a large one blocks the event loop.
+    This is not a VCR test: a recorded provider response cannot show how many times each message is converted.
+    """
+    converted: list[int] = []
+    convert_request = InstrumentationSettings._request_otel_messages  # pyright: ignore[reportPrivateUsage]
+    convert_response = InstrumentationSettings._response_otel_message  # pyright: ignore[reportPrivateUsage]
+
+    def counting_request(self: InstrumentationSettings, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+        converted.append(id(message))
+        return convert_request(self, message)
+
+    def counting_response(
+        self: InstrumentationSettings, message: ModelResponse, sensitive_names: set[str]
+    ) -> _otel_messages.OutputMessage:
+        converted.append(id(message))
+        return convert_response(self, message, sensitive_names)
+
+    monkeypatch.setattr(InstrumentationSettings, '_request_otel_messages', counting_request)
+    monkeypatch.setattr(InstrumentationSettings, '_response_otel_message', counting_response)
+    agent = Agent(FunctionModel(_answer), tools=[a_tool], capabilities=[Instrumentation()])
+    result = agent.run_sync('call a tool')
+    converted.clear()
+
+    result = agent.run_sync('call a tool', message_history=result.all_messages())
+
+    # A message is converted for the `chat` span it goes into, for the run span's `pydantic_ai.all_messages`,
+    # and to check the `chat` span's cached copy is not stale. The run's new messages used to be converted
+    # once more, to count them for `pydantic_ai.new_message_index`.
+    assert [converted.count(id(message)) for message in result.all_messages()] == snapshot([3, 3, 3, 3, 3, 4, 3, 2])
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('on', ['class', 'base_class', 'instance'])
+def test_run_span_passes_an_override_the_whole_history(
+    on: Literal['class', 'base_class', 'instance'],
+    capfire: CaptureLogfire,
+    get_logfire_summary: Callable[[], LogfireSummary],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An override of `messages_to_otel_messages` still converts the run's whole history in one call.
+
+    This is not a VCR test: a recorded provider response cannot observe how a custom converter is invoked.
+    """
+    default_convert = InstrumentationSettings.messages_to_otel_messages
+    recorded: list[_otel_messages.ChatMessage] = []
+    seen_lengths: list[int] = []
+
+    def first_message(
+        self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+    ) -> list[_otel_messages.ChatMessage]:
+        seen_lengths.append(len(messages))
+        # Refills one list, so the whole history's result has to be recorded before the tail is converted.
+        recorded[:] = default_convert(self, messages[:1], mcp_url_ids=mcp_url_ids)
+        return recorded
+
+    class FirstMessageSettings(InstrumentationSettings):
+        messages_to_otel_messages = first_message
+
+    if on == 'base_class':
+        monkeypatch.setattr(InstrumentationSettings, 'messages_to_otel_messages', first_message)
+    settings = FirstMessageSettings() if on == 'class' else InstrumentationSettings()
+    if on == 'instance':
+        monkeypatch.setattr(settings, 'messages_to_otel_messages', first_message.__get__(settings))
+    agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=settings)])
+    history = agent.run_sync('question 1').all_messages()
+    capfire.exporter.clear()
+    seen_lengths.clear()
+
+    result = agent.run_sync('question 2', message_history=history)
+
+    assert len(result.all_messages()) in seen_lengths
+    run_span = get_logfire_summary().attributes[0]
+    assert json.loads(run_span['pydantic_ai.all_messages']) == snapshot(
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'question 1'}]}]
+    )
+    assert 'pydantic_ai.new_message_index' not in run_span
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_result_walk_does_not_visit_plain_scalars(
+    capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recording a tool result walks its containers, not each plain scalar in them.
+
+    A large result has far more scalars than containers, and the walk runs on the event loop.
+    This is not a VCR test: a recorded provider response cannot show how many times the redaction walk is called.
+    """
+    from pydantic_ai import _instrumentation
+
+    walk = _instrumentation._replace_binary_content  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+    _P = ParamSpec('_P')
+    _R = TypeVar('_R')
+
+    def counting(original: Callable[_P, _R]) -> Callable[_P, _R]:
+        def count(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        return count
+
+    monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting(walk))
+
+    def count_calls(rows: int, *, width: int = 1, nested: bool = False) -> int:
+        def a_tool() -> list[dict[str, object]]:
+            scalars: list[object] = [[i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)]
+            row: dict[str, object] = (
+                {'values': scalars} if nested else {f'k{i}': scalar for i, scalar in enumerate(scalars)}
+            )
+            return [dict(row) for _ in range(rows)]
+
+        agent = Agent(
+            FunctionModel(_answer),
+            tools=[a_tool],
+            capabilities=[Instrumentation(settings=InstrumentationSettings(include_binary_content=False))],
+        )
+        nonlocal calls
+        calls = 0
+        agent.run_sync('call a tool')
+        return calls
+
+    # Wider rows add scalars, not containers, so the walk is called as often for them.
+    assert count_calls(3, width=8) == count_calls(3, width=1)
+    # Each row adds a call for each container in it, on every walk of the result: one for a flat row,
+    # two for a row holding a list.
+    per_flat_row = count_calls(4) - count_calls(3)
+    assert per_flat_row > 0
+    assert count_calls(4, nested=True) - count_calls(3, nested=True) == 2 * per_flat_row
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_agent_run_excludes_message_history(capfire: CaptureLogfire):
+    """In an agent run, each model request span records only what was sent since the previous response."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('get_answer', {}, tool_call_id='call_1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_message_history=False))],
+    )
+
+    @agent.tool_plain
+    def get_answer() -> int:
+        return 42
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')]),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+    ]
+    await agent.run('Hello', message_history=history)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    inputs = [span['attributes']['gen_ai.input.messages'] for span in spans if span['name'].startswith('chat ')]
+    assert inputs == snapshot(
+        [
+            [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}],
+            [
+                {
+                    'role': 'user',
+                    'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_answer', 'result': 42}],
+                }
+            ],
+        ]
+    )
+    run_span = next(span for span in spans if span['name'] == 'invoke_agent agent')
+    assert len(run_span['attributes']['pydantic_ai.all_messages']) == 6

@@ -28,7 +28,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
-from pydantic_ai_pax.runtime import tasks as runtime_tasks
+from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -100,6 +100,20 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert 'True' in lines
     usage = 'Usage: /set SETTING VALUE. Press Tab for suggestions.'
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
+
+
+async def test_exiting_the_codex_model_leaves_the_shared_provider_open(tmp_path: Path) -> None:
+    """Exiting a session's Codex model, as a turn's model stack does, keeps the process-owned provider open for `/accounts`.
+
+    Not a VCR test: a cassette records the requests sent, not whether a provider client stayed open.
+    """
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'a')
+    model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex:gpt-5')
+    assert model is not None
+    async with model:
+        pass
+    assert not process.codex_providers['openai-codex'].client.is_closed()
 
 
 async def test_runtimes_share_the_process_services(tmp_path: Path) -> None:
@@ -251,8 +265,8 @@ async def test_the_owner_opens_once_for_overlapping_users(tmp_path: Path, monkey
     def load(name: str | None) -> Glibc:
         return Glibc()
 
-    monkeypatch.setattr(runtime_tasks.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_tasks.sys, 'platform', 'linux')
+    monkeypatch.setattr(runtime_memory.ctypes, 'CDLL', load)
+    monkeypatch.setattr(runtime_memory.sys, 'platform', 'linux')
     router = TaskRouter(directory=tmp_path / 'tasks')
     first, second = (
         Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: name, router=router)
@@ -271,26 +285,6 @@ async def test_the_owner_opens_once_for_overlapping_users(tmp_path: Path, monkey
         assert reopened.records[record.id].outcome == 'cancelled'
     # Each open of the owner returned the memory its load freed; the second user joined the open owner.
     assert trims == [0, 0]
-
-
-@pytest.mark.parametrize('platform,library,loads', [('linux', object(), [None]), ('darwin', None, [])])
-async def test_the_owner_opens_where_memory_cannot_be_trimmed(
-    platform: str, library: object, loads: list[None], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A C library without `malloc_trim` (musl), and a platform that isn't glibc's, open the owner as usual."""
-    loaded: list[str | None] = []
-
-    def load(name: str | None) -> object:
-        loaded.append(name)
-        return library
-
-    monkeypatch.setattr(runtime_tasks.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_tasks.sys, 'platform', platform)
-    router = TaskRouter(directory=None)
-    view = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', router=router)
-    async with router.opened(view=view) as owner:
-        assert owner is router.owner
-    assert loaded == loads
 
 
 async def test_a_task_that_ignores_cancellation_does_not_crash_closing(

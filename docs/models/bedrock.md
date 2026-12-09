@@ -18,11 +18,15 @@ AWS [recommends the `bedrock-runtime` endpoint for new applications](https://doc
 | [Converse](#bedrock-converse) | `bedrock:` | Anthropic, Amazon, Cohere, Meta, Mistral, selected OpenAI models, and [more][pydantic_ai.models.bedrock.BedrockModelName] | `bedrock` | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] |
 | [Mantle](#bedrock-mantle) | `bedrock-mantle:` | OpenAI GPT-5.x, GPT-6, and GPT-OSS | `bedrock-mantle` | [`BedrockMantleResponsesModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleResponsesModel], [`BedrockMantleChatModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleChatModel] |
 
+To choose between the models Bedrock serves, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?provider=aws). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## OpenAI model routes {#bedrock-openai-model-routes}
 
 GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
 
 On Converse, GPT-5.6 requires a cross-region inference-profile model ID. Sol supports `us.openai.gpt-5.6-sol` and `global.openai.gpt-5.6-sol`. Luna and Terra support `us.`, `in.`, and `global.` IDs. GPT-6 Sol, Luna, Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra support `us.` and `global.` IDs, such as `global.openai.gpt-6-sol`. See the AWS model cards for [GPT-5.6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html), [GPT-5.6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html), [GPT-5.6 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html), [GPT-6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html), [GPT-6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html), [GPT-6 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html), [GPT-6.1 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html), [GPT-6.1 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html), [GPT-6.2 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html), and [GPT-6.2 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html) for current endpoint and regional availability.
+
+The model cards also say Converse rejects documents for these models, and images inside a tool result. So on Converse, an image a tool returns is sent after the tool result instead, and a document a tool returns is replaced by a note saying the model can't read it. A document in the prompt is still sent, and Converse rejects the request. For documents, the cards point to the Responses API, which [Mantle](#bedrock-mantle) uses for these models, and [`FileUnderstanding`](../capabilities/file-understanding.md) can describe them on Converse.
 
 ## Bedrock Converse
 
@@ -208,7 +212,7 @@ Use [`ModelSettings.extra_headers`][pydantic_ai.settings.ModelSettings.extra_hea
 `Converse`, `ConverseStream`, and `CountTokens` requests. This is useful for routing requests through an API gateway
 or proxy that requires custom headers:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.bedrock import BedrockModelSettings
 
@@ -259,7 +263,7 @@ Anthropic models reject a request where a one-hour cache point comes after a fiv
 
 Use `bedrock_cache_messages` to automatically cache the last user message:
 
-```python {test="skip"}
+```python {test="skip - prints Bedrock's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent
 from pydantic_ai.models.bedrock import BedrockModelSettings
 
@@ -287,7 +291,7 @@ print(f'Cache read: {result2.response.usage.cache_read_tokens}')
 
 Combine multiple cache settings for maximum savings:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
 
@@ -311,13 +315,14 @@ def search_docs(ctx: RunContext, query: str) -> str:
 
 result = agent.run_sync('Search for Python best practices')
 print(result.output)
+#> Follow PEP 8, write tests and use type hints.
 ```
 
 #### Example 3: Fine-Grained Control with CachePoint
 
 Use manual `CachePoint` markers to control cache locations precisely:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 
 agent = Agent(
@@ -332,13 +337,14 @@ result = agent.run_sync([
     'First question'
 ])
 print(result.output)
+#> The documentation answers it in its first section.
 ```
 
 #### Accessing Cache Usage Statistics
 
 Access cache usage statistics via [`RequestUsage`][pydantic_ai.usage.RequestUsage]:
 
-```python {test="skip"}
+```python {test="skip - prints Bedrock's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent, CachePoint
 
 agent = Agent('{{ bedrock:medium }}')
@@ -375,7 +381,7 @@ Each setting uses **at most 1 cache point**, but you can combine them. The excep
 
 When cache points from all sources (settings + `CachePoint` markers) exceed 4, Pydantic AI automatically removes the cache point after the append-mode instructions first (when another one ends the static instructions or system prompt), then excess cache points from **older message content** (keeping the most recent ones).
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.bedrock import BedrockModelSettings
 
@@ -403,6 +409,7 @@ result = agent.run_sync([
 ])
 # Final cache points: instructions + tools + Context 2 + Context 3 = 4
 print(result.output)
+#> The answer draws on the three most recent contexts.
 ```
 
 **Key Points**:
@@ -513,7 +520,7 @@ model = BedrockConverseModel(
 agent = Agent(model)
 ```
 
-Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled. An attempt boto3 already started still runs to its end in boto3's thread.
+Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled, and for a [`BedrockEmbeddingModel`][pydantic_ai.embeddings.bedrock.BedrockEmbeddingModel] request that was cancelled, for example by an `asyncio.timeout` or `anyio.fail_after` deadline. An attempt boto3 already started still runs to its end in boto3's thread.
 
 #### Retry Modes
 
@@ -526,11 +533,30 @@ For more details on boto3 retry configuration, see the [AWS boto3 documentation]
 !!! note
     Unlike other providers that use httpx for HTTP requests, Bedrock uses boto3's native retry mechanisms. The retry strategies described in [Transport retries](../retries.md#transport-retries) do not apply to Bedrock.
 
+### Concurrent requests
+
+boto3 is synchronous, so `BedrockConverseModel` makes each Bedrock call, and reads each event of a streamed response, in a worker thread through [`anyio.to_thread.run_sync`][anyio.to_thread.run_sync]. These threads come from AnyIO's default thread limiter, which allows 40 at a time per event loop and is shared with everything else on that loop that runs sync code in AnyIO's worker threads, such as sync tools and other sync functions the agent runs for you, and Starlette's and FastAPI's sync endpoints. [`BedrockEmbeddingModel`](../embeddings.md#concurrency-settings) makes each of its requests in one of these threads too. A [thread executor](../tools-advanced.md#thread-executor-for-long-running-servers) moves the agent's sync functions off the limiter, but not Bedrock's own calls. A non-streamed request holds its thread until the response arrives, and a streamed one holds a thread while it waits for each event, which is most of its life.
+
+Once all 40 are taken, a request waits for a free thread, both to be sent and to read each event of its stream. The wait counts toward [`request_timeout`](../timeouts.md#model-request-deadlines) and [`first_event_timeout`](../timeouts.md#waiting-for-the-first-event), so a healthy request can fail with [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout], and a [`FallbackModel`](overview.md#fallback-model) falls back on it. Raising `max_pool_connections` in the boto3 client's `Config` doesn't help: the requests are waiting for a thread, not a connection.
+
+To allow more requests at once, raise the limit at startup, from inside the event loop:
+
+```python {title="bedrock_thread_limit.py"}
+import anyio.to_thread
+
+
+async def main():
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 100  # (1)!
+    ...
+```
+
+1. Each event loop has its own default limiter, so set it in the loop your agents run in, such as at the top of `main()` or in your server's lifespan handler, before the requests start. The limit is the number of worker threads that can run at once, so size it for the Bedrock requests and sync functions you expect in flight together.
+
 ## Bedrock Mantle
 
 [Amazon Bedrock Mantle](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html) serves OpenAI GPT-5.x and GPT-OSS models through an OpenAI-compatible API. See [OpenAI model routes](#bedrock-openai-model-routes) for which models are also available through Converse. Use the `bedrock-mantle:` prefix:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 
 agent = Agent('bedrock-mantle:openai.gpt-5.6-luna')
@@ -542,7 +568,7 @@ It requires the `bedrock-mantle` optional group:
 pip/uv-add "pydantic-ai-slim[bedrock-mantle]"
 ```
 
-The [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] authenticates with the same AWS credentials as the [Converse route](#environment-variables) — a bearer token via `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys / profile via SigV4 — and derives its endpoint from `region_name` (or the `AWS_DEFAULT_REGION` / `AWS_REGION` environment variables).
+The [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] authenticates with the same AWS credentials as the [Converse route](#environment-variables) — a bearer token via `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys / profile via SigV4 — and derives its endpoint from `region_name` (or the `AWS_DEFAULT_REGION` / `AWS_REGION` environment variables). With SigV4, a failed refresh of temporary credentials raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], as on the [Converse route](#configuration). Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the OpenAI SDK's `OpenAIError` instead.
 
 The model name determines the endpoint family:
 
@@ -554,7 +580,7 @@ The model name determines the endpoint family:
 
 To use a custom Mantle origin (for example a proxy), pass a `base_url` to [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider]; its origin (with any `/openai/v1` or `/v1` suffix stripped) is used to route between the two endpoint families per model, just like `region_name`:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.bedrock_mantle import BedrockMantleResponsesModel
 from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
