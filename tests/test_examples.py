@@ -756,8 +756,8 @@ def test_docs_examples(
                 raise KeyError(f'Example {req} not found, check the `requires` header of this example.')
 
     known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
-    if _is_harness_page(example.path):
-        # Harness pages group harness imports with Pydantic AI's, like their package READMEs.
+    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
+        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
         known_first_party.append('pydantic_ai_harness')
 
     ruff_ignore: list[str] = ['D', 'Q001']
