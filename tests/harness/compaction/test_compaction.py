@@ -2995,6 +2995,15 @@ class TestIncrementalSummarization:
         assert '<previous-summary>' in prompt_text
         assert 'Previous context here.' in prompt_text
 
+    async def test_incremental_instruction_is_appended(self):
+        notes = 'Keep the list of open PRs current.'
+        prompts: list[str] = []
+        agent, _ = _recording_agent(_summarizing(prompts, incremental_instruction=notes))
+        await _continue(agent, [f'turn {n}' for n in range(1, 6)])
+        assert len(prompts) == 2
+        assert notes not in prompts[0]
+        assert f'{notes}\n\n<previous-summary>' in prompts[1]
+
     async def test_incremental_no_previous_summary(self):
         """When incremental=True but no prior summary exists, prompt should be plain."""
         comp = SummarizingCompaction(
@@ -3121,7 +3130,9 @@ def _call_args(messages: list[ModelMessage]) -> list[object]:
     return out
 
 
-def _summarizing(prompts: list[str] | None = None, *, receipts: bool = False) -> SummarizingCompaction[None]:
+def _summarizing(
+    prompts: list[str] | None = None, *, receipts: bool = False, incremental_instruction: str | None = None
+) -> SummarizingCompaction[None]:
     """Compact every other run, numbering each summary and recording each summary request."""
     recorded = [] if prompts is None else prompts
 
@@ -3133,7 +3144,13 @@ def _summarizing(prompts: list[str] | None = None, *, receipts: bool = False) ->
         recorded.append(prompt.content)
         return ModelResponse(parts=[TextPart(f'Summary {len(recorded)}.')])
 
-    return SummarizingCompaction(model=FunctionModel(summarize), max_messages=4, keep_messages=1, receipts=receipts)
+    return SummarizingCompaction(
+        model=FunctionModel(summarize),
+        max_messages=4,
+        keep_messages=1,
+        receipts=receipts,
+        incremental_instruction=incremental_instruction,
+    )
 
 
 def _recording_agent(

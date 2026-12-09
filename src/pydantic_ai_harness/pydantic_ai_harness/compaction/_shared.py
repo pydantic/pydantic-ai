@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from itertools import takewhile
 from typing import (
     TYPE_CHECKING,
@@ -64,6 +64,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._provenance import harness_origin
+from pydantic_ai_harness._typeguards import is_object_dict
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -262,7 +263,7 @@ def resolve_token_trigger(
 BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
 """What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
 
-_SPAN_NAME = 'compact_messages'
+SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
@@ -349,7 +350,7 @@ async def compact_with_span(
     if not _history_changed(before, compacted):
         return messages
     await events.end(compacted)
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
@@ -479,7 +480,7 @@ def record_failed_compaction(
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
     """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         span.set_attributes(
             {
                 'compaction.strategy': strategy,
@@ -515,7 +516,7 @@ async def compact_if_smaller(
         compacted = await compact()
         receipts = drain_receipts()
     except skip_on as error:
-        with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+        with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
             span.set_attributes(
                 {
                     'compaction.strategy': strategy,
@@ -532,7 +533,7 @@ async def compact_if_smaller(
         tokens_before = estimate_token_count(messages, tokenizer)
         tokens_after = estimate_token_count(compacted, tokenizer)
         if tokens_after >= tokens_before:
-            with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+            with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
                 span.set_attributes(
                     {
                         'compaction.strategy': strategy,
@@ -1204,13 +1205,52 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**metadata, CLEARED_TOOL_RESULT_METADATA: True}
+        metadata = {**_with_cleared_nested_returns(metadata), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
         # `is_cleared_return` only falls back to the content for plain parts, so a cleared typed part
         # without the mark would go unrecognized, and `ClearToolResults` would count from the start of
         # history again on every request.
         return None
     return replace(part, content=placeholder, metadata=metadata)
+
+
+_NESTED_RETURN_CLEARED = '[cleared with the enclosing result]'
+"""Content of each nested return in a cleared Code Mode `run_code` result's `metadata['tool_returns']`."""
+
+
+def _with_cleared_nested_returns(metadata: dict[str, object]) -> dict[str, object]:
+    """*metadata* with the nested returns a Code Mode `run_code` result keeps under `tool_returns` cleared too.
+
+    The model never sees them, but they hold every nested call's full result. Each is a `ToolReturnPart` in
+    memory, or a dict after a JSON round trip; either way only its content is replaced, with a fixed marker
+    rather than the carrier's placeholder, so a pruned result's summary isn't copied into each.
+    """
+    returns = metadata.get('tool_returns')
+    if metadata.get('code_mode') is not True or not is_object_dict(returns):
+        return metadata
+    cleared: dict[object, object] = {}
+    for key, nested in returns.items():
+        if _is_tool_return(nested):
+            cleared[key] = _cleared_nested(nested)
+        elif is_str_dict(nested):
+            entry = {**nested, 'content': _NESTED_RETURN_CLEARED}
+            entry.pop('content_file_digests', None)
+            cleared[key] = entry
+        else:
+            cleared[key] = nested
+    return {**metadata, 'tool_returns': cleared}
+
+
+def _cleared_nested(part: ToolReturnPart) -> ToolReturnPart:
+    """*part* with the marker as content; a typed part whose content has a declared shape becomes a plain one."""
+    if _has_clearable_type(part):
+        return replace(part, content=_NESTED_RETURN_CLEARED)
+    plain = {f.name: getattr(part, f.name) for f in fields(ToolReturnPart) if f.name != 'content'}
+    return ToolReturnPart(**plain, content=_NESTED_RETURN_CLEARED)
+
+
+def _is_tool_return(value: object) -> TypeGuard[ToolReturnPart]:
+    return isinstance(value, ToolReturnPart)
 
 
 def has_cleared_mark(part: ToolReturnPart) -> bool:
@@ -1225,11 +1265,17 @@ def is_cleared_return(part: ToolReturnPart, placeholder: str) -> bool:
     don't count. A typed result must also carry the mark `cleared_return` leaves in its metadata, as
     its content is the tool's output and may equal the placeholder by coincidence. A plain
     `ToolReturnPart` counts without the mark: histories cleared before the mark existed only ever
-    cleared plain parts.
+    cleared plain parts. A Code Mode `run_code` result needs the mark too, so code that prints the
+    placeholder can't keep its nested returns from being cleared.
     """
     if str(part.content) != placeholder:
         return False
-    return type(part) is ToolReturnPart or has_cleared_mark(part)
+    unmarked_ok = type(part) is ToolReturnPart and not _is_code_mode_result(part)
+    return unmarked_ok or has_cleared_mark(part)
+
+
+def _is_code_mode_result(part: ToolReturnPart) -> bool:
+    return is_str_dict(part.metadata) and part.metadata.get('code_mode') is True
 
 
 PLACEHOLDER_FUNCTION_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'
@@ -1251,15 +1297,27 @@ def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPar
     A string placeholder recognizes its own clears by their content, as it always has. A function's
     output differs per part, so its clears are recognized by their metadata marks instead, and a part
     whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output.
+    own output. An already cleared `run_code` result whose nested returns an older version left in place
+    only gets those cleared.
     """
     if isinstance(placeholder, str):
-        return cleared_return(part, placeholder) if str(part.content) != placeholder else None
+        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
-    if not is_str_dict(metadata) or has_cleared_mark(part) or not _has_clearable_type(part):
+    if not is_str_dict(metadata) or not _has_clearable_type(part):
         return None
+    if has_cleared_mark(part):
+        return _with_nested_cleared(part)
     marks = {CLEARED_TOOL_RESULT_METADATA: True, PLACEHOLDER_FUNCTION_METADATA: True}
-    return replace(part, content=placeholder(part), metadata={**metadata, **marks})
+    return replace(part, content=placeholder(part), metadata={**_with_cleared_nested_returns(metadata), **marks})
+
+
+def _with_nested_cleared(part: ToolReturnPart) -> ToolReturnPart | None:
+    """*part* with only its nested returns cleared, or `None` if there are none left to clear."""
+    if not is_str_dict(part.metadata):
+        return None
+    metadata = _with_cleared_nested_returns(part.metadata)
+    return None if metadata == part.metadata else replace(part, metadata=metadata)
 
 
 def rebuild_with_cleared(
