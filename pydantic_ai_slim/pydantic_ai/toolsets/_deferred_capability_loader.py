@@ -4,10 +4,12 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import anyio
 from pydantic import TypeAdapter
 
+from pydantic_ai._capability_activation import activate_capabilities, roll_back_activation
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
     LoadCapabilityArgs,
@@ -174,50 +176,73 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
     ) -> dict[str, ToolDefinition]:
-        """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here.
+        """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here, and activate it.
 
         Returns the tools the loaded capability will have after the run's `prepare_tools` filters, which the load is named
         from: a tool they remove isn't revealed, even by name. That listing, which can reach the network again, is
         inside the same boundary as the first, so its failure is handled the same way.
 
-        If that fails, whatever was entered exits and the capability stays unloaded: the model reads why. The failure is
-        a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later load tries again until
-        they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the retries. Where the engine
-        replays container code that connects MCP servers outside any recorded unit, the error propagates instead, so the
-        invocation fails and retries.
+        Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
+        whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
+        why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
+        load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
+        retries. Where the engine replays container code that connects MCP servers outside any recorded unit, the
+        error propagates instead, so the invocation fails and retries.
         """
         owned = owned_toolsets(self, capability)
+        activated_before = set(ctx._activated_capabilities)  # pyright: ignore[reportPrivateUsage]
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
+            await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
-        except Exception as error:
-            for toolset in owned:
-                # A failing exit is secondary to the load error, which is chained below, and its message can hold
-                # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
-                with suppress(Exception):
-                    await toolset.deactivate()
-            if _connects_in_replayed_container_code(ctx):
-                # Connecting happens in container code no unit records, so on a replay the connect may succeed where
-                # this one failed, and the run would take the success branch against the recorded failure's
-                # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
-                # records is the message, naming the error's type alone, as for the model: the error's own message can
-                # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
-                # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
-                # worth retrying.
-                if isinstance(error, UserError | AgentRunError):
-                    raise
-                raise RuntimeError(
-                    LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
-                        capability_id=capability_id, error=_describe_error(error)
-                    )
-                ) from error
-            if ctx.retry < ctx.max_retries:
-                template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
-            else:
-                template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
-            raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
+        except BaseException as error:
+            # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
+            # activated either way, and the cleanup is shielded so the cancellation can't skip it.
+            rollback_errors: list[Exception] = []
+            with anyio.CancelScope(shield=True):
+                rollback_errors = await roll_back_activation(ctx, since=activated_before)
+                for toolset in owned:
+                    # A failing exit is secondary to the load error, which is chained, and its message can hold
+                    # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+                    with suppress(Exception):
+                        await toolset.deactivate()
+            # A cancellation, or the error a durable engine suspends the container with (an `on_activate` that
+            # waits durably on Absurd or pgtask), passes through unchanged: turning it into a failed load would
+            # let the task run on past a wait it never recorded.
+            spec = durable_container_spec(list(ctx.capabilities.values()))
+            if not isinstance(error, Exception) or (
+                spec is not None and isinstance(error, spec.control_flow_error_types)
+            ):
+                raise
+            if rollback_errors:
+                error = ExceptionGroup(
+                    'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
+                )
+            _raise_load_failure(ctx, capability_id, error)
+
+
+def _raise_load_failure(ctx: RunContext[Any], capability_id: str, error: Exception) -> NoReturn:
+    """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if _connects_in_replayed_container_code(ctx):
+        # Connecting happens in container code no unit records, so on a replay the connect may succeed where
+        # this one failed, and the run would take the success branch against the recorded failure's
+        # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
+        # records is the message, naming the error's type alone, as for the model: the error's own message can
+        # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
+        # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
+        # worth retrying.
+        if isinstance(error, UserError | AgentRunError):
+            raise error
+        raise RuntimeError(
+            LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
+        ) from error
+    if ctx.retry < ctx.max_retries:
+        template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
+    else:
+        template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
+    raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
 
 
 def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:

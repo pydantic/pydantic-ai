@@ -102,6 +102,12 @@ If a toolset can't be entered or listed when the model loads the capability (an 
 
 Because the tools of an unloaded capability aren't listed, a call to one by name is refused as an unknown tool, not as one that needs its capability loaded.
 
+### Setup and teardown for a loaded capability {#activation-hooks}
+
+[`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] and [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] run once, as the run starts, and a capability loaded later in the run misses them. For what a capability sets up for itself, use [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] and [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] instead. `on_activate` fires when the capability becomes active, whether that's at the run's start for one already loaded in history, in the `load_capability` call, or where a load from code takes effect, with the capability's toolsets already entered. `on_deactivate` fires when the run ends, shielded from cancellation and also when it fails. If `on_activate` raises for a load by the model, the load fails like a toolset that can't be entered and the capability stays unloaded. [Activation hooks](custom.md#activation-hooks) has the full table.
+
+Keep `before_run` for checks that apply to the run as a whole. Anything a deferred capability's tools need must work whether or not `before_run` ran, so start resources in an owned toolset's `__aenter__` or in `on_activate`, not in `__init__`, `for_run` or `before_run`.
+
 ## When to use it
 
 **Reach for on-demand capabilities when:**

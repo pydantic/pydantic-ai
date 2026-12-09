@@ -345,6 +345,27 @@ class SleepingJournalDurability(JournalDurability):
             raise self._error
 
 
+async def test_an_on_activate_that_suspends_durably_suspends_the_load_instead_of_failing_it() -> None:
+    """The engine's control-flow error from a deferred capability's `on_activate` passes through the load unchanged."""
+
+    class SuspendingDurability(JournalDurability):
+        engine_spec = replace(JournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+    @dataclass
+    class WaitsDurably(AbstractCapability[Any]):
+        async def on_activate(self, ctx: RunContext[Any]) -> None:
+            raise _Suspended('waiting for an external event')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'waits'})])
+
+    waits = WaitsDurably(id='waits', description='Waits on activation.', defer_loading=True)
+    agent = Agent(FunctionModel(respond), name='suspends', capabilities=[waits, SuspendingDurability()])
+
+    with pytest.raises(_Suspended, match='waiting for an external event'):
+        await agent.run('go')
+
+
 async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in stream:
         pass
