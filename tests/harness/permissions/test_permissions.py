@@ -1779,10 +1779,16 @@ class TestProtectedCommandWords:
     async def test_the_home_folder_holding_a_protected_file_is_not_protected(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Naming the home folder would ask about nearly every command, so only its protected file itself asks."""
+        """Naming the home folder doesn't ask, but a copy or move that would land on its protected file does."""
         monkeypatch.setenv('HOME', str(tmp_path))
-        commands = ['cp x ~/.gitconfig', 'cp x ~', f'cp x {tmp_path}/']
-        assert await _held(*map(_command, commands), paths=[glob.escape(f'{tmp_path}/.gitconfig')]) == commands[:1]
+        commands = [
+            'cp x ~/.gitconfig',
+            'cp staging/.gitconfig ~',
+            f'mv .gitconfig {tmp_path}/',
+            'cp x ~',
+            f'cp x {tmp_path}/',
+        ]
+        assert await _held(*map(_command, commands), paths=[glob.escape(f'{tmp_path}/.gitconfig')]) == commands[:3]
 
     async def test_a_relative_posix_path_with_a_colon_matches_in_any_folder(self) -> None:
         commands = ['echo x > /repo/v:1/settings.json', 'echo x > /repo/v:2/settings.json']

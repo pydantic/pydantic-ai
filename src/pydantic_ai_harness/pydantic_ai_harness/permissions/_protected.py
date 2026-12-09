@@ -154,7 +154,8 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
 def _parent_forms(folded: list[str], *, posix: bool) -> list[tuple[str, ...]]:
     """The folders holding `folded`, as a command naming one, as `cp x .git/` does, may put a file there.
 
-    Not the home folder, which so many commands name that asking about each would make `auto` unusable.
+    Not the home folder, which so many commands name that asking about each would make `auto` unusable;
+    `_into_home` checks what lands there instead.
     """
     home = _home(posix=posix)
     return [
@@ -412,7 +413,18 @@ async def command_locations(
     if words is None:
         return None
     expanded = _expanded(words, cwd, posix=posix, expand=expand)
-    return None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
+    locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
+    return None if locations is None else locations + _into_home(locations, paths, posix=posix)
+
+
+def _into_home(locations: list[str], paths: WorkspacePaths, *, posix: bool) -> list[str]:
+    """Where each of `locations` would land when one of them is the home folder, as `cp x/.gitconfig ~` puts it.
+
+    The home folder itself isn't protected, but what a copy or move into it would name is.
+    """
+    home = _home(posix=posix)
+    homes = [location for location in locations if (location if posix else _windows_path(location)).lower() == home]
+    return [paths.join(homes[0], paths.basename(location)) for location in locations] if homes else []
 
 
 def _locations(words: list[str], paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
