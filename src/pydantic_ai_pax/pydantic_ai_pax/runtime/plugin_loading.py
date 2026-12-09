@@ -24,7 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Generic
 
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 
 from pydantic_ai import AgentRunResult, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
@@ -71,7 +71,11 @@ class _Owned(Generic[DepsT]):
             stop.set()
             if not ready.done():
                 task.cancel()
-            await _settled(task)
+            try:
+                await _settled(task)
+            finally:
+                if not task.cancelled():
+                    task.exception()  # Retrieved, so asyncio doesn't log it: the caller's own error wins.
             raise
         if not ready.done():
             task.result()  # Raises what failed the start.
@@ -86,13 +90,18 @@ class _Owned(Generic[DepsT]):
 async def _settled(task: asyncio.Task[None]) -> None:
     """Wait for `task` to finish without cancelling it, then re-raise a cancellation that arrived meanwhile."""
     cancelled: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.wait([task])
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-    if cancelled is not None:
-        raise cancelled
+    try:
+        while not task.done():
+            try:
+                # Shielded so a cancelled `anyio` scope doesn't re-cancel each wait; a task cancel still lands here.
+                with CancelScope(shield=True):
+                    await asyncio.wait([task])
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+    finally:
+        del cancelled  # Breaks the frame <-> traceback cycle.
 
 
 @dataclass
