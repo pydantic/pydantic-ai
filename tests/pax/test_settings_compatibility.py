@@ -2421,6 +2421,14 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
         send='ctrl-t', steer='alt-enter', newline='enter', question='alt-a', queue='alt-q'
     )
 
+    # Cascading two-hop eviction: omitting send (`ctrl-t`) defaults send to `enter`, evicting newline (`enter`),
+    # whose default `shift-enter` then evicts steer (`shift-enter`) so v2.78 sees no collision.
+    store.set('input.bindings', {'send': 'ctrl-t', 'steer': 'shift-enter', 'newline': 'enter'})
+    assert load_as_v278(store.path) == LegacyInputBindings()
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-t', steer='shift-enter', newline='enter'
+    )
+
     # Resetting `input.bindings` clears both the legacy row and the companion row.
     store.reset('input.bindings')
     assert store.overrides() == {}
