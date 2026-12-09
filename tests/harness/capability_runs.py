@@ -187,7 +187,11 @@ def tools_ran(calls: Calls, observer: Observer) -> list[str]:
 async def run_native(calls: Calls, directory: Path) -> RouteRun:
     """What `calls` do as plain tool calls."""
     capabilities, observer = await build_lowered(calls, directory)
-    agent = Agent(OneCallPerResponse(calls.made).model, deps_type=type(None), capabilities=[*capabilities, observer])
+    agent = Agent(
+        OneCallPerResponse(calls.lowered_made or calls.made).model,
+        deps_type=type(None),
+        capabilities=[*capabilities, observer],
+    )
     result = await agent.run('go', event_stream_handler=drain_events)
     return RouteRun(result.all_messages(), tools_ran(calls, observer), observer.params[-1])
 

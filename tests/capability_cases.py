@@ -210,6 +210,9 @@ class Calls:
     registers a workflow before launch. A toolset it builds has an `id`, which Temporal names its activities by."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    lowered_made: tuple[ToolCall, ...] | None = None
+    """The calls that run the same tools when the capability is lowered to `'none'`, for one that offers its tools
+    through a different tool then, such as `MCP`'s bridge: `made` run its tools as they're named natively."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
@@ -641,7 +644,8 @@ CASES: dict[str, CapabilityCase] = {
         requires='fastmcp',
         calls=Calls(
             (('extra_tool', {}),),
-            lambda _: MCP(local=MCPToolset(_mcp_server(), id='extra')),
+            lambda _: MCP(local=MCPToolset(_mcp_server(), id='extra'), id='extra'),
+            lowered_made=(('call_extra_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
             # The server's instructions are left out, as `include_instructions` is off by default.
             durable_steps=DurableSteps(
                 dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
