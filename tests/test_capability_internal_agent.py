@@ -95,10 +95,7 @@ async def test_internal_run_follows_the_parents_content_setting(
 
 async def test_internal_run_is_traced_under_instrument_all(capfire: CaptureLogfire) -> None:
     Agent.instrument_all(True)
-    try:
-        await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run('hi')
-    finally:
-        Agent.instrument_all(False)
+    await Agent(TestModel(), name='parent', deps_type=type(None), capabilities=[Inner()]).run('hi')
 
     spans = _spans(capfire)
     assert _parent_of(spans, 'invoke_agent inner') == 'invoke_agent parent'
