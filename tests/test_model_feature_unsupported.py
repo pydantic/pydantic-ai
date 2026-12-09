@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -108,7 +107,7 @@ class Case:
     output: object
     capable_profile: ModelProfile | None = None
     model_settings: ModelSettings = field(default_factory=lambda: ModelSettings())
-    tools: Sequence[Callable[..., Any]] = ()
+    tools: Sequence[Callable[..., object]] = ()
 
 
 def capital(country: str) -> str:  # pragma: no cover
