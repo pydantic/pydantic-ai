@@ -10,7 +10,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import anyio
 import anyio.lowlevel
@@ -889,6 +889,12 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             assert [session.id for session in live.listing()] == [shells[0].live_session.id, here.id, there.id]
             there.send_input('hello')
             await until(live, lambda: not there.running and bool(there.conversation.messages))
+            # A browser session logs to /dev/null, so the input it drops is named on the launching console.
+            assert here.session_id is not None
+            hidden = cast(SessionRuntime[None, str], live.runtime(here.session_id))
+            hidden.session.unread_steering = ['left in the browser']
+            await live.close(here.id)
+            assert f'in session {here.session_id} is dropped:\n  left in the browser (steering)' in output.getvalue()
             found = re.search(r'Web UI running at (http://[^/\s]+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: 'secret'}) as client:

@@ -488,7 +488,7 @@ class Tasks:
         return any(asking is record for asking in self.owner.questions(conversation_id=record.conversation_id))
 
     def focused(self) -> Status | None:
-        """The newest subagent the main run is waiting on, whose figures the status row shows until it settles.
+        """The newest sub-agent the main run is waiting on, whose figures the status row shows until it settles.
 
         A background task, or one below a background ancestor, leaves the row to the main run.
         """
@@ -582,9 +582,13 @@ class Tasks:
         return False
 
     def snapshots(self) -> tuple[DelegationTask, ...]:
-        """Display-only copies include uncommitted streamed text without altering replay history."""
-        records = copy.deepcopy(self.records())
+        """Display-only copies include uncommitted streamed text without altering replay history.
+
+        Each copy has its own message list but shares the messages, so a refresh never copies a whole history.
+        """
+        records = tuple(map(copy.copy, self.records()))
         for record in records:
+            record.messages = list(record.messages)
             if text := self.partial.get(record.id):
                 if record.id in self.partial_truncated:
                     text = '[Live preview tail; full text is available when this response settles.]\n' + text

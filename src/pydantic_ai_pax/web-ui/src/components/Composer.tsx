@@ -8,6 +8,7 @@ import { QueuePanel } from './QueuePanel'
 
 export interface ComposerHandle {
   focus: () => void
+  clearRecall: () => void
 }
 
 /** The `@` mention the caret ends, such as `@src/pa` in `see @src/pa`: at the start or after a space. */
@@ -40,6 +41,11 @@ interface Props {
   /** The draft, held by the page so it survives the composer moving between the new-session hero and the bottom bar. */
   draft: string
   onDraft: (draft: string) => void
+  /**
+   * Wrap sending a prompt so the page can clear the editor immediately while keeping the persisted draft until
+   * the server accepts it, and restore the submitted text on failure only if the user has not edited since.
+   */
+  onSend?: (text: string, enter: () => Promise<void>) => Promise<void>
   /** Images pasted or dropped for the next prompt, held by the page as the draft is; without them, only text pastes. */
   attachments?: readonly Attachment[]
   onAttachments?: (update: (current: readonly Attachment[]) => Attachment[]) => void
@@ -74,8 +80,9 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     placeholder,
     local,
     onMenu,
-    draft: text,
-    onDraft: setText,
+    draft,
+    onDraft,
+    onSend,
     attachments = [],
     onAttachments,
     chat,
@@ -97,8 +104,15 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
   const [models, setModels] = useState<string[] | null>(null)
   const area = useRef<HTMLTextAreaElement>(null)
   const request = useRef(0)
-  // A recall walk: the prompts it steps through, where it is, and the draft it returns to past the newest.
-  const recall = useRef<{ entries: string[]; index: number; draft: string } | null>(null)
+  // A recall walk: the prompts it steps through and where it is; `recalled` shows it without overwriting `draft`.
+  const recall = useRef<{ entries: string[]; index: number } | null>(null)
+  const [recalled, setRecalled] = useState<string | null>(null)
+  const text = recalled ?? draft
+  const edit = (next: string) => {
+    recall.current = null
+    setRecalled(null)
+    onDraft(next)
+  }
   const session = useContext(SessionContext)
 
   // Another session shown: the last one's completions, model list, and recall walk are not this one's.
@@ -106,11 +120,28 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     request.current++
     asked.current = null
     recall.current = null
+    setRecalled(null)
     setSuggestions([])
     setModels(null)
   }, [session])
 
-  useImperativeHandle(ref, () => ({ focus: () => area.current?.focus() }), [])
+  // Any external draft replacement (such as inserting from the command palette) exits history recall.
+  useEffect(() => {
+    recall.current = null
+    setRecalled(null)
+  }, [draft])
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => area.current?.focus(),
+      clearRecall: () => {
+        recall.current = null
+        setRecalled(null)
+      },
+    }),
+    [],
+  )
 
   // The composer moves from the new-session hero to the bottom bar when the first message lands; keep typing there.
   useEffect(() => area.current?.focus(), [])
@@ -192,7 +223,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     }
     if (!mention) {
       const next = text.slice(0, text.length - suggestion.start) + suggestion.text + ' '
-      setText(next)
+      edit(next)
       void complete(next)
       area.current?.focus()
       return
@@ -202,7 +233,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     const folder = suggestion.text.endsWith('/')
     const head = text.slice(0, caret - suggestion.start) + suggestion.text + (folder || /^\s/.test(tail) ? '' : ' ')
     caretAfter.current = head.length
-    setText(head + tail)
+    edit(head + tail)
     // A folder stays open, so its own files are offered next; a file is done.
     if (folder) void complete(head + tail, head.length)
     else dismiss()
@@ -214,7 +245,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
   const empty = !text.trim() && attachments.length === 0
 
   const send = async (steer = false) => {
-    const value = text.trim()
+    const raw = text
+    const value = raw.trim()
     if (disabled) return
     if (empty) {
       // As in the terminal: Alt+Enter with nothing typed steers the oldest queued follow-up, which stays if it cannot.
@@ -224,16 +256,17 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     }
     const images = attachments
     recall.current = null
-    setText('')
+    setRecalled(null)
+    if (!onSend) onDraft('')
     onAttachments?.(() => [])
     dismiss()
     // Own keys only: `constructor` or `toString` typed alone is a prompt, not a local command.
     const handle = images.length === 0 && local && Object.hasOwn(local, value) ? local[value] : undefined
-    if (handle) {
-      handle()
-      return
-    }
-    try {
+    const enter = async () => {
+      if (handle) {
+        handle()
+        return
+      }
       if (chat) await chat.send(value)
       else {
         // A prompt Alt+Enter cannot steer, such as any while no turn runs, is entered as Enter enters it.
@@ -243,8 +276,12 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
           : session.send(value, images.map(base64)))
         if (entered.menu !== null) onMenu?.(entered.menu)
       }
+    }
+    try {
+      if (onSend) await onSend(raw, enter)
+      else await enter()
     } catch (error) {
-      setText(value)
+      if (!onSend) onDraft(value)
       onAttachments?.((current) => [...images, ...current])
       report(error)
     }
@@ -355,14 +392,18 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
       if (!backwards) return false
       const entries = history.filter(Boolean)
       if (entries.length === 0) return false
-      recall.current = { entries, index: entries.length, draft: text }
+      recall.current = { entries, index: entries.length }
     }
     const walk = recall.current
     walk.index = Math.min(walk.entries.length, Math.max(0, walk.index + (backwards ? -1 : 1)))
-    if (walk.index === walk.entries.length) recall.current = null
     // Completions still on their way are for the text this replaces; Tab or Enter must not apply them to a recalled one.
     dismiss()
-    setText(walk.entries[walk.index] ?? walk.draft)
+    if (walk.index === walk.entries.length) {
+      recall.current = null
+      setRecalled(null)
+    } else {
+      setRecalled(walk.entries[walk.index] ?? null)
+    }
     return true
   }
 
@@ -437,8 +478,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
           disabled={disabled}
           onChange={(event) => {
             // Typing ends a recall walk; the edited prompt is the draft from now on.
-            recall.current = null
-            setText(event.target.value)
+            edit(event.target.value)
             void complete(event.target.value, event.target.selectionStart)
           }}
           onKeyDown={onKeyDown}

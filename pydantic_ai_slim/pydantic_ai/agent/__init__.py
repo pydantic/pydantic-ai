@@ -790,6 +790,11 @@ def _select_pre_run_workspace(
     return selected, pre_run_root
 
 
+def _workspace_ref(workspace: Workspace | None) -> WorkspaceRef | None:
+    """The `ref` of a selected workspace, `None` for no workspace or one that has none yet."""
+    return workspace.ref if workspace is not None else None
+
+
 def _select_post_for_run_workspace(
     initial_ctx: RunContext[AgentDepsT],
     resolved_caps: _ResolvedRunCapabilities[AgentDepsT],
@@ -798,6 +803,7 @@ def _select_post_for_run_workspace(
     explicit: WorkspaceBackend | None,
     offered_ref: WorkspaceRef | None,
     selected: Workspace | None,
+    selected_ref: WorkspaceRef | None,
     pre_run_root: AbstractCapability[AgentDepsT],
     history_ref: WorkspaceRef | None,
     model_layers_unchanged: bool,
@@ -806,7 +812,10 @@ def _select_post_for_run_workspace(
 
     A workspace capability that exists only after `for_run` (one a `for_run` returns, or a capability function's
     the run couldn't call first) is asked now, setting the workspace on `initial_ctx`. One selected before
-    `for_run` is final: `for_run` may have used it.
+    `for_run` is final: `for_run` may have used it. `selected_ref` is the selection's ref before `for_run`: a
+    backend gets its ref when it attaches, which `for_run` may have caused. The workspace asked for again here
+    is as new as the selection was then, unless it is the same backend, which has the selection's ref now, so
+    either ref is the same workspace.
     """
     run_capability = resolved_caps.run_capability
     if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
@@ -817,9 +826,10 @@ def _select_post_for_run_workspace(
                 initial_ctx.workspace = run_capability._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
                     initial_ctx, selected, explicit=False
                 )
-        elif candidate is None or (workspace_layers(candidate), candidate.ref) != (
-            workspace_layers(selected),
-            selected.ref,
+        elif (
+            candidate is None
+            or workspace_layers(candidate) != workspace_layers(selected)
+            or candidate.ref not in (selected_ref, selected.ref)
         ):
             raise exceptions.UserError(
                 "A capability's `for_run` changed the workspace this run selected before `for_run`. The "
@@ -975,6 +985,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     _event_stream_handler: EventStreamHandler[AgentDepsT] | None = dataclasses.field(repr=False)
 
     _concurrency_limiter: _concurrency.AbstractConcurrencyLimiter | None = dataclasses.field(repr=False)
+    _max_tool_concurrency: _concurrency.AnyConcurrencyLimit = dataclasses.field(repr=False)
 
     _entered_count: int = dataclasses.field(repr=False)
     _exit_stack: AsyncExitStack | None = dataclasses.field(repr=False)
@@ -1012,6 +1023,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
     ) -> None: ...
 
@@ -1036,6 +1048,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
     ) -> None: ...
 
@@ -1059,6 +1072,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
     ) -> None:
         """Create an agent.
@@ -1124,6 +1138,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 a [`ConcurrencyLimiter`][pydantic_ai.ConcurrencyLimiter] for sharing limits across
                 multiple agents, or None (default) for no limiting. When the limit is reached, additional calls
                 to `run()` or `iter()` will wait until a slot becomes available.
+            max_tool_concurrency: Optional limit on concurrent tool calls within each agent run.
+                Accepts the same values as `max_concurrency`, including a [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit]
+                for backpressure or an [`AbstractConcurrencyLimiter`][pydantic_ai.AbstractConcurrencyLimiter]
+                to share a custom limiter across runs or agents. Integer and `ConcurrencyLimit` values create
+                an independent limiter for each run. Defaults to `None` for no limiting.
             capabilities: Optional list of [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) to configure the agent with,
                 including functions which take a run context and return a capability.
                 See [`CapabilityFunc`][pydantic_ai.capabilities.CapabilityFunc] for more information.
@@ -1230,6 +1249,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._event_stream_handler = None
 
         self._concurrency_limiter = _concurrency.normalize_to_limiter(max_concurrency)
+        # Unlike `max_concurrency`, an `int` or `ConcurrencyLimit` is normalized once *per run* (in `iter()`)
+        # so every run gets its own tool budget; only an explicitly passed limiter is shared across runs.
+        # Normalize eagerly here as well and discard the result, so an invalid value raises at construction
+        # time rather than at the first run.
+        if not isinstance(max_tool_concurrency, _concurrency.AbstractConcurrencyLimiter):
+            _concurrency.normalize_to_limiter(max_tool_concurrency)
+        self._max_tool_concurrency = max_tool_concurrency
 
         self._override_name: ContextVar[_utils.Option[str]] = ContextVar('_override_name', default=None)
         self._override_deps: ContextVar[_utils.Option[AgentDepsT]] = ContextVar('_override_deps', default=None)
@@ -1341,6 +1367,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, str]: ...
 
@@ -1369,6 +1396,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, str]: ...
 
@@ -1397,6 +1425,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, RunOutputDataT]: ...
 
@@ -1426,6 +1455,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, RunOutputDataT]: ...
 
@@ -1454,6 +1484,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[Any, Any]:
         """Construct an Agent from a spec dict or `AgentSpec`.
@@ -1495,6 +1526,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_timeout: Default timeout for tool execution, overrides spec `tool_timeout` if provided.
 
             max_concurrency: Limit on concurrent agent runs.
+            max_tool_concurrency: Limit on concurrent tool calls within each agent run.
             capabilities: Additional capabilities merged with those from the spec.
 
         Returns:
@@ -1545,6 +1577,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             metadata=metadata if metadata is not None else validated_spec.metadata,
             tool_timeout=tool_timeout if tool_timeout is not None else validated_spec.tool_timeout,
             max_concurrency=max_concurrency,
+            max_tool_concurrency=max_tool_concurrency,
             capabilities=all_capabilities,
         )
         return agent
@@ -1574,6 +1607,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, str]: ...
 
@@ -1603,6 +1637,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, str]: ...
 
@@ -1632,6 +1667,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[object, RunOutputDataT]: ...
 
@@ -1662,6 +1698,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[T, RunOutputDataT]: ...
 
@@ -1691,6 +1728,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         metadata: AgentMetadata[Any] | None = None,
         tool_timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
+        max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[Any]] | None = None,
     ) -> Agent[Any, Any]:
         """Construct an Agent from a YAML or JSON spec file.
@@ -1726,6 +1764,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             metadata=metadata,
             tool_timeout=tool_timeout,
             max_concurrency=max_concurrency,
+            max_tool_concurrency=max_tool_concurrency,
             capabilities=capabilities,
         )
         return agent
@@ -2321,6 +2360,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         selected_workspace, called = await _select_capability_function_workspace(
             initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
+        # Before `for_run` can attach it: the check after `for_run` compares against a selection that hasn't.
+        selected_ref = _workspace_ref(selected_workspace)
         with called_factories(called):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
@@ -2358,6 +2399,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             explicit=explicit_workspace,
             offered_ref=offered_ref,
             selected=selected_workspace,
+            selected_ref=selected_ref,
             pre_run_root=pre_run_root,
             history_ref=historical_workspace_ref,
             model_layers_unchanged=model_layers_unchanged,
@@ -2382,7 +2424,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         toolset = await toolset.for_run(initial_ctx)
         tool_manager = ToolManager[AgentDepsT](
-            toolset, root_capability=run_capability, default_max_retries=effective_tool_retries_resolved
+            toolset,
+            root_capability=run_capability,
+            default_max_retries=effective_tool_retries_resolved,
+            _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
         )
 
         # Build instructions with per-run capability contributions
@@ -3638,8 +3683,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3826,8 +3871,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -4829,7 +4874,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     return
             await session_stack.enter_async_context(toolset)
             tool_manager = await ToolManager[AgentDepsT](
-                toolset, root_capability=run_capability, default_max_retries=max_tool_retries
+                toolset,
+                root_capability=run_capability,
+                default_max_retries=max_tool_retries,
+                _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
             tool_defs = tool_manager.tool_defs
 
