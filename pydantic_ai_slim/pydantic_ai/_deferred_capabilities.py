@@ -24,6 +24,7 @@ from .messages import (
 
 if TYPE_CHECKING:
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
+    from .tools import ToolDefinition
 
 
 @pydantic.with_config(extra='allow')
@@ -318,6 +319,14 @@ def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, 
         post_compaction_window,
     )
 
+    # Read on every refused tool call and `load_capability` call, so the history without an unload from code, the
+    # common case, is a single scan.
+    if not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
+        for message in messages
+        for part in message.parts
+    ):
+        return {}
     start_message, start_part = _post_compaction_window_start(messages)
     history = list(messages)
     # Compaction resets what was loaded, so a reloadable unload before it ended with it: the capability is simply
@@ -333,6 +342,30 @@ def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, 
         capability_id: False for capability_id, reloadable in _fold_unloads(before, {}).items() if not reloadable
     }
     return _fold_unloads(post_compaction_window(messages), revoked)
+
+
+def code_unloaded_tool_defs(messages: Sequence[ModelMessage]) -> dict[str, list[ToolDefinition]]:
+    """The tool definitions the model keeps being offered for each capability `code_unloaded_capability_ids` finds.
+
+    Those its latest unload recorded in [`tool_defs`][pydantic_ai.messages.CapabilityLoadDeltaPart.tool_defs]: the
+    capability's tools as the model was last given them, after the capability's `prepare_tools`, which no longer runs.
+    """
+    unloaded = code_unloaded_capability_ids(messages)
+    if not unloaded:
+        return {}
+    records = [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
+    ]
+    # The latest unload of each capability is the one in effect.
+    return {
+        capability_id: [tool_def for tool_def in record.tool_defs if tool_def.capability_id == capability_id]
+        for record in records
+        for capability_id in record.unloaded
+        if capability_id in unloaded
+    }
 
 
 def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -> dict[str, bool]:

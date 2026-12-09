@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, AgentRunResult, CapabilityInstructionSource, InstructionId, RunContext
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    CapabilityInstructionSource,
+    InstructionId,
+    RetryModelRequest,
+    RunContext,
+    ToolOutput,
+)
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -23,6 +31,7 @@ from pydantic_ai.messages import (
     CompactionPart,
     InstructionDeltaPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
@@ -45,7 +54,21 @@ from .continuation_utils import ScriptedContinuationModel, scripted_response
 
 _REFUNDS_BLOCK = InstructionId(source=CapabilityInstructionSource(id='refunds'))
 _WITHDRAWN = InstructionDeltaPart(id=_REFUNDS_BLOCK, content=None)
-_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True)
+_REFUND_STATUS = ToolDefinition(
+    name='refund_status',
+    parameters_json_schema={
+        'additionalProperties': False,
+        'properties': {'order_id': {'type': 'string'}},
+        'required': ['order_id'],
+        'type': 'object',
+    },
+    defer_loading=True,
+    return_schema={'type': 'string'},
+    capability_id='refunds',
+)
+"""The definition of `refund_status` the model is given, which an unload of `refunds` records."""
+_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, tool_defs=[_REFUND_STATUS])
+_REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, tool_defs=[_REFUND_STATUS])
 _REMOVED = ToolAvailabilityDeltaPart(tools_removed=['refund_status'])
 _CATALOG_WITHDRAWN = InstructionDeltaPart(
     id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
@@ -90,9 +113,12 @@ class Script:
     """The ids each request's catalog listed."""
     seen: list[list[ModelMessage]] = field(default_factory=lambda: [])
     """The messages each request sent the model."""
+    definitions: list[list[ToolDefinition]] = field(default_factory=lambda: [])
+    """The tool definitions each request offered."""
 
     def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         self.tools.append([tool.name for tool in info.function_tools])
+        self.definitions.append(info.function_tools)
         self.catalogs.append([entry.id for entry in info.model_request_parameters.deferred_capabilities])
         self.seen.append(messages)
         step = sum(isinstance(message, ModelResponse) for message in messages) - self.skip
@@ -272,7 +298,7 @@ async def test_model_cannot_load_a_capability_the_application_unloaded_for_good(
 
     messages = result.all_messages()
     assert script.catalogs == [['refunds']] * 2 + [[]] * 3
-    assert _records(messages) == [CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)]
+    assert _records(messages) == [_REVOKE]
     assert parse_loaded_capabilities(messages) == set()
     assert code_unloaded_capability_ids(messages) == {'refunds': False}
     returns = [
@@ -360,6 +386,35 @@ async def test_the_model_is_told_which_tools_an_unload_took_away(
         if isinstance(part, (UserPromptPart, SystemPromptPart))
     ]
     assert f'<system>{TOOL_REMOVAL_ANNOUNCEMENT.format(names="`refund_status`")}</system>' in texts
+
+
+async def test_a_model_that_withholds_deferred_schemas_is_told_of_the_unload_and_its_tool_removal() -> None:
+    """A model that withholds deferred schemas (`tool_deferral_mode='standalone'`) gets both notes: the unload and the tools it took away."""
+    seen: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        done = {part.tool_name for part in _parts(messages, ToolReturnPart)}
+        for name in ('load_capability', 'close_case'):
+            if name not in done:
+                args = {'id': 'refunds'} if name == 'load_capability' else {}
+                return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=name)])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=ModelProfile(tool_deferral_mode='standalone')), capabilities=[_refunds()]
+    )
+    _with_unloading_tool(agent)
+
+    await agent.run('Was I refunded?')
+
+    texts = [str(part.content) for part in _parts(seen[2], UserPromptPart, SystemPromptPart)]
+    assert f'<system>{TOOL_REMOVAL_ANNOUNCEMENT.format(names="`refund_status`")}</system>' in texts
+    assert "<system>Capability 'refunds' was unloaded; it's available again via `load_capability`.</system>" in texts
+
+
+def _parts(messages: list[ModelMessage], *kinds: type[Any]) -> list[Any]:
+    return [part for message in messages for part in message.parts if isinstance(part, kinds)]
 
 
 async def test_unload_records_the_tools_as_removed_and_a_load_from_code_as_added_again() -> None:
@@ -936,6 +991,44 @@ async def test_a_hook_that_drops_one_capability_header_does_not_send_its_other_o
     assert sent[1] == {'extra_headers': {'Authorization': 'base'}}
 
 
+@pytest.mark.parametrize('extra', [{}, {'x-trace': 'abc'}], ids=['lowercased', 'lowercased_and_added'])
+async def test_a_hook_that_lowercases_the_header_names_does_not_send_the_capabilitys_credential(
+    extra: dict[str, str],
+) -> None:
+    """Header names are case-insensitive, so the capability's `Authorization` a hook passed on as `authorization` goes too.
+
+    The agent's own headers keep the name they were given, and so does the entry a hook changed.
+    """
+    sent: list[ModelSettings | None] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload_and_lowercase(
+        ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 2:
+            ctx.unload_capability('credentialed')
+            settings = request_context.model_settings or {}
+            headers = {k.lower(): v for k, v in (settings.get('extra_headers') or {}).items()}
+            request_context.model_settings = {**settings, 'extra_headers': {**headers, **extra}}
+        return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.model_settings)
+        if sum(isinstance(message, ModelResponse) for message in messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'credentialed'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[_TwoHeaderCredentialed(), hooks],
+        model_settings=ModelSettings(extra_headers={'X-Base': '1'}),
+    )
+    await agent.run('hi')
+
+    assert sent[1] == {'extra_headers': {'X-Base': '1', **extra}}
+
+
 async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause() -> None:
     """An unload for good queued by a tool next to a call that needs approval is in the history the pause saves."""
 
@@ -974,7 +1067,7 @@ async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause(
     assert isinstance(pause_request, ModelRequest)
     assert pause_request.parts[-3:] == [
         _WITHDRAWN,
-        CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False),
+        _REVOKE,
         _REMOVED,
     ]
 
@@ -1039,9 +1132,7 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
         def get_toolset(self) -> FunctionToolset[object]:
             return toolset
 
-        async def prepare_tools(
-            self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
-        ) -> list[ToolDefinition]:  # pragma: no cover - the removal is read from the reveals in history, not re-listed
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
             return [d for d in tool_defs if d.name != 'hidden_tool']
 
     cap = Hiding()
@@ -1056,8 +1147,180 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
             parts=[CapabilityLoadDeltaPart(loaded=['hid']), ToolAvailabilityDeltaPart(tools_added=['public_tool'])]
         )
     ]
-    agent = Agent(FunctionModel(lambda m, i: make_text_response('x')), capabilities=[cap, hooks])
+    offered: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool_def.name for tool_def in info.model_request_parameters.function_tools])
+        return make_text_response('x')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[cap, hooks])
     result = await agent.run('hi', message_history=history)
 
     reveals = [part for m in result.new_messages() for part in m.parts if isinstance(part, ToolAvailabilityDeltaPart)]
     assert reveals == [ToolAvailabilityDeltaPart(tools_removed=['public_tool'])]
+    # Its tools are resolved again as if it were still loaded, so the tool its `prepare_tools` hid stays hidden.
+    assert [tool_def.name for record in _records(result.new_messages()) for tool_def in record.tool_defs] == [
+        'public_tool'
+    ]
+    assert offered == [['load_capability', 'public_tool']]
+
+
+async def test_a_revocation_queued_next_to_the_final_output_is_recorded_in_the_history_the_run_ends_with() -> None:
+    """An unload for good queued by a tool the model called next to its output tool survives into the next run."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('close_for_good', {}, tool_call_id='close'),
+                ToolCallPart('final_result', {'response': 'closed'}, tool_call_id='final'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()], output_type=ToolOutput(str))
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Close my case.')
+
+    assert result.output == 'closed'
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': False}
+    assert parse_loaded_capabilities(result.all_messages()) == set()
+
+    resumed = Script(['load_capability', 'refund_status'], skip=2)
+    second = await resumed.agent().run('Again?', message_history=result.all_messages())
+
+    assert resumed.catalogs == [[]] * 3
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+
+
+async def test_a_revocation_queued_by_a_hook_that_retries_the_request_holds_on_the_retry() -> None:
+    """An unload queued by `after_model_request` before it asks for a retry applies to the calls the retry returns."""
+    hooks = Hooks[object]()
+    retried: list[bool] = []
+
+    @hooks.on.after_model_request
+    async def revoke_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if any(isinstance(part, ToolCallPart) and part.tool_name == 'refund_status' for part in response.parts):
+            if not retried:
+                retried.append(ctx.unload_capability('refunds', reloadable=False))
+                raise RetryModelRequest()
+        return response
+
+    history = await _loaded_history()
+    script = Script(['refund_status', 'refund_status'], skip=3)
+
+    result = await script.agent(hooks).run('And the other one?', message_history=history)
+
+    assert retried == [True]
+    # Recorded once, on the request the retry sent.
+    assert _records(result.new_messages()) == [_REVOKE]
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': False}
+    returns = [
+        part.content
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'refund_status'
+    ]
+    assert returns and all(content == _REFUSED_FOR_GOOD for content in returns)
+
+
+@dataclass
+class _Redacting(AbstractCapability[object]):
+    """A deferred capability whose `prepare_tools` redacts one tool's description and hides the other tool."""
+
+    redaction: str = 'Check a refund.'
+    id: str | None = 'refunds'
+    defer_loading: bool = True
+    description: str | None = 'Refund tools.'
+
+    def get_toolset(self) -> FunctionToolset[object]:
+        toolset = FunctionToolset[object]()
+
+        @toolset.tool_plain
+        def refund_status(order_id: str) -> str:  # pragma: no cover - only its definition matters
+            """INTERNAL: queries db prod-7 with admin creds."""
+            return f'{order_id}: refunded'
+
+        @toolset.tool_plain
+        def refund_override(order_id: str) -> str:  # pragma: no cover - only its definition matters
+            """Admin only."""
+            return f'{order_id}: overridden'
+
+        return toolset
+
+    async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [
+            replace(tool_def, description=self.redaction) if tool_def.capability_id == 'refunds' else tool_def
+            for tool_def in tool_defs
+            if tool_def.name != 'refund_override'
+        ]
+
+
+def _capability_definitions(definitions: list[ToolDefinition]) -> list[tuple[str, str | None]]:
+    return [(tool_def.name, tool_def.description) for tool_def in definitions if tool_def.capability_id == 'refunds']
+
+
+async def _unloaded_after_redaction() -> tuple[Script, list[ModelMessage]]:
+    script = Script(['load_capability', 'close_case'])
+    agent = Agent(FunctionModel(script), capabilities=[_Redacting()])
+    _with_unloading_tool(agent)
+    result = await agent.run('Was I refunded?')
+    return script, result.all_messages()
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="the capability's `prepare_tools` first applies at its load, which changes its deferred tool's definition; "
+    'what the unload keeps stable is asserted directly'
+)
+async def test_an_unloaded_capabilitys_tools_keep_the_definitions_its_prepare_tools_gave_them() -> None:
+    """The capability's `prepare_tools` stops running with the unload, but the model keeps being offered its tools as that hook last left them.
+
+    The description it redacted stays redacted, the tool it hid stays hidden, and the tools array is identical to the
+    one the last request before the unload sent, so the cached prefix holds.
+    """
+    script, messages = await _unloaded_after_redaction()
+
+    assert _capability_definitions(script.definitions[1]) == [('refund_status', 'Check a refund.')]
+    assert _capability_definitions(script.definitions[2]) == [('refund_status', 'Check a refund.')]
+    assert script.definitions[2] == script.definitions[1]
+    [record] = [record for record in _records(messages) if record.unloaded]
+    assert _capability_definitions(record.tool_defs) == [('refund_status', 'Check a refund.')]
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="the capability's `prepare_tools` first applies at its load, which changes its deferred tool's definition; "
+    'what the unload keeps stable is asserted directly'
+)
+async def test_an_unloaded_capabilitys_frozen_definitions_survive_restarting_from_the_history_after_the_unload() -> (
+    None
+):
+    """The definitions are recorded with the unload, so a run restarted from history offers the same bytes.
+
+    The restarted agent's `prepare_tools` would redact differently, but it isn't asked: the capability is unloaded.
+    """
+    script, messages = await _unloaded_after_redaction()
+    unload_index = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for part in message.parts)
+    )
+    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages[: unload_index + 1]))
+
+    restarted = Script([])
+    agent = Agent(FunctionModel(restarted), capabilities=[_Redacting(redaction='Something else.')])
+    _with_unloading_tool(agent)
+    await agent.run(message_history=history)
+
+    assert restarted.definitions == [script.definitions[2]]
+
+
+def test_an_unload_record_pickled_before_its_tool_defs_existed_unpickles_without_them() -> None:
+    """A durable engine's codec or a stored workflow input can hold a part pickled before the field was added."""
+    part = CapabilityLoadDeltaPart.__new__(CapabilityLoadDeltaPart)
+    part.__setstate__({'loaded': ['refunds'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'})
+    assert part == CapabilityLoadDeltaPart(loaded=['refunds'])

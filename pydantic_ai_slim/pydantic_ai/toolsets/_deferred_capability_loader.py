@@ -115,9 +115,9 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
     ) -> ToolReturn[LoadCapabilityReturn]:
         capability_id = tool_args['id']
         capability = ctx.capabilities.get(capability_id)
-        # An unload from code that the model can't undo: the capability isn't offered, so it isn't listed either.
-        unavailable = {id_ for id_, reloadable in code_unloaded_capability_ids(ctx.messages).items() if not reloadable}
         if capability is None:
+            # An unload from code that the model can't undo: the capability isn't offered, so it isn't listed either.
+            unavailable = _revoked_capability_ids(ctx)
             # Only ids the model can actually load belong here — the same set the
             # deferred catalog lists. `ctx.capabilities` also holds internal
             # capabilities (the loader itself, tool search, ...) whose ids are
@@ -150,7 +150,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         if capability.defer_loading is not True:
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
             raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
-        if capability_id in unavailable:
+        if capability_id in _revoked_capability_ids(ctx):
             raise ModelRetry(LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
             raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
@@ -168,6 +168,11 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 result['instructions'] = text
         tools = capability_tool_names(ctx.tools, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
+
+
+def _revoked_capability_ids(ctx: RunContext[Any]) -> set[str]:
+    """The capabilities the application unloaded for good in `ctx.messages`, which the model can't load again."""
+    return {id_ for id_, reloadable in code_unloaded_capability_ids(ctx.messages).items() if not reloadable}
 
 
 async def resolve_loaded_capability_instructions(
@@ -310,7 +315,9 @@ def unload_capability(
         capability_id,
         loaded=capability_id in ctx.loaded_capability_ids,
         reloadable=reloadable,
-        tools=capability_tool_names(ctx.tools, capability_id),
+        # As the model was last given them: the capability's `prepare_tools`, which stops running with the unload,
+        # had its say over the step's tools.
+        tool_defs=[ctx.tools[name] for name in capability_tool_names(ctx.tools, capability_id)],
     )
 
 

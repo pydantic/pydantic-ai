@@ -273,7 +273,13 @@ def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
     """The fields of a load or reveal left out of its key while empty or unset, so a key stays what it was before they were added."""
     if isinstance(obj, CapabilityLoadDeltaPart):
         return {
-            name for name, unset in (('unloaded', not obj.unloaded), ('reloadable', obj.reloadable is None)) if unset
+            name
+            for name, unset in (
+                ('unloaded', not obj.unloaded),
+                ('reloadable', obj.reloadable is None),
+                ('tool_defs', not obj.tool_defs),
+            )
+            if unset
         }
     return set() if obj.tools_removed else {'tools_removed'}
 

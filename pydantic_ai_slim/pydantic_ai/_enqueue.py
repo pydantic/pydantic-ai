@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .messages import UserContent
     from .models import ModelRequestContext
+    from .tools import ToolDefinition
 
 
 PendingMessagePriority: TypeAlias = Literal['asap', 'when_idle']
@@ -532,12 +533,12 @@ class PendingMessageQueue(list[PendingMessage]):
             return True
 
     def append_capability_unload(
-        self, capability_id: str, *, loaded: bool, reloadable: bool, tools: Sequence[str] = ()
+        self, capability_id: str, *, loaded: bool, reloadable: bool, tool_defs: Sequence[ToolDefinition] = ()
     ) -> bool:
         """Queue an unload of `capability_id`, delivered together with the next model request.
 
-        It's recorded as a `CapabilityLoadDeltaPart` with `reloadable`, followed by a `ToolAvailabilityDeltaPart`
-        removing the capability's `tools`, if it has any. `loaded` is whether history already loads it. A capability it doesn't load can only have a load queued, which
+        It's recorded as a `CapabilityLoadDeltaPart` with `reloadable` and the capability's `tool_defs` as the model was
+        last given them, followed by a `ToolAvailabilityDeltaPart` removing those tools, if it has any. `loaded` is whether history already loads it. A capability it doesn't load can only have a load queued, which
         the unload cancels: the queued records are dropped, so the load never reaches history. Returns `False`,
         queueing nothing, if there's nothing to unload: it isn't loaded and has no load queued, or its unload is
         already queued.
@@ -556,9 +557,13 @@ class PendingMessageQueue(list[PendingMessage]):
                 return True
             if not loaded:
                 return False
-            self._capability_loads.append(CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable))
-            if tools:
-                self._capability_loads.append(ToolAvailabilityDeltaPart(tools_removed=list(tools)))
+            self._capability_loads.append(
+                CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable, tool_defs=list(tool_defs))
+            )
+            if tool_defs:
+                self._capability_loads.append(
+                    ToolAvailabilityDeltaPart(tools_removed=sorted(tool_def.name for tool_def in tool_defs))
+                )
             return True
 
     def cancel_capability_unload(self, capability_id: str) -> bool:
@@ -590,17 +595,29 @@ class PendingMessageQueue(list[PendingMessage]):
             loads, self._capability_loads = self._capability_loads, []
             return loads
 
+    def pop_capability_unloads(self) -> list[CapabilityLoadRecord]:
+        """Pop the queued unloads, each with the removal of its tools that follows it, leaving the loads queued."""
+        with self._lock:
+            unloads: list[CapabilityLoadRecord] = []
+            loads: list[CapabilityLoadRecord] = []
+            target = loads
+            for record in self._capability_loads:
+                if isinstance(record, CapabilityLoadDeltaPart):
+                    target = unloads if record.unloaded else loads
+                target.append(record)
+            self._capability_loads = loads
+            return unloads
+
     def drain_at_end(self) -> tuple[list[PendingMessage], list[PendingMessage]]:
         """Drain both priorities, or atomically close a queue with nothing that continues the run.
 
         Queued capability loads stay queued for the request the drained messages continue the run with,
-        or are dropped with the run: a load alone never continues it.
+        or, as a load alone never continues it, for the caller to record the unloads among them as the run ends.
         """
         with self._lock:
             asap = self._pop_priority('asap')
             when_idle = self._pop_priority('when_idle')
             if not asap and not when_idle:
-                self._capability_loads.clear()
                 self._closed = True
             return asap, when_idle
 
