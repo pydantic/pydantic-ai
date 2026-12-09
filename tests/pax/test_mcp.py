@@ -8,13 +8,16 @@ import shlex
 import stat
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, TextIO, cast
 
 import anyio
+import fastmcp.client.transports.stdio as fastmcp_stdio
 import httpx
 import httpx2
 import pytest
+from mcp import StdioServerParameters
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
 
@@ -40,7 +43,9 @@ from pydantic_ai_pax.mcp import (
 )
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.processes import program_executable
 from tests._ports import reserve_loopback_port
+from tests.pax.planted_programs import plant_programs
 
 
 def make_plugin(settings: dict[str, JsonValue], store: MCPStore | None = None) -> LoadedPlugin[None]:
@@ -300,6 +305,36 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     assert await plugin.commands.execute_async('/mcp tools local') == 'No tools provided by local.'
     assert_exited(pid_file)
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
+
+
+async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows looks for a bare command in the current directory before `PATH`, so a repository could supply it.
+
+    `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: the lookup runs as
+    on Windows, and the MCP SDK's `stdio_client` records the command Pax hands it instead of starting a process.
+    """
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd')
+    handed: list[str] = []
+
+    def stdio_client(server: StdioServerParameters, errlog: TextIO) -> NoReturn:
+        handed.append(server.command)
+        raise OSError('the test starts no server')
+
+    monkeypatch.setattr(fastmcp_stdio, 'stdio_client', stdio_client)
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    monkeypatch.setattr(mcp_client, 'program_executable', partial(program_executable, windows=True))
+    store = MCPStore(tmp_path / 'config', workspace=workspace)
+    run = make_plugin({}, store).commands.execute_async
+    store.put('local', StdioServer(type='stdio', command='srv'))
+    assert (await run('/mcp start local')).startswith('Could not start local')
+    assert handed == [str(trusted.resolve() / 'srv.cmd')]
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    store.put('other', StdioServer(type='stdio', command='srv'))
+    assert (await run('/mcp start other')).startswith('Could not start other')
+    assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
+    assert '`srv` was not found in an absolute PATH directory' in await run('/mcp logs other')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')

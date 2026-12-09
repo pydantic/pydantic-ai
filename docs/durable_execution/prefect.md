@@ -76,7 +76,7 @@ Or if you're using the slim package, you can install it with the `prefect` optio
 pip/uv-add pydantic-ai-slim[prefect]
 ```
 
-```python {title="prefect_durability.py" test="skip"}
+```python {title="prefect_durability.py" test="skip - starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
@@ -123,7 +123,7 @@ For more information on how to use Prefect in Python applications, see their [Py
 
 Any agent can be wrapped in a [`PrefectAgent`][pydantic_ai.durable_exec.prefect.PrefectAgent] to get a durable agent variant that routes model requests, tool calls, and MCP communication through Prefect tasks:
 
-```python {title="prefect_agent.py" test="skip"}
+```python {title="prefect_agent.py" test="skip - shows the deprecated PrefectAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.prefect import PrefectAgent
 
@@ -246,7 +246,7 @@ A tool with an [`args_validator`](../tools-advanced.md#args-validator) gets a `V
 
 A default [`TaskConfig`][pydantic_ai.durable_exec.prefect.TaskConfig] for all tools can be passed as `tool_task_config` to the [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] constructor. Per-tool config lives on the tool's [`metadata`][pydantic_ai.toolsets.FunctionToolset.tool] field — `PrefectDurability` looks for a `'prefect'` key. You can set the metadata directly on the tool definition, or apply it across a selection of tools via the [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata] capability. See the [capabilities documentation][pydantic_ai.capabilities.SetToolMetadata] for the full selector vocabulary.
 
-```python {title="prefect_per_tool_config.py" test="skip"}
+```python {title="prefect_per_tool_config.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
@@ -355,7 +355,7 @@ Available `TaskConfig` options:
 
 Example:
 
-```python {title="prefect_durability_task_config.py" test="skip"}
+```python {title="prefect_durability_task_config.py" test="skip - runs a Prefect flow, which starts a Prefect server"}
 from prefect import flow
 
 from pydantic_ai import Agent
@@ -462,6 +462,9 @@ Prefect 3.0 provides built-in caching and transactional semantics. A task whose 
 !!! warning "Binary cache keys changed"
     Task keys now hash `bytes` and `bytearray` values that aren't valid UTF-8, such as an image in the message history, by value. A task whose inputs hold such a value directly, as a dict value, or in a list, tuple or dataclass misses once after upgrading and runs again, as does one whose dependencies, `metadata`, `validation_context` or tool definition hold it in a Pydantic model that Prefect can't hash, for example because it also holds a lock. Ordinary dictionary keys starting with `__pydantic_ai_binary__` are escaped to keep those inputs distinct from the internal binary encoding; tasks with such keys also miss once, even if their values are only text. Let in-flight flows with either kind of affected input finish before upgrading. Other tasks with only text or UTF-8 bytes keep their keys. No manual cache deletion is required.
 
+!!! warning "Model request cache keys after a server-side compaction changed"
+    A model request task whose history holds a [compaction the provider did on its side](../capabilities/compaction.md#provider-native-compaction) is now given only the history from the compaction on, and keys on that. Such a task misses once after upgrading and sends its request again. Let in-flight flows that compact this way finish before upgrading. Other model request tasks keep their keys. No manual cache deletion is required.
+
 !!! warning "`Tool` instance cache keys changed"
     A [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] now applies its `strict`, `include_return_schema`, `sequential=True` and `defer_loading=True` to the [`Tool`][pydantic_ai.tools.Tool] instances it holds, and model request and tool call tasks key on the tool definitions those values are part of. A flow retried across the upgrade re-executes the model requests and tool calls of runs holding such a tool, which can repeat their external effects, and under `defer_loading=True` the retried run hides those tools until tool search reveals them. Let in-flight flows holding such tools finish before upgrading. No manual cache deletion is required.
 
@@ -497,7 +500,7 @@ For more information about Prefect monitoring, see the [Prefect documentation](h
 
 To deploy and schedule a Prefect-durable agent, wrap it in a Prefect flow and use the flow's [`serve()`](https://docs.prefect.io/v3/how-to-guides/deployments/create-deployments#create-a-deployment-with-serve) or [`deploy()`](https://docs.prefect.io/v3/how-to-guides/deployments/deploy-via-python) methods:
 
-```python {title="serve_agent.py" test="skip"}
+```python {title="serve_agent.py" test="skip - serves a Prefect deployment, which runs until stopped"}
 from prefect import flow
 
 from pydantic_ai import Agent

@@ -65,6 +65,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
     _drop_compaction_parts,  # pyright: ignore[reportPrivateUsage]
+    _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
 )
@@ -291,12 +292,15 @@ def compaction_payload(part: CompactionPart, *, canonical_system: str | None = N
     The payload is faithful — `provider_details` travels verbatim, provenance stamp included.
     Trust is enforced on the load side: client-submitted messages pass through
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which strips the stamp.
-    `canonical_system` is the response's, from `part_canonical_system`.
+    `canonical_system` is the response's, from `part_canonical_system`. `encrypted_content` travels in
+    `provider_details`, which mirrors it, and loads back into the field.
     """
+    # TODO(v3): add `encrypted_content` when `provider_details` stops mirroring it.
     return {
         key: value
         for key, value in {
             'content': part.content,
+            'kind': part.kind,
             'id': part.id,
             'provider_name': part.provider_name,
             'provider_details': part.provider_details,
@@ -397,7 +401,7 @@ def structured_content_from_payload(payload: object, text: str) -> StructuredCon
 
 def is_request_compaction_part(part: CompactionPart) -> bool:
     """Whether *part* can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
-    return part.provider_name is None and part.id is None and part.provider_details is None
+    return _is_request_compaction_part(part)
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
@@ -1142,6 +1146,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] filters
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
     user content and to those nested in tool return parts.
+
+    The same goes for a `FileUrl` that names a file some model passes on for its provider to resolve
+    with the application's credentials rather than fetching publicly: Gemini Files API URLs in any
+    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, and
+    any URL without a scheme. Ordinary public `http(s)` URLs are kept.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply

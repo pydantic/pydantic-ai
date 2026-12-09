@@ -886,9 +886,9 @@ class XaiModel(Model[AsyncClient]):
         # then upload to xAI files API (skipped when these bytes were uploaded before)
         downloaded = await _download_item(item, data_format='bytes')
         filename = item.identifier or 'document'
-        # Add the document extension for the downloaded media type, when one is known
+        # Add the document extension for the downloaded media type, when one is known and the identifier lacks it
         extension = _document_format(downloaded['data_type'])
-        if extension:
+        if extension and not filename.lower().endswith(f'.{extension}'):
             filename = f'{filename}.{extension}'
 
         file_id = await self._upload_file_to_xai(downloaded['data'], filename)
