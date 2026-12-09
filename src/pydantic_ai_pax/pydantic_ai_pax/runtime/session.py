@@ -1629,14 +1629,16 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._accepting_steering = False
-                unread = self._unread_steering()
+                self._report_unread_steering()
                 self._run_context = self._last_context = None
                 self._pending_steering.clear()
                 self._running = False
-                if unread and self.on_unread_steering is not None:
-                    self.on_unread_steering(unread)
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    def _report_unread_steering(self) -> None:
+        if (unread := self._unread_steering()) and self.on_unread_steering is not None:
+            self.on_unread_steering(unread)
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
