@@ -1941,6 +1941,99 @@ def test_tool_argument_validation_failure_emits_span(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    ('args', 'include_content', 'expected'),
+    [
+        pytest.param(
+            {'x': 1, 'requireUnique': True, 'oldText2': 'a'},
+            True,
+            {
+                'pydantic_ai.tool.validation_failure.kind': 'unknown_keys_only',
+                'pydantic_ai.tool.validation_failure.unknown_keys': ('requireUnique', 'oldText2'),
+            },
+            id='unknown-keys',
+        ),
+        pytest.param(
+            {'x': 1, 'requireUnique': True},
+            False,
+            {'pydantic_ai.tool.validation_failure.kind': 'unknown_keys_only'},
+            id='unknown-keys-without-content',
+        ),
+        pytest.param(
+            {'x': 'not-an-int'},
+            True,
+            {'pydantic_ai.tool.validation_failure.kind': 'type_mismatch_only'},
+            id='type-mismatch',
+        ),
+    ],
+)
+def test_tool_argument_validation_failure_span_classifies_the_failure(
+    capfire: CaptureLogfire,
+    args: dict[str, Any],
+    include_content: bool,
+    expected: dict[str, Any],
+) -> None:
+    """The span of a call that failed schema validation records the failure's shape; the key names need content capture."""
+    model_calls = 0
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            return ModelResponse(parts=[ToolCallPart('double', args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(call_tool),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
+    )
+
+    @agent.tool_plain
+    def double(x: int) -> int:  # pragma: no cover - never called with valid arguments
+        return x * 2
+
+    agent.run_sync('Use the tool')
+
+    [failure_span] = [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('pydantic_ai.tool.failure_stage') == 'validation'
+    ]
+    assert {key: value for key, value in failure_span.items() if '.validation_failure.' in key} == expected
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_argument_validator_rejection_is_not_classified(capfire: CaptureLogfire) -> None:
+    """A `ModelRetry` from an args validator has no schema shape, so its span carries no classification."""
+    model_calls = 0
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            return ModelResponse(parts=[ToolCallPart('double', {'x': 1})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def reject(ctx: RunContext[Any], x: int) -> None:
+        raise ModelRetry('try again')
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation()])
+
+    @agent.tool_plain(args_validator=reject)
+    def double(x: int) -> int:  # pragma: no cover - the validator rejects every call
+        return x * 2
+
+    agent.run_sync('Use the tool')
+
+    [failure_span] = [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('pydantic_ai.tool.failure_stage') == 'validation'
+    ]
+    assert not [key for key in failure_span if '.validation_failure.' in key]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('failure_source', ['schema', 'validator'])
 def test_tool_argument_validation_failure_past_the_budget_records_its_cause_alone(
     get_logfire_summary: Callable[[], LogfireSummary],

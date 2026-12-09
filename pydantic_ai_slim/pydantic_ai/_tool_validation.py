@@ -58,7 +58,7 @@ def classify_tool_args_validation_failure(error: ValidationError) -> ToolArgsVal
     """Classify a Pydantic `ValidationError` raised while validating tool-call arguments.
 
     Pure and side-effect-free: it only reads `error.errors()`. Shared by the instrumentation
-    layer (which records the result on the tool-call span) and, in the future, by an
+    layer (which records the result on the span of the call that failed validation) and, in the future, by an
     argument-repair layer that would act on the same classification.
     """
     errors = error.errors(include_url=False, include_context=False)
