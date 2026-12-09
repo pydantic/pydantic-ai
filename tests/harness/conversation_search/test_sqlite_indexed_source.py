@@ -12,7 +12,6 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -604,8 +603,8 @@ class TestIndexErrors:
         writer.execute('BEGIN IMMEDIATE')
         connect = sqlite3.connect
 
-        def connect_without_waiting(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-            return connect(*args, **{**kwargs, 'timeout': 0})
+        def connect_without_waiting(database: Path, *, isolation_level: None, timeout: float) -> sqlite3.Connection:
+            return connect(database, isolation_level=isolation_level, timeout=0)
 
         with monkeypatch.context() as patch:
             patch.setattr(sqlite3, 'connect', connect_without_waiting)
