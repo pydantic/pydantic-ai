@@ -657,7 +657,7 @@ For more details, check the [API documentation][pydantic_ai.native_tools.ImageGe
 | `output_format` | ✅ | ✅ (Google Cloud only) | ✅ (png (default), jpeg) |
 | `provider_settings.openai.partial_images` | ✅ | ❌ | ❌ |
 | `provider_settings.openai.quality` | ✅ (`gpt-image-2` and earlier models reject `xhigh` and `max`) | ❌ | ❌ |
-| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K) | ✅ (512, 1K, 2K, 4K) |
+| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K, 8K on Nano Banana 3) | ✅ (512, 1K, 2K, 4K, 8K on Nano Banana 3) |
 | `aspect_ratio` | ✅ (1:1, 2:3, 3:2) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) |
 
 !!! note "Notes"
