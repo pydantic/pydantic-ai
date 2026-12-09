@@ -999,6 +999,8 @@ class Session(Generic[DepsT, OutputT]):
         """The delegated tasks there were when `_models_stack` opened: tasks that started since may run on its models."""
         self._retired_models: list[tuple[AsyncExitStack, frozenset[str]]] = []
         """Stacks left open for the tasks that started while they were open and still ran when they were retired."""
+        self._stack_tasks: dict[AsyncExitStack, set[str]] = {}
+        """The delegated tasks that resolved a model onto each stack, as on falling back: it stays open until they settle."""
         self._models_lock = Lock()
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
@@ -1550,6 +1552,8 @@ class Session(Generic[DepsT, OutputT]):
         """
         own = _TASK_MODELS.get()
         async with self._models_lock:
+            if (task := DelegationTasks.child_id()) is not None:
+                self._stack_tasks.setdefault(own or self._models_stack, set()).add(task)
             if own is None and (model := self._resolved.get(model_id)) is not None:
                 return model
             if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
@@ -1574,7 +1578,7 @@ class Session(Generic[DepsT, OutputT]):
     async def _settle_models(self, stack: AsyncExitStack, known: frozenset[str]) -> None:
         """Retire `stack` for the tasks not in `known` still running, then close each retired stack none of whose tasks runs.
 
-        A task resolves its models when it starts, so one that started before `stack` opened never runs on them.
+        A task that started before `stack` opened runs on its models only if it resolved one onto it (`_stack_tasks`).
         """
         self._retired_models.append((stack, self._task_ids(running=True) - known))
         with move_on_after(5, shield=True):
@@ -1591,10 +1595,11 @@ class Session(Generic[DepsT, OutputT]):
             index = 0
             while index < len(self._retired_models):
                 stack, tasks = self._retired_models[index]
-                if tasks & running:
+                if (tasks | self._stack_tasks.get(stack, set())) & running:
                     index += 1
                     continue
                 del self._retired_models[index]
+                self._stack_tasks.pop(stack, None)
                 try:
                     await stack.aclose()
                 except Exception:

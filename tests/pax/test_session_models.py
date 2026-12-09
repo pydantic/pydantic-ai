@@ -185,6 +185,26 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
     assert build.closed == [True] * 3
 
 
+async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles(monkeypatch: pytest.MonkeyPatch) -> None:
+    build = _Builder()
+    session = _session(build)
+    async with DelegationTasks().opened() as session.delegations:
+        session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
+        )
+        await session.prompt('hello')
+        # The task, started in the earlier turn, falls back to `b:y` once that turn has ended.
+        with monkeypatch.context() as patch:
+            patch.setattr(DelegationTasks, 'child_id', staticmethod(lambda: 'task'))
+            assert await session._session_model('b:y') is build.built[-1]  # pyright: ignore[reportPrivateUsage]
+        await session.prompt('hello')
+        assert build.entries == [1, 1, 1]  # `b:y` went on turn 2's stack.
+
+        del session.delegations.records['task']
+        await session.prompt('hello')
+    assert build.closed == [True] * 4
+
+
 async def test_a_model_failing_to_close_fails_neither_the_turn_nor_the_others(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
