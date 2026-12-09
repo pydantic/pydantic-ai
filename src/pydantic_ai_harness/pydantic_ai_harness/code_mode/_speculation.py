@@ -748,10 +748,11 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             # as cancelled.
             try:
                 outcome = await run_nested_call(tool_manager, call_part)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
             except BaseException as exc:
-                # Native panics are `BaseException`s; the claiming dispatch raises them as a cold call would.
+                # Native panics are `BaseException`s; the claiming dispatch raises them as a cold call would. Process
+                # signals and cancellation are not failures of the call, so they propagate instead of waiting for a claim.
                 outcome = NestedCallOutcome(error=exc)  # pyright: ignore[reportArgumentType]
             finally:
                 call.settled_at = time.perf_counter()
