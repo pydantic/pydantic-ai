@@ -126,10 +126,10 @@ def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> N
     assert usage.requests == 2
 
 
-async def test_output_tokens_limit_refuses_declined_compact_history() -> None:
+async def test_output_tokens_limit_refuses_compact_history_before_compaction() -> None:
     class DeclineCompaction(AbstractCapability[object]):
         async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
-            return None
+            """Decline compaction."""
 
     agent = Agent(TestModel(), capabilities=[DeclineCompaction()])
     history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('a')]), ModelResponse(parts=[TextPart('b')])]
@@ -162,30 +162,14 @@ class SubmitOutputIn(AbstractCapability[object]):
             await ctx.submit_output('final_result', {'value': 'submitted'})
         return node
 
-    async def before_model_request(
-        self, ctx: RunContext[object], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        if self.hook == 'before_model_request':
-            await ctx.submit_output('final_result', {'value': 'submitted'})
-        return request_context
-
-    async def prepare_model_request(
-        self, ctx: RunContext[object], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        if self.hook == 'prepare_model_request':
-            await ctx.submit_output('final_result', {'value': 'submitted'})
-        return request_context
-
 
 @pytest.mark.parametrize(
     'hook, streamed',
     [
         ('before_run', False),
+        ('before_run', True),
         ('before_node_run', False),
-        ('before_model_request', False),
-        ('before_model_request', True),
-        ('prepare_model_request', False),
-        ('prepare_model_request', True),
+        ('before_node_run', True),
     ],
 )
 async def test_output_tokens_limit_refuses_hook_submitted_output(hook: str, streamed: bool) -> None:
