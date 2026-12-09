@@ -4,15 +4,21 @@ Not VCR tests: a cassette records the requests sent, not how many models were en
 """
 
 import io
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Self
 
+import anyio
 import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, SubAgents, TaskControl
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -20,19 +26,27 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 
-class _EnteredModel(TestModel):
+class _Entered:
     enters = exits = 0
 
     @property
     def entries(self) -> int:
         return self.enters - self.exits
 
-    async def __aenter__(self) -> '_EnteredModel':
+    async def __aenter__(self) -> Self:
         self.enters += 1
         return self
 
     async def __aexit__(self, *args: object) -> None:
         self.exits += 1
+
+
+class _EnteredModel(_Entered, TestModel):
+    pass
+
+
+class _EnteredFunction(_Entered, FunctionModel):
+    pass
 
 
 class _FailingClose(_EnteredModel):
@@ -185,24 +199,48 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
     assert build.closed == [True] * 3
 
 
-async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles(monkeypatch: pytest.MonkeyPatch) -> None:
-    build = _Builder()
-    session = _session(build)
-    async with DelegationTasks().opened() as session.delegations:
-        session.delegations.records['task'] = DelegationTask(
-            id='task', agent_name='worker', prompt='hello', conversation_id='another'
-        )
-        await session.prompt('hello')
-        # The task, started in the earlier turn, falls back to `b:y` once that turn has ended.
-        with monkeypatch.context() as patch:
-            patch.setattr(DelegationTasks, 'child_id', staticmethod(lambda: 'task'))
-            assert await session._session_model('b:y') is build.built[-1]  # pyright: ignore[reportPrivateUsage]
-        await session.prompt('hello')
-        assert build.entries == [1, 1, 1]  # `b:y` went on turn 2's stack.
+async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
+    """A background task falling back after its turn ended keeps that model until it settles, not the next turn."""
+    failing, fell_back, finishing = anyio.Event(), anyio.Event(), anyio.Event()
+    built: list[tuple[str, _EnteredFunction]] = []
 
-        del session.delegations.records['task']
-        await session.prompt('hello')
-    assert build.closed == [True] * 4
+    async def fallback(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        fell_back.set()
+        await finishing.wait()
+        yield 'child done'
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+        if prompt == 'child':
+            await failing.wait()
+            raise ModelHTTPError(503, 'a:x')
+        elif prompt == 'start' and len(messages) == 1:
+            args = '{"agent_name": "self", "task": "child", "background": true}'
+            yield {0: DeltaToolCall(name='delegate_task', json_args=args, tool_call_id='delegate')}
+        else:
+            yield 'done'
+
+    def build(name: str) -> _EnteredFunction:
+        built.append((name, _EnteredFunction(stream_function=fallback if name == 'b:y' else stream, model_name=name)))
+        return built[-1][1]
+
+    session = Session(create_stock_agent(TestModel()), deps=None)
+    session.resolve_model, session.expand_model, session.model = build, lambda _: ['a:x', 'b:y'], 'a:x'
+    session.plugins = (SubAgents[None](include_self=True, agent_folders=None, task_control=TaskControl()),)
+    async with DelegationTasks().opened() as session.delegations:
+        await session.prompt('start')
+        failing.set()
+        await fell_back.wait()
+        await session.prompt('again')
+        fell_back_to = next(model for name, model in built if name == 'b:y')
+        assert fell_back_to.exits == 0
+
+        finishing.set()
+        await session.delegations.wait_children(None)
+        await session.prompt('again')
+        assert fell_back_to.enters == fell_back_to.exits
+    await session.close_models()
+    assert all(model.enters == model.exits for _, model in built)
 
 
 async def test_a_model_failing_to_close_fails_neither_the_turn_nor_the_others(

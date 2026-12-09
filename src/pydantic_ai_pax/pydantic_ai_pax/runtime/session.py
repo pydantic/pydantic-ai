@@ -1591,11 +1591,11 @@ class Session(Generic[DepsT, OutputT]):
         timeout stays for the next turn end or session close.
         """
         async with self._models_lock:
-            running = frozenset[str]() if all_of_them else self._task_ids(running=True)
             index = 0
             while index < len(self._retired_models):
                 stack, tasks = self._retired_models[index]
-                if (tasks | self._stack_tasks.get(stack, set())) & running:
+                # Read per stack: one retired while an earlier one closed may hold tasks started since.
+                if not all_of_them and (tasks | self._stack_tasks.get(stack, set())) & self._task_ids(running=True):
                     index += 1
                     continue
                 del self._retired_models[index]
