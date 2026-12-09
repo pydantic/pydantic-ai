@@ -73,13 +73,12 @@ print(result.output)
 Commands run in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/):
 on your machine with `LocalWorkspace`, or in a sandbox. A run without a
 workspace fails at its start. Commands start in the workspace's working
-directory; to run them in a subdirectory, set it on the workspace:
-`LocalWorkspace('./repo')`. A read-only workspace can't run
-commands, so `Shell` offers no tools for that run.
-
-`Shell(working_dir='./repo')` is shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on
-Windows) next to `Shell()`. A run that has another workspace as well, such as a sandbox or a
-`LocalWorkspace`, fails at its start rather than picking one.
+directory. To run them in a subdirectory, pass `Shell(working_dir='./repo')`:
+shorthand for adding `LocalWorkspace('./repo')` (`WindowsWorkspace` on Windows)
+next to `Shell()`. Use the workspace capability instead to set its `env`,
+`read_only` or `authority`, or to use a sandbox: a run that has another
+workspace as well fails at its start rather than picking one. A read-only
+workspace can't run commands, so `Shell` offers no tools for that run.
 
 ## Tools
 

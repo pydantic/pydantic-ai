@@ -216,8 +216,8 @@ class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
     def _other_workspace(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """Name what else supplies the run a workspace, whichever of them was selected, or `None`."""
         leaves: list[AbstractCapability[AgentDepsT]] = []
-        if ctx.root_capability is not None:  # pragma: no branch
-            ctx.root_capability.apply(leaves.append)
+        assert ctx.root_capability is not None, 'A run always has its root capability.'
+        ctx.root_capability.apply(leaves.append)
         for leaf in leaves:
             if isinstance(leaf, WrapperCapability) and (leaf := _single_wrapped(leaf)) is None:
                 continue
