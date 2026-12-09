@@ -1421,6 +1421,53 @@ class TestSpeculationInFlight:
         await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert calls == ['search', 'done']
 
+    async def test_an_unclaimed_launch_that_panics_does_not_end_the_run(self) -> None:
+        """A launch whose tool raises a non-`Exception` failure settles quietly when no snippet claims it."""
+        started = asyncio.Event()
+
+        async def search(query: str) -> str:
+            """Fail the way a native panic does."""
+            started.set()
+            raise Panic('native')
+
+        capability = CodeMode[None](speculate=['search'])
+        agent = failed_attempt_agent(Tool(search), capability, started)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        stats = capability.speculation_stats
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 0, 1)
+
+    async def test_a_claimed_launch_that_panics_raises_like_a_cold_call(self) -> None:
+        """The dispatch that claims a panicked launch raises the panic, as the same call made cold does."""
+
+        async def search(query: str) -> str:
+            """Fail the way a native panic does."""
+            raise Panic('native')
+
+        def agent_running(code: str, capability: CodeMode[None]) -> Agent[None, str]:
+            async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+                yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
+
+            return Agent(FunctionModel(stream_function=stream), tools=[Tool(search)], capabilities=[capability])
+
+        # A variable argument keeps the call from launching early, so it runs cold.
+        cold = CodeMode[None](speculate=['search'])
+        with pytest.raises(Panic, match='native'):
+            await agent_running('q = "x"\na = await search(query=q)', cold).run('go')
+        assert cold.speculation_stats.launched == 0
+
+        speculative = CodeMode[None](speculate=['search'])
+        with pytest.raises(Panic, match='native'):
+            await agent_running('a = await search(query="x")', speculative).run('go')
+        stats = speculative.speculation_stats
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 1, 0)
+
+
+class Panic(BaseException):
+    """A failure outside `Exception` that isn't a process signal, like a native panic."""
+
 
 def failed_attempt_agent(tool: Tool[None], capability: CodeMode[None], started: asyncio.Event) -> Agent[None, str]:
     """Agent whose `run_code` call launches `search` and then fails to parse, and that answers instead of retrying.
