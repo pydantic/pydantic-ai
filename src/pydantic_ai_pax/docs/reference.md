@@ -3348,8 +3348,9 @@ authority: the model is told which harness added it, and it isn't sent as
 instructions. The transcript doesn't show it as your prompts, compaction doesn't
 treat it as your requests, `/rewind` doesn't count it as a turn, and session
 search doesn't index it. What you typed stays your prompt, including messages
-you typed while the model worked, text that starts with one of the harness's
-tags, and prompts Codex's compaction kept. Pax's own note opens the history
+you typed while the model worked and text that starts with one of the harness's
+tags. A prompt Codex's compaction kept reaches the model as yours too, but as a
+copy of one already in the history, so `/rewind` and search skip it. Pax's own note opens the history
 saying it ran in the other agent, and another closes it saying it continues in
 Pax, whose tools and instructions now apply. These notes name the session or
 sub-agent only when its ID is a plain identifier. A Claude Code session keeps
