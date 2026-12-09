@@ -433,3 +433,6 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
   on the same idle profile at once can both launch one: the second Chrome hands over to the first, so the second run
   fails with `RuntimeError`, and rarely the first run times out too. Retry a run that fails this way.
+- A process that dies without its cleanup (killed, or out of memory) leaves the Chrome it launched running on a
+  kept profile, without the egress guard. Later runs on that profile fail with a `RuntimeError` naming its PIDs
+  until you stop that Chrome.
