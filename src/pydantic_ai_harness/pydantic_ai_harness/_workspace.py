@@ -178,7 +178,8 @@ class RequireWorkspace(AbstractCapability[AgentDepsT]):
 
 def _host_workspace(working_dir: str | Path) -> LocalWorkspace[AgentDepsT]:
     """This machine's workspace capability at `working_dir`."""
-    if sys.platform == 'win32':  # pragma: no cover - the Windows job runs this
+    # The Windows job runs this.
+    if sys.platform == 'win32':  # pragma: no cover
         return WindowsWorkspace[AgentDepsT](working_dir, id=None)
     return LocalWorkspace[AgentDepsT](working_dir, id=None)
 
@@ -252,7 +253,7 @@ def _single_wrapped(wrapper: WrapperCapability[AgentDepsT]) -> AbstractCapabilit
         inner = inner.wrapped
     parts: list[AbstractCapability[AgentDepsT]] = []
     inner.apply(parts.append)
-    return inner if parts == [inner] else None
+    return inner if len(parts) == 1 and parts[0] is inner else None
 
 
 def working_dir_workspace(
