@@ -6,6 +6,8 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 
 - `--remote-debugging-port=0` makes Chrome pick a free port and write it, with the browser target's path, as the
   first two lines of `DevToolsActivePort` in the profile directory.
+- Chrome reads the settings in `Default/Preferences` of a new profile directory at startup. `chrome-headless-shell`
+  does not.
 - `Target.setAutoAttach` with `flatten: true` on the browser connection attaches to every top-level target (tabs,
   popups, service and shared workers), and on a page or worker session to its children (out-of-process iframes,
   dedicated workers). `waitForDebuggerOnStart` holds each new target until `Runtime.runIfWaitingForDebugger`.
@@ -32,7 +34,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -76,11 +78,17 @@ class CDPError(RuntimeError):
 
 @asynccontextmanager
 async def launch_chrome(
-    *, extra_args: Sequence[str] = (), headless: bool = True, chrome_path: str | None = None, sandbox: bool = True
+    *,
+    extra_args: Sequence[str] = (),
+    preferences: Mapping[str, object],
+    headless: bool = True,
+    chrome_path: str | None = None,
+    sandbox: bool = True,
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome with a throwaway profile and yield a `CDPClient` connected to it.
 
-    Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
+    Downloads are denied, since they would write to the host filesystem. If the DevTools connection is lost, Chrome is
+    killed at once, since its requests would no longer pass the egress guard. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is the profile removed: removing it while a child process is still
     writing fails with "Directory not empty".
     """
@@ -88,6 +96,9 @@ async def launch_chrome(
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
     profile = await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-'))
     try:
+        default_profile = anyio.Path(profile, 'Default')
+        await default_profile.mkdir()
+        await (default_profile / 'Preferences').write_text(json.dumps(preferences))
         args = [
             executable,
             f'--user-data-dir={profile}',
@@ -102,18 +113,25 @@ async def launch_chrome(
         if not sandbox:
             args.insert(1, '--no-sandbox')
         process = await start_process(args)
+        watchdog: asyncio.Task[None] | None = None
         try:
             ws_url = await read_devtools_url(Path(profile), process)
             async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
                 client = CDPClient(ws)
                 async with client.run():
+                    watchdog = asyncio.create_task(kill_when_lost(client, process), name='cdp-watchdog')
                     try:
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
+                        watchdog.cancel()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.gather(watchdog, return_exceptions=True)
                         await close_browser(client, process)
         finally:
-            await kill_process_group(process)
+            # A watchdog that finished killed and reaped Chrome, whose PID another process may hold by now.
+            if watchdog is None or watchdog.cancelled() or watchdog.exception() is not None:
+                await kill_process_group(process)
     finally:
         await remove_profile(Path(profile))
 
@@ -159,6 +177,12 @@ async def read_devtools_url(profile: Path, process: Process) -> str:
                 await anyio.sleep(0.05)
     except TimeoutError:
         raise RuntimeError(f'Chrome did not open its DevTools port within {STARTUP_TIMEOUT_SECONDS:g}s') from None
+
+
+async def kill_when_lost(client: CDPClient, process: Process) -> None:
+    """Kill Chrome once its DevTools connection closes: Chrome resumes paused requests when the debugger detaches."""
+    await client.wait_closed()
+    await kill_process_group(process)
 
 
 async def close_browser(client: CDPClient, process: Process) -> None:
@@ -210,11 +234,22 @@ class CDPClient:
         self._handlers: dict[str, EventHandler] = {}
         self._handler_tasks: set[asyncio.Task[None]] = set()
         self._session_futures: list[asyncio.Future[CDPSession]] = []
+        self._reader: asyncio.Task[None] | None = None
+
+    @property
+    def closed(self) -> bool:
+        """Whether the connection is gone, as when Chrome exited or its window was closed."""
+        return self._reader is not None and self._reader.done()
+
+    async def wait_closed(self) -> None:
+        """Wait until the connection is gone; call it inside `run()`."""
+        assert self._reader is not None
+        await asyncio.wait({self._reader})
 
     @asynccontextmanager
     async def run(self) -> AsyncGenerator[None]:
         """Read messages in the background for the lifetime of the block, and stop every handler at its end."""
-        reader = asyncio.create_task(self._read_loop(), name='cdp-read-loop')
+        reader = self._reader = asyncio.create_task(self._read_loop(), name='cdp-read-loop')
         try:
             yield
         finally:
@@ -332,3 +367,8 @@ class CDPSession:
 
     def wait_for_event(self, method: str) -> asyncio.Future[dict[str, object]]:
         return self.client.wait_for_event(method, self.session_id)
+
+    async def stop_script(self, timeout: float) -> None:
+        """Stop the page's running script, such as `while (true) {}`, so the tab answers the next command."""
+        with anyio.move_on_after(timeout), suppress(CDPError):
+            await self.send('Runtime.terminateExecution')

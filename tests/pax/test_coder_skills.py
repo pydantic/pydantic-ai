@@ -27,7 +27,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills
-from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderPlugin, CoderSettings, CoderSource
@@ -91,7 +91,7 @@ async def load_coder(
     plugin = CoderPlugin[None].from_host(host)
     await plugin.prepare()
     loaded = collect(plugin)
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings(model='test')))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     return loaded, output
 
 
@@ -119,14 +119,12 @@ async def run_once(loaded: LoadedPlugin[None], workspace: Path) -> FirstRequest:
 
 
 def bound_types(loaded: LoadedPlugin[None]) -> list[type[object]]:
-    """The capability classes `loaded` binds, unwrapping grouped `Skills` and `WrapUpAtLimits`."""
+    """The capability classes `loaded` binds, unwrapping grouped `Skills`."""
     types: list[type[object]] = []
     for capability in loaded.capabilities:
         match capability:
             case WrapperCapability(wrapped=CombinedCapability(capabilities=[Skills()])):
                 types.append(Skills)
-            case WrapperCapability(wrapped=CombinedCapability(capabilities=[WrapUpAtLimits()])):
-                types.append(WrapUpAtLimits)
             case _:
                 types.append(type(capability))
     return types
@@ -163,13 +161,13 @@ def first_instructions(messages: Sequence[ModelMessage]) -> str:
 
 
 class TestSkillFolders:
-    def test_default_folders_are_project_then_home_agents_then_claude(self) -> None:
+    def test_default_folders_are_home_then_project_agents_then_claude(self) -> None:
         assert CoderSettings().skill_folders == list(DEFAULT_SKILL_FOLDERS)
         assert CoderSettings().skill_libraries(home=Path('/home/tester')) == [
-            '.agents/skills',
-            '.claude/skills',
             '/home/tester/.agents/skills',
             '/home/tester/.claude/skills',
+            '.agents/skills',
+            '.claude/skills',
         ]
 
     def test_folders_expand_home_and_keep_order_once(self) -> None:
@@ -185,7 +183,7 @@ class TestSkillFolders:
         host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
         source = CoderSource(host)
         row = next(row for row in source.rows() if row.key == 'skill_folders')
-        assert source.current(row) == '[".agents/skills", ".claude/skills", "~/.agents/skills", "~/.claude/skills"]'
+        assert source.current(row) == '["~/.agents/skills", "~/.claude/skills", ".agents/skills", ".claude/skills"]'
         assert source.apply(row, '[]') == 'Saved Skill folders.'
         assert host.settings(CoderSettings).skill_folders == []
         assert source.reset(row) == 'Reset Skill folders.'
@@ -197,7 +195,7 @@ class TestSkillFolders:
             store=store,
             console=Console(file=io.StringIO()),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
@@ -394,14 +392,14 @@ class TestSkillFoldersAboveTheLaunchDirectory:
         settings = CoderSettings()
 
         assert settings.skill_libraries(home=Path('/home/tester'), parents=[Path('/repo/pkg'), Path('/repo')]) == [
+            '/home/tester/.agents/skills',
+            '/home/tester/.claude/skills',
             '.agents/skills',
             '.claude/skills',
             '/repo/pkg/.agents/skills',
             '/repo/pkg/.claude/skills',
             '/repo/.agents/skills',
             '/repo/.claude/skills',
-            '/home/tester/.agents/skills',
-            '/home/tester/.claude/skills',
         ]
 
     def test_relative_folders_expand_across_parents_in_place(self) -> None:
@@ -473,9 +471,9 @@ class TestSkillCatalog:
 
         seen = await run_once(loaded, project)
 
-        assert '- review: Project review.\n- release: Personal release.' in seen.instructions
+        assert '- release: Personal release.\n- review: Project review.' in seen.instructions
         assert 'load_capability' in seen.tools
-        assert [command.name for command in loaded.commands] == ['review', 'release']
+        assert [command.name for command in loaded.commands] == ['release', 'review']
         assert output.getvalue() == ''
 
     @pytest.mark.parametrize('settings', [{}, {'skill_folders': []}], ids=['no-skills-found', 'skills-off'])
@@ -487,7 +485,7 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        assert bound_types(loaded) == ([Coder, WrapUpAtLimits] if settings else [Coder, WrapUpAtLimits, Skills])
+        assert bound_types(loaded) == ([Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills])
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
         assert 'deferred' not in seen.instructions
@@ -502,13 +500,14 @@ class TestSkillCatalog:
         loaded, output = await load_coder()
 
         assert has_skills(loaded)
-        assert [command.name for command in loaded.commands] == ['review']
+        (command,) = loaded.commands
+        assert (command.name, command.description) == ('review', 'Skill: Personal review.')
         resolved_home = home.resolve()
         assert output.getvalue() == (
-            f'Skipping {resolved_home}/.agents/skills/review/SKILL.md: skill name '
-            f"'review' is already taken by {project.resolve()}/.agents/skills/review/SKILL.md.\n"
             f'Skipping {resolved_home}/.claude/skills/broken/SKILL.md: {resolved_home}/.claude/skills/broken/SKILL.md '
             'must start with YAML frontmatter delimited by `---`.\n'
+            f'Skipping {project.resolve()}/.agents/skills/review/SKILL.md: skill name '
+            f"'review' is already taken by {resolved_home}/.agents/skills/review/SKILL.md.\n"
         )
 
     async def test_control_characters_from_skill_files_are_made_inert(self, project: Path) -> None:
@@ -580,7 +579,7 @@ class TestSkillCatalog:
         monkeypatch.setattr(Skills, 'load', fail)
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder, WrapUpAtLimits]
+        assert bound_types(loaded) == [Coder, WarnOnCacheBusts]
         assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
 
     async def test_skills_are_off_where_clai_has_no_local_workspace(
@@ -591,7 +590,7 @@ class TestSkillCatalog:
 
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder, WrapUpAtLimits]
+        assert bound_types(loaded) == [Coder, WarnOnCacheBusts]
         assert (list(loaded.commands), output.getvalue()) == ([], '')
 
     @pytest.mark.parametrize('supplies_workspace', [False, True], ids=['no-workspace', 'sandbox'])
@@ -956,7 +955,7 @@ class TestSkillCommands:
             store=store,
             console=Console(file=io.StringIO()),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
@@ -982,7 +981,7 @@ class TestSkillCommands:
             store=store,
             console=Console(file=output, width=200),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
