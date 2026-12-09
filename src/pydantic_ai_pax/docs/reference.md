@@ -450,7 +450,11 @@ which loads no plugins.
 Install with `uv tool install --compile-bytecode pydantic-ai-pax` and Pax can update itself.
 `updates.channel` picks where it looks:
 
-- `stable` (default): the newest release on PyPI.
+- `stable` (default): the newest release on PyPI. Once a day, after Pydantic AI's
+  banner has announced its [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check),
+  a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
+  adding Pax's version to its `User-Agent`;
+  every other lookup, `/update` included, and one the check can't answer, asks PyPI directly.
 - `main`: the newest build from the `main` branch. For each `main` commit that changes
   Pax, harness, or core, CI builds an sdist of each and publishes them to the
   [`clai2-bleeding`](https://github.com/pydantic/pydantic-ai/releases/tag/clai2-bleeding)
@@ -487,7 +491,9 @@ PAX_BLEEDING_URL=http://localhost:8000 pax
 
 When a newer build exists, the status row shows `update <version or commit>: /update`.
 Pax checks once at startup and again when you change the channel, and only for
-`uv tool` installs. Offline, it shows nothing.
+`uv tool` installs. Offline, it shows nothing. With `PYDANTIC_AI_NO_VERSION_CHECK`
+or `DO_NOT_TRACK` set, it never checks on its own; `/update`, `pax update` and **About Pax** still
+look when you use them, asking PyPI directly instead of Pydantic AI's endpoint.
 
 Pax used to be the `pydantic-clai2` package with the `clai2` command. In a `uv tool`
 environment still installed as `pydantic-clai2`, the status row shows
