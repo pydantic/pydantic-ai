@@ -181,6 +181,8 @@ class _Sandbox:
     """Backends `add_desktop` replaced, which `close` closes."""
     _authority: Authority = 'operator'
     """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
+    trust_unknown: bool = False
+    """Whether `sessions.db` last failed to give this sandbox's saved trust."""
 
     def hold(self, *levels: Authority) -> Authority:
         """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
@@ -358,7 +360,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         # as the folder `/sandbox` ran in, and never more than the folder this run is in.
         authority = sandbox.hold(run_folder_authority(), *_recorded_authority(messages))
         # Until `sessions.db` answers, its trust is unknown: held to none, but not recorded or saved as if a run had it.
-        return AuthorityWorkspace(env, authority='none' if ref in self.plugin.unread else authority)
+        return AuthorityWorkspace(env, authority='none' if sandbox.trust_unknown else authority)
 
 
 class _EnvWorkspace(WrapperWorkspace):
@@ -411,12 +413,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         super().__init__(host, settings)
         self._sandboxes: dict[WorkspaceRef, _Sandbox] = {}
         """Each sandbox this session made or opened."""
-        self._saved: dict[WorkspaceRef, Authority] = {}
-        """Each sandbox's trust saved in `sessions.db`, as last read: what a rewind and a restart can't raise."""
-        self._unsaved: dict[WorkspaceRef, Authority] = {}
-        """Trust a run or history had that `sessions.db` failed to save, which each later save includes."""
-        self.unread: set[WorkspaceRef] = set()
-        """Sandboxes whose saved trust `sessions.db` last failed to give."""
         self._trust_store = (
             None
             if host.settings_database is None
@@ -542,24 +538,19 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         """Lower the saved trust of the sandbox `ref` names to `levels`, and hold the sandbox to what is saved.
 
         Only trust a run, a `!` command or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
-        answers, `levels` are kept for the next save, and `UserError` is raised.
+        answers, the sandbox stays held to `levels` for the next save, and `UserError` is raised.
         """
         if self._trust_store is None:
             return
-        held = 'operator' if (sandbox := self._sandboxes.get(ref)) is None else sandbox.hold()
-        level = min((held, self._unsaved.get(ref, 'operator'), *levels), key=TRUST_ORDER.index)
+        sandbox = self.sandbox(ref)
+        level = sandbox.hold(*levels)
         try:
             saved = await self._trust_store.lower(ref, level)
         except UserError:
-            self._unsaved[ref] = level
-            self.unread.add(ref)
+            sandbox.trust_unknown = True
             raise
-        self._unsaved.pop(ref, None)
-        self.unread.discard(ref)
-        self._saved[ref] = saved
-        # Looked up again: something may have cached the sandbox while the database was read.
-        if (sandbox := self._sandboxes.get(ref)) is not None:
-            sandbox.hold(saved)
+        sandbox.trust_unknown = False
+        sandbox.hold(saved)
 
     async def _refresh_bubblewrap(self) -> None:
         """Read the saved `bubblewrap` again, which another session may have changed."""
@@ -577,7 +568,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             provider = _owner(ref)
             assert provider is not None
             sandbox = self._sandboxes[ref] = _Sandbox(provider=provider, ref=ref)
-            sandbox.hold(self._saved.get(ref, 'operator'))
         if computer_use_state(messages) is not None:
             sandbox.add_desktop()
         return sandbox
