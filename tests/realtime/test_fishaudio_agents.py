@@ -1023,6 +1023,55 @@ async def test_tool_sync_version_and_workspace_pagination() -> None:
     assert tool_list_calls == 2
 
 
+@pytest.mark.parametrize(
+    ('runaway_endpoint', 'expected_match'),
+    [
+        ('versions', 'version listing exceeded 2 pages'),
+        ('tools', 'workspace tool listing exceeded 2 pages'),
+    ],
+)
+async def test_pagination_page_limit_raises_on_runaway_cursors(
+    monkeypatch: pytest.MonkeyPatch, runaway_endpoint: str, expected_match: str
+) -> None:
+    """Paginated Fish Audio listings fail cleanly instead of looping forever when `has_more` never clears."""
+    monkeypatch.setattr(rt_fish, '_MAX_PAGINATION_PAGES', 2)
+    agent = Agent()
+    page_counter = 0
+
+    def _runaway(request: httpx2.Request) -> httpx2.Response | None:
+        nonlocal page_counter
+        if runaway_endpoint == 'versions' and request.url.path == f'/v1/agent/agents/{AGENT_ID}/versions':
+            page_counter += 1
+            return httpx2.Response(
+                200,
+                json={
+                    'versions': [{'version_number': page_counter, 'config_hash': f'h{page_counter}', 'is_live': False}],
+                    'has_more': True,
+                    'next_cursor': f'v_cursor_{page_counter}',
+                },
+            )
+        if runaway_endpoint == 'tools' and request.url.path == '/v1/agent/tools' and request.method == 'GET':
+            page_counter += 1
+            return httpx2.Response(
+                200,
+                json={'tools': [], 'has_more': True, 'next_cursor': f't_cursor_{page_counter}'},
+            )
+        return None
+
+    @agent.tool_plain
+    async def hello() -> str:
+        """Say hello."""
+        raise NotImplementedError  # pragma: no cover
+
+    rest = FakeFishRest(custom_handler=_runaway)
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'sync'})
+    with pytest.raises(RealtimeError, match=expected_match):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert page_counter == 2
+
+
 # --- Live session protocol tests ------------------------------------------------------------------
 
 
@@ -3758,6 +3807,24 @@ async def test_livekit_transport_formats_int_disconnect_reasons(
     await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
     room.handlers['disconnected'](raw_reason)
     assert await transport.next_event() == _DisconnectEvent(reason=expected)
+    await transport.close()
+
+
+async def test_livekit_transport_surfaces_unexpected_background_pump_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unexpected non-`StreamError` crash in a spawned pump is retrieved and surfaced as a disconnect event."""
+    room = _FakeRoom()
+    _patch_livekit_sdk(monkeypatch, room)
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+    class _CrashingReader:
+        info = type('Info', (), {'attributes': {'lk.segment_id': 'seg_crash'}})()
+
+        async def read_all(self) -> str:
+            raise ValueError('unexpected stream crash')
+
+    room.text_handlers['lk.transcription'](_CrashingReader(), 'user_1')
+    assert await transport.next_event() == _DisconnectEvent(reason='background task error: unexpected stream crash')
     await transport.close()
 
 

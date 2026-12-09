@@ -16,17 +16,15 @@ from __future__ import annotations as _annotations
 import asyncio
 import base64
 import json
-import os
-import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 
 from ..conftest import try_import
-from .ws_cassettes import realtime_cassette_plan
+from .ws_cassettes import realtime_cassette_plan, scrub_cassette_value
 
 with try_import() as imports_successful:
     import yaml
@@ -45,27 +43,7 @@ with try_import() as imports_successful:
 
 _MAX_AUDIO_BYTES = 32
 _LOCAL_IDENTITY_PLACEHOLDER = 'user_local'
-_SECRET_PLACEHOLDER = '<scrubbed>'
-_SECRET_RE = re.compile(r'(Bearer\s+\S+|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})')
 _SESSION_END_TYPES = frozenset({'user.hangup'})
-
-
-def _configured_secrets() -> tuple[str, ...]:
-    value = os.environ.get('FISH_API_KEY')
-    return (value,) if value and len(value) >= 8 else ()
-
-
-def _scrub(value: Any, *, secrets: tuple[str, ...]) -> Any:
-    if isinstance(value, str):
-        result = _SECRET_RE.sub(_SECRET_PLACEHOLDER, value)
-        for secret in secrets:
-            result = result.replace(secret, _SECRET_PLACEHOLDER)
-        return result
-    if isinstance(value, dict):
-        return {k: _scrub(v, secrets=secrets) for k, v in cast('dict[str, Any]', value).items()}
-    if isinstance(value, list):
-        return [_scrub(item, secrets=secrets) for item in cast('list[Any]', value)]
-    return value
 
 
 def _encode_audio_prefix(pcm: bytes) -> str:
@@ -92,50 +70,6 @@ def _append_audio_entry(
         interactions[-1]['count'] = interactions[-1].get('count', 1) + 1
     else:
         interactions.append({'direction': direction, 'kind': 'audio', 'pcm_b64': pcm_b64})
-
-
-def _serialize_event(
-    event: _TransportEvent,
-    *,
-    local_identity: str,
-    secrets: tuple[str, ...],
-) -> dict[str, Any]:
-    if isinstance(event, _DataEvent):
-        try:
-            payload: Any = _scrub(json.loads(event.payload.decode('utf-8')), secrets=secrets)
-            return {'direction': 'received', 'kind': 'data', 'topic': event.topic, 'payload': payload}
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            # Never persist unredacted raw bytes from a malformed frame; record a fixed marker so
-            # replay still exercises the parse-error path without risking secret leakage.
-            return {
-                'direction': 'received',
-                'kind': 'data',
-                'topic': event.topic,
-                'invalid_payload': True,
-            }
-    if isinstance(event, _TranscriptionEvent):
-        identity = (
-            _LOCAL_IDENTITY_PLACEHOLDER
-            if local_identity and event.participant_identity == local_identity
-            else _scrub(event.participant_identity, secrets=secrets)
-        )
-        return {
-            'direction': 'received',
-            'kind': 'transcription',
-            'participant_identity': identity,
-            'segment_id': event.segment_id,
-            'text': _scrub(event.text, secrets=secrets),
-            'is_final': event.is_final,
-            'is_delta': event.is_delta,
-            'stream_started': event.stream_started,
-            'stream_closed': event.stream_closed,
-        }
-    if isinstance(event, _AgentStateEvent):
-        return {'direction': 'received', 'kind': 'agent_state', 'state': event.state}
-    if isinstance(event, _ReconnectEvent):
-        return {'direction': 'received', 'kind': 'reconnect', 'phase': event.phase}
-    assert isinstance(event, _DisconnectEvent)
-    return {'direction': 'received', 'kind': 'disconnected', 'reason': event.reason}
 
 
 def _deserialize_event(entry: dict[str, Any]) -> _TransportEvent:
@@ -172,7 +106,6 @@ class _LiveKitRecordingTransport:
     def __init__(self, inner: _LiveKitTransport, cassette_path: Path) -> None:
         self._inner = inner
         self._cassette_path = cassette_path
-        self._secrets = _configured_secrets()
         self._interactions: list[dict[str, Any]] = []
         self._saved = False
 
@@ -189,7 +122,7 @@ class _LiveKitRecordingTransport:
         return self._inner.is_reconnecting
 
     async def publish_data(self, payload: bytes, *, topic: str) -> None:
-        data = _scrub(json.loads(payload.decode('utf-8')), secrets=self._secrets)
+        data = scrub_cassette_value(json.loads(payload.decode('utf-8')))
         self._interactions.append({'direction': 'sent', 'kind': 'data', 'topic': topic, 'payload': data})
         await self._inner.publish_data(payload, topic=topic)
 
@@ -201,10 +134,45 @@ class _LiveKitRecordingTransport:
         event = await self._inner.next_event()
         if isinstance(event, _AudioChunkEvent):
             _append_audio_entry(self._interactions, direction='received', pcm=event.data)
-        else:
-            self._interactions.append(
-                _serialize_event(event, local_identity=self._inner.local_identity, secrets=self._secrets)
+        elif isinstance(event, _DataEvent):
+            try:
+                payload: Any = scrub_cassette_value(json.loads(event.payload.decode('utf-8')))
+                self._interactions.append(
+                    {'direction': 'received', 'kind': 'data', 'topic': event.topic, 'payload': payload}
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Never persist unredacted raw bytes from a malformed frame; record a fixed marker so
+                # replay still exercises the parse-error path without risking secret leakage.
+                self._interactions.append(
+                    {'direction': 'received', 'kind': 'data', 'topic': event.topic, 'invalid_payload': True}
+                )
+        elif isinstance(event, _TranscriptionEvent):
+            local_identity = self._inner.local_identity
+            identity = (
+                _LOCAL_IDENTITY_PLACEHOLDER
+                if local_identity and event.participant_identity == local_identity
+                else scrub_cassette_value(event.participant_identity)
             )
+            self._interactions.append(
+                {
+                    'direction': 'received',
+                    'kind': 'transcription',
+                    'participant_identity': identity,
+                    'segment_id': event.segment_id,
+                    'text': scrub_cassette_value(event.text),
+                    'is_final': event.is_final,
+                    'is_delta': event.is_delta,
+                    'stream_started': event.stream_started,
+                    'stream_closed': event.stream_closed,
+                }
+            )
+        elif isinstance(event, _AgentStateEvent):
+            self._interactions.append({'direction': 'received', 'kind': 'agent_state', 'state': event.state})
+        elif isinstance(event, _ReconnectEvent):
+            self._interactions.append({'direction': 'received', 'kind': 'reconnect', 'phase': event.phase})
+        else:
+            assert isinstance(event, _DisconnectEvent)
+            self._interactions.append({'direction': 'received', 'kind': 'disconnected', 'reason': event.reason})
         return event
 
     async def save(self) -> None:
@@ -281,7 +249,7 @@ class _LiveKitReplayTransport:
                 return
 
     async def publish_data(self, payload: bytes, *, topic: str) -> None:
-        actual = _scrub(json.loads(payload.decode('utf-8')), secrets=_configured_secrets())
+        actual = scrub_cassette_value(json.loads(payload.decode('utf-8')))
         async with self._condition:
             if actual.get('type') in _SESSION_END_TYPES:
                 self._skip_to_matching_session_end()

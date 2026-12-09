@@ -151,6 +151,9 @@ _AGENT_READY_FALLBACK = 8.0
 _MAX_TOOL_RESULT_PAYLOAD_BYTES = 60 * 1024
 """Conservative LiveKit data-channel packet cap for `client_tool.result` frames (Fish Audio protocol ~60 KB limit)."""
 
+_MAX_PAGINATION_PAGES = 100
+"""Upper bound on paginated Fish Audio REST listings so runaway `has_more=true` cursors fail instead of looping."""
+
 _TOOL_NAME_PATTERN = re.compile(r'^[a-zA-Z][a-zA-Z0-9_-]{0,63}$')
 """Fish Audio client tool naming rule (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)."""
 
@@ -736,7 +739,15 @@ class _LiveKitRoomTransport:
             return
         task: asyncio.Task[None] = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._enqueue(_DisconnectEvent(reason=f'background task error: {exc}'))
 
     def _on_data_received(self, packet: rtc.DataPacket) -> None:
         self._enqueue(_DataEvent(topic=packet.topic, payload=packet.data))
@@ -1253,7 +1264,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         """Find the currently live published version of this agent."""
         cursor: str | None = None
         seen_cursors: set[str] = set()
-        while True:
+        for _ in range(_MAX_PAGINATION_PAGES):
             params: dict[str, Any] = {'page_size': 100}
             if cursor is not None:
                 params['cursor'] = cursor
@@ -1272,6 +1283,14 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 break
             seen_cursors.add(page.next_cursor)
             cursor = page.next_cursor
+        else:
+            raise RealtimeError(
+                model_name=self.agent_id,
+                message=(
+                    f'Fish Audio agent {self.agent_id!r} version listing exceeded '
+                    f'{_MAX_PAGINATION_PAGES} pages without finding a published version.'
+                ),
+            )
         raise UserError(
             f'The Fish Audio agent {self.agent_id!r} has no published version yet. '
             'Publish the agent in the Fish Audio console or via `POST /v1/agent/agents/{agent_id}/publish` '
@@ -1315,7 +1334,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         workspace_tools: dict[str, _WorkspaceToolSummary] = {}
         cursor: str | None = None
         seen_cursors: set[str] = set()
-        while True:
+        for _ in range(_MAX_PAGINATION_PAGES):
             params: dict[str, Any] = {'page_size': 100}
             if cursor is not None:
                 params['cursor'] = cursor
@@ -1330,6 +1349,11 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 break
             seen_cursors.add(page.next_cursor)
             cursor = page.next_cursor
+        else:
+            raise RealtimeError(
+                model_name=self.agent_id,
+                message=f'Fish Audio workspace tool listing exceeded {_MAX_PAGINATION_PAGES} pages.',
+            )
         return workspace_tools
 
     async def _tool_used_elsewhere(self, tool_id: str) -> bool:
