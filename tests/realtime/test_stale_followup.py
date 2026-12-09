@@ -128,6 +128,50 @@ async def test_a_follow_up_held_back_with_nothing_new_in_the_conversation_is_ski
     assert len(creates) == (3 if tool_answers_before_response_ends else 4)
 
 
+# Eleven Realtime has its own path: a response of ours that starts once the results are in claims the held request
+# then (`ElevenLabsRealtimeConnection._answer_held_request`), before its ending is known.
+@pytest.mark.parametrize('connection_type', [p for p in CONNECTION_TYPES if p.id != 'eleven-realtime'])
+@pytest.mark.parametrize('status', ['incomplete', 'failed'])
+async def test_a_held_back_follow_up_is_sent_after_a_response_that_did_not_complete(
+    status: str, connection_type: type[OpenAIRealtimeConnection]
+) -> None:
+    """Only a completed response answered the conversation: after one that ended otherwise, the follow-up is sent."""
+    ws = QueuedWebSocket()
+    connection = connection_type(ws)  # type: ignore[arg-type]
+
+    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
+        return 'added'
+
+    session = RealtimeSession(
+        connection, model=FakeRealtimeModel(connection, system='openai'), tool_manager=make_tool_manager(runner)
+    )
+    async with session:
+        await session.send('Add milk')
+        await session.send('Add eggs')  # held back behind the first response
+        ws.push({'type': 'response.created', 'response': {'id': 'resp-1', 'status': 'in_progress', 'output': []}})
+        arguments, item = _tool_call_frames('resp-1', 'call-1')
+        ws.push(arguments)
+        await _wait_for_output(ws, 'call-1')
+        ws.push({'type': 'response.done', 'response': {'id': 'resp-1', 'status': 'completed', 'output': [item]}})
+        await ws.wait_for_creates(2)  # the held-back request for "Add eggs"
+        ws.push({'type': 'response.created', 'response': {'id': 'resp-2', 'status': 'in_progress', 'output': []}})
+        arguments, item = _tool_call_frames('resp-2', 'call-2')
+        ws.push(arguments)
+        await _wait_for_output(ws, 'call-2')
+        ws.push({'type': 'response.done', 'response': {'id': 'resp-2', 'status': 'completed', 'output': [item]}})
+        await ws.wait_for_creates(3)  # the first call's follow-up, which has the second's result
+        ws.push({'type': 'response.created', 'response': {'id': 'resp-3', 'status': 'in_progress', 'output': []}})
+        ws.push({'type': 'response.done', 'response': {'id': 'resp-3', 'status': status, 'output': []}})
+        await ws.wait_for_creates(4)  # it didn't answer: the second call's follow-up goes out
+        for frame in response_frames('resp-4', 'Both added.'):
+            ws.push(frame)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await session.wait_for_reply()
+
+    creates = [frame for frame in ws.sent if json.loads(frame)['type'] == 'response.create']
+    assert len(creates) == 4
+
+
 @pytest.mark.parametrize('connection_type', CONNECTION_TYPES)
 async def test_a_skipped_follow_up_settles_its_tool_round(connection_type: type[OpenAIRealtimeConnection]) -> None:
     """The response that answered a skipped follow-up's results counts as answering them, as a merged request would."""
