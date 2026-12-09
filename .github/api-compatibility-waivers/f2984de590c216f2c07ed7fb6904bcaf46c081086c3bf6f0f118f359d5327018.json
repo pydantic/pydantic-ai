@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Removes the `pydantic_ai.providers.github` module and `GitHubProvider` (#16435). The provider served GitHub Models, a service GitHub retired on 2026-07-30, so no working code depends on it.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16929"
+}
