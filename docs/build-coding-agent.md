@@ -91,7 +91,7 @@ agent = Agent(
 )
 ```
 
-This is close to `Coder()`, not identical. `Coder` has longer default instructions and turns off strict tool schemas for its own tools, and two of its pieces are specializations you cannot write from outside: once a tool's retries run out, `Coder` sends the last error back to the model as a failed tool result, where the agent above ends the run; and its caching piece yields to a `cache` value the model, the agent or an earlier capability already set, where `Caching()` overrides it. The [Coder composition](harness/coder.md#composition) lists the exact configuration. From here every line is yours to change: allowlist commands with `Shell(allowed_commands=[...])`, make the file tools [read-only](harness/filesystem.md), or drop delegation.
+This is close to `Coder()`, not identical. `Coder` has longer default instructions and turns off strict tool schemas for its own tools, and two of its pieces are specializations you cannot write from outside: once a tool's retries run out, `Coder` sends the last error back to the model as a failed tool result, where the agent above ends the run; and its caching piece yields to a `cache` value the model, the agent or an earlier capability already set, where `Caching()` overrides it. The [Coder composition](harness/coder.md#composition) lists the exact configuration. From here every line is yours to change: allowlist commands with `Shell(allowed_commands=[...])` (a guard against mistakes, not a sandbox: it checks only the command's first word), make the file tools [read-only](harness/filesystem.md), or drop delegation.
 
 ## Change the pieces
 
@@ -133,7 +133,7 @@ agent = Agent(
 - [Skills](harness/skills.md) reads [Agent Skills](https://agentskills.io/specification) (`SKILL.md` files) from a directory in the workspace, here `.agents/skills`, and loads each one only when the model asks for it. A missing directory is skipped by default, so the agent starts before you have written any skills. Install the `skills` extra.
 - [Guardrails](harness/guardrails.md) check tool calls before they run. This one asks you in the terminal before each call to the `shell` tool, including calls from the agent's delegates, which run with the same capabilities. File edits and other tools, like the `run_tests` tool below, need guardrails of their own if you want to approve them too. To decide on a server or in a queue instead, return `GuardrailResult.approve()` and the run ends with [deferred tool requests](deferred-tools.md#human-in-the-loop-tool-approval) you answer later. To let a second model approve the harmless calls first, add [Approval Reviewer](harness/approval-reviewer.md).
 
-Other capabilities slot in the same way: [Memory](harness/memory.md) across sessions, [Web Search](capabilities/web-search.md) and [Web Fetch](capabilities/web-fetch.md) for documentation, [summarizing compaction](harness/compaction.md) for very long conversations (Pax adds it; `Coder` alone only clears old tool results), and [Spend Limits](harness/spend.md). The [capability index](harness/index.md#capabilities) lists all of them.
+Other capabilities slot in the same way: [Memory](harness/memory.md) across sessions, [Web Search](capabilities/web-search.md) and [Web Fetch](capabilities/web-fetch.md) for documentation, [summarizing compaction](harness/compaction.md) for very long conversations (`Coder` alone only clears old tool results), and [Spend Limits](harness/spend.md). The [capability index](harness/index.md#capabilities) lists all of them.
 
 ### Run it in a sandbox
 
@@ -168,7 +168,7 @@ from pydantic_ai_harness.modal_sandbox import ModalSandbox
 agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[ModalSandbox(), Coder()])
 ```
 
-A cloud sandbox starts empty: have the agent clone your repository, bake your code into the sandbox image, or use Pax's `/sandbox` command, which copies your branch and uncommitted changes into the sandbox for you. Install the `modal` extra and set up Modal's credentials first; each sandbox page lists its own extra. [Workspaces](workspace.md) explains how a sandbox is created, reused across runs, shared with another agent, and cleaned up.
+A cloud sandbox starts empty: have the agent clone your repository, or bake your code into the sandbox image. Unlike the Docker example, `ModalSandbox()` can reach the internet; to keep your code from leaving, block the network as the [Modal page](harness/modal-sandbox.md) shows. Install the `modal` extra and set up Modal's credentials first; each sandbox page lists its own extra. [Workspaces](workspace.md) explains how a sandbox is created, reused across runs, shared with another agent, and cleaned up.
 
 ### Use a different model
 
@@ -248,7 +248,7 @@ The agent is one `Agent` object. The same module serves the terminal, an editor,
 
 ### In the terminal
 
-[Pax](harness/pax.md) above gives the agent sessions, worktrees, sandboxes and plugins; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
+[Pax](harness/pax.md) above gives the agent sessions, worktrees and model switching. Pax's plugins, such as `/sandbox` and summarizing compaction, load with `--agent` only when you name them with `-x`; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
 
 ### In your editor
 
