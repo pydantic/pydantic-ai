@@ -6,7 +6,7 @@ import asyncio
 import functools
 import importlib
 import warnings
-from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -1655,6 +1655,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
         if server_computer_calls is None:
             previous_response_id, new_messages, server_computer_calls = None, messages, {}
+        server_tool_search_call_ids = (
+            self._server_stored_tool_search_call_ids(messages, new_messages)
+            if previous_response_id or conversation_id
+            else set[str]()
+        )
         messages = new_messages
         if not sends_effort_changes:
             messages = _without_model_settings_deltas(messages)
@@ -1665,6 +1670,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             wire_request_parameters,
             previous_response_id=previous_response_id,
             server_computer_calls=server_computer_calls,
+            server_tool_search_call_ids=server_tool_search_call_ids,
         )
         reasoning = self._translate_thinking(model_settings, effort_request_parameters)
 
@@ -2796,6 +2802,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return False
         return None
 
+    def _server_stored_tool_search_call_ids(
+        self, messages: list[ModelMessage], new_messages: list[ModelMessage]
+    ) -> set[str]:
+        """The `tool_search_call` IDs the server holds from before `new_messages`.
+
+        A chained request trims those calls from its input, so a result that answers one can't find it among the
+        replayed calls. Only a response this model [`accepts_server_state`][pydantic_ai.models.Model.accepts_server_state]
+        from is held, and a call a model without native tool search made is skipped: its `fc_*` item ID says the
+        server stored a `function_call`, whose result is a `function_call_output`.
+        """
+        restored = self._restore_response_scoped_tool_call_ids(messages)
+        held: set[str] = set()
+        for message in restored[: len(restored) - len(new_messages)]:
+            if not (isinstance(message, ModelResponse) and self.accepts_server_state(message)):
+                continue
+            for part in message.parts:
+                if isinstance(part, ToolSearchCallPart):
+                    call_id, item_id = split_combined_tool_call_id(part.tool_call_id)
+                    if not (item_id or part.id or '').startswith('fc_'):
+                        held.add(call_id)
+        return held
+
     def _server_stored_computer_calls(
         self,
         messages: list[ModelMessage],
@@ -2975,6 +3003,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         standing_prompt_retained: bool = True,
         previous_response_id: str | None = None,
         server_computer_calls: dict[str, ToolCallPart] | None = None,
+        server_tool_search_call_ids: Set[str] = frozenset(),
     ) -> tuple[str | Omit, list[responses.ResponseInputItemParam]]:
         """Maps a `pydantic_ai.Message` to a `openai.types.responses.ResponseInputParam` i.e. the OpenAI Responses API input format.
 
@@ -3008,6 +3037,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # `search_tools` belongs in the native replay flow whenever tool search is active.
             client_tool_search_active=has_tool_search(model_request_parameters),
             computer_calls_by_id=server_computer_calls or {},
+            held_tool_search_call_ids=server_tool_search_call_ids,
             sends_native_computer=self._native_computer_name(model_request_parameters) is not None,
         )
         for message_index, message in enumerate(messages):
@@ -3118,7 +3148,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             context.openai_messages.extend(
                 map_computer_result(part, call_id, computer_call, changed_after_storing=changed)
             )
-        elif call_id in context.client_replay_call_ids and isinstance(part, ToolSearchReturnPart):
+        elif (
+            context.client_tool_search_active
+            and (call_id in context.client_replay_call_ids or call_id in context.held_tool_search_call_ids)
+            and isinstance(part, ToolSearchReturnPart)
+        ):
             # Replay the local `search_tools` result as a
             # `tool_search_output` so the provider rehydrates the
             # discovered-tool state tied to the `tool_search_call`.
@@ -3926,6 +3960,8 @@ class _ResponsesMapMessagesContext:
     store_disabled: bool
     client_tool_search_active: bool
     client_replay_call_ids: set[str] = field(default_factory=set[str])
+    held_tool_search_call_ids: Set[str] = frozenset()
+    """Client `tool_search_call` IDs the server holds from the responses this request continues, by `previous_response_id` or conversation, which it doesn't replay."""
     computer_calls_by_id: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     """The `computer_call`s stored by the server or sent in this request, by tool call ID."""
     sends_native_computer: bool = False
