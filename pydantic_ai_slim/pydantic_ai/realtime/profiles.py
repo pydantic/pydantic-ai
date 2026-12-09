@@ -99,11 +99,11 @@ class RealtimeModelProfile(TypedDict, total=False):
     on it. Set it with `profile=` for a model whose support differs from its provider's."""
     supports_context_input: bool
     """Whether the model accepts non-responding context via
-    [`send(..., respond=False)`][pydantic_ai.realtime.RealtimeSession.send].
+    [`send(..., respond=False)`][pydantic_ai.realtime.RealtimeSession.send] (and mid-session instruction refreshes).
 
-    Defaults to `True`. When `False` (and `supports_system_messages` is also `False`), mid-session instruction
-    refreshes warn once and keep the instructions the session opened with instead of ending the live call,
-    while explicit `send(..., respond=False)` still raises [`UserError`][pydantic_ai.exceptions.UserError].
+    Defaults to `True`. When `False`, explicit `send(..., respond=False)` raises
+    [`UserError`][pydantic_ai.exceptions.UserError] before calling the connection, and mid-session instruction
+    refreshes warn once and keep the instructions the session opened with instead of ending the live call.
     Fish Audio Agents sets this to `False` because its `client-event` channel has no non-responding context verb."""
     supports_webrtc: bool
     """Whether the model supports browser WebRTC signaling, ephemeral client secrets, and a server-side

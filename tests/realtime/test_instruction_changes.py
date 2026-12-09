@@ -616,3 +616,49 @@ async def test_a_loaded_capability_below_operator_authority_is_left_out_of_a_ses
             _ = [event async for event in session]
     assert model.last_instructions is not None
     assert 'Plugin note.' not in model.last_instructions
+
+
+async def test_instruction_refresh_respects_supports_context_input() -> None:
+    """When `supports_context_input` is `False`, mid-session instruction refreshes warn once and skip; when `True`, they deliver.
+
+    Unit test pinning both sides of `RealtimeModelProfile.supports_context_input` on `RealtimeSession`.
+    """
+    agent, state = _changing_agent()
+
+    conn_off = FakeRealtimeConnection([*_TURN, *_TURN])
+    model_off = FakeRealtimeModel(
+        conn_off, profile={**_profile(supports_system_messages=False), 'supports_context_input': False}
+    )
+    with pytest.warns(UserWarning, match='cannot accept mid-session context updates') as caught:
+        async with agent.realtime(model_off).session() as session:
+            state['mood'] = 'formal'
+            await session.wait_for_reply()
+            await session.send('next')
+            state['mood'] = 'terse'
+            await session.wait_for_reply()
+            await session.send('third')
+            _ = [ev async for ev in session]
+    assert len(caught) == 1
+    assert not any(isinstance(item, TextContext) for item in conn_off.sent)
+    assert not any(
+        part.part_kind == 'instruction-delta'
+        for msg in session.all_messages()
+        if msg.kind == 'request'
+        for part in msg.parts
+    )
+
+    state['mood'] = 'cheerful'
+    conn_on = FakeRealtimeConnection(_TURN)
+    model_on = FakeRealtimeModel(
+        conn_on, profile={**_profile(supports_system_messages=False), 'supports_context_input': True}
+    )
+    async with agent.realtime(model_on).session() as session_on:
+        state['mood'] = 'formal'
+        _ = [ev async for ev in session_on]
+    assert any(isinstance(item, TextContext) and 'Be formal.' in item.text for item in conn_on.sent)
+    assert any(
+        part.part_kind == 'instruction-delta'
+        for msg in session_on.all_messages()
+        if msg.kind == 'request'
+        for part in msg.parts
+    )

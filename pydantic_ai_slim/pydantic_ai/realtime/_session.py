@@ -1193,7 +1193,7 @@ class RealtimeSession:
 
     def _skip_undelivered_instruction_change(self) -> bool:
         """Warn once and skip a mid-session instruction refresh when the model has no context-only channel."""
-        if self._profile.get('supports_context_input', True) or self._profile.get('supports_system_messages', False):
+        if self._profile.get('supports_context_input', True):
             return False
         if not self._warned_undelivered_instructions:
             self._warned_undelivered_instructions = True
@@ -1993,6 +1993,10 @@ class RealtimeSession:
         self, content: str, *, respond: bool, parts: list[ModelRequestPart] | None = None
     ) -> ModelRequest:
         """Send *content* as a text turn, recording *parts* for it when given, else one `UserPromptPart`."""
+        if not respond and not self._profile.get('supports_context_input', True):
+            raise UserError(
+                'This model does not support non-responding context (`respond=False`); send text with `respond=True` instead.'
+            )
         # (History records plain text, not what marks it for the connection.)
         request = self._new_request(parts if parts is not None else [UserPromptPart(content=str(content))])
         if isinstance(content, SystemPromptText) and not self._profile.get('supports_system_messages', False):
