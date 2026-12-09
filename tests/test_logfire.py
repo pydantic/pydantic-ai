@@ -612,6 +612,10 @@ def _run_with_span_metadata_keys(
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> None:
+    """Named run metadata keys are recorded on the run, model request and tool spans, with or without content.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
     settings = InstrumentationSettings(
         include_content=include_content, span_metadata_keys=['tenant', 'attempts', 'tags', 'missing', 'unset']
     )
@@ -634,6 +638,10 @@ def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> N
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('include_binary_content', [True, False])
 def test_span_metadata_keys_honor_include_binary_content(capfire: CaptureLogfire, include_binary_content: bool) -> None:
+    """A metadata value holding binary content follows `include_binary_content`.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
     settings = InstrumentationSettings(include_binary_content=include_binary_content, span_metadata_keys=['files'])
     image = BinaryContent(data=b'secret-bytes', media_type='image/png')
     by_operation = _run_with_span_metadata_keys(capfire, settings, {'files': [image]})
@@ -647,13 +655,20 @@ def test_span_metadata_keys_honor_include_binary_content(capfire: CaptureLogfire
 
 
 def test_span_metadata_keys_rejects_a_single_string() -> None:
-    """A string is a sequence of characters, so it would silently record nothing: it raises instead."""
+    """A string is a sequence of characters, so it would silently record nothing: it raises instead.
+
+    This is not a VCR test: it checks the settings' constructor, which makes no request.
+    """
     with pytest.raises(TypeError, match=r"not a single string: use `\('tenant',\)`"):
         InstrumentationSettings(span_metadata_keys='tenant')
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_span_metadata_keys_default_records_nothing(capfire: CaptureLogfire) -> None:
+    """Without `span_metadata_keys`, no span records run metadata attributes.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
     by_operation = _run_with_span_metadata_keys(capfire, InstrumentationSettings(), {'tenant': 'acme'})
 
     assert {op: len(spans) for op, spans in by_operation.items()} == {'invoke_agent': 1, 'chat': 2, 'execute_tool': 2}
@@ -664,6 +679,10 @@ def test_span_metadata_keys_default_records_nothing(capfire: CaptureLogfire) -> 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_span_metadata_keys_tool_validation_error_span(capfire: CaptureLogfire) -> None:
+    """A tool call that fails validation still records the named keys on its span.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
     agent = Agent(
         model=TestModel(),
         capabilities=[Instrumentation(settings=InstrumentationSettings(span_metadata_keys=['tenant']))],

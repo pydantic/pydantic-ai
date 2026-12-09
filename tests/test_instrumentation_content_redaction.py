@@ -1685,7 +1685,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'metadata'): ExportedByDesign(
         "The module docstring says why; the run span's `metadata`, per "
         '`tests/test_logfire.py::test_logfire_metadata_values`. Keys named in `span_metadata_keys` are also '
-        'copied onto every span of the run, and no other key is, per '
+        "copied onto the run's `invoke_agent`, `chat` and `execute_tool` spans, and no other key is, per "
         '`test_span_metadata_keys_copy_only_the_named_keys_without_content`.'
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
