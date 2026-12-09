@@ -87,7 +87,7 @@ else:
 
 # after mcp imports so any import error maps to this file, not _mcp.py
 from . import _mcp, _utils, exceptions, messages, models
-from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri, model_call_args
+from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -2316,7 +2316,7 @@ def _app_tool_input(ctx: RunContext[Any], tool_args: dict[str, Any]) -> dict[str
     # Only the arguments that reach the tool as the model sent them. A copy, as the history owns the originals.
     return {
         key: copy.deepcopy(value)
-        for key, value in model_call_args(ctx).items()
+        for key, value in ctx._model_call_args.items()  # pyright: ignore[reportPrivateUsage]
         if key in tool_args and tool_args[key] == value
     }
 

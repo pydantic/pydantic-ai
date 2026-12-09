@@ -10,7 +10,7 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai._mcp_apps import app_resource_uri, model_call_args
+from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
@@ -211,6 +211,17 @@ class DurableRunContext(RunContext[AgentDepsT]):
         instance_fields[name] = RunContext.__dataclass_fields__[name]
 
     @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call, looked up at dispatch for a tool with an MCP Apps UI.
+
+        The unit gets no message history, so without the snapshot the base property finds the call only if a custom
+        `serialize_run_context` carries `messages`.
+        """
+        if (snapshot := self.__dict__.get('_model_call_args')) is not None:
+            return snapshot
+        return super()._model_call_args
+
+    @property
     def available_tool_names(self) -> set[str]:
         """The availability snapshot serialized at dispatch time.
 
@@ -352,7 +363,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             and (tool_def := tool_manager.get_tool_def(tool_name)) is not None
             and app_resource_uri(tool_def) is not None
         ):
-            serialized['_model_call_args'] = model_call_args(ctx)
+            serialized['_model_call_args'] = ctx._model_call_args
         return serialized
 
     @classmethod
