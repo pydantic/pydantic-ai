@@ -1152,10 +1152,13 @@ class RealtimeSession:
                 ctx.messages[:] = history
                 run_context = replace(ctx, run_step=max(ctx.run_step, self._tool_run_step))
             try:
-                current = await resolve_instructions(run_context, tool_manager.toolset)
-                statements = await _system_prompt.reevaluate_dynamic_system_prompts(
-                    list(history), self._appending_system_prompts, run_context
-                )
+                # The refresh can start from whatever context processed the response, so a run an instruction or
+                # system prompt function starts is bound to the session's user here.
+                with _run_user.bind_user_id(run_context.user_id):
+                    current = await resolve_instructions(run_context, tool_manager.toolset)
+                    statements = await _system_prompt.reevaluate_dynamic_system_prompts(
+                        list(history), self._appending_system_prompts, run_context
+                    )
             except Exception as e:
                 # An instruction function failed, as it would fail a standard run's request.
                 self._park_error(e)

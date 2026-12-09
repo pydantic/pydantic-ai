@@ -11358,6 +11358,39 @@ async def test_realtime_event_listeners_start_runs_as_the_session_user_not_the_c
     assert {user for _, user in seen} == {'alice'}
 
 
+async def test_realtime_instruction_refresh_starts_runs_as_the_session_user_not_the_callers() -> None:
+    """Instructions are re-resolved after each response, from whatever context processed it; a dynamic instruction that
+    starts a run does so as the session's user."""
+    seen: list[str | None] = []
+    recorder: Agent[object, str] = Agent(TestModel(), name='recorder')
+
+    @recorder.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    session_agent: Agent[object, str] = Agent()
+
+    @session_agent.instructions
+    async def dynamic(ctx: RunContext) -> str:
+        await recorder.run('from a dynamic instruction')
+        return 'be brief'
+
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([OutputTranscript(text='Hello.', is_final=True), ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    # Once at connect, and again on each refresh after a response.
+    assert len(seen) > 1
+    assert set(seen) == {'alice'}
+
+
 async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
     inner: Agent[object, str] = Agent(TestModel(call_tools=['whoami']))
 

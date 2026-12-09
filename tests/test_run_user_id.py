@@ -8,7 +8,7 @@ would add a live call and nothing these tests check.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -20,7 +20,7 @@ from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
@@ -359,6 +359,39 @@ async def test_a_tool_step_its_consumer_stops_early_finishes_as_the_runs_user():
                         break
 
     assert seen == ['u-early']
+
+
+async def test_run_stream_exhaustive_tool_validation_starts_nested_runs_as_the_streamed_runs_user():
+    """With `end_strategy='exhaustive'`, the tool calls left after a streamed final result are processed as the consumer
+    completes the stream; an argument validator that starts a run does so as the streamed run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    async def stream_text_then_tool(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        yield 'done'
+        yield {0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='call-1')}
+
+    async def check(ctx: RunContext[object]) -> None:
+        await recorder.run('from the args validator')
+
+    bobs = Agent(FunctionModel(stream_function=stream_text_then_tool), end_strategy='exhaustive')
+
+    @bobs.tool(args_validator=check)
+    def lookup(ctx: RunContext[object]) -> str:
+        return 'looked up'
+
+    caller = Agent(TestModel(call_tools=['stream_for_bob']))
+
+    @caller.tool_plain
+    async def stream_for_bob() -> str:
+        async with bobs.run_stream('hi', user_id='bob') as result:
+            await result.get_output()
+        return 'ok'
+
+    await caller.run('go', user_id='alice')
+    assert seen == ['bob']
 
 
 class _UserRecordingContinuationModel(ScriptedContinuationModel):

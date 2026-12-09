@@ -2338,16 +2338,18 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # A response the provider is still working on ended the run as `PendingModelResponse`,
         # so its tool calls aren't complete and don't run.
         pending = isinstance(final_result.output, PendingModelResponse)
-        async for _event in _agent_graph.process_tool_calls(
-            tool_manager=graph_ctx.deps.tool_manager,
-            tool_calls=[] if pending else stream.response.tool_calls,
-            tool_call_results=None,
-            tool_call_metadata=None,
-            final_result=final_result,
-            ctx=graph_ctx,
-            output_parts=parts,
-        ):
-            pass
+        # The consumer drives this, so the tool calls it processes, validation included, are bound to the run's user.
+        with _run_user.bind_user_id(graph_ctx.state.user_id):
+            async for _event in _agent_graph.process_tool_calls(
+                tool_manager=graph_ctx.deps.tool_manager,
+                tool_calls=[] if pending else stream.response.tool_calls,
+                tool_call_results=None,
+                tool_call_metadata=None,
+                final_result=final_result,
+                ctx=graph_ctx,
+                output_parts=parts,
+            ):
+                pass
         # Processing the tool calls can add calls a tool deferred while running to a
         # `DeferredToolRequests` output, so the stream's output is the processed one.
         stream._cached_output = final_result.output  # pyright: ignore[reportPrivateUsage]
