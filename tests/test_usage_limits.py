@@ -93,6 +93,19 @@ def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
     assert usage.requests == 0
 
 
+def test_output_tokens_limit_allows_carried_in_usage_at_the_limit() -> None:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1))
+
+    usage = RunUsage(output_tokens=5)
+    result = Agent(FunctionModel(respond)).run_sync(
+        'Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage
+    )
+
+    assert result.output == 'ok'
+    assert usage.requests == 1
+
+
 def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
     delegate_agent = Agent(TestModel(custom_output_text='this response has more than five tokens!'))
     parent_agent = Agent(TestModel(custom_output_text='I will call the tool.'))

@@ -1169,6 +1169,7 @@ except UsageLimitExceeded as e:
 A response that goes over this limit is kept and the run interrupted once it arrives, since a response's output
 cost isn't known until then. Output usage carried into the next request — from earlier runs of the conversation,
 or from tools like agent delegation that share the run's usage — is refused up front instead.
+The refusal also applies to a step that would send no request, such as a [hook](hooks.md) that submits the output itself or a `compact_history()` run that declines to compact. To keep running after earlier turns pushed usage over the limit, raise it or [limit each turn](#limiting-each-turn-of-a-conversation).
 
 Token and cost limits are checked once a response has arrived and been billed, so the response that crosses one is kept in the run's messages, which [`capture_run_messages`][pydantic_ai.capture_run_messages] returns, and counts towards [`RunUsage.requests`][pydantic_ai.usage.RunUsage.requests]. The run stopped before acting on it, so it's kept with `state='interrupted'`, like the [partial messages of a failed run](#model-errors).
 
@@ -1411,7 +1412,7 @@ except UsageLimitExceeded as e:
     """
 ```
 
-Like `output_tokens_limit`, this is checked after each response, since a response's output cost isn't known until it arrives (though output usage carried into the next request is refused up front). Setting `count_tokens_before_request=True` additionally prices the counted input tokens and rejects the request up front when that lower bound alone exceeds the limit.
+Like `output_tokens_limit`, this is checked after each response, since a response's output cost isn't known until it arrives. Setting `count_tokens_before_request=True` additionally prices the counted input tokens and rejects the request up front when that lower bound alone exceeds the limit.
 
 !!! note
     Cost is best-effort: `usage.cost` is `None` for models and providers [genai-prices](https://github.com/pydantic/genai-prices) has no pricing data for, including models released after your install unless you [keep prices up to date](#keeping-model-prices-up-to-date) (calling [`ModelResponse.cost()`][pydantic_ai.messages.ModelResponse.cost] directly raises `LookupError` in that case). With a [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit], a run that could not be priced at all emits [`CostNotFoundWarning`][pydantic_ai.exceptions.CostNotFoundWarning] rather than being silently unconstrained; an unexpected pricing failure emits [`CostCalculationFailedWarning`][pydantic_ai.exceptions.CostCalculationFailedWarning]. Usage extraction is also best-effort, and an unexpected extraction failure emits [`UsageExtractionFailedWarning`][pydantic_ai.exceptions.UsageExtractionFailedWarning]. Don't rely on `cost_limit` as a hard billing guarantee — pair it with [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] or your provider's own spend controls.

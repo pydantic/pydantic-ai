@@ -649,12 +649,6 @@ class UsageLimits:
                 f'The next request would exceed the input_tokens_limit of {self.input_tokens_limit} ({input_tokens=})'
             )
 
-        output_tokens = usage.output_tokens
-        if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
-            raise UsageLimitExceeded(
-                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
-            )
-
         total_tokens = usage.total_tokens
         if self.total_tokens_limit is not None and total_tokens > self.total_tokens_limit:
             raise UsageLimitExceeded(  # pragma: lax no cover
@@ -665,6 +659,12 @@ class UsageLimits:
         if cost is not None and self.cost_limit is not None and cost > self.cost_limit:
             raise UsageLimitExceeded(
                 f'The next request would exceed the `cost_limit` of {self.cost_limit} (`cost`={cost!r})'
+            )
+
+        output_tokens = usage.output_tokens
+        if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
+            raise UsageLimitExceeded(
+                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
             )
 
     def check_cost(self, usage: RunUsage, *, warn_if_cost_unavailable: bool = True) -> None:
