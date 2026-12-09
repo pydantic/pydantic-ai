@@ -294,7 +294,11 @@ class Forks(Generic[DepsT, OutputT]):
     async def _run(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
         with session_context(session.summary.id):
             try:
-                result = await session.prompt(prompt)
+                try:
+                    result = await session.prompt(prompt)
+                finally:
+                    with move_on_after(5, shield=True):
+                        await session.close_models()
                 # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
                 await session.save_unsaved_turn()
             except asyncio.CancelledError:

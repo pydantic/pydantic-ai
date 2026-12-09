@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -820,6 +820,14 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
+        self.models_revision: Callable[[], object] = lambda: None
+        """Changes when `resolve_model` may build a name differently, as after `/model settings`."""
+        self._resolved: dict[str, Model] = {}
+        """The models `resolve_model` built, by name, entered on `_models_stack` and reused by each turn."""
+        self._models_key: tuple[object, ...] = ()
+        self._models_stack = AsyncExitStack()
+        self._retired_models: list[AsyncExitStack] = []
+        self._models_lock = Lock()
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.agent = agent
@@ -1277,8 +1285,7 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self.model is None:
             return self.agent.model
-        model = self.resolve_model(self.model)
-        return await model if isinstance(model, Awaitable) else model
+        return await self._session_model(self.model) or self.model
 
     def _run_settings(self, models: Sequence[str]) -> AgentModelSettings[DepsT] | None:
         """`model_settings` for requests on this session's model only: any of `models`, else the agent's own."""
@@ -1353,7 +1360,42 @@ class Session(Generic[DepsT, OutputT]):
         return self.instructions or None
 
     async def _resolve_model_id(self, ctx: ModelResolutionContext[DepsT], model_id: str) -> Model | None:
-        return await resolve_model_name(self.resolve_model, model_id)
+        return await self._session_model(model_id)
+
+    async def _session_model(self, model_id: str) -> Model | None:
+        """What `resolve_model_name` makes of `model_id`, built once and kept open while it would build the same.
+
+        A change to the model, `resolve_model` or `models_revision` retires the models built before it, which
+        the next prompt closes, or `close_models` when delegated tasks may still run on them.
+        """
+        async with self._models_lock:
+            self._retire_stale_models()
+            if (model := self._resolved.get(model_id)) is None:
+                if (model := await resolve_model_name(self.resolve_model, model_id)) is None:
+                    return None
+                self._resolved[model_id] = await self._models_stack.enter_async_context(model)
+            return model
+
+    def _retire_stale_models(self) -> None:
+        if (key := (self.model, self.resolve_model, self.models_revision())) != self._models_key:
+            self._models_key = key
+            self._retire_models()
+
+    def _retire_models(self) -> None:
+        self._retired_models.append(self._models_stack)
+        self._models_stack, self._resolved = AsyncExitStack(), {}
+
+    async def _close_retired_models(self) -> None:
+        async with self._models_lock:
+            retired, self._retired_models = self._retired_models, []
+            for stack in retired:
+                await stack.aclose()
+
+    async def close_models(self) -> None:
+        """Close the models this session resolved, as when it ends."""
+        self._retire_models()
+        self._models_key = ()
+        await self._close_retired_models()
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -1521,6 +1563,9 @@ class Session(Generic[DepsT, OutputT]):
                         # The first save titles a new conversation. Inside the handlers below, so a
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
+                        self._retire_stale_models()
+                        if self.delegations is None:
+                            await self._close_retired_models()
                         models = await self._models()
                         run_model, capabilities, workspace = self._bind_prompt(text, previous, models)
                         result = await self.agent.run(

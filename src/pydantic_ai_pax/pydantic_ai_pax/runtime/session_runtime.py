@@ -373,6 +373,7 @@ def create_shell(
     models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
     session.resolve_model = models.resolve
     session.expand_model = models.expand
+    session.models_revision = lambda: store.revision
     session.saved_context_window = partial(saved_context_window, store)
     if session.model is None and agent.model is None:
         console.print('Add a model with /model add.', style=theme.color(theme.INFO))
@@ -1076,7 +1077,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.leaving(self)
         try:
             try:
-                await self.session.save_unsaved_turn()
+                try:
+                    await self.session.save_unsaved_turn()
+                finally:
+                    await self.session.close_models()
             finally:
                 await self.loader.close(reason)
         finally:
@@ -1270,6 +1274,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.trust = self.session.trust
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
+        child.models_revision = self.session.models_revision
         child.saved_context_window = self.session.saved_context_window
         child.model_settings = self.context.live_model_overrides(child.model or _model_label(self.agent))
         child.model_defaults = self.context.model_defaults(child.model or _model_label(self.agent))
