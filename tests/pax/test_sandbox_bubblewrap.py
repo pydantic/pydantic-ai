@@ -20,7 +20,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
@@ -120,7 +120,7 @@ async def test_commands_run_in_bubblewrap_around_the_folder(folder: Path, bwrap_
     session, probe = session_over(load(folder, {'bubblewrap': True}), folder)
     result = await session.prompt('go')
 
-    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
     # The wrapper keeps the folder's ref, so the conversation continues in place, with bubblewrap on or off.
     local = WorkspaceRef(provider='local', id=str(folder))
     assert probe.refs == [local]
@@ -140,14 +140,14 @@ async def test_a_capability_function_beside_it_keeps_the_folder_wrapped(folder: 
     """When a capability function might supply the workspace, the folder Pax falls back to is wrapped too."""
     session, probe = session_over(load(folder, {'bubblewrap': True}), folder, lambda ctx: None)
     await session.prompt('go')
-    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
     assert bwrap_log.exists()
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:
     session, probe = session_over(load(folder), folder)
     result = await session.prompt('go')
-    assert probe.layers == [[LocalWorkspaceBackend]]
+    assert probe.layers == [[AuthorityWorkspace, LocalWorkspaceBackend]]
     assert not bwrap_log.exists()
     [request] = [message for message in result.new_messages() if isinstance(message, ModelRequest)]
     assert 'bubblewrap' not in (request.instructions or '')

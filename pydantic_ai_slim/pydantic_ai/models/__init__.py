@@ -123,6 +123,11 @@ from .._special_tokens import (
     restore_special_tokens_in_response,
     restore_special_tokens_in_stream,
 )
+from .._ssrf import (
+    DEFAULT_MAX_DOWNLOAD_BYTES as _MAX_FILE_URL_DOWNLOAD_BYTES,
+    DownloadTooLargeError as _DownloadTooLargeError,
+    safe_download as safe_download,
+)
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
     DEPRECATED_MODEL_WARNING_SUPPRESSED,
@@ -240,9 +245,6 @@ else:
     # to `object`, dropping static checking of what `create_async_http_client` hands back — the client
     # its caller owns and closes. Calling it without legacy HTTPX still raises (see its body).
     AsyncClient = legacy_httpx.AsyncClient if legacy_httpx is not None else object
-
-_MAX_FILE_URL_DOWNLOAD_BYTES = 50 * 1024 * 1024
-"""Default maximum response body size when downloading a [`FileUrl`][pydantic_ai.messages.FileUrl]."""
 
 # Set at Vertex AI's documented 500 MiB request payload limit, the largest of OpenAI, Anthropic, the Gemini API and
 # Vertex AI. Files are sent base64-encoded, so the request body is about a third larger than the bytes counted here.
@@ -1698,6 +1700,16 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return None
         return model.accepts_stateless_artifacts
 
+    def _restate_instructions_after_compaction(
+        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> list[ModelMessage]:
+        """`messages` with the request's instructions sent again after the latest compaction item this model sends."""
+        instruction_parts = model_request_parameters.instruction_parts if model_request_parameters else None
+        instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
+        if instructions is None or not self._honors_compaction_boundaries:
+            return messages
+        return _insert_instruction_restatement(messages, instructions, self.accepts_stateless_artifacts)
+
     def _trim_before_compaction(
         self,
         messages: list[ModelMessage],
@@ -2259,6 +2271,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         mid-conversation effort change and the profile sets `supports_mid_conversation_effort`; everywhere else it
         drops them, so the current effort goes out as the request-level setting.
 
+        After the latest compaction item this model sends, restates the request's current instructions as a
+        `SystemPromptPart` in the request that follows it: after that request's own content, and before its first
+        `InstructionDeltaPart`.
+
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
@@ -2318,6 +2334,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
+        messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
             # `_wrap_non_leading_system_prompts` below `<system>`-wraps the update. Projection must run
@@ -4407,8 +4424,6 @@ class DownloadedItem(TypedDict, Generic[DataT]):
 
 async def _download_within_request_budget(url: str, *, allow_local: bool) -> httpx2.Response:
     """Download `url` within the per-file limit and what is left of the current model request's total."""
-    from .._ssrf import DownloadTooLargeError, safe_download
-
     budget = _request_download_budget.get()
     if budget is None:
         return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
@@ -4423,7 +4438,7 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
     try:
         response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
         downloaded = len(response.content)
-    except DownloadTooLargeError as e:
+    except _DownloadTooLargeError as e:
         if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
             raise
         raise ValueError(
@@ -5148,6 +5163,44 @@ def _is_plain_request_part(part: ModelRequestPart) -> bool:
 
 def _is_plain_response_part(part: ModelResponsePart) -> bool:
     return isinstance(part, TextPart | ThinkingPart) or type(part) is ToolCallPart
+
+
+def _insert_instruction_restatement(
+    messages: list[ModelMessage],
+    instructions: str,
+    accepts: _StatelessArtifactPredicate,
+) -> list[ModelMessage]:
+    """Send the current instructions again at the end of the request after the latest provider compaction.
+
+    A provider's compaction item carries the instructions in force when it was made, at the authority the
+    provider gives it, after the instruction prefix. An instruction changed since then (the prefix is sent fresh
+    on every request) lost to the stale one in the item, on both OpenAI and Anthropic. Restating the current
+    instructions after the item makes them the latest the model reads. It follows the request's own content, so an
+    adapter never hoists it as the standing prompt, and precedes the request's instruction changes, which are newer
+    than the prefix it restates. It's the same text on every request after that compaction, so the prompt cache
+    keeps it: its tokens are paid once per compaction.
+    """
+    boundary = _latest_compaction_boundary(messages, accepts)
+    if boundary is None:
+        return messages
+    compaction_index = boundary[0]
+    found = next(
+        ((index, m) for index, m in enumerate(messages) if index > compaction_index and isinstance(m, ModelRequest)),
+        None,
+    )
+    if found is None:
+        return messages
+    request_index, request = found
+    restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
+    at = next(
+        (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
+        len(request.parts),
+    )
+    return [
+        *messages[:request_index],
+        replace(request, parts=[*request.parts[:at], restatement, *request.parts[at:]]),
+        *messages[request_index + 1 :],
+    ]
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:

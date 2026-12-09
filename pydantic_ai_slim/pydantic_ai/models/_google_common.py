@@ -18,6 +18,8 @@ from ..providers._model_deprecations import GEMINI_API_MODEL_DEPRECATIONS, GOOGL
 from ..settings import ThinkingEffort
 
 if TYPE_CHECKING:
+    from google.genai import Client
+
     from . import Model, ModelRequestParameters
 
 
@@ -39,8 +41,8 @@ def thinking_effort_to_level(thinking: ThinkingEffort) -> GoogleThinkingLevel:
         'low': 'LOW',
         'medium': 'MEDIUM',
         'high': 'HIGH',
-        # Models whose level set lacks `XHIGH` snap these to `HIGH`. `google-genai`'s `ThinkingLevel` doesn't list
-        # `XHIGH` yet, so the SDK warns `XHIGH is not a valid ThinkingLevel` and sends it anyway.
+        # Models whose level set lacks `XHIGH` snap these to `HIGH`. `google-genai`'s `ThinkingLevel` lists `XHIGH`
+        # from 3.3; earlier releases warn `XHIGH is not a valid ThinkingLevel` and send it anyway.
         'xhigh': 'XHIGH',
         'max': 'XHIGH',
     }
@@ -159,3 +161,17 @@ def rejects_native_tool(model: Model, params: ModelRequestParameters, tool_type:
     return any(
         isinstance(t, tool_type) and not t.optional and t.unique_id not in fallback_ids for t in params.native_tools
     )
+
+
+def caller_api_version(client: Client) -> str | None:
+    """The API version to send per request through a client the caller built, or `None` to keep the client's own.
+
+    `GoogleProvider` builds its client on the Gemini API's `v1beta`, google-genai 2's default: google-genai 3 defaults
+    to `v1`, which serves neither context caching nor the Live API. A client the caller built on the SDK's default
+    gets `v1beta` per request too. One built on a version from `HttpOptions` or `GOOGLE_GENAI_API_VERSION` keeps it,
+    and so does every client on google-genai before 3.7, which can't tell the two apart
+    (`Client.is_default_api_version`). Google Cloud keeps its own default.
+    """
+    if client.vertexai or not getattr(client, 'is_default_api_version', False):
+        return None
+    return 'v1beta'
