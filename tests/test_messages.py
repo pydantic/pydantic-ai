@@ -4352,7 +4352,9 @@ def test_post_compaction_window_returns_history_unchanged_without_compaction():
 
 
 def test_compaction_part_loads_a_legacy_encrypted_payload_into_its_field():
-    """A history stored with the payload in `provider_details` loads into `encrypted_content`, keeping the rest."""
+    """Unit test: a history stored with the payload in `provider_details` loads into `encrypted_content`, keeping
+    the rest; local deserialization, no request is involved.
+    """
     stored = [
         {
             'kind': 'response',
@@ -4416,7 +4418,9 @@ def test_compaction_part_loads_a_legacy_encrypted_payload_into_its_field():
 
 
 def test_compaction_part_encrypted_content_field_wins_over_the_legacy_key():
-    """The field is authoritative: the deprecated `provider_details` copy follows it, whichever way it was set."""
+    """Unit test: the field is authoritative and the deprecated `provider_details` copy follows it, whichever way
+    it was set; part construction only, no request is involved.
+    """
     legacy = CompactionPart(None, provider_name='openai', provider_details={'encrypted_content': 'old', 'k': 1})
     assert (legacy.encrypted_content, legacy.kind) == ('old', 'opaque')
 
@@ -4439,7 +4443,9 @@ def test_compaction_part_encrypted_content_field_wins_over_the_legacy_key():
 def test_compaction_part_pickled_before_encrypted_content_existed_loads_into_the_field(
     content: str | None, kind: CompactionKind
 ):
-    """A part pickled with the payload only in `provider_details`, as DBOS and Prefect record it, migrates on load."""
+    """Unit test: a part pickled with the payload only in `provider_details`, as DBOS and Prefect record it,
+    migrates on load; unpickling only, no request is involved.
+    """
     old = CompactionPart.__new__(CompactionPart)
     old.__dict__.update(
         content=content,
@@ -4459,7 +4465,9 @@ def test_compaction_part_pickled_before_encrypted_content_existed_loads_into_the
 
 
 def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
-    """`replace(encrypted_content=None)` alone reads the payload back from the deprecated mirror; `kind` stays."""
+    """Unit test: `replace(encrypted_content=None)` alone reads the payload back from the deprecated mirror and
+    `kind` stays; part construction only, no request is involved.
+    """
     opaque = CompactionPart(None, encrypted_content='blob', provider_name='openai', provider_details={'k': 1})
 
     assert replace(opaque, encrypted_content=None).encrypted_content == 'blob'
@@ -4485,13 +4493,16 @@ def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
     ],
 )
 def test_compaction_part_kind(part: CompactionPart, kind: CompactionKind):
-    """Without an explicit `kind`, a part is `'opaque'` when it only has encrypted content; a truncation is explicit."""
+    """Unit test: without an explicit `kind`, a part is `'opaque'` when it only has encrypted content and a
+    truncation is explicit; part construction only, no request is involved.
+    """
     assert part.kind == kind
     messages: list[ModelMessage] = [ModelResponse(parts=[part])]
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
 
 
 def test_request_side_truncation_round_trips():
+    """Unit test: a request-side truncation part survives serialization; no request is involved."""
     messages: list[ModelMessage] = [
         ModelRequest(parts=[CompactionPart('3 messages were left out.', kind='truncation')])
     ]

@@ -17684,7 +17684,10 @@ async def test_openai_responses_compaction_without_encrypted_content_raises(allo
 
 
 async def test_openai_responses_compaction_without_payload_does_not_trim(allow_model_requests: None):
-    """A compaction part with no payload at all is a failed compaction: skipped, and not a boundary."""
+    """A compaction part with no payload at all is a failed compaction: skipped, and not a boundary.
+
+    Unit test on `_map_messages`: no provider emits a payload-less compaction item, so no cassette can record one.
+    """
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
     messages: list[ModelMessage] = [
         ModelRequest.user_text_prompt('keep before empty boundary'),
