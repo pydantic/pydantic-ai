@@ -4951,6 +4951,48 @@ async def test_openai_execution_client_round_trip(allow_model_requests: None, op
 
 
 @pytest.mark.vcr
+async def test_openai_execution_client_chained_round_trip(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """With `openai_previous_response_id='auto'`, the `tool_search_call` stays in the stored response, so the
+    request after the search carries only the result, which must still be a `tool_search_output` for the
+    provider to load the discovered tool."""
+
+    def match_exchange_rate(ctx: RunContext, queries: Sequence[str], tools: Sequence[ToolDefinition]) -> list[str]:
+        return ['get_exchange_rate']
+
+    model = OpenAIResponsesModel(
+        'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(
+        model=model,
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto', openai_store=True),
+        instructions=(
+            'When you need a capability not provided by your visible tools, call the built-in '
+            'tool search first to discover and activate the right one before answering.'
+        ),
+        capabilities=[ToolSearch(strategy=match_exchange_rate)],
+    )
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        """Get the current weather for a city."""
+        return f'Weather in {city} is sunny.'
+
+    @agent.tool_plain(defer_loading=True)
+    def get_exchange_rate(from_currency: str, to_currency: str) -> str:
+        """Look up the current exchange rate between two currencies."""
+        return f'1 {from_currency} = 0.92 {to_currency}'
+
+    result = await agent.run('What is the current exchange rate from USD to EUR?')
+
+    assert result.output
+    second_request = request_capture.body('/responses', 1)
+    assert second_request.get('previous_response_id')
+    assert [item['type'] for item in cast(list[dict[str, str]], second_request['input'])] == ['tool_search_output']
+
+
+@pytest.mark.vcr
 async def test_anthropic_native_tool_search_streaming(allow_model_requests: None, anthropic_api_key: str) -> None:
     """End-to-end streaming against live Anthropic: native BM25 server-side tool search
     streams `NativeToolSearchCallPart` / `NativeToolSearchReturnPart` through the part
