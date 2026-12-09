@@ -9,7 +9,7 @@ from inline_snapshot import snapshot
 
 # `_display` is private: the banner test resets the once-per-process banner state, as core's banner tests do.
 from pydantic_ai import Agent, _display
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -528,6 +528,22 @@ class TestModelRouter:
         capfire.exporter.clear()
         await Agent(name='parent', capabilities=[_router(_router_model('fast'))]).run('Choose')
         assert capfire.exporter.exported_spans_as_dict() == []
+
+    @pytest.mark.parametrize(
+        'instrumentation',
+        [
+            pytest.param(lambda ctx: Instrumentation(), id='capability-function'),
+            pytest.param(WrapperCapability(Instrumentation()), id='wrapped'),
+        ],
+    )
+    async def test_the_router_run_follows_instrumentation_the_parent_resolves(
+        self,
+        capfire: CaptureLogfire,
+        instrumentation: AbstractCapability[None] | Callable[..., AbstractCapability[None]],
+    ) -> None:
+        agent = Agent(name='parent', capabilities=[_router(_router_model('fast'))])
+        await agent.run('Choose', capabilities=[instrumentation])
+        assert agent_run_names(capfire) == ['model_router', 'parent']
 
     async def test_the_router_run_does_not_show_the_first_run_banner(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
