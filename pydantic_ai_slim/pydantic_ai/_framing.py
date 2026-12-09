@@ -936,9 +936,10 @@ def neutralize_lookalike_frames(text: str) -> str:
     """`text` with every framing tag in it escaped, in any spelling the lookalike check reads as one.
 
     For text that goes where no lookalike note can say who wrote it, such as a realtime session's turn. A tag
-    `resembles_frame` reads, through every spelling `_comparable` sees through, has its `<` escaped as `&lt;`, or the
-    `&` it starts with as `&amp;` when it's entity-encoded, so the model reads it as text. `neutralize_tags` then
-    escapes the other framing tags, the registered ones included.
+    `resembles_frame` reads, through every spelling `_comparable` sees through, has its `<` escaped as `&lt;`, so the
+    model reads it as text. One that's already entity-encoded is left as it is: the model reads that as text too, and
+    escaping it again would make the pass escape its own output, so a body sent twice (a replay, a re-send) would
+    change each time. `neutralize_tags` then escapes the other framing tags, the registered ones included.
 
     Each possible tag is read up to the next character that could start another, so the pass stays linear in the
     length of the text, and a tag cut off there counts, as one cut off at the end of the text does.
@@ -947,9 +948,9 @@ def neutralize_lookalike_frames(text: str) -> str:
     pieces: list[str] = []
     last = 0
     for start, end in zip(starts, [*starts[1:], len(text)]):
-        if _lookalike_frame.match(_comparable(text[start:end])) is not None:
+        if text[start] not in '&\uff06\ufe60' and _lookalike_frame.match(_comparable(text[start:end])) is not None:
             pieces.append(text[last:start])
-            pieces.append('&amp;' if text[start] in '&\uff06\ufe60' else '&lt;')
+            pieces.append('&lt;')
             last = start + 1
     pieces.append(text[last:])
     return neutralize_tags(''.join(pieces))
