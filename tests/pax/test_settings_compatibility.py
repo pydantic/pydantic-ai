@@ -750,6 +750,35 @@ def test_database_from_before_account_pooling_keeps_its_settings(tmp_path: Path)
         }
 
 
+def test_database_from_before_account_and_chain_settings_keeps_its_data(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.save_chain(name='team', models=['openai:gpt-5', 'anthropic:claude-sonnet-4-5'])
+    store.save_model_settings('chain:team', {'max_tokens': 10})
+    store.add_account(StoredAccount(provider='openai', profile='work', label='Work'))
+    before = store.load()
+    assert before.accounts == [] and before.chains == {}
+    context = CommandContext(settings=before, store=store, apply_setting=lambda key, settings: None)
+    for key, value, bad in [
+        ('accounts.list', '[{"account": "openai@work", "label": "Team"}]', '[{"account": "openai@*"}]'),
+        ('models.chains', '{"team": ["openai:gpt-5", "openai@work:gpt-5"]}', '{"team": ["openai:gpt-5"]}'),
+    ]:
+        context.set_setting([key, value])
+        with pytest.raises(ValueError):
+            context.set_setting([key, bad])
+        assert SettingsStore(path).overrides()[key] == json.loads(value)
+    # A configured chain shadows the saved one of the same name; the saved one, and its settings, stay.
+    assert context.chains()['team'] == ['openai:gpt-5', 'openai@work:gpt-5']
+    assert context.models().count('chain:team') == 1
+    for key in ('accounts.list', 'models.chains'):
+        context.reset_setting(key)
+    reopened = SettingsStore(path)
+    assert reopened.load() == before and context.chains() == reopened.chains()
+    assert reopened.chains() == {'team': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}
+    assert reopened.model_settings('chain:team') == {'max_tokens': 10}
+    assert [(row.profile, row.label) for row in reopened.accounts()] == [('work', 'Work')]
+
+
 def test_update_channel_main_keeps_its_former_name_on_disk(tmp_path: Path) -> None:
     """`main` was called `bleeding`: older builds' rows read as `main`, and `main` is saved as `bleeding` for them."""
     path = tmp_path / 'config.db'
@@ -1401,6 +1430,59 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
         None
         if supported
         else 'compaction: ignored saved threshold_tokens (needs compaction-threshold-tokens); using defaults.'
+    )
+    assert store.plugins() == saved
+    await loader.close('exit')
+
+
+@pytest.mark.parametrize(
+    ('stored', 'supported', 'expected'),
+    [
+        ('{"threshold": 0.7}', True, False),
+        ('{"threshold": 0.7, "search_history": true}', True, True),
+        ('{"threshold": 0.7, "search_history": true}', False, False),
+    ],
+    ids=['saved-before-search-history', 'this-build', 'build-without-search-history'],
+)
+async def test_saved_search_history_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str,
+    supported: bool,
+    expected: bool,
+) -> None:
+    """A build lacking the feature drops a saved `search_history` and keeps the saved row intact."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
+                f'"settings": {stored}}}',
+            ),
+        )
+    if 'search_history' in stored:
+        store.save_plugin(store.plugins()[0], requires={'search_history': frozenset({'compaction-search-history'})})
+    saved = store.plugins()
+    if not supported:
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO(), width=200),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+    )
+
+    await loader.load_all()
+
+    [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert entry.loaded.plugin.settings.search_history is expected
+    assert entry.ignored == (
+        None
+        if supported
+        else 'compaction: ignored saved search_history (needs compaction-search-history); using defaults.'
     )
     assert store.plugins() == saved
     await loader.close('exit')
@@ -2236,3 +2318,57 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+@pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-stale-files'])
+async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supported: bool
+) -> None:
+    """A `coder` saved before `report_stale_files` existed has it off; a menu save tags it for older builds."""
+    from pydantic_ai_pax.builtin_plugins.coder import CoderSource
+
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'coder',
+                '{"id": "coder", "factory": "pydantic_clai2.builtin_plugins.coder", "enabled": true, '
+                '"settings": {"repo_context": false, "skill_folders": []}}',
+            ),
+        )
+
+    def loader() -> PluginLoader[None]:
+        return PluginLoader(
+            store=store,
+            console=Console(file=io.StringIO(), width=200),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    first = loader()
+    await first.load_all()
+    [entry] = [entry for entry in first.entries() if entry.name == 'coder']
+    assert entry.loaded is not None
+    assert entry.loaded.plugin.host.settings(CoderSettings).report_stale_files is False
+    source = CoderSource(entry.loaded.plugin.host)
+    source.apply(next(row for row in source.rows() if row.key == 'report_stale_files'), 'true')
+    await first.close('exit')
+    requirements = store.plugin_requirements('coder')
+    assert isinstance(requirements, dict) and requirements['report_stale_files'] == ['coder-report-stale-files']
+
+    if not supported:
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-report-stale-files'})
+    saved = store.plugins()
+    second = loader()
+    await second.load_all()
+    [entry] = [entry for entry in second.entries() if entry.name == 'coder']
+    assert entry.loaded is not None
+    assert entry.loaded.plugin.host.settings(CoderSettings).report_stale_files is supported
+    assert entry.ignored == (
+        None
+        if supported
+        else 'coder: ignored saved report_stale_files (needs coder-report-stale-files); using defaults.'
+    )
+    assert store.plugins() == saved
+    await second.close('exit')

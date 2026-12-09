@@ -94,7 +94,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     bare_screen,
 )
-from pydantic_ai_pax.plugins.compatibility import agent_included
+from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
@@ -394,7 +394,7 @@ def create_shell(
         workspace=lambda: Path(session.workspace),
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
-    models.pool_accounts = lambda: context.settings.pool_accounts
+    models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
 
     def effort_menu() -> SettingsMenu:
@@ -652,6 +652,7 @@ def create_shell(
         status=status,
         enabled=load_plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
+        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
         wake=None if headless else (lambda: shell.wake()),
@@ -688,7 +689,7 @@ def create_shell(
     models.plugins = loader.model_providers
     models.logins = loader.logins
     context.plugin_models = loader.model_names
-    context.settings_model = lambda model: loader.settings_model(chain_settings_model(store, model))
+    context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -950,6 +951,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """The questions and approvals asked in this session's composer, shown while the terminal shows it."""
     _editor_bound: Event = field(init=False, repr=False)
     """Set while an editor reads for this session, so a request asked while hidden waits for it."""
+    _redrawn: Event = field(init=False, repr=False)
+    """Set outside `redrawn`, so a picker asked during a show redraw waits for it to finish."""
     _redrawing: bool = field(default=False, init=False, repr=False)
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
@@ -1139,6 +1142,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             show=lambda preamble: None if self.editor is None or self._redrawing else self.console.print(preamble),
         )
         self._editor_bound = Event()
+        self._redrawn = Event()
+        self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
@@ -1287,15 +1292,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         While the terminal shows another session, the request waits to be shown, printing nothing and reading no
         keys meanwhile: a browser racing it can still answer it. `None` too unless `input.questions` chooses the
-        composer, so questions and approvals keep the picker by default.
+        composer, so questions and approvals keep the picker by default, but only once the session is shown: the
+        picker reads the terminal's keys, which are typed for the session it shows.
         """
-        if self.context.settings.question_placement != 'composer':
-            return None
         if self.editor is None and (self.terminal is not None or not self.process.live.composer):
             # Shown before its editor opens, or in a Pax whose terminal, if any, never opens one.
             return None
-        while self.editor is None:
-            await self._editor_bound.wait()
+        while self.editor is None or (self._redrawing and self.context.settings.question_placement != 'composer'):
+            await (self._editor_bound if self.editor is None else self._redrawn).wait()
+        if self.context.settings.question_placement != 'composer':
+            return None
         return await self.questions.ask(request, approval=approval, preamble=preamble)
 
     @contextmanager
@@ -1306,10 +1312,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         asked meanwhile takes the composer at once; one asked while the session was hidden wakes once the redraw ends.
         """
         self._redrawing = True
+        self._redrawn = Event()
         try:
             yield
         finally:
             self._redrawing = False
+            self._redrawn.set()
             if self.editor is not None:
                 self._editor_bound.set()
                 self.questions.show_preamble()
@@ -1701,7 +1709,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             # A request left the window unresolved, as for a fallback model: the selected one's would be a guess.
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
-            saved = saved_context_window(self.context.store, chain_settings_model(self.context.store, model))
+            saved = saved_context_window(self.context.store, chain_settings_model(self.context.chains(), model))
             self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"

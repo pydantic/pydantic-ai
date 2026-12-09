@@ -8,8 +8,9 @@ belong to applications and harnesses.
 This module implements the authorization-code + PKCE redirect flow. The public Codex client's
 registration pins its redirect URI to `http://localhost:1455/auth/callback` (exact-match, probed live
 2026-08-25), and `exchange_code_from_callback()` serves this exact redirect URI and exchanges the
-authorization code. The auth service also serves a device-code login for the same client
-(`/api/accounts/deviceauth/usercode`, probed live 2026-11-30), which isn't implemented here yet.
+authorization code. For a machine without a browser or a reachable localhost, the same client also has a
+device-code login (probed live 2026-11-30): `OpenAICodexDeviceOAuthFlow` shows the user a code to enter at
+`https://auth.openai.com/codex/device`, and polls until they approve it.
 """
 
 from __future__ import annotations as _annotations
@@ -18,12 +19,15 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, Self
 from urllib.parse import urlencode
 
+import anyio
 import httpx2
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import AliasChoices, Field, TypeAdapter, ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import ModelProfile, merge_profile
@@ -57,6 +61,8 @@ __all__ = (
     'CredentialsRefreshError',
     'OpenAICodexCredentialSource',
     'OpenAICodexCredentials',
+    'OpenAICodexDeviceAuthorization',
+    'OpenAICodexDeviceOAuthFlow',
     'OpenAICodexOAuthFlow',
     'OpenAICodexProvider',
 )
@@ -70,6 +76,13 @@ _TOKEN_URL = 'https://auth.openai.com/oauth/token'
 _PUBLIC_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 _REDIRECT_URI = 'http://localhost:1455/auth/callback'
 _DEFAULT_SCOPE = 'openid profile email offline_access'
+_AUTH_BASE_URL = 'https://auth.openai.com'
+_DEVICE_USER_CODE_URL = f'{_AUTH_BASE_URL}/api/accounts/deviceauth/usercode'
+_DEVICE_TOKEN_URL = f'{_AUTH_BASE_URL}/api/accounts/deviceauth/token'
+_DEVICE_VERIFICATION_URI = f'{_AUTH_BASE_URL}/codex/device'
+_DEVICE_REDIRECT_URI = f'{_AUTH_BASE_URL}/deviceauth/callback'
+_DEVICE_MAX_WAIT = 15 * 60
+"""How long a device-code challenge stays valid, in seconds, when the service doesn't say."""
 _ORIGINATOR = 'pydantic-ai'
 
 
@@ -247,11 +260,12 @@ def _read_codex_cli_credentials() -> OpenAICodexCredentials:
 class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
     """Pure authorization-code + PKCE context for the OpenAI Codex public client.
 
-    The public client's redirect URI is pinned to `localhost:1455` (probed exact-match). The client
-    also supports a device-code login, which this class doesn't implement. Construction does no
-    I/O: build the context anywhere, send the user to `authorization_url()`, then let
-    `exchange_code_from_callback()` receive the redirect on localhost and exchange its code. The
-    browser and credential storage stay caller-owned.
+    The public client's redirect URI is pinned to `localhost:1455` (probed exact-match). For a machine
+    without a browser, use
+    [`OpenAICodexDeviceOAuthFlow`][pydantic_ai.providers.openai_codex.OpenAICodexDeviceOAuthFlow]
+    instead. Construction does no I/O: build the context anywhere, send the user to
+    `authorization_url()`, then let `exchange_code_from_callback()` receive the redirect on localhost
+    and exchange its code. The browser and credential storage stay caller-owned.
     """
 
     def __init__(self, *, redirect_uri: str = _REDIRECT_URI, state: str | None = None) -> None:
@@ -306,6 +320,145 @@ class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
             provider_name=_PROVIDER_NAME,
         )
         return _credentials_from_token_response(data)
+
+
+@dataclass(frozen=True, kw_only=True)
+class OpenAICodexDeviceAuthorization:
+    """A Codex device-code login challenge: show the user `user_code` and send them to `verification_uri`.
+
+    `device_auth_id` identifies the challenge when polling and is excluded from `repr`. `interval` is the polling
+    interval in seconds, and `expires_at` is when the code stops working, in UTC when the service gave no zone, if
+    the service said.
+    """
+
+    device_auth_id: str = field(repr=False)
+    user_code: str
+    verification_uri: str = _DEVICE_VERIFICATION_URI
+    interval: int = 5
+    expires_at: datetime | None = None
+
+
+@dataclass
+class _DeviceUserCodeResponse:
+    device_auth_id: Annotated[str, Field(min_length=1)]
+    user_code: Annotated[str, Field(min_length=1, validation_alias=AliasChoices('user_code', 'usercode'))]
+    interval: Annotated[int, Field(gt=0)] = 5
+    expires_at: datetime | None = None
+
+
+@dataclass
+class _DeviceCodeResponse:
+    authorization_code: Annotated[str, Field(min_length=1)]
+    code_verifier: Annotated[str, Field(min_length=1)]
+
+
+_device_user_code_ta = TypeAdapter(_DeviceUserCodeResponse)
+_device_code_ta = TypeAdapter(_DeviceCodeResponse)
+
+
+class OpenAICodexDeviceOAuthFlow:
+    """One device-code login for the OpenAI Codex public client, for a machine without a browser.
+
+    Construction does no I/O. Call `start`, show the user the returned `user_code` and `verification_uri`, then call
+    `wait_for_authorization` to get the credentials once they approve it. No browser is opened and no credentials
+    are persisted. Use one instance per login attempt; don't call its methods concurrently.
+    """
+
+    def __init__(self, *, http_client: httpx2.AsyncClient | None = None) -> None:
+        """Create a device-code login. Construction does no I/O.
+
+        Args:
+            http_client: Optional caller-owned client. Otherwise each request uses a temporary client that's
+                closed before returning. Redirects are not followed.
+        """
+        self._http_client = http_client
+        self._authorization: tuple[OpenAICodexDeviceAuthorization, float] | None = None
+
+    async def start(self) -> OpenAICodexDeviceAuthorization:
+        """Request a new device code. Replaces any previous challenge on this instance.
+
+        Raises `UserError` for an HTTP failure or a malformed response. Transport errors propagate unchanged.
+        """
+        self._authorization = None
+        response = await self._post(_DEVICE_USER_CODE_URL, {'client_id': _PUBLIC_CLIENT_ID})
+        received_at = monotonic()
+        if response.status_code != 200:
+            raise UserError(f'OpenAI Codex device-code login request failed (HTTP {response.status_code}).')
+        try:
+            result = _device_user_code_ta.validate_json(response.content)
+        except ValidationError:
+            raise UserError('OpenAI Codex returned an invalid device-code response.') from None
+        valid_for = _DEVICE_MAX_WAIT
+        # A timestamp without a zone is UTC, so `expires_at` is always zone-aware for the caller too.
+        expires_at = result.expires_at
+        if expires_at is not None:
+            expires_at = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
+            valid_for = min(valid_for, max(0.0, (expires_at - datetime.now(UTC)).total_seconds()))
+        authorization = OpenAICodexDeviceAuthorization(
+            device_auth_id=result.device_auth_id,
+            user_code=result.user_code,
+            interval=result.interval,
+            expires_at=expires_at,
+        )
+        self._authorization = authorization, received_at + valid_for
+        return authorization
+
+    async def wait_for_authorization(self) -> OpenAICodexCredentials:
+        """Poll until the user approves the code, then exchange it for credentials.
+
+        Waits the challenge's interval before each request, including the first, and gives up when the code
+        expires. Cancellation propagates to the caller. A challenge can be used once: call `start` again after
+        success, failure or cancellation. Raises `UserError` for expiry, an HTTP failure or a malformed response,
+        and [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError] if the token
+        endpoint rejects the code.
+        """
+        if self._authorization is None:
+            raise UserError('Call `start()` before `wait_for_authorization()`.')
+        authorization, deadline = self._authorization
+        self._authorization = None
+        try:
+            with anyio.fail_after(max(0, deadline - monotonic())):
+                while True:
+                    await anyio.sleep(authorization.interval)
+                    response = await self._post(
+                        _DEVICE_TOKEN_URL,
+                        {'device_auth_id': authorization.device_auth_id, 'user_code': authorization.user_code},
+                    )
+                    # The service answers 403 or 404 until the user approves the code.
+                    if response.status_code in (403, 404):
+                        continue
+                    if response.status_code != 200:
+                        raise UserError(f'OpenAI Codex device-code login failed (HTTP {response.status_code}).')
+                    try:
+                        code = _device_code_ta.validate_json(response.content)
+                    except ValidationError:
+                        raise UserError('OpenAI Codex returned an invalid device-code token response.') from None
+                    break
+        except TimeoutError:
+            raise UserError(
+                'The OpenAI Codex device code expired before it was approved. Call `start()` to request a new code.'
+            ) from None
+        data = await _post_token_request(
+            _TOKEN_URL,
+            {
+                'grant_type': 'authorization_code',
+                'code': code.authorization_code,
+                'code_verifier': code.code_verifier,
+                'redirect_uri': _DEVICE_REDIRECT_URI,
+                'client_id': _PUBLIC_CLIENT_ID,
+            },
+            _token_response_ta,
+            provider_name=_PROVIDER_NAME,
+            http_client=self._http_client,
+        )
+        return _credentials_from_token_response(data)
+
+    async def _post(self, url: str, body: dict[str, str]) -> httpx2.Response:
+        headers = {'Accept': 'application/json'}
+        if self._http_client is None:
+            async with httpx2.AsyncClient(timeout=httpx2.Timeout(30, connect=5)) as client:
+                return await client.post(url, json=body, headers=headers, follow_redirects=False)
+        return await self._http_client.post(url, json=body, headers=headers, follow_redirects=False)
 
 
 class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):

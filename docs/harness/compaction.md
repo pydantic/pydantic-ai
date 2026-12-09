@@ -50,6 +50,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 | `ClearToolResults` | zero-LLM | Blanks old tool *results* in place, keeping the last `keep_pairs` or `keep_turns` | Tool outputs dominate and can be re-fetched |
 | `DeduplicateFileReads` | zero-LLM | Blanks file reads superseded by a newer read of the same file | The agent re-reads files and only the latest version matters |
 | `SummarizingCompaction` | one LLM call | Summarizes older messages, keeping the recent tail | Old context matters but must shrink; use behind the cheap tiers |
+| `InContextCompaction` | one request on the cached prefix | The conversation's own model writes a summary and verbatim quotes, reading the prompt cache | Opt-in: the prompt cache is warm, as when a `CompactionThreshold` fires right after a turn |
 | `RelevanceCompaction` | one judge request per new step, plus an optional summary | Keeps, reduces, or drops each older step by a judge model's answers | Some old tool results are needed verbatim, others are dead weight |
 | `ResetCompaction` | zero-LLM | Clears the history down to the first request, the user's later turns and a short tail, with a notice pointing the model at a [`WorkLog`](work-log.md) | A long autonomous run can look up its earlier tool results instead of keeping them in context |
 | `TieredCompaction` | escalates | Runs cheap passes first, summarizes only if still over `target_tokens` | The sensible default: pay for a summary only when needed |
@@ -491,7 +492,15 @@ agent = Agent(
 
 `model` takes a model name or `Model`; `None` inherits the agent's model. It must write text: if the agent runs one that can't, such as TypeSafe's Jev decision model, set `model=` to a language model, or the first compaction raises a `UserError` saying so.
 
-An empty or whitespace-only summary is retried within the summary run's output retries; exhausting them raises `UnexpectedModelBehavior` instead of writing an empty summary. Retries count against the nested run's [usage limits](#usage-accounting), raising `UsageLimitExceeded` if that budget runs out first. On its own trigger, such a failure is [skipped](#a-summary-that-fails). To fall back when the summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackCompaction`'s `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the parent run's limits.
+An empty or whitespace-only summary, or one cut off with `finish_reason='length'`, is retried within the summary run's output retries; exhausting them raises `UnexpectedModelBehavior` instead of writing an empty or truncated summary. Retries count against the nested run's [usage limits](#usage-accounting), raising `UsageLimitExceeded` if that budget runs out first. On its own trigger, such a failure is [skipped](#a-summary-that-fails). To fall back when the summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackCompaction`'s `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the parent run's limits.
+
+Set `max_summary_tokens` to limit summary growth (recommended). The prompt states the budget, and the summary request's `max_tokens` becomes the smaller of the budget and the `max_tokens` already in the summary agent's merged settings (the summary model's defaults, `model_settings` and summarization capabilities; not the defaults of models inside a `FallbackModel`). Keep it at or below any such `max_tokens`, or the prompt promises more room than the request has. Incremental updates rewrite the previous summary within the budget rather than append to it. It limits the summary, not the messages kept alongside it, and on providers that count reasoning or thinking tokens as output it includes them: on a reasoning summary model, set it well above the expected reasoning or disable thinking through `model_settings`.
+
+```python
+from pydantic_ai_harness import SummarizingCompaction
+
+SummarizingCompaction(max_messages=60, keep_messages=20, max_summary_tokens=1_024)
+```
 
 With `model=None`, the summary request inherits allowlisted data-handling settings from the request being compacted, scoped to the originating model so a summary fallback capability such as `ModelFallback` does not receive them:
 
@@ -543,13 +552,13 @@ A summarizer with a smaller context window than the run's model, such as a cheap
 - When the request's fixed part (the prompt template, `instructions` and the summary so far) doesn't fit on its own, the request goes out whole, for the provider to accept or reject.
 - A summary is written in at most 32 requests. A history that needs more fails with `ModelContextWindowExceededError`, as an overflowing request does: before any request when its estimated size already needs more, and otherwise once the rest can't fit the requests left. On the capability's own trigger, that's a [summary that fails](#a-summary-that-fails) like any other: the history is left unchanged, the span records `compaction.skipped='summary_failed'` with `error.type` `ModelContextWindowExceededError`, and the trigger tries again on the next request. A direct `compact()` or `compact_now()`, or a `TieredCompaction` tier, raises it, and a [`FallbackCompaction`](#fallbackcompaction-recover-when-a-strategy-fails) falls back on it by default. Summarize such histories with a model with a larger window.
 
-Each chunk is a summary request of the run, counted in its [usage](#usage-accounting), and the `compact_messages` [span](#tracing) records how many there were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
+Each chunk is a summary request of the run, counted in its [usage](#usage-accounting), and the `compact_messages` [span](#tracing) records how many there were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way. Under [durable execution](../durable_execution/overview.md), a summary is one durable operation however many chunks it takes: a replay reuses the recorded summary, but a summary retried after a crash, before its result was recorded, sends every chunk request again, on Temporal as real model calls inside the activity.
 
 ### A summary that fails
 
 On its own trigger, `SummarizingCompaction` treats a summary that fails with `UnexpectedModelBehavior` (exhausted retries, an empty or truncated summary), `ModelAPIError` or `FallbackExceptionGroup` as a skipped attempt, not a failed run: the history and its receipts are left as they were, and a `compact_messages` span records `compaction.skipped='summary_failed'` and `error.type`. `UsageLimitExceeded` and programming errors such as `UserError` still propagate. The summary call's usage still counts, and while the trigger stays exceeded, each next request tries again. A direct `compact()` or `compact_now()` on a `SummarizingCompaction`, or a `TieredCompaction` tier, raises the error; a `FallbackCompaction` follows its `fallback_on`, which by default includes `UnexpectedModelBehavior`, and re-raises the last error if every strategy fails.
 
-Under Temporal, a failed summary currently arrives as `ActivityError` wrapping an `ApplicationError`, so it still propagates ([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)). Under [AWS Lambda](aws-lambda.md) and [Azure Durable Task](azure-durable-task.md), it reaches the run as the engine's own error type too, so it propagates rather than being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS and Prefect re-raise it with its type, so the attempt is skipped there.
+Under Temporal, a failed summary currently arrives as `ActivityError` wrapping an `ApplicationError`, so it still propagates ([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)). Under [AWS Lambda](aws-lambda.md) and [Azure Durable Task](azure-durable-task.md), it reaches the run as the engine's own error type too, so it propagates rather than being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS, Prefect, [Absurd](absurd.md) and [pgtask](pgtask.md) re-raise it with its type, so the attempt is skipped there.
 
 ### A summary that isn't smaller
 
@@ -559,7 +568,30 @@ System prompts, the first user turn, the recent tail, pinned parts and receipts 
 
 The summary call's usage, tokens **and** the request, is added to the run's `ctx.usage`, so a `UsageLimits` request limit can catch a runaway compaction and request or iteration limiters count compaction calls. The nested summary run inherits the parent usage limits, with a finite request limit reduced by one so it can't spend the slot approved for the pending parent request. It is filed under the parent run's `conversation_id`, so its requests, spans, and cost group with that conversation.
 
-With a durable-execution capability attached, the summary call runs as a contributed durable operation, so replay uses the recorded summary instead of calling the model again; with `model` unset, it uses the run's model. Durable execution recovers the operation by the capability's stable default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed once a workflow is live.
+With a durable-execution capability attached, the summary call runs as a contributed durable operation, so replay uses the recorded summary instead of calling the model again (an operation retried before its result was recorded calls it again, once per chunk for a [chunked](#a-history-larger-than-the-summarizers-window) summary); with `model` unset, it uses the run's model. Durable execution recovers the operation by the capability's stable default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed once a workflow is live.
+
+## `InContextCompaction`: the conversation's model compacts in place
+
+`InContextCompaction` is a [`compact_history`](../capabilities/compaction.md) handler that sends the history before the turn being answered, with the conversation's own model, settings and tools, plus one message asking for a compaction record. That prefix is what the last request cached, so only the instruction and the record are new tokens: while the cache is warm, it costs a fraction of a separate summarizer's call that reads the whole history uncached. With a cold cache (an expired TTL, a resumed session, a model switch) it has no cost edge.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold, NativeCompaction
+from pydantic_ai_harness.compaction import InContextCompaction
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
+)
+```
+
+The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart], any [pinned](#pinning-content-that-survives-compaction) parts and the turn being answered. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
+
+The model has to be able to answer in text, so the request differs from the conversation's beyond the instruction in two cases. Under tool output it no longer forces a tool call, and a `tool_choice` setting that forces one is relaxed to allow text, keeping its tools: Anthropic counts that `tool_choice` change as a cache miss on the history, so the prefix is read from the cache only up to the tools and system prompt. Native and prompted output are dropped, so their schema doesn't shape the record.
+
+When the reply has no `<summary>`, a `'manual'` compaction raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], and any other reason leaves the request to the next capability with a `compact_history` hook: [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] when it's registered and the model supports it, otherwise the history is left as it was. Harness summarizers join that chain once they run as `compact_history` handlers ([#16582](https://github.com/pydantic/pydantic-ai/pull/16582)). It never handles a `'context_overflow'`, since its request carries the whole history. The record request's usage is counted in the run either way, and checked against its usage limits.
+
+When it compacts, it emits a `compact_messages` span with `compaction.strategy='in_context'`, the reason, the message counts and the record request's `compaction.input_tokens`, `compaction.cache_read_tokens` and `compaction.output_tokens`, next to core's [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] and [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]. The span marks the record this handler produced; core's events and the run's `compactions` say whether it was committed. A record it couldn't parse and left to the next handler is recorded on a `compact_messages` span with `compaction.skipped='no_record'` and `error.type`.
 
 ## `RelevanceCompaction`: keep what the task still needs
 
@@ -868,7 +900,7 @@ Kept user turns and any receipt become adjacent `ModelRequest`s after the summar
 
 ## Anchored incremental summarization and the cross-model bridge
 
-With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep still-true details, remove stale ones, merge in new facts, under a fixed structure.
+With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep still-true details, remove stale ones, merge in new facts, under a fixed structure. `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt` and `instructions` as they are. It also applies between chunks when a long history is summarized in chunks, even with `incremental=False`.
 
 !!! note "Behavior change: `incremental=True` is the default"
     Every existing `SummarizingCompaction` user gets a different summary-call prompt from this release on: once a prior summary exists, the summarizer is asked to *update* it under `<previous-summary>` rather than regenerate one, so summaries read differently. Set `incremental=False` to keep regenerating from scratch.
@@ -896,6 +928,8 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.SlidingWindowCompaction
 
 ::: pydantic_ai_harness.compaction.SummarizingCompaction
+
+::: pydantic_ai_harness.compaction.InContextCompaction
 
 ::: pydantic_ai_harness.compaction.RelevanceCompaction
 

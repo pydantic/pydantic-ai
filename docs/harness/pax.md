@@ -20,6 +20,26 @@ happens. Use the model you like: sign in with your ChatGPT or GitHub Copilot
 subscription, or bring an API key for OpenAI, Anthropic, or another provider Pydantic AI
 supports.
 
+Pax is batteries included, and most of what it ships is the Harness's
+[`Coder`](coder.md), already composed:
+
+- [`FileSystem`](filesystem.md) for reading, writing and editing files, with
+  [`Shell`](shell.md) for running commands
+- [`SubAgents`](subagents.md) so the agent can delegate a task and keep its own context clear
+- [`RepoContext`](repo-context.md) and [`AnnounceWorkingDirectory`](announce-working-directory.md) so it knows
+  the repository it is working in
+- [`ClearToolResults`](compaction.md) to keep a long session inside the context window
+- [`ToolOutputLimits`](tool-output-limits.md) and [`RepairToolArguments`](repair-tool-arguments.md) for the
+  rough edges of real tool use
+
+Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
+model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
+actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
+approval step when you compose an agent yourself. And Pax works in the directory you started it in until
+you run [`/sandbox`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
+on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
+
+
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
@@ -185,7 +205,8 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, and `logfire_mcp`.
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`, and
+`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -411,7 +432,8 @@ signs in with GitHub Copilot. Neither needs an API key.
 
 `/accounts` shows every account you are signed in to, grouped by provider, with usage
 limits where the provider reports them. Press `a` to add an account, `r` to rename one,
-`[` and `]` to change the order, and `d` to sign out.
+`[` and `]` to change the order, and `d` to sign out. To share the accounts, their order,
+and fallback chains with a team or CI, set `accounts.list` and `models.chains` instead.
 
 ![/accounts listing signed-in accounts by provider](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/accounts.png)
 
