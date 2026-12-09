@@ -2383,7 +2383,7 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
     context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
     menu = input_menu(context, start_test=lambda: None)
 
-    # Rebinding send via `/input` keeps the database clean for v2.78/v2.79 and removes any unneeded companion row.
+    # Rebinding send via `/input` keeps the database clean for v2.78/v2.79 without writing a companion row.
     await menu.actions['send'](ScriptedDialogs([Pick(value='ctrl-s')]))
     assert load_as_v278(store.path) == LegacyInputBindings(send='ctrl-s')
     assert SettingsStore(store.path).load().input_bindings == InputBindings(send='ctrl-s')
@@ -2395,6 +2395,23 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
     assert SettingsStore(store.path).load().input_bindings == InputBindings(
         send='ctrl-s', question='alt-a', queue='ctrl-t'
     )
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute(
+            "SELECT key FROM settings WHERE key LIKE 'input.bindings%' ORDER BY key"
+        ).fetchall() == [
+            ('input.bindings',),
+            ('input.bindings.v2',),
+        ]
+
+    # Saving legacy-only bindings deletes an existing companion row instead of leaving stale `.v2` overrides behind.
+    store.set('input.bindings', {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter'})
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute(
+            "SELECT key FROM settings WHERE key LIKE 'input.bindings%' ORDER BY key"
+        ).fetchall() == [
+            ('input.bindings',),
+        ]
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(send='ctrl-s')
 
     # Binding send to a new key (`ctrl-t`) and newline to `enter` (which collides with v2.78's default send)
     # must omit both from the legacy row so v2.78 does not crash on collision, while this build restores all five.
@@ -2440,13 +2457,23 @@ async def test_extended_input_bindings_stay_compatible_with_v278_and_future_buil
         connection.execute('DELETE FROM settings')
         connection.execute(
             "INSERT INTO settings VALUES ('input.bindings', ?)",
-            ('{"send": "f3", "steer": 123}',),
+            ('{"send": "f3"}',),
         )
         connection.execute(
             "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
             ('{"question": "f3", "queue": "f9", "future_action": "alt-p"}',),
         )
     assert SettingsStore(store.path).load().input_bindings == InputBindings(send='f3')
+
+    # Known actions with non-string types still fail strict validation rather than falling back silently.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"steer": 123}',),
+        )
+    with pytest.raises(ValidationError):
+        SettingsStore(store.path).load()
 
     # Dropping an unknown future key back to its default resolves any collision with another explicit action.
     with closing(sqlite3.connect(store.path)) as connection, connection:

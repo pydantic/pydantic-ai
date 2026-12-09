@@ -543,11 +543,15 @@ def _colliding_bindings(chosen: dict[InputAction, str], defaults: InputBindings)
 
 
 def _sanitize_stored_bindings(raw: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """Keep known, valid, non-colliding stored binding fields; drop future actions/keys back to defaults."""
+    """Drop future actions, future keys, and cross-version collisions; preserve invalid types for validation."""
     chosen: dict[InputAction, str] = {}
+    invalid: dict[str, JsonValue] = {}
     for action in _BINDING_ACTIONS:
-        value = raw.get(action)
+        if action not in raw:
+            continue
+        value = raw[action]
         if not isinstance(value, str):
+            invalid[action] = value
             continue
         try:
             chosen[action] = canonical_key(value)
@@ -557,7 +561,7 @@ def _sanitize_stored_bindings(raw: dict[str, JsonValue]) -> dict[str, JsonValue]
     while drop := _colliding_bindings(chosen, defaults):
         for action in drop:
             chosen.pop(action, None)
-    return {action: key for action, key in chosen.items()}
+    return {**chosen, **invalid}
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:

@@ -1493,3 +1493,15 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[0].cancelled
+
+        async def approve() -> None:
+            responses.append(await live.questions.ask(question_request(), approval=True))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(approve)
+            await anyio.wait_all_tasks_blocked()
+            assert 'Option+A review approval' in live.input_hint()
+            live.feed('alt-a')
+            await anyio.lowlevel.checkpoint()
+            live.feed('ctrl-c')
+        assert responses[1].cancelled
