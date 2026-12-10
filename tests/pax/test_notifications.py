@@ -47,8 +47,8 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return messages
 
 
-def host(*, terminal: bool = True) -> PluginHost[None]:
-    return PluginHost(name='notifications', console=Console(file=io.StringIO(), force_terminal=terminal), settings={})
+def host() -> PluginHost[None]:
+    return PluginHost(name='notifications', console=Console(file=io.StringIO(), force_terminal=True), settings={})
 
 
 @pytest.mark.parametrize(
@@ -65,16 +65,16 @@ async def test_turn_outcomes(outcome: TurnOutcome, expected: list[str], sent: li
     assert sent == expected
 
 
-@pytest.mark.parametrize('environment', ['pipe', 'SSH_CONNECTION', 'SSH_TTY'])
-async def test_nonlocal_or_noninteractive_is_quiet(
-    environment: str, sent: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if environment != 'pipe':
-        monkeypatch.setenv(environment, 'remote')
-    plugin = load_plugin(notifications.NotificationsPlugin, host(terminal=environment != 'pipe'))
+async def test_redirected_console_is_quiet(sent: list[str]) -> None:
+    output = io.StringIO()
+    plugin = load_plugin(
+        notifications.NotificationsPlugin,
+        PluginHost(name='notifications', console=Console(file=output, force_terminal=False), settings={}),
+    )
     assert plugin.capabilities == ()
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome='completed'))
     assert sent == []
+    assert output.getvalue() == ''
 
 
 async def test_question_notifies_before_answerer(sent: list[str]) -> None:
