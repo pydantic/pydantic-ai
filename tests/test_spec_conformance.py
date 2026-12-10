@@ -36,8 +36,8 @@ REGISTRY = get_capability_registry(CUSTOM_TYPES)
 
 OPT_OUT: dict[str, dict[str, str]] = {
     'CompactionThreshold': {
-        'handler': 'A spec can not refer to another capability of the agent.',
-        'fallback': 'It only applies with a `handler`.',
+        'capability': 'A spec can not refer to another capability of the agent.',
+        'fallback': 'It only applies with a `capability`.',
     },
     'Instrumentation': {
         'settings': 'Its serializable options are spec parameters of their own.',

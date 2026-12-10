@@ -71,7 +71,7 @@ out uncompacted), when one of these asks, each with a `reason`:
   uses `'model_requested'`.
 - The model rejects a request as over its window: `'context_overflow'` (compacted and retried once).
 
-`handler=` on `CompactionThreshold` or `ctx.request_compaction()` scopes the request to one capability
+`capability=` on `CompactionThreshold` or `ctx.request_compaction()` scopes the request to one capability
 (the same object the agent was given; a wrapper of it serves too, a strategy held only inside a
 `FallbackCompaction`/`TieredCompaction` doesn't count, so name the chain): only it compacts, and with
 `fallback=True` the others after it. A scoped `CompactionThreshold` has no default `id`, so it sits
@@ -82,7 +82,7 @@ The strategies' old trigger fields (`max_messages`, `max_tokens`, `max_fraction`
 `fallback_context_window`) raise a `TypeError` pointing at `CompactionThreshold`; only the sizing
 fields named under `TieredCompaction`, `RelevanceCompaction` and `FallbackCompaction` remain.
 Migrate `ClearToolResults(max_fraction=0.7)` to `clear = ClearToolResults()` with
-`CompactionThreshold(fraction=0.7, handler=clear)`, so only it compacts there, as before.
+`CompactionThreshold(fraction=0.7, capability=clear)`, so only it compacts there, as before.
 There is no message-count trigger: replace `max_messages=60` with a `tokens=` or `fraction=` threshold.
 
 - Handler ids, on `CompactionResult.handler` and each `result.compactions[i].handler`:

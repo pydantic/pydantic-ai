@@ -579,23 +579,23 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._has_compact_history
 
-    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], handlers: Sequence[AbstractCapability[Any]]) -> bool:
-        """Whether a `compact_history` hook of `handlers`, or of a capability holding or bundled by one, can run.
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether a `compact_history` hook of `scope`, or of a capability holding or bundled by one, can run.
 
         A request scoped to capabilities none of the run's is or holds is dropped, as one nothing could serve.
         """
-        return self._handles_compact_history(ctx) and _serves_compaction_for(self, handlers)
+        return self._handles_compact_history(ctx) and _serves_compaction_for(self, scope)
 
     async def _compact_history_for(
         self, ctx: RunContext[AgentDepsT], request: CompactionRequest
     ) -> CompactionResult | None:
-        """`compact_history`, for a request that may be scoped to [`handlers`][pydantic_ai.capabilities.CompactionRequest.handlers].
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
 
         Core calls it on the run's root capability. A single capability compacts whole when the request is for any
         capability, allows a fallback, or is for one it is, wraps or is part of. Overridden by
         [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] to pick among its children, in order.
         """
-        scope = request.handlers
+        scope = request.capabilities
         serves = scope is None or request.fallback or _serves_compaction_for(self, scope)
         return await self.compact_history(ctx, request) if serves else None
 
@@ -2131,8 +2131,8 @@ def _held_capabilities(capability: AbstractCapability[Any]) -> Generator[Abstrac
             yield from _held_capabilities(child)
 
 
-def _serves_compaction_for(capability: AbstractCapability[Any], handlers: Sequence[AbstractCapability[Any]]) -> bool:
-    """Whether `capability` compacts for a request scoped to `handlers`.
+def _serves_compaction_for(capability: AbstractCapability[Any], scope: Sequence[AbstractCapability[Any]]) -> bool:
+    """Whether `capability` compacts for a request scoped to the capabilities in `scope`.
 
     It does when it is one of them, wraps one, like a plugin's guard, or is part of one, like a capability `Coder`
     bundles: a combined capability is flattened into the agent's, so its children are what's left to match. Matched
@@ -2140,9 +2140,8 @@ def _serves_compaction_for(capability: AbstractCapability[Any], handlers: Sequen
     """
     held = list(_held_capabilities(capability))
     return any(
-        any(handler is candidate for candidate in held)
-        or any(capability is part for part in _held_capabilities(handler))
-        for handler in handlers
+        any(target is candidate for candidate in held) or any(capability is part for part in _held_capabilities(target))
+        for target in scope
     )
 
 

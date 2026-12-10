@@ -876,7 +876,7 @@ class RequestFor(AbstractCapability[Any]):
     ) -> ModelRequestContext:
         if ctx.run_step == 1:
             for handler, fallback in self.requests:
-                ctx.request_compaction(reason='threshold', handler=handler, fallback=fallback)
+                ctx.request_compaction(reason='threshold', capability=handler, fallback=fallback)
         return request_context
 
 
@@ -888,7 +888,9 @@ class Scoped(AbstractCapability[Any]):
     asked: list[tuple[str, tuple[str, ...] | None, bool]]
 
     async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-        handlers = None if request.handlers is None else tuple(getattr(h, 'name', '?') for h in request.handlers)
+        handlers = (
+            None if request.capabilities is None else tuple(getattr(h, 'name', '?') for h in request.capabilities)
+        )
         self.asked.append((self.name, handlers, request.fallback))
         return None
 
@@ -1000,13 +1002,15 @@ async def test_merged_scoped_requests(
 
 
 async def test_a_fallback_needs_a_handler():
-    with pytest.raises(UserError, match='`fallback=True` only applies to a compaction request scoped to a `handler`'):
+    with pytest.raises(
+        UserError, match='`fallback=True` only applies to a compaction request scoped to a `capability`'
+    ):
         await Agent(FunctionModel(_done), capabilities=[RequestFor([(None, True)]), Summarize()]).run('hi')
     agent = Agent(FunctionModel(_done), capabilities=[Summarize()])
     async with agent.iter('hi') as run:
         with pytest.raises(UserError, match='`fallback=True` only applies'):
             run.request_compaction(fallback=True)
-    with pytest.raises(UserError, match=r'`CompactionThreshold\.fallback` only applies with a `handler`'):
+    with pytest.raises(UserError, match=r'`CompactionThreshold\.fallback` only applies with a `capability`'):
         CompactionThreshold(fallback=True)
 
 
@@ -1062,7 +1066,7 @@ async def test_a_scoped_threshold_requests_compaction_by_its_handler():
     agent = Agent(
         FunctionModel(_done),
         capabilities=[
-            CompactionThreshold(tokens=1, handler=handler),
+            CompactionThreshold(tokens=1, capability=handler),
             CompactionThreshold(tokens=1_000_000),
             Ordered('first', asked),
             handler,
@@ -1081,8 +1085,8 @@ def test_a_scoped_threshold_keeps_an_id_passed_explicitly():
     """Only the default id is left off a scoped threshold; the same id passed explicitly is kept."""
     handler = Ordered('handler', [])
     assert CompactionThreshold().id == 'compaction_threshold'
-    assert CompactionThreshold(handler=handler).id is None
-    assert CompactionThreshold(handler=handler, id='compaction_threshold').id == 'compaction_threshold'
+    assert CompactionThreshold(capability=handler).id is None
+    assert CompactionThreshold(capability=handler, id='compaction_threshold').id == 'compaction_threshold'
     assert CompactionThreshold(id=None).id is None
 
 
@@ -1092,7 +1096,7 @@ async def test_a_scoped_threshold_with_the_default_id_passed_explicitly_is_repla
     agent = Agent(
         FunctionModel(_done),
         capabilities=[
-            CompactionThreshold(tokens=1, handler=handler, id='compaction_threshold'),
+            CompactionThreshold(tokens=1, capability=handler, id='compaction_threshold'),
             # Same id, so it replaces the scoped one, and doesn't compact.
             CompactionThreshold(tokens=1_000_000),
             handler,
@@ -3254,15 +3258,15 @@ def test_stored_run_state_keeps_a_pending_request_for_any_capability_but_not_one
         state = _agent_graph.GraphAgentState()
         state.compaction_requests.request(requested)
         state.compaction_requests.warned_unserved = True
-        state.compaction_requests.warned_unserved_handlers = True
+        state.compaction_requests.warned_unserved_capabilities = True
         loaded = adapter.validate_json(adapter.dump_json(state)).compaction_requests
-        assert loaded.warned_unserved and loaded.warned_unserved_handlers
+        assert loaded.warned_unserved and loaded.warned_unserved_capabilities
         return loaded.requested
 
     assert restored(RequestedCompaction(reason='manual', focus='the decisions')) == RequestedCompaction(
         reason='manual', focus='the decisions'
     )
-    assert restored(RequestedCompaction(reason='threshold', handlers=(Summarize(),))) is None
+    assert restored(RequestedCompaction(reason='threshold', capabilities=(Summarize(),))) is None
     # A state stored before requests had handlers loads too.
     old = adapter.dump_python(_agent_graph.GraphAgentState(), mode='json')
     old['compaction_requests'] = {'requested': {'reason': 'manual'}}
@@ -3279,7 +3283,7 @@ async def test_a_dropped_request_for_a_handler_does_not_silence_the_warning_that
         async def before_model_request(
             self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            ctx.request_compaction(reason='threshold', handler=self.stranger if ctx.run_step == 1 else None)
+            ctx.request_compaction(reason='threshold', capability=self.stranger if ctx.run_step == 1 else None)
             return request_context
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

@@ -393,7 +393,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
             # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
-            FallbackWindowThreshold(fraction=0.7, handler=clear_tool_results),
+            FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',

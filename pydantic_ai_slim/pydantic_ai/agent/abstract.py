@@ -240,7 +240,7 @@ class AgentRunEvents(
         *,
         reason: _messages.CompactionReason = 'manual',
         focus: str | None = None,
-        handler: AbstractCapability[Any] | None = None,
+        capability: AbstractCapability[Any] | None = None,
         fallback: bool = False,
     ) -> None:
         """Ask for the message history to be compacted before the run's next model request attempt.
@@ -250,9 +250,9 @@ class AgentRunEvents(
 
         Raises:
             UserError: If called before the first iteration has started the run, or after it has ended, or if
-                `fallback` is set without `handler`.
+                `fallback` is set without `capability`.
         """
-        self._agent_run().request_compaction(reason=reason, focus=focus, handler=handler, fallback=fallback)
+        self._agent_run().request_compaction(reason=reason, focus=focus, capability=capability, fallback=fallback)
 
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages from the run, including messages supplied as history.

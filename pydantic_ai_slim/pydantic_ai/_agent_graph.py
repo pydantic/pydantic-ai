@@ -1334,11 +1334,13 @@ def _keep_capability_loads(
 
 
 def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
-    """Whether a capability of the run can compact for `requested`: one of its handlers, unless it has a fallback."""
+    """Whether a capability of the run can compact for `requested`: one it's scoped to, unless it has a fallback."""
     if not root._handles_compact_history(ctx):  # pyright: ignore[reportPrivateUsage]
         return False
     return (
-        requested.handlers is None or requested.fallback or root._handles_compaction_for(ctx, requested.handlers)  # pyright: ignore[reportPrivateUsage]
+        requested.capabilities is None
+        or requested.fallback
+        or root._handles_compaction_for(ctx, requested.capabilities)  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -5163,7 +5165,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request = CompactionRequest(
             reason=requested.reason,
             focus=requested.focus,
-            handlers=requested.handlers,
+            capabilities=requested.capabilities,
             fallback=requested.fallback,
             messages=list(view.messages),
             conversation_request=CompactionModelRequest(

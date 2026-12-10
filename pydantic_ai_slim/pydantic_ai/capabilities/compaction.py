@@ -75,16 +75,16 @@ class CompactionRequest:
     focus: str | None = None
     """What the compaction should keep, if the request said, like the argument to a `/compact` command."""
 
-    handlers: tuple[AbstractCapability[Any], ...] | None = None
-    """The capabilities the request is for, as `handler=` on [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction] named them, or `None` when any capability may compact.
+    capabilities: tuple[AbstractCapability[Any], ...] | None = None
+    """The capabilities the request is for, as `capability=` on [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction] named them, or `None` when any capability may compact.
 
     Core only runs the `compact_history` hooks of these capabilities, or of the wrappers that hold them, and of the
     others only when [`fallback`][pydantic_ai.capabilities.CompactionRequest.fallback] is set. Several when requests
-    for different handlers were merged, in the order they were requested.
+    for different capabilities were merged, in the order they were requested.
     """
 
     fallback: bool = False
-    """Whether the other capabilities may compact once [`handlers`][pydantic_ai.capabilities.CompactionRequest.handlers] declined."""
+    """Whether the other capabilities may compact once [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] declined."""
 
 
 @dataclass(kw_only=True)

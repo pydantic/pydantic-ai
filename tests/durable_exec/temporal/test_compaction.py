@@ -259,7 +259,7 @@ _threshold_agent = Agent(
     name='temporal_compaction_threshold',
     capabilities=[
         # Scoped to the native compaction, so `_Summarize` ahead of it isn't asked.
-        CompactionThreshold(handler=_threshold_native),
+        CompactionThreshold(capability=_threshold_native),
         _Summarize(),
         _threshold_native,
         TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),

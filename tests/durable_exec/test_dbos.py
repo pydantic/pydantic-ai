@@ -9414,7 +9414,7 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
     agent = Agent(
         model,
         name='durability_compaction_threshold',
-        capabilities=[CompactionThreshold(handler=native), Unasked(), native, DBOSDurability()],
+        capabilities=[CompactionThreshold(capability=native), Unasked(), native, DBOSDurability()],
     )
 
     @agent.tool_plain

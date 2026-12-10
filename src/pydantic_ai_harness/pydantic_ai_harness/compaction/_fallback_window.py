@@ -24,7 +24,7 @@ class FallbackWindowThreshold(AbstractCapability[Any]):
     measured against its own window.
 
     It has no default `id`, so a `CompactionThreshold` added next to it isn't combined with it: each requests
-    compaction past its own threshold. `handler` and `fallback` scope its requests, as on `CompactionThreshold`:
+    compaction past its own threshold. `capability` and `fallback` scope its requests, as on `CompactionThreshold`:
     `Coder`'s are for its bundled `ClearToolResults` only.
     """
 
@@ -34,21 +34,21 @@ class FallbackWindowThreshold(AbstractCapability[Any]):
     fallback_window: int = DEFAULT_CONTEXT_WINDOW
     """The window `fraction` is of when the serving model doesn't know its own."""
 
-    handler: AbstractCapability[Any] | None = None
-    """The capability to compact with past the threshold, or `None` for any: see `CompactionThreshold.handler`."""
+    capability: AbstractCapability[Any] | None = None
+    """The capability to compact with past the threshold, or `None` for any: see `CompactionThreshold.capability`."""
 
     fallback: bool = False
-    """Whether the other capabilities may compact when `handler` declines: see `CompactionThreshold.fallback`."""
+    """Whether the other capabilities may compact when `capability` declines: see `CompactionThreshold.fallback`."""
 
     _known: CompactionThreshold = field(init=False, repr=False, compare=False)
     _fallback: CompactionThreshold = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._known = CompactionThreshold(fraction=self.fraction, handler=self.handler, fallback=self.fallback)
+        self._known = CompactionThreshold(fraction=self.fraction, capability=self.capability, fallback=self.fallback)
         self._fallback = CompactionThreshold(
             fraction=self.fraction,
             context_window=self.fallback_window,
-            handler=self.handler,
+            capability=self.capability,
             fallback=self.fallback,
         )
 

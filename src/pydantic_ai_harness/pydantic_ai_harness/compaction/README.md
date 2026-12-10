@@ -104,14 +104,14 @@ to the next capability, or sends it uncompacted. `ClampOversizedMessages` is the
 per-*part* trigger (`max_part_tokens` / `max_part_chars`) before each request, since its failure is
 one oversized part, not a large total.
 
-A threshold can name the strategy it's for. With `handler=`, only that strategy compacts past it,
+A threshold can name the strategy it's for. With `capability=`, only that strategy compacts past it,
 so a cheap tier can clear old tool results at 70% while a summarizer on the same agent still waits
-for its own threshold. A threshold with a `handler` has no default `id`, so it stays next to the
-agent's other `CompactionThreshold`; `fallback=True` lets the other strategies compact when the
-handler has nothing to do. A strategy that a `FallbackCompaction` or `TieredCompaction` holds isn't
+for its own threshold. A threshold with a `capability` has no default `id`, so it stays next to the
+agent's other `CompactionThreshold`; `fallback=True` lets the other strategies compact when that
+strategy has nothing to do. A strategy that a `FallbackCompaction` or `TieredCompaction` holds isn't
 one of the run's capabilities, so name the chain.
-The handler is matched by identity, so pass the capability object the agent was given: if a
-capability's `for_run` returns a new object, a request scoped to the original finds no handler and
+The strategy is matched by identity, so pass the object the agent was given: if a capability's
+`for_run` returns a new object, a request scoped to the original finds no capability to serve it and
 is dropped with a warning. See [requesting
 compaction](https://pydantic.dev/docs/ai/capabilities/compaction/#requesting-compaction) for how
 scoped requests merge.
@@ -125,7 +125,7 @@ clear = ClearToolResults()
 agent = Agent(
     'anthropic:claude-sonnet-5',
     capabilities=[
-        CompactionThreshold(fraction=0.7, handler=clear),
+        CompactionThreshold(fraction=0.7, capability=clear),
         CompactionThreshold(fraction=0.9),
         clear,
         SummarizingCompaction(keep_messages=20),
@@ -138,7 +138,7 @@ agent = Agent(
 > `max_fraction` on a strategy, and `context_window` and `fallback_context_window` on one that has
 > no `target_fraction`, raise a `TypeError`. Add a `CompactionThreshold` next to the strategy
 > instead: `ClearToolResults(max_fraction=0.7)` becomes `clear = ClearToolResults()` with
-> `CompactionThreshold(fraction=0.7, handler=clear)`, so only it compacts there, as before, and `max_tokens=N` becomes `CompactionThreshold(tokens=N)`. Pydantic AI has
+> `CompactionThreshold(fraction=0.7, capability=clear)`, so only it compacts there, as before, and `max_tokens=N` becomes `CompactionThreshold(tokens=N)`. Pydantic AI has
 > no message-count trigger, so replace `max_messages` with a token or fraction threshold.
 > `DeduplicateFileReads`, which ran on every request without a trigger, now runs when compaction is
 > requested. `SummarizingCompaction` no longer takes `preserve_first_user_message`: [its
