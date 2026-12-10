@@ -2960,7 +2960,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec | None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
-        instructions_layer: str = 'run',
+        instructions_layer: _SpecLayer = 'run',
     ) -> _ResolvedSpec | None:
         """Validate and instantiate capabilities from a spec, returning contributions.
 
@@ -6659,6 +6659,10 @@ def _capabilities_from_spec(
         _agent_spec.capability_spec_context.reset(token)
 
 
+_SpecLayer = Literal['agent', 'override', 'run']
+"""Where a spec is loaded: the agent's own, an override, or a run. Each has its own instructions carrier."""
+
+
 class _SpecInstructions(Capability[Any]):
     """The capability that carries a spec's instructions below `'operator'` authority.
 
@@ -6667,13 +6671,13 @@ class _SpecInstructions(Capability[Any]):
     capability of the application's, whatever that one is called, and the block it states them in is its own.
     """
 
-    def __init__(self, instructions: Sequence[Any], *, layer: str) -> None:
+    def __init__(self, instructions: Sequence[Any], *, layer: _SpecLayer) -> None:
         super().__init__(instructions=instructions)
         self.id = f':spec_instructions.{layer}'
 
 
 def _spec_instructions_capability(
-    spec: AgentSpec, authority: _messages.Authority, layer: str = 'agent'
+    spec: AgentSpec, authority: _messages.Authority, layer: _SpecLayer = 'agent'
 ) -> AbstractCapability[Any] | None:
     """The capability that carries a spec's instructions below `'operator'` authority, or None.
 
