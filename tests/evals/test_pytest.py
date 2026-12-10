@@ -9,7 +9,8 @@ from __future__ import annotations
 import builtins
 import inspect
 import textwrap
-from typing import Any
+from collections.abc import Mapping, Sequence
+from types import ModuleType
 
 import pytest
 
@@ -586,10 +587,16 @@ def test_terminal_summary_supports_logfire_without_url_from_eval(
 def test_terminal_summary_supports_missing_logfire(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     real_import = builtins.__import__
 
-    def import_without_logfire(name: str, *args: Any, **kwargs: Any) -> Any:
+    def import_without_logfire(
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] | None = (),
+        level: int = 0,
+    ) -> ModuleType:
         if name == 'logfire':
             raise ImportError('logfire is not installed')
-        return real_import(name, *args, **kwargs)
+        return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, '__import__', import_without_logfire)
     pytester.makepyfile(_with_dataset(_UPPERCASE_TEST))
