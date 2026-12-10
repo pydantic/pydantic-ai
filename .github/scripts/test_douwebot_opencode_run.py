@@ -557,6 +557,10 @@ def test_logfire_token_exports_a_span_per_run(
             'opencode_fallback.model': 'opencode-go/deepseek-v4.1-flash',
             'opencode_fallback.steps': '0',
             'opencode_fallback.tokens': '0',
+            'opencode_fallback.input_tokens': '0',
+            'opencode_fallback.output_tokens': '0',
+            'opencode_fallback.cache_read_tokens': '0',
+            'opencode_fallback.reasoning_tokens': '0',
             'opencode_fallback.error_type': 'provider.go-limit',
             'opencode_fallback.error_status': '429',
             'opencode_fallback.limit_name': '5 hour',
@@ -571,6 +575,10 @@ def test_logfire_token_exports_a_span_per_run(
             'opencode_fallback.model': 'zai-coding-plan/glm-5.4',
             'opencode_fallback.steps': '1',
             'opencode_fallback.tokens': '0',
+            'opencode_fallback.input_tokens': '0',
+            'opencode_fallback.output_tokens': '0',
+            'opencode_fallback.cache_read_tokens': '0',
+            'opencode_fallback.reasoning_tokens': '0',
             **failure,
         },
     ]
@@ -586,8 +594,17 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
     fake_opencode(monkeypatch, (REFUSED, subprocess.CalledProcessError(1, 'opencode')), (stream, None))
     douwebot_opencode_run.main()
     _, served = exported
-    usage = {key: value for key, value in span_attributes(served).items() if key.endswith(('.steps', '.tokens'))}
-    assert usage == {'opencode_fallback.steps': '2', 'opencode_fallback.tokens': '90'}
+    usage = {
+        key: value for key, value in span_attributes(served).items() if key.endswith(('.steps', '.tokens', '_tokens'))
+    }
+    assert usage == {
+        'opencode_fallback.steps': '2',
+        'opencode_fallback.tokens': '90',
+        'opencode_fallback.input_tokens': '60',
+        'opencode_fallback.output_tokens': '8',
+        'opencode_fallback.cache_read_tokens': '16',
+        'opencode_fallback.reasoning_tokens': '4',
+    }
 
 
 @pytest.mark.parametrize(

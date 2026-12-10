@@ -379,8 +379,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     # surface, and the Responses API bills replayed pre-boundary items, so the trim is what makes
     # compaction actually compact here.
     #
-    # The compaction item is an opaque blob the API decrypts; without it there is nothing to send in
-    # place of the history the boundary would hide.
+    # Deprecated and no longer read; kept so its value doesn't change before v3.
     compaction_requires_encrypted_content = True
     # `SystemPromptPart`s render as `system` input items *inside* the compacted window, and the item
     # keeps serving them: a latent directive that never fired before the boundary still governs
@@ -2716,12 +2715,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return bool(response.provider_details and response.provider_details.get('compaction'))
         return any(
             isinstance(part, CompactionPart)
-            and _compaction_part_is_wire_boundary(
-                response,
-                part,
-                self.accepts_stateless_artifacts,
-                requires_encrypted_content=self.compaction_requires_encrypted_content,
-            )
+            and _compaction_part_is_wire_boundary(response, part, self.accepts_stateless_artifacts)
             for part in response.parts
         )
 
@@ -3785,18 +3779,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: _ResponsesMapMessagesContext,
     ) -> None:
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
-        if (
-            self.accepts_stateless_artifacts(response_context.message, item)
-            and item.provider_details
-            and 'encrypted_content' in item.provider_details
-        ):
-            context.openai_messages.append(
-                ResponseCompactionItemParamParam(
-                    id=item.id,
-                    encrypted_content=item.provider_details['encrypted_content'],
-                    type='compaction',
-                )
+        if not _compaction_part_is_wire_boundary(response_context.message, item, self.accepts_stateless_artifacts):
+            return
+        if not item.encrypted_content:
+            # The trim cut the history at this part, so skipping it would send nothing in place of that history.
+            raise UserError(
+                'A `CompactionPart` has a summary but no `encrypted_content`, '
+                'which is all the OpenAI Responses API can take in place of the history it compacted.'
             )
+        context.openai_messages.append(
+            ResponseCompactionItemParamParam(id=item.id, encrypted_content=item.encrypted_content, type='compaction')
+        )
 
     def _map_additional_tools(
         self, tool_names: list[str], model_request_parameters: ModelRequestParameters, *, rendered: set[str]

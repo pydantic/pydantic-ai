@@ -1,4 +1,4 @@
-"""CDP Browser capability -- a throwaway Chrome the model drives with raw Chrome DevTools Protocol commands.
+"""CDP Browser capability -- a Chrome the model drives with raw Chrome DevTools Protocol commands.
 
 The dated external-service assumptions this package relies on (launch, auto-attach, request interception,
 teardown) are recorded in the `_client` module docstring.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -17,7 +18,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
+from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -30,8 +31,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
     Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
-    throwaway profile and closes it when the run ends, unless `session_scope='agent'`. Raw CDP is a low-level API, so
-    models do best with it when they write code that calls the tool in loops: combine it with `CodeMode`.
+    throwaway profile, closed when the run ends, unless `user_data_dir` names one to keep (see that field for how runs
+    share a kept profile's Chrome) or `session_scope='agent'`. Raw CDP is a low-level API, so models do best with it
+    when they write code that calls the tool in loops: combine it with `CodeMode`.
 
     ```python
     from pydantic_ai import Agent
@@ -74,6 +76,25 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     page compromises from reaching the host. Set `False` where the sandbox cannot start, such as a container without
     the kernel privileges it needs, or a Linux host that restricts unprivileged user namespaces for a Chromium build
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
+    """
+
+    user_data_dir: str | Path | None = None
+    """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
+
+    It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
+    `None` (default) gives each run a throwaway profile, removed when the run ends. Chrome runs one process per profile,
+    so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
+    tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with.
+    The run that launched it (in `'agent'` scope, its capability's close) waits for the runs in its process attached to
+    it, for up to 30 seconds, before closing it, and a run starting meanwhile launches a new Chrome after it has closed;
+    a run in another process loses its tab when the launching run ends.
+    """
+
+    extra_args: Sequence[str] = ()
+    """More Chrome command-line flags, such as `--window-size=1280,900`, after the ones `CDPBrowser` always passes.
+
+    Flags `CDPBrowser` sets itself, such as `--proxy-server`, `--user-data-dir` and `--disable-features`, raise
+    `UserError`: a second one would replace its own, and with it the egress guard's set-up.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
@@ -151,8 +172,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
-        # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
+        # Normalized, so the same settings given in either form compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
+        self.extra_args = check_extra_args(self.extra_args)
+        if self.user_data_dir is not None:
+            self.user_data_dir = Path(self.user_data_dir)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )
@@ -184,6 +208,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=self.user_data_dir,
+            extra_args=self.extra_args,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             overlay=self.overlay,
@@ -217,6 +243,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
+        user_data_dir: str | None = None,
+        extra_args: list[str] | None = None,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -232,6 +260,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             headless=headless,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
+            user_data_dir=user_data_dir,
+            extra_args=() if extra_args is None else extra_args,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
