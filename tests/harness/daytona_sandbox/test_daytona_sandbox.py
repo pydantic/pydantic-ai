@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +21,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError, WorkspaceRef
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from .._recording_durability import TokenDrawingDurability
 from .._tool_calls import call_tools
 from .fake_daytona import FakeDaytona
 
@@ -38,10 +42,13 @@ def _ctx() -> RunContext[None]:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
-async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona) -> None:
+@pytest.mark.parametrize(('idle_timeout', 'auto_stop_interval'), [(1800, 30), (0, 0), (None, None)])
+async def test_capability_is_lazy_and_forwards_options(
+    fake_daytona: FakeDaytona, idle_timeout: int | None, auto_stop_interval: int | None
+) -> None:
     capability = DaytonaSandbox(
         snapshot='python',
-        auto_stop_interval=0,
+        idle_timeout=idle_timeout,
         working_dir='/work',
         env={'A': 'b'},
         secrets={'GH_TOKEN': 'github-token'},
@@ -58,14 +65,16 @@ async def test_capability_is_lazy_and_forwards_options(fake_daytona: FakeDaytona
         params.env_vars,
         params.secrets,
         params.network_block_all,
-    ) == ('python', 0, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
+    ) == ('python', auto_stop_interval, {'A': 'b'}, {'GH_TOKEN': 'github-token'}, True)
 
 
 @pytest.mark.parametrize(
     ('settings', 'message'),
     [
         ({'working_dir': 'repo'}, 'working_dir must be an absolute POSIX path'),
-        ({'auto_stop_interval': -1}, 'auto_stop_interval must be an integer of at least 0'),
+        ({'idle_timeout': -1}, 'idle_timeout must be an integer of at least 0'),
+        ({'idle_timeout': 1.5}, 'idle_timeout must be an integer of at least 0'),
+        ({'idle_timeout': 90}, 'whole minutes'),
         ({'auto_stop_interval': 1.5}, 'auto_stop_interval must be an integer of at least 0'),
         ({'defer_loading': True, 'id': 'sandbox'}, 'does not support `defer_loading=True`'),
         ({'secrets': ['GH_TOKEN']}, r'^`secrets` maps environment variable names to Secret names'),
@@ -359,6 +368,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
         'desktop',
         'env',
         'id',
+        'idle_timeout',
         'path_authority',
         'secrets',
         'snapshot',
@@ -374,8 +384,149 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'env': {'FOO': 'bar'},
         'secrets': {'GH_TOKEN': 'github-token'},
         'snapshot': 'base',
-        'auto_stop_interval': 30,
+        'idle_timeout': 1800,
         'allow_internet_access': False,
         'desktop': (1280, 800),
     }
     assert DaytonaSandbox[None].from_spec(**spec_fields) == DaytonaSandbox[None](**spec_fields)
+
+
+def test_auto_stop_interval_is_a_deprecated_form_of_idle_timeout() -> None:
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=r'`DaytonaSandbox\(auto_stop_interval=30\)` is deprecated: pass `idle_timeout=1800`, in seconds\.',
+    ):
+        assert DaytonaSandbox[None](auto_stop_interval=30).idle_timeout == 1800
+    with pytest.warns(HarnessDeprecationWarning):
+        assert DaytonaSandbox[None].from_spec(auto_stop_interval=30).idle_timeout == 1800
+    with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
+        DaytonaSandbox[None](auto_stop_interval=30, idle_timeout=60)
+
+
+def _durable_agent(durability: TokenDrawingDurability) -> Agent[None, str]:
+    """An agent whose `ensure` runs as a unit that rebuilds the backend, as on a worker in another process."""
+    return Agent(TestModel(), name='daytona_retry', capabilities=[DaytonaSandbox(), durability])
+
+
+async def _crash_after_create(fake_daytona: FakeDaytona, agent: Agent[None, str]) -> None:
+    """Run the agent until its `ensure` dies after Daytona created the sandbox, before the ref was recorded."""
+    fake_daytona.create_gate = gate = asyncio.Event()
+    fake_daytona.create_started.clear()
+
+    async def attempt() -> None:
+        with pytest.raises(daytona.DaytonaConnectionError, match=r'^create response lost$'):
+            await agent.run('go', run_id='run-1')
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(attempt)
+        # Hang guard only: an attempt that finds an existing sandbox by name never creates one.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await fake_daytona.create_started.wait()
+        # The reply is lost, and so is the lookup by name that would recover it.
+        fake_daytona.lose_create_reply = True
+        fake_daytona.get_error = daytona.DaytonaConnectionError('worker lost')
+        gate.set()
+    fake_daytona.create_gate = None
+    fake_daytona.lose_create_reply = False
+    fake_daytona.get_error = None
+
+
+async def _retry(agent: Agent[None, str]) -> WorkspaceRef | None:
+    return (await agent.run('go', run_id='run-1')).workspace.ref
+
+
+async def test_a_retried_ensure_reuses_the_sandbox_a_crashed_attempt_created(fake_daytona: FakeDaytona) -> None:
+    # The retry replays the token the crashed attempt drew, and its unit names the sandbox from it.
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    assert len(fake_daytona.sandboxes) == 1
+
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=fake_daytona.sandboxes[0].id)
+    assert len(fake_daytona.sandboxes) == 1
+    assert len(durability.tokens) == 1
+
+
+@pytest.mark.parametrize('state', [daytona.SandboxState.STARTED, daytona.SandboxState.STARTING])
+async def test_a_retry_waits_for_a_sandbox_that_is_started_or_starting(
+    fake_daytona: FakeDaytona, state: daytona.SandboxState
+) -> None:
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    [sandbox] = fake_daytona.sandboxes
+    # A slow create leaves the sandbox starting after the SDK stopped waiting for it.
+    sandbox.state = state
+
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
+    assert fake_daytona.sandboxes == [sandbox]
+    assert sandbox.start_calls == []
+    assert sandbox.state == daytona.SandboxState.STARTED
+
+
+@pytest.mark.parametrize(
+    'state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED]
+)
+async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
+    fake_daytona: FakeDaytona, state: daytona.SandboxState
+) -> None:
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    [sandbox] = fake_daytona.sandboxes
+    # A retry can come long after the crash, once Daytona stopped the idle sandbox.
+    sandbox.state = state
+
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
+    assert fake_daytona.sandboxes == [sandbox]
+    # Started once, with the backend's lifecycle timeout.
+    assert sandbox.start_calls == [60.0]
+    assert sandbox.state == daytona.SandboxState.STARTED
+
+
+@pytest.mark.parametrize('state', [daytona.SandboxState.STOPPING, daytona.SandboxState.ARCHIVING])
+async def test_a_retry_while_the_sandbox_changes_state_is_retried_once_it_settles(
+    fake_daytona: FakeDaytona, state: daytona.SandboxState
+) -> None:
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    [sandbox] = fake_daytona.sandboxes
+    sandbox.state = state
+
+    # Daytona refuses a start mid-transition; the error isn't a `WorkspaceError`, so the engine retries.
+    with pytest.raises(TimeoutError, match='is still changing state'):
+        await _retry(agent)
+    assert sandbox.start_calls == []
+
+    sandbox.state = daytona.SandboxState.STOPPED
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
+    assert fake_daytona.sandboxes == [sandbox]
+    assert sandbox.start_calls == [60.0]
+
+
+async def test_a_retry_creates_a_new_sandbox_when_the_crashed_one_is_being_deleted(fake_daytona: FakeDaytona) -> None:
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    [deleted] = fake_daytona.sandboxes
+    await deleted.delete()
+
+    ref = await _retry(agent)
+    [_, created] = fake_daytona.sandboxes
+    assert ref == WorkspaceRef(provider='daytona', id=created.id)
+    # The deleted sandbox may hold the run's name until Daytona finishes deleting it.
+    assert created.name != deleted.name
+
+
+async def test_executions_given_the_same_run_id_get_their_own_sandboxes(fake_daytona: FakeDaytona) -> None:
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    first = await agent.run('go', run_id='chosen')
+    durability.new_execution()
+    second = await agent.run('go', run_id='chosen')
+    assert first.workspace.ref != second.workspace.ref
+    assert len({sandbox.name for sandbox in fake_daytona.sandboxes}) == 2
+
+
+async def test_a_run_outside_durable_execution_names_its_sandbox_at_random(fake_daytona: FakeDaytona) -> None:
+    agent = Agent(TestModel(), capabilities=[DaytonaSandbox()])
+    for _ in range(2):
+        await (await agent.run('go', run_id='chosen')).workspace.working_dir()
+    names = [params.name for params in fake_daytona.create_params]
+    assert len(set(names)) == 2
+    assert all(re.fullmatch(r'pydantic-ai-[0-9a-f]{32}', name or '') for name in names)

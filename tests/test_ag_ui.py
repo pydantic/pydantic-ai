@@ -3602,6 +3602,7 @@ async def test_canonical_system_stream_round_trip() -> None:
             {'signature': 'sig', 'provider_name': 'stamped', 'canonical_system': 'stamp-system'},
             {'signature': 'other', 'provider_name': 'other'},
             {
+                'kind': 'summary',
                 'id': 'cmp-1',
                 'provider_name': 'stamped',
                 'provider_details': {'blob': 'x'},
@@ -12480,6 +12481,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                 'activity_type': 'pydantic_ai_compaction',
                 'content': {
                     'content': 'Summary of the conversation.',
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'openai',
                     'provider_details': {
@@ -12503,6 +12505,39 @@ def test_compaction_ui_round_trip_and_sanitization():
         id='cmp-1',
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
+    )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+
+    parts = [part for message in reloaded for part in message.parts if isinstance(part, CompactionPart)]
+    assert [(part.kind, part.content, part.encrypted_content) for part in parts] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    activity = ActivityMessage(id='opaque', activity_type='pydantic_ai_compaction', content={'kind': 'opaque'})
+
+    loaded = AGUIAdapter.load_messages([activity, UserMessage(id='user-1', content='hi')])
+
+    assert not any(
+        isinstance(part, CompactionPart)
+        for message in loaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
     )
 
 

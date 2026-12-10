@@ -114,7 +114,7 @@ Tools are defined in the kernel as synchronous functions with keyword-only param
 - Nested calls count toward the run's [`tool_calls_limit`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits), together with the `run_code` call. A call that would exceed it ends the run with `UsageLimitExceeded`.
 - When a tool returns a [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns), the code gets its `return_value`. Its `content` is sent to the model alongside the `run_code` result, in call order.
 
-The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode.
+The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode. Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Return values
 
@@ -168,6 +168,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 
 - `kernel_name`: the Jupyter kernelspec to launch, for code that should run in a different Python environment. It must be an IPython kernel.
 - `cwd`: the kernel's working directory; unset, it inherits the agent process's.
+- `env`: the kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's.
 - `startup_timeout`: seconds to wait for a new kernel to answer (default 60).
 
 ## What carries over from Code Mode
@@ -186,5 +187,5 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 ## API
 
 - `IPythonCodeMode(tools='all', max_retries=3, *, max_tool_calls=100, timeout=60.0, kernel=None)`: the capability.
-- `IPythonKernel(kernel_name='python3', *, cwd=None, startup_timeout=60.0)`: a kernel to keep across runs, from `pydantic_ai_harness.ipython_code_mode`, with `start()`, `restart()`, and `shutdown()`.
+- `IPythonKernel(kernel_name='python3', *, cwd=None, env=None, startup_timeout=60.0)`: a kernel to keep across runs, from `pydantic_ai_harness.ipython_code_mode`, with `start()`, `restart()`, and `shutdown()`.
 - `IPythonCodeModeToolset`: the toolset the capability installs, for use without the capability.
