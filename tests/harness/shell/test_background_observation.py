@@ -6,7 +6,7 @@ import os
 import shlex
 import signal
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +21,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import (
     CommandResult,
+    FileEntry,
     LocalWorkspaceBackend,
     Workspace,
     WorkspaceCommand,
@@ -34,7 +35,6 @@ from pydantic_ai_harness.shell import (
     ShellLaunchTool,
     observe_shell_jobs,
 )
-from pydantic_ai_harness.shell._jobs import Job
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -51,6 +51,59 @@ class _RecordingObserver:
 
     def on_job_collected(self, job_id: str, *, conversation_id: str | None) -> None:
         self.collected.append((job_id, conversation_id))
+
+
+class _WindowsWorkspaceBackend:
+    """Minimal `'windows'` workspace backend for exercising background job status checks via `observe_shell_jobs()`."""
+
+    ref = WorkspaceRef(provider='windows', id='C:\\project')
+    workspace_platform: Literal['posix', 'windows'] = 'windows'
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.commands: list[WorkspaceCommand] = []
+
+    async def working_dir(self) -> str:
+        return 'C:\\project'
+
+    async def realpath(self, path: str) -> str:
+        return path
+
+    async def make_dir(self, path: str) -> None:
+        return None
+
+    async def exists(self, path: str) -> bool:
+        return path.endswith('.gitignore')
+
+    async def read_bytes(self, path: str) -> bytes:
+        if path.endswith('status.json'):
+            return b'{"pid": 42, "exit_code": null}'
+        raise FileNotFoundError(path)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        raise NotImplementedError
+
+    async def stat(self, path: str) -> FileEntry:
+        raise FileNotFoundError(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        raise NotImplementedError
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        shell: bool = False,
+    ) -> CommandResult:
+        self.commands.append(command)
+        if isinstance(command, str) and command.startswith('if (Get-Process -Id '):
+            return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
+        return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
 
 
 def _release_fifo(path: Path) -> None:
@@ -281,38 +334,39 @@ class TestShellBackgroundObservation:
         finally:
             _release_fifo(gate)
 
-    async def test_job_is_alive_windows_branch(self, tmp_path: Path) -> None:
-        """Not a VCR test: pins `Job.is_alive()` on a `'windows'` workspace."""
+    async def test_windows_job_status_settles_when_supervisor_is_gone(self) -> None:
+        """A `'windows'` background job whose supervisor exits without publishing `status.json` settles via `Get-Process`."""
+        step = 0
 
-        class _WindowsRunBackend(LocalWorkspaceBackend):
-            workspace_platform: Literal['posix', 'windows'] = 'windows'
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('shell', {'command': 'Start-Sleep 60', 'mode': 'background'}, tool_call_id='bg')
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('started')])
 
-            def __init__(self, root: Path, exit_code: int) -> None:
-                super().__init__(root)
-                self._exit_code = exit_code
-                self.commands: list[WorkspaceCommand] = []
-
-            async def run(
-                self,
-                command: WorkspaceCommand,
-                *,
-                env: Mapping[str, str] | None = None,
-                timeout: float | None = None,
-                shell: bool = False,
-            ) -> CommandResult:
-                self.commands.append(command)
-                return CommandResult(stdout='', stderr='', exit_code=self._exit_code)
-
-        alive_backend = _WindowsRunBackend(tmp_path, exit_code=0)
-        alive_job = Job(
-            workspace=Workspace(alive_backend), directory='C:\\project\\j', pid=42, pgid=None, combined=True
+        backend = _WindowsWorkspaceBackend()
+        observer = _RecordingObserver()
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[Shell(denied_commands=[], tools=['shell'])],
         )
-        assert await alive_job.is_alive() is True
-        assert any('Get-Process -Id 42' in str(cmd) for cmd in alive_backend.commands)
+        with observe_shell_jobs(observer):
+            await agent.run('start windows job', workspace=backend, conversation_id='conv-win')
 
-        dead_backend = _WindowsRunBackend(tmp_path, exit_code=1)
-        dead_job = Job(workspace=Workspace(dead_backend), directory='C:\\project\\j', pid=42, pgid=None, combined=True)
-        assert await dead_job.is_alive() is False
+        assert len(observer.started) == 1
+        job = observer.started[0]
+        assert job.pid == 42
+
+        assert await job.status() == (True, None)
+        assert any('Get-Process -Id 42' in str(cmd) for cmd in backend.commands)
+
+        backend.alive = False
+        assert await _wait_finished(job) is None
 
     async def test_shell_tool_description_reflects_observer(self, tmp_path: Path) -> None:
         """`shell` replaces its no-notification sentence only while `observe_shell_jobs()` is bound."""
