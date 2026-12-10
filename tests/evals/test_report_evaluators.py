@@ -323,6 +323,27 @@ def test_precision_recall_evaluator_from_metrics():
     assert len(pr_result.curves) == 1
 
 
+def test_precision_recall_evaluator_anchor_threshold_selects_no_case():
+    """Every curve point's precision and recall are what applying `score >= threshold` gives."""
+    rows = [(0.9, False), (0.2, True)]
+    report = _make_report(
+        [
+            _make_report_case(str(index), expected_output=positive, scores={'s': score})
+            for index, (score, positive) in enumerate(rows)
+        ]
+    )
+    ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
+    pr, _ = PrecisionRecallEvaluator(score_key='s', positive_from='expected_output', n_thresholds=2).evaluate(ctx)
+
+    assert isinstance(pr, PrecisionRecall)
+    for point in pr.curves[0].points:
+        selected = [positive for score, positive in rows if score >= point.threshold]
+        # With nothing selected, the evaluator defines precision as 1
+        precision = sum(selected) / len(selected) if selected else 1.0
+        recall = sum(selected) / sum(positive for _, positive in rows)
+        assert (point.precision, point.recall) == (precision, recall)
+
+
 def test_precision_recall_evaluator_downsamples():
     """PrecisionRecallEvaluator downsamples when there are more unique thresholds than n_thresholds."""
     cases = [_make_report_case(f'c{i}', scores={'s': i * 0.1}, assertions={'p': i >= 5}) for i in range(10)]
@@ -373,7 +394,7 @@ def test_precision_recall_evaluator_empty():
             [(0.5, True), (0.5, False), (0.25, True), (0.25, False)],
             snapshot(
                 {
-                    'pr_thresholds': ['0.5', '0.5', '0.25'],
+                    'pr_thresholds': ['0.5000000000000001', '0.5', '0.25'],
                     'pr_points': [(1.0, 0.0), (0.5, 0.5), (0.5, 1.0)],
                     'pr_auc': 0.625,
                     'roc_points': [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
@@ -386,7 +407,7 @@ def test_precision_recall_evaluator_empty():
             [(-0.0, False), (0.0, True)],
             snapshot(
                 {
-                    'pr_thresholds': ['-0.0', '-0.0'],
+                    'pr_thresholds': ['5e-324', '-0.0'],
                     'pr_points': [(1.0, 0.0), (0.5, 1.0)],
                     'pr_auc': 0.75,
                     'roc_points': [(0.0, 0.0), (1.0, 1.0)],
@@ -399,7 +420,7 @@ def test_precision_recall_evaluator_empty():
             [(0.0, True), (-0.0, False)],
             snapshot(
                 {
-                    'pr_thresholds': ['0.0', '0.0'],
+                    'pr_thresholds': ['5e-324', '0.0'],
                     'pr_points': [(1.0, 0.0), (0.5, 1.0)],
                     'pr_auc': 0.75,
                     'roc_points': [(0.0, 0.0), (1.0, 1.0)],

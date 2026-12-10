@@ -3,7 +3,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
-from math import isnan
+from math import inf, isnan, nextafter
 from typing import Any, Literal, TypeVar, assert_never, cast
 
 from ..reporting import ReportCase
@@ -240,9 +240,12 @@ class PrecisionRecallEvaluator(ReportEvaluator):
 
         # Compute precision/recall at every unique score for exact AUC
         unique_thresholds = sorted({s for s, _ in scored_cases}, reverse=True)
-        # Start with anchor at (recall=0, precision=1) — the "no predictions" point
-        max_score = unique_thresholds[0]
-        all_points: list[PrecisionRecallPoint] = [PrecisionRecallPoint(threshold=max_score, precision=1.0, recall=0.0)]
+        # Start with anchor at (recall=0, precision=1) — the "no predictions" point.
+        # Its threshold sits just above the max score, so applying it selects no case.
+        no_predictions_threshold = nextafter(unique_thresholds[0], inf)
+        all_points: list[PrecisionRecallPoint] = [
+            PrecisionRecallPoint(threshold=no_predictions_threshold, precision=1.0, recall=0.0)
+        ]
         for threshold, tp, fp in _iter_threshold_counts(scored_cases, unique_thresholds):
             fn = total_positives - tp
             precision = tp / (tp + fp) if (tp + fp) > 0 else 1.0
