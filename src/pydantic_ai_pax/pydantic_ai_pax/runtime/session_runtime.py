@@ -1840,9 +1840,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.status_segments = tuple(self.loader.status_segments())
 
     def _live_segment(self) -> str:
-        """How many sessions are live in this Pax, shown in the terminal once the browser opened others."""
-        live = len(self.process.live.listing())
-        return f'{live} live' if self.terminal is not None and live > 1 else ''
+        """How many sessions are live in this Pax, and how many other ones wait on the user."""
+        sessions = self.process.live.listing()
+        if self.terminal is None or len(sessions) <= 1:
+            return ''
+        waiting = sum(session.id != self.live_session.id and session.waiting_for is not None for session in sessions)
+        return f'{len(sessions)} live · {waiting} waiting' if waiting else f'{len(sessions)} live'
 
     async def _rewind(self) -> None:
         assert self.editor is not None

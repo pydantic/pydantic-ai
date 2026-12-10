@@ -4308,7 +4308,8 @@ many sessions run at once.
   saving nothing. **Fork to continue here** continues it in a fork, as resuming a
   busy session does, so it reuses a fork made before.
 - **The terminal.** With `/web` from a terminal, the terminal shows one live session
-  at a time, and its toolbar shows `N live` while more than one is. `/resume ID` of a
+  at a time, and its toolbar shows `N live` while more than one is, plus `M waiting`
+  when other live sessions wait on you. `/resume ID` of a
   session live in the browser shows that session in the terminal, even mid-turn,
   instead of copying it; the session shown before keeps running.
 - **`/update now` and `/reload`** restart Pax, so `/update now` runs only in the session
