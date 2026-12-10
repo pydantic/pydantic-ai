@@ -372,33 +372,37 @@ async def test_an_agents_shell_lines_run_in_its_own_wrapped_folder(
     assert args[args.index('--chdir') + 1] == str(agent_dir.resolve())
 
 
-@pytest.mark.parametrize('cause', ['unsupported', 'unwrapped agent'])
 async def test_a_shell_line_bubblewrap_cannot_wrap_runs_nowhere(
-    folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
+    folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With bubblewrap on, a `!` line it cannot wrap is refused and nothing saved, rather than run on this machine."""
-    agent = None
-    if cause == 'unsupported':
-        monkeypatch.setattr(bubblewrap, 'bubblewrap_unsupported', lambda: 'Bubblewrap runs on Linux only.')
-        error = (
-            "Bubblewrap is on for this folder's commands, but cannot run here. Bubblewrap runs on Linux only. "
-            '/workspace bubblewrap off runs them without it.'
-        )
-    else:
-        # An `--agent` that brings no workspace of its own: there's no wrapped folder for the line to run in.
-        agent = Agent(TestModel(), deps_type=type(None))
-        error = (
-            "This folder's wrapper doesn't wrap this agent's commands, so `!` lines would run outside it. Nothing ran."
-        )
-    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path, agent)
-    shell.session.agent_folder = folder if agent is not None else None
+    monkeypatch.setattr(bubblewrap, 'bubblewrap_unsupported', lambda: 'Bubblewrap runs on Linux only.')
+    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path)
     for line in ('!touch ran', '/exit'):
         shell.send_input(line)
     assert await shell.run() == 'exit'
 
-    assert error in output.getvalue()
+    assert (
+        "Bubblewrap is on for this folder's commands, but cannot run here. Bubblewrap runs on Linux only. "
+        '/workspace bubblewrap off runs them without it.'
+    ) in output.getvalue()
     assert saved_prompts(shell) == []
     assert not (folder / 'ran').exists() and not bwrap_log.exists()
+
+
+async def test_a_shell_line_runs_unwrapped_where_the_agents_commands_do(
+    folder: Path, bwrap_log: Path, tmp_path: Path
+) -> None:
+    """Bubblewrap wraps no workspace of an `--agent` that brings none, so its `!` lines run on this machine as before."""
+    agent = Agent(TestModel(), deps_type=type(None))
+    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists() and not bwrap_log.exists()
 
 
 @pytest.mark.parametrize(

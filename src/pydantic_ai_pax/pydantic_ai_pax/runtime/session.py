@@ -389,8 +389,8 @@ def wrapped_shell_line_workspace(
 
     It's the workspace a run's commands get, wrapped the same way: the agent's own `LocalWorkspace` in `folder`,
     the folder Pax picked, with its root and `env`, else Pax's own at `directory` when Pax attaches it (`attaches`,
-    false for `--agent`). Raises `UserError` when a run's commands would not be wrapped either, rather than run the
-    line unwrapped. Resolves links, so call it off the event loop.
+    false for `--agent`). `None` too where the wrapper wraps no workspace of the run's, as for an `--agent` that brings
+    none, so the line runs on this machine as it did before. Resolves links, so call it off the event loop.
     """
     wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
     if not wrapping:
@@ -400,9 +400,7 @@ def wrapped_shell_line_workspace(
     elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
         local = LocalWorkspaceBackend(directory, env=_command_env())
     else:
-        raise UserError(
-            "This folder's wrapper doesn't wrap this agent's commands, so `!` lines would run outside it. Nothing ran."
-        )
+        return None
     place = wrapping[0].local_shell_line_workspace(local)
     for supplier in wrapping[1:]:
         place = supplier.local_shell_line_workspace(place.workspace)

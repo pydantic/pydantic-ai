@@ -4166,7 +4166,9 @@ its folder:
 - They still run as you: they can read every file you can, such as SSH keys and cloud credentials, and see
   and signal your other processes.
 - Files a command writes in the folder, such as Git hooks or a `Makefile`, run unwrapped when you run them later.
-- `!` lines run in it too, as in a sandbox (see [In a sandbox](#in-a-sandbox)), with the agent's environment.
+- `!` lines run in it too, as in a sandbox (see [In a sandbox](#in-a-sandbox)), with the agent's environment:
+  they can't write outside the folder either, and `!!` is refused. An agent that brings no workspace Pax wraps
+  runs them on this machine, as before.
 
 Don't start Pax in your home directory, or a folder containing it, with bubblewrap on: files there, such as
 shell startup files, run later outside the wrapper. The
