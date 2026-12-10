@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -265,8 +266,11 @@ async def test_posix_output_cap_reports_truncation(tmp_path: Path, monkeypatch: 
     tools = FileSystem[None](root_dir=root, max_search_results=20_000, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     result = await tools.grep('needle', workspace=backend)
-    assert result.startswith('[at least ')
-    assert '\nmany.txt:1:needle' in result
+    lines = result.splitlines()
+    header = re.fullmatch(r'\[at least (\d+) matching lines in at least 1 file\]', lines[0])
+    assert header is not None
+    assert int(header[1]) >= len([line for line in lines if line.startswith('many.txt:')]) > 100
+    assert lines[1].startswith('many.txt:1:needle')
     assert 'truncated' in result
     assert list(scratch.iterdir()) == []  # the capped search removed its temp files
 
