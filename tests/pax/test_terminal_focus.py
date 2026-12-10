@@ -1080,6 +1080,64 @@ async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_ca
     assert await desk.run(body) == 'exit'
 
 
+@pytest.mark.parametrize('placement', ['composer', 'picker'])
+async def test_the_live_count_shows_a_hidden_session_waiting_on_an_approval(
+    tmp_path: Path, placement: QuestionPlacement
+) -> None:
+    """The terminal counts other live sessions waiting on the user, excludes itself, and repaints immediately."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement=placement),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+        assert isinstance(web, WebPlugin)
+        answerer = web.service.answerer
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        # Pin the editor clock so the idle repaint timer cannot mask a missing subscription repaint.
+        assert terminal.editor is not None
+        terminal.editor.clock = lambda: 0.0
+        home.send_input('/permissions auto')
+        home.send_input(f'/resume {b.conversation.conversation_id}')
+        await until(desk.live, lambda: terminal.shown is other and home.idle)
+        # A wait in the shown session itself is not counted in the live segment.
+        shown_wait = b.wait_for_user('a question')
+        assert toolbar(other).endswith(' 2 live')
+        assert other.status.live() == '2 live'
+        shown_wait()
+        assert home.status.live() == '', 'hidden sessions render no live segment'
+        home.send_input('clean up')
+        await settle(lambda: bool(answerer.questions) or home.idle)
+        assert home.live_session.waiting_for == 'a tool approval'
+        assert toolbar(other).endswith(' 2 live · 1 waiting')
+        assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
+        # A second hidden session waiting increases the count and repaints too.
+        c = await desk.live.new(workspace=desk.folder('c'))
+        second_wait = c.wait_for_user('an ask_user question')
+        assert toolbar(other).endswith(' 3 live · 2 waiting')
+        assert any('3 live · 2 waiting' in line for line in desk.screen.lines())
+        second_wait()
+        await desk.live.close(c.id)
+        assert toolbar(other).endswith(' 2 live · 1 waiting')
+        (card,) = answerer.questions
+        question = answerer.request(card.id).questions[0]
+        answerer.reply(card.id, [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+        await until(desk.live, lambda: home.idle)
+        assert ran == [COMMAND]
+        assert home.live_session.waiting_for is None
+        assert toolbar(other).endswith(' 2 live')
+        assert any('2 live' in line and 'waiting' not in line for line in desk.screen.lines())
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
 async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path) -> None:
     """An approval focused with F2 loses focus when another session is shown, so Enter later cannot approve it unseen."""
     ran: list[str] = []
