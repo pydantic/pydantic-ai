@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -355,6 +356,8 @@ def _passed(result: object) -> bool | None:
     `start_command` only reports that it started. Any other result is read by its last line, in the formats
     of `run_command` and ACP's `run_command`: a failure trailer, or a pass.
     """
+    if isinstance(result, ToolReturn):
+        result = result.return_value
     if not isinstance(result, str):
         return None
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.

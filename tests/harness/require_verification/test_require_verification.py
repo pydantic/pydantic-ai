@@ -15,7 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic_ai import Agent, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, LocalWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturn
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -314,6 +314,7 @@ class TestRequireVerification:
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n[1, 2]',
             "Started background command: 'pytest'\nID: 1",
             {'ok': True},
+            ToolReturn({'ok': True}),
         ],
     )
     async def test_a_check_that_has_not_finished_is_not_evidence(self, tmp_path: Path, output: object) -> None:
@@ -754,6 +755,47 @@ class TestRequireVerification:
         result = await agent.run('Fix the bug')
 
         assert _attempts(result.new_messages()) == ([] if verified else [1])
+
+    async def test_shell_tool_return_records_pass_and_failure(self, tmp_path: Path) -> None:
+        """`Shell(tools=['shell'])` returns a `ToolReturn[str]`, which records both passing and failing checks."""
+        for folder, status in (('ok', 0), ('bad', 1)):
+            script = tmp_path / folder / 'pytest'
+            script.parent.mkdir()
+            script.write_text(f'#!/bin/sh\nexit {status}\n')
+            script.chmod(0o755)
+
+        passed_events, passed_hooks = _unverified()
+        passing = Agent[None, str](
+            _scripted(_write(), ToolCallPart('shell', {'command': 'ok/pytest -q'}), 'Done.'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Shell(denied_commands=[], tools=['shell']),
+                RequireVerification(max_attempts=1),
+                passed_hooks,
+            ],
+        )
+        passed = await passing.run('Fix the bug')
+        assert passed.output == 'Done.'
+        assert _attempts(passed.new_messages()) == []
+        assert passed_events == []
+
+        failed_events, failed_hooks = _unverified()
+        failing = Agent[None, str](
+            _scripted(_write(), ToolCallPart('shell', {'command': 'bad/pytest -q'}), 'Tests fail.'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Shell(denied_commands=[], tools=['shell']),
+                RequireVerification(max_attempts=0),
+                failed_hooks,
+            ],
+        )
+        failed = await failing.run('Fix the bug')
+        assert failed.output == 'Tests fail.'
+        assert [(event.attempts, event.failed_commands) for event in failed_events] == [(0, ['bad/pytest -q'])]
 
     async def test_records_spans(self, tmp_path: Path) -> None:
         exporter = InMemorySpanExporter()
