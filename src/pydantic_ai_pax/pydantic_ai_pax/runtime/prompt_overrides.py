@@ -10,14 +10,21 @@ from pydantic import JsonValue
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
-from pydantic_ai_pax.models.model_options import effort_control
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.runtime.session import ModelNameResolver, resolve_model_name
 
 _TOKEN = re.compile(r'\S+')
+_URL_NAME = re.compile(r'[a-z][a-z0-9+.-]*://', re.IGNORECASE)
 _Span = tuple[int, int]
 _Token = tuple[int, int, str]
 _ModelMatch = tuple[str, str | None, str | None, dict[str, Model], _Span]
+
+
+def _effort_control(model: str) -> tuple[str, tuple[str, ...]] | None:
+    # Loaded here, not at import time: model_settings is a first-use module and must stay out of startup.
+    from pydantic_ai_pax.models.model_options import effort_control
+
+    return effort_control(model=model)
 
 
 @dataclass(kw_only=True)
@@ -129,7 +136,7 @@ async def _find_model_override(
 
 
 def _find_effort_override(tokens: Sequence[_Token], *, settings_as: str) -> tuple[str, str, _Span] | None:
-    control = effort_control(model=settings_as)
+    control = _effort_control(settings_as)
     if control is None:
         return None
     key, choices = control
@@ -148,18 +155,22 @@ async def _match_model_word(
     known_models: Collection[str],
 ) -> tuple[str, str | None, str | None, dict[str, Model]] | None:
     raw = word[1:]
-    if ':' not in raw or not raw.isprintable():
+    if ':' not in raw or not raw.isprintable() or _is_url_shaped(raw, known_models):
         return None
     if '+' in raw and raw not in known_models:
         model_part, _, effort_part = raw.rpartition('+')
-        if ':' not in model_part or not effort_part:
+        if ':' not in model_part or not effort_part or _is_url_shaped(model_part, known_models):
             return None
-        control = effort_control(model=settings_model(model_part))
+        control = _effort_control(settings_model(model_part))
         if control is None or effort_part not in control[1]:
             return None
-        resolved = await _try_resolve_model(model_part, expand_model=expand_model, resolve_model=resolve_model)
+        resolved = await _try_resolve_model(
+            model_part, expand_model=expand_model, resolve_model=resolve_model, known_models=known_models
+        )
         return None if resolved is None else (model_part, control[0], effort_part, resolved)
-    resolved = await _try_resolve_model(raw, expand_model=expand_model, resolve_model=resolve_model)
+    resolved = await _try_resolve_model(
+        raw, expand_model=expand_model, resolve_model=resolve_model, known_models=known_models
+    )
     return None if resolved is None else (raw, None, None, resolved)
 
 
@@ -197,9 +208,10 @@ async def _try_resolve_model(
     *,
     expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]],
     resolve_model: ModelNameResolver,
+    known_models: Collection[str] = (),
 ) -> dict[str, Model] | None:
     expanded = await _expand_candidate(candidate, expand_model=expand_model)
-    if expanded is None:
+    if expanded is None or any(_is_url_shaped(member, known_models) for member in expanded):
         return None
     resolved: dict[str, Model] = {}
     try:
@@ -248,3 +260,15 @@ def _strip_span(text: str, start: int, end: int) -> str:
     if at_line_start:
         return text[:start] + text[after_h:]
     return text[:before_h] + text[end:]
+
+
+def _is_url_shaped(name: str, known_models: Collection[str] = ()) -> bool:
+    # A URL-valued model name (e.g. `huggingface:https://host`) would redirect the request — and its
+    # credentials — to a prompt-supplied endpoint. Only a name the operator saved is exempt.
+    if name in known_models:
+        return False
+    try:
+        ref = parse_model(name)
+    except ValueError:
+        return False
+    return bool(ref.name and _URL_NAME.match(ref.name))

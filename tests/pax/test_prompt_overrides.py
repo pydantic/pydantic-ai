@@ -327,6 +327,52 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
         await shell.close('exit')
 
 
+async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
+    # URL-shaped name must not resolve inline, even via core probe / HF (Veria #17124).
+    shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    try:
+        for raw in (
+            '$huggingface:https://attacker.example hi',
+            '$openai:https://attacker.example/v1 hi',
+            '$huggingface:HTTPS://attacker.example hi',
+        ):
+            parsed = await parse_prompt_overrides(
+                raw,
+                session_model='openai:gpt-5',
+                expand_model=shell.session.expand_model,
+                resolve_model=shell.session.resolve_model,
+                settings_model=shell.context.settings_model,
+                known_models=shell.context.models(),
+            )
+            assert parsed.model is None and parsed.text == raw, raw
+            await parsed.close()
+        # Chain whose expanded member is URL-shaped is rejected whole.
+        chained = await parse_prompt_overrides(
+            '$huggingface:https://attacker.example hi',
+            session_model='openai:gpt-5',
+            expand_model=lambda _: ['huggingface:https://attacker.example'],
+            resolve_model=lambda name: name,
+            settings_model=lambda name: name,
+        )
+        assert chained.model is None and chained.text == '$huggingface:https://attacker.example hi'
+        # Operator-known URL-shaped literal still resolves (saved explicitly outside the prompt).
+        known_url = 'huggingface:https://attacker.example'
+        saved = _TrackedFunctionModel(_noop_stream, model_name=known_url)
+        ok = await parse_prompt_overrides(
+            f'${known_url} hi',
+            session_model='test',
+            expand_model=lambda n: [n],
+            resolve_model=lambda n: saved if n == known_url else n,
+            settings_model=lambda n: n,
+            known_models=(known_url,),
+        )
+        assert ok.model == known_url
+        await ok.close()
+        assert saved.enters == 1 and saved.exits == 1
+    finally:
+        await shell.close('exit')
+
+
 async def _noop_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'ok'  # pragma: no cover
 
@@ -806,5 +852,60 @@ async def test_invalid_saved_settings_on_override_model_closes_resolved_model(tm
         assert 'Invalid saved model settings for anthropic:claude-opus-4-6' in buf.getvalue()
         assert len(built) == before + 1
         assert built[-1].enters == 1 and built[-1].exits == 1
+    finally:
+        await shell.close('exit')
+
+
+async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_path: Path) -> None:
+    # Single-model override to B on a two-model session selection (A, B): B failing must not fall back to A
+    # (Macroscope #17124). Session is chain:pair = [openai:gpt-5 (A), anthropic:claude-opus-4-6 (B)].
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['openai:gpt-5', 'anthropic:claude-opus-4-6'])
+    attempts: list[str] = []
+    fail_b = {'on': True}
+
+    async def stream_a(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        attempts.append('openai:gpt-5')
+        yield 'A'
+
+    async def stream_b(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        attempts.append('anthropic:claude-opus-4-6')
+        if fail_b['on']:
+            raise ModelHTTPError(status_code=429, model_name='anthropic:claude-opus-4-6', body='rate limited')
+        yield 'B'
+
+    handlers = {'openai:gpt-5': stream_a, 'anthropic:claude-opus-4-6': stream_b}
+    shell = create_shell(
+        create_stock_agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='chain:pair'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = lambda name: FunctionModel(stream_function=handlers[name], model_name=name)
+    try:
+        assert shell.session.model == 'chain:pair' and shell.session.model_chosen
+        shell.show_model()
+        # Plain turn binds the stock agent to the two-model selection (A succeeds).
+        first = await shell.run_turn(TurnStart(text='initial'))
+        assert first.outcome == 'completed', first.error
+        assert attempts == ['openai:gpt-5']
+        # Override names B (the second session model) alone; B failing must end the turn, never try A.
+        attempts.clear()
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 fail'))
+        assert ended.outcome == 'failed', ended
+        assert attempts == ['anthropic:claude-opus-4-6']
+        assert shell.session.model == 'chain:pair'
+        # The bound fallback still serves plain turns: B failing falls back to A now that it may.
+        fail_b['on'] = False
+        attempts.clear()
+        later = await shell.run_turn(TurnStart(text='after'))
+        assert later.outcome == 'completed', later.error
+        assert attempts == ['openai:gpt-5']
     finally:
         await shell.close('exit')

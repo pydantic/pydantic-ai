@@ -128,6 +128,17 @@ _FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None
 absolute paths its `untrusted_paths_authority` lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
+_OVERRIDE_MODEL: ContextVar[frozenset[str]] = ContextVar('pax_override_model', default=frozenset())
+"""The one-turn override models of the run in progress: a parent-run step on one never falls back to the session selection."""
+
+
+@contextmanager
+def _override_model(models: Sequence[str]) -> Generator[None]:
+    token = _OVERRIDE_MODEL.set(frozenset(models))
+    try:
+        yield
+    finally:
+        _OVERRIDE_MODEL.reset(token)
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -648,6 +659,12 @@ class SelectionFallback(ModelFallback[DepsT]):
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
 
+    def _parent_override(self, name: str | None) -> bool:
+        # A one-turn override turn marks its parent run: a step on the override model (even a session
+        # model the override names) must not fall back onto the rest of the selection. Delegated tasks
+        # run under a child id with no mark, so they keep the selection's fallback (Macroscope #17124).
+        return name is not None and name in _OVERRIDE_MODEL.get() and DelegationTasks.child_id() is None
+
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -655,7 +672,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         name = request_context.model_id or known
         if self._judged_step != ctx.run_step:
             self._judged_step = ctx.run_step
-            self._on_selection = name in self.selection
+            self._on_selection = name in self.selection and not self._parent_override(name)
         if not self._on_selection or name is None:
             return request_context
         if request_context.model_id is None:
@@ -2115,22 +2132,16 @@ class Session(Generic[DepsT, OutputT]):
                         run_model, active_models, capabilities, workspace = await self._bind_prompt(
                             text, previous, model=model, model_defaults=model_defaults
                         )
-                        result = await self.agent.run(
+                        result = await self._run_prompt_turn(
                             content,
-                            deps=self.deps,
-                            model=run_model,
-                            model_settings=self._run_settings(active_models, model_settings=model_settings),
-                            # Run-level, not a capability: composing one more would split a plugin group that
-                            # supplies the workspace into its members. A rebuilt stock agent has them bound already.
-                            instructions=self._user_instructions if self.agent is self._base_agent else None,
-                            retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
-                            message_history=previous,
-                            conversation_id=self.summary.id,
+                            previous=previous,
+                            run_model=run_model,
+                            active_models=active_models,
+                            model=model,
+                            model_settings=model_settings,
                             run_id=run_id,
                             capabilities=capabilities,
                             workspace=workspace,
-                            usage_limits=self.usage_limits,
-                            event_stream_handler=self._stream,
                         )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
@@ -2166,6 +2177,39 @@ class Session(Generic[DepsT, OutputT]):
                 await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    async def _run_prompt_turn(
+        self,
+        content: str | Sequence[UserContent] | None,
+        *,
+        previous: Sequence[ModelMessage],
+        run_model: str | None,
+        active_models: Sequence[str],
+        model: str | None,
+        model_settings: AgentModelSettings[DepsT] | None,
+        run_id: str,
+        capabilities: list[AgentCapability[DepsT]],
+        workspace: Literal['new'] | None,
+    ) -> AgentRunResult[OutputT]:
+        """Run one turn, marking a lone override model so the bound selection never answers for it."""
+        with _override_model(active_models if model is not None and len(active_models) == 1 else ()):
+            return await self.agent.run(
+                content,
+                deps=self.deps,
+                model=run_model,
+                model_settings=self._run_settings(active_models, model_settings=model_settings),
+                # Run-level, not a capability: composing one more would split a plugin group that
+                # supplies the workspace into its members. A rebuilt stock agent has them bound already.
+                instructions=self._user_instructions if self.agent is self._base_agent else None,
+                retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
+                message_history=previous,
+                conversation_id=self.summary.id,
+                run_id=run_id,
+                capabilities=capabilities,
+                workspace=workspace,
+                usage_limits=self.usage_limits,
+                event_stream_handler=self._stream,
+            )
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
