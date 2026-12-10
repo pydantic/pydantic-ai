@@ -387,13 +387,13 @@ No herdr-side integration install is needed. The plugin requires `HERDR_ENV=1`,
 Outside herdr, on Windows, or in a session without a terminal (such as `pax --web`),
 it contributes nothing and starts no worker.
 
-It reports `working` while agent runs are in flight, `blocked` while `AskUser`
-waits for an answer, and `idle` otherwise. Failed and cancelled runs return to
-`idle` too. Nested runs are counted; concurrent question waits are tracked by
-request ID. Tool names supply activity text, never tool arguments or results.
-User-opened menus do not report `blocked`. `AskUser` is the only built-in
-question that waits for the user during a run, since Pax asks for no tool
-approvals; a third-party plugin's own approval UI is not tracked. Herdr owns
+It reports `working` while agent runs are in flight, `blocked` while `/permissions`
+holds a tool call for approval or `AskUser` waits for an answer, and `idle` otherwise.
+Failed and cancelled runs return to `idle` too. Nested runs are counted; concurrent
+approval and question waits are tracked per run. Tool names supply activity text, never
+tool arguments or results. User-opened menus do not report `blocked`. Only `/permissions`
+approvals are tracked; other approval prompts, built-in or from a third-party plugin, are
+not. Herdr owns
 attention notifications; this plugin sends none. Pax's separate `notifications`
 plugin remains enabled by default and is not automatically disabled inside herdr.
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you
@@ -491,7 +491,7 @@ pane, such as from a `!` shell command, stays quiet so the outer one keeps repor
 the plugin writes it the way AoE's own hooks do, refusing a directory that is a
 symlink, owned by another user, or open to group or others. It reports `running`
 while a prompt's agent run is in progress (rewritten every minute, as AoE ignores an
-older `running`), `waiting` while an `ask_user` question is open, `error` after a
+older `running`), `waiting` while a `/permissions` approval or `ask_user` question is open, `error` after a
 failed turn until the next prompt's agent run starts, and `idle` otherwise. Background
 `/fork` runs do not count as `running`, but a failed fork is a failed turn and shows
 `error`; a fork starting or completing does not clear it.
@@ -564,8 +564,9 @@ promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurr
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
-observes `turn_end` for completed and failed turns and `AskUserRequestedEvent`
-before the answer picker waits. Cancelled turns do not notify. It registers no
+observes `turn_end` for completed and failed turns, `AskUserRequestedEvent`
+before the answer picker waits, and `DeferredToolRequestsEvent` when `/permissions`
+holds a tool call for approval. Cancelled turns do not notify. It registers no
 tools or instructions and has no plugin settings. Its title is `Pax`; its
 messages contain only generic status text, never conversation content or errors.
 
@@ -1329,7 +1330,7 @@ also stops the automatic removal. By default, removal uses Git
 without `--force` and keeps the branch; dirty or locked checkouts stay on disk.
 Headless runs, piped input, and startup errors do not prompt. `/new`, `/resume`,
 and `/reload` keep the checkout in use, except under `pax --web`, where opening a session saved
-elsewhere, or `/workspace`, moves the session to its own directory. Resuming a Claude Code or Codex
+elsewhere, or `/cd`, moves the session to its own directory. Resuming a Claude Code or Codex
 session also moves the session, to the directory that session ran in. Plugins do not own worktree cleanup.
 See [Git worktrees](docs/reference.md#git-worktrees) for naming and cleanup, including configuration for a user-defined removal command.
 
@@ -1363,7 +1364,7 @@ settings using the former import paths are redirected to the new modules.
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/sandbox bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-sandbox), [Bubblewrap](docs/reference.md#bubblewrap-sandbox-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
 
@@ -1536,18 +1537,21 @@ in precedence order. It defaults to `["~/.agents/skills", "~/.claude/skills",
 ".agents/skills", ".claude/skills"]`, including for saved `coder`
 declarations that omit it; `~/` means your home directory, a relative path is in
 the project, and `[]` turns skills off. Relative folders are searched in the
-launch directory and then in each directory above it, up to the git root,
+run's local workspace directory (the launch directory unless the run works
+elsewhere, such as an ACP session) and then in each directory above it, up to the git root,
 nearest directory first: every relative folder in one directory comes before any
 in the next, so `src/.claude/skills` wins over the repository's `.agents/skills`
 (`CoderSettings.skill_libraries(parents=...)`). Consecutive relative folders are
 searched together, so they keep their place relative to `~/` and absolute
-folders. Outside a git repository only the launch directory is used. `coder`
+folders. Outside a git repository only that directory is used. A non-local
+workspace, or a `Skills` combined with `coder`'s, keeps the launch directory's
+folders. `coder`
 binds harness `Skills` with `missing_directories='skip'` and
 `duplicate_names='keep_first'`, so a missing folder is skipped, a folder that is
 a file, a single skill package, or unreadable is skipped with a notice, and the
 earlier of two skills with one name wins. It reads the folders once when it
-loads, in `prepare`, for the `/skill-name` commands and the startup notices, and
-harness reads them again at the start of every turn for the model's catalog. A
+loads, in `prepare`, from the launch directory, for the `/skill-name` commands
+and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
 `SKILL.md`, and fails with a message when the skill is gone.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
@@ -1557,7 +1561,9 @@ other clients sharing the folders, so `coder` does not report them, and Pax
 hides harness's run-start warning about them. A skill directory or `SKILL.md`
 that cannot be read is skipped with a notice, and the other skills still load.
 Any other error reading the folders when `coder` loads prints
-`Skills are off: ...` and leaves skills out. The
+`Skills are off: ...` and leaves skills out of runs in the launch directory; a
+run elsewhere still loads its own, and if those fail it warns `Skills are off:
+...` and leaves skills out of that run only. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 
@@ -1853,7 +1859,7 @@ above the composer from
 prompt rewind its conversation while it is not `LiveSession.busy`, which the `live` message tells the page. A steered
 message shows in the transcript once core delivers it (`EnqueuedMessagesEvent`). The process's working directory never changes: each session reads its own as
 `host.workspace`. `/resume ID` typed in a session still moves that session to the directory `ID`
-was saved in, and `/workspace DIRECTORY` (an existing absolute path) starts a new conversation
+was saved in, and `/cd DIRECTORY` (an existing absolute path) starts a new conversation
 there (`host.sessions.follows_workspace`); its session-scoped plugins load again, each getting
 `on_session_end` and then `on_session_start`, as on `/plugins reload`, and process-scoped ones
 stay loaded. Nothing moves while a turn, a background
@@ -2168,6 +2174,10 @@ closes, idle or from the sidebar, opens again from its saved state on the next t
 you switch with `/new` or `/resume` is followed into its new conversation. A tool
 card that names a workspace has an **Open** button that shows that session in the main pane.
 
+`session_start` and `session_send` track the session's work on the run's `ctx.in_flight` as detached
+work (kind `pax_session_turn`), settled once that session is no longer busy. The run lists it but
+neither waits for nor cancels it; a later run that prompts the same workspace takes it over.
+
 | Tool | Does |
 |---|---|
 | `workspace_list()` | every workspace, and the kinds the model may make |
@@ -2176,7 +2186,7 @@ card that names a workspace has an **Open** button that shows that session in th
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
 | `session_send(workspace, text)` | another prompt, queued behind a running turn |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
-| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you |
+| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
@@ -2904,7 +2914,7 @@ approval outside `full` mode and while plan mode is on. Set `allowed_domains` wh
 the model reads pages you do not control and you want it kept to known sites.
 
 **In a sandbox.** Chromium runs where Pax runs, also for a
-[`/sandbox`](docs/reference.md#sandboxes-sandbox) conversation: pages load over
+[`/workspace`](docs/reference.md#sandboxes-workspace) conversation: pages load over
 this machine's network, not the sandbox's, and a server the model starts in the
 sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
 unless you set `chromium_sandbox: false`.
@@ -3343,8 +3353,17 @@ pairs. Do not put credentials here: values are stored as plaintext in SQLite.
 Use `await self.host.conversation.commit_messages(messages)` for between-turn history
 changes. It commits to storage before replacing the live history, and rejects
 changes while an operation is running. `replace_messages(...)` remains an
-in-memory compatibility API; it does not save by itself. `Transcript` implements
-`commit_messages` without disk IO for headless plugin tests.
+in-memory compatibility API; it does not save by itself.
+`await self.host.conversation.compact_history(focus=..., reason='manual', capabilities=())`
+runs core's `AbstractAgent.compact_history` with the session's agent, model, settings,
+and instructions, committing and persisting the result only when a capability compacts
+the history. `capabilities` is typed
+`AgentCapability[object]` (deps are contravariant), so pass a capability that does not
+depend on deps, such as an inline `NativeCompaction()`; a capability typed for the
+session's deps, such as one stored from `get_capabilities`, must be constructed so it
+infers as `object` here or it will not type-check. `Transcript` implements
+`commit_messages` and `compact_history` (against an isolated `Agent` on `model`)
+without disk IO for headless plugin tests.
 
 `host.conversation.step_store` is the configured Harness `StepStore`, or `None`
 for an in-memory host. The built-in `persistence` plugin binds

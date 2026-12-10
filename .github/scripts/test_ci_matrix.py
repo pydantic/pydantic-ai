@@ -308,6 +308,25 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
         assert _render(cancel_in_progress, {'github': {'event_name': event_name}}) is cancels
 
 
+def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
+    """setup-uv keys the cache by the runner's OS: a restoring job on another image misses it every time.
+
+    Then it downloads the whole environment, torch's CUDA wheels included, which outlasts `test-examples`'s
+    10-minute limit and, in a merge group, cancels the run.
+    """
+    jobs = {name: _mapping(job) for name, job in _mapping(_workflow()['jobs']).items()}
+    sharing = {
+        name
+        for name, job in jobs.items()
+        for step in _list(job.get('steps', []))
+        if _mapping(_mapping(step).get('with') or {}).get('cache-suffix') == 'all-extras'
+    }
+    assert {'test-all-extras', 'test-examples', 'quality'} <= sharing
+    assert {name: jobs[name]['runs-on'] for name in sharing} == {
+        name: jobs['test-all-extras']['runs-on'] for name in sharing
+    }
+
+
 def test_merge_groups_stop_a_matrix_at_its_first_failed_leg():
     """A merge group's `cancel-after-` job acts once the whole matrix has finished, so its legs must fail fast."""
     jobs = _mapping(_workflow()['jobs'])

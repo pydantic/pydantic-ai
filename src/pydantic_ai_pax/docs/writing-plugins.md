@@ -1149,6 +1149,12 @@ again. Services with Dynamic Client Registration need none of this: add them as
 unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
 `result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
 modifying `messages`, `await commit_messages(...)` persists and swaps history between turns,
+`await compact_history(*, focus=None, reason='manual', capabilities=())` compacts retained
+history through the conversation's agent (`AbstractAgent.compact_history`) and commits only
+when a capability compacts (`result.compactions` is non-empty) (`capabilities` is typed
+`AgentCapability[object]` because deps are contravariant, so pass a capability that does not
+depend on deps, such as an inline `NativeCompaction()`, or construct a deps-typed one, such as
+one stored from `get_capabilities`, so it infers as `object` here),
 `model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
 recorded as `ConversationSummary.model`, for comparing against saved summaries), and `resolved_model()`
 is what the next prompt actually runs on. A capability that selects a model, such as
@@ -1173,7 +1179,7 @@ When the conversation or its title changed, every loaded plugin, the caller incl
 receives `on_conversation_changed`; when the ID changed, the status row starts afresh.
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
-`!command` executions, on this machine or in the conversation's `/sandbox` sandbox, append a user
+`!command` executions, on this machine or in the conversation's `/workspace` sandbox, append a user
 message with the command, stdout, stderr, and completion status. A command that gets the terminal (a full-screen program such as `!vim`, or
 `!!command`) appends only the command and its completion status. They do not start an agent turn or fire turn hooks;
 the context reaches the model on the next prompt.
@@ -1615,7 +1621,7 @@ these rules works the same in both.
    loaded and unloaded on its own: `on_session_start` when its session opens or the
    plugin is turned on, `on_session_end` when its session closes or the plugin is
    turned off. Under `pax --web`, moving a session to another folder (`/resume ID`,
-   `/workspace`) ends and starts its instances again. A session closes after it has sat idle for an hour: no turn, no queued
+   `/cd`) ends and starts its instances again. A session closes after it has sat idle for an hour: no turn, no queued
    input, no fork or delegated task, and no browser or terminal showing it (a page counts as showing
    the last five sessions it showed). Only the
    session `pax --web` started with never closes this way. Opening a closed session

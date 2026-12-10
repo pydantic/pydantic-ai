@@ -792,11 +792,18 @@ may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 
-`capture_frontier=True` also saves accepted request histories before model
-requests and the model response frontier before tool execution. It defaults to
-`False` to keep the existing checkpoint frequency; Pax enables it. A failed
-first model request then keeps its prompt, and a process killed mid-tool-cycle
-keeps the proposed calls and arguments before the cycle settles.
+`capture_frontier=True` also saves accepted request histories before the first
+model request -- and before any later request whose history changed after the
+preceding `CallToolsNode` save (for example via `ProcessHistory` redaction or
+compaction) -- and saves the model response frontier before tool execution. It
+defaults to `False` to keep the existing checkpoint frequency; Pax enables it. A
+failed first model request then keeps its prompt, and a process killed
+mid-tool-cycle keeps the proposed calls and arguments before the cycle settles.
+
+Regardless of `capture_frontier`, a snapshot whose state and messages match the
+last save is skipped (including duplicate end-of-turn and error-path saves), so
+an unchanged history is neither re-saved nor re-announced via
+`SnapshotSavedEvent`.
 
 `inspect_recovery(store=..., run_id=...)` (in
 `pydantic_ai_harness.step_persistence.recovery`) returns the newest and settled

@@ -3864,7 +3864,9 @@ class ToolAvailabilityDeltaPart:
         call something is unreadable without them.
         """
         changes = ', '.join(f'+{name}' for name in self.tools_added)
-        return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3899,7 +3901,9 @@ class CapabilityLoadDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
         changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
-        return [_otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3934,7 +3938,7 @@ class ModelSettingsDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: it's configuration rather than user content, so it's always recorded."""
         changes = ', '.join(f'{key}={value!r}' for key, value in self.settings.items())
-        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}')]
+        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}', kind=self.part_kind)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -9003,6 +9007,72 @@ class DeferredToolResultsEvent:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitStartEvent:
+    """Deferred tool calls are waiting inside the run for an answer that will arrive through a resume token.
+
+    Emitted when a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that
+    takes a resume token has handed the token on by returning `None`, right before the run starts waiting.
+    It reaches stream consumers while the run waits, so a frontend can show the pending calls and offer to
+    answer them. It isn't emitted when the handler answers in place, or when the token was already resolved
+    by the time the handler returned. A
+    [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] with the same
+    `name` and the same tool call IDs follows once the wait ends, unless the run is cancelled while it waits.
+
+    The event deliberately carries no resume token. Events reach every `event_stream_handler`, `iter()` and
+    `run_stream_events()` consumer, and, on Temporal, the Workflow Stream topic, and an app that forwards raw
+    events to a client would hand over the token, which lets whoever holds it decide the calls. The handler
+    receives the token, so your server keeps it with a record of the pending request under an ID of its own,
+    since tool call IDs can repeat across runs, and the client answers by that ID once your server has
+    authorized it.
+
+    In a durable run, the engine must support it: currently the default in-process wait and Temporal
+    with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
+    support waiting, the run waits without this event.
+
+    See [Showing the wait in a stream](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream).
+    """
+
+    requests: DeferredToolRequests
+    """The calls the answer will resolve: those still pending when the handler was called."""
+
+    name: str
+    """The wait's name, [`HandleDeferredToolCalls.name`][pydantic_ai.capabilities.HandleDeferredToolCalls.name]."""
+
+    event_kind: Literal['deferred_tool_calls_wait_start'] = 'deferred_tool_calls_wait_start'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitEndEvent:
+    """A wait a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] announced has ended.
+
+    The token was resolved, failed, or the wait timed out. It's emitted before the answer is checked, so a
+    frontend can clear the pending calls even when the answer turns out to be invalid and the run fails.
+    The run then goes on as it does after any handler: a
+    [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] for the whole handler chain,
+    and a [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for each resolved call.
+
+    Like the start event, it carries no resume token: correlate the two by `name` and the tool call IDs.
+    """
+
+    name: str
+    """The wait's name, as on its start event."""
+
+    tool_call_ids: list[str]
+    """The IDs of the calls the wait was for, in the order of its start event's `requests` (approvals first)."""
+
+    error: str | None = None
+    """Why no answer arrived, when the wait timed out or the token was failed; `None` when it was resolved."""
+
+    event_kind: Literal['deferred_tool_calls_wait_end'] = 'deferred_tool_calls_wait_end'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 @dataclass(repr=False)
 class RealtimeTurnCompleteEvent:
     """The model exchange is over: what `RealtimeSession.wait_for_reply()` waits for has come.
@@ -9225,6 +9295,8 @@ HandleResponseEvent = Annotated[
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]

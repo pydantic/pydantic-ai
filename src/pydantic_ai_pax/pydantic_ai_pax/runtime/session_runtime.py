@@ -130,6 +130,7 @@ from pydantic_ai_pax.runtime.session import (
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
+    wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -161,7 +162,6 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
@@ -345,7 +345,7 @@ def _attach_trust(
 
 PINNED_TRUST_NOTE = (
     "Your agent's own workspace keeps the authority it declares; "
-    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+    'this decision applies to what Pax copies from this folder, such as `/workspace` and `!` lines.'
 )
 
 
@@ -1434,7 +1434,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Capture only after an explicit action; the editor remains the sole input reader."""
         if self.editor is None:
             raise ValueError('Key testing needs the terminal composer.')
-        self.editor.key_test = KeyTest()
+        self.editor.calibration.start()
 
     async def input_command(self, args: list[str]) -> str:
         """Open setup, or explicitly start safe key capture after the command releases the screen."""
@@ -1927,32 +1927,52 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text)
 
-    def _workspace_capabilities(self) -> list[AgentCapability[DepsT]]:
-        """The capabilities a run's workspace is chosen from: the agent's own, then the next run's."""
-        return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
-
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
 
         Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
         such as speculation's code mode, supplies no workspace.
         """
-        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
-        return runs_unwrapped(supplied, self.session.messages)
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        return runs_unwrapped(
+            supplied,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        )
 
     async def _shell_line(self, command: str) -> str | None:
-        """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
-        configured = self._workspace_capabilities()
+        """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
+        session = self.session
+        # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
+        run_level = self.run_plugins()
+        configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
-            with self.session.shell_line_scope():
-                place = shell_line_workspace(configured, self.session.messages)
+            with session.shell_line_scope():
+                place = shell_line_workspace(configured, session.messages)
+            if place is None:
+                place = await to_thread.run_sync(
+                    partial(
+                        wrapped_shell_line_workspace,
+                        configured,
+                        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+                        session.workspace,
+                        session.messages,
+                        attaches=session.agent_folder is None,
+                        run_level=run_level,
+                    )
+                )
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:
             return await run_workspace_command(command, place=place, console=self.console, interrupts=self.interrupts)
         return await run_shell_command(
-            command, console=self.console, interrupts=self.interrupts, cwd=Path(self.session.workspace)
+            command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
     async def _prompt(self, text: str) -> bool:

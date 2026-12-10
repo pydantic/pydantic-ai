@@ -79,6 +79,8 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 
 The service descriptions help you find a deployment option; a company may offer more than one kind of service. Feature support depends on the model and API you select, even when two services use the same API format.
 
+The `github:` prefix and [`GitHubProvider`][pydantic_ai.providers.github.GitHubProvider] are deprecated and will be removed in v3: GitHub Models was [retired on 2026-07-30](https://docs.github.com/en/github-models). GitHub Copilot's `github-copilot:` prefix is a separate provider.
+
 For work that isn't waiting on a user, Anthropic, OpenAI and Gemini API models can also send requests through their providers' [batch APIs](../batch.md), at about half the price.
 
 For an OpenAI-compatible endpoint not listed here, use [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] with a name for the service, as [Other endpoints](compatible-apis.md#other-endpoints) explains; for any other API, implement a [custom model](#custom-models).
