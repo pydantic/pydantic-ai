@@ -61,6 +61,7 @@ from pydantic_ai_pax.runtime.permissions import (
     ask_call_approvals,
     call_approval_question,
     decision,
+    is_capability,
     proposed_diff,
     protected_paths,
     require_tool_approval,
@@ -878,14 +879,25 @@ async def test_without_interactive_handlers_preserves_dynamic_capability_authori
 
 
 async def test_without_interactive_handlers_preserves_declining_external_handler_and_is_idempotent() -> None:
-    """A wrapped `HandleDeferredToolCalls` returns `None` when declining and is not double-wrapped."""
-    handler = HandleDeferredToolCalls[None](lambda ctx, requests: None)
+    """A wrapped `HandleDeferredToolCalls` masks approvals, returns `None` when declining, and is not double-wrapped."""
+    seen: list[DeferredToolRequests] = []
+
+    def decline(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        seen.append(requests)
+        return None
+
+    handler = HandleDeferredToolCalls[None](decline)
     once = without_interactive_handlers([handler])
     twice = without_interactive_handlers(once)
-    assert twice == once
-
     wrapped = once[0]
-    assert not callable(wrapped)
+    assert is_capability(wrapped)
+    assert wrapped is not handler
+    assert twice == once and twice[0] is wrapped
+
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    pending = DeferredToolRequests(calls=[ToolCallPart('ext', {}, tool_call_id='c1')])
+    pending = DeferredToolRequests(
+        calls=[ToolCallPart('ext', {}, tool_call_id='c1')],
+        approvals=[ToolCallPart('write_file', {'path': 'a.txt', 'content': 'x'}, tool_call_id='a1')],
+    )
     assert await wrapped.handle_deferred_tool_calls(ctx, requests=pending) is None
+    assert len(seen) == 1 and [call.tool_call_id for call in seen[0].calls] == ['c1'] and seen[0].approvals == []

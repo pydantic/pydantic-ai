@@ -1,8 +1,8 @@
 """`pax acp`: Pax served over the Agent Client Protocol.
 
 The adapter is driven over an in-memory socket pair, through the ACP SDK's real router and codec, with a
-`FunctionModel`: what is under test is how Pax configures the harness adapter, not what a provider returns.
-One test starts `pax acp` as a process and speaks ACP over its real stdin and stdout.
+`FunctionModel` or `TestModel`: what is under test is how Pax configures the harness adapter, not what a
+provider returns. Two tests start `pax acp` as a process and speak ACP over its real stdin and stdout.
 """
 
 import asyncio
