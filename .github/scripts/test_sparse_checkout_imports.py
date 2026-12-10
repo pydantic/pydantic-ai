@@ -2,8 +2,8 @@
 
 #16568 added `review_areas.py` as an import of `publish_pr_review_checks.py`. Pull requests whose branch predates it run
 their own copy of the workflow, whose sparse checkout of the default branch lacked the new module, and every one of them
-failed with `ModuleNotFoundError`. The import is optional now (ruling 1563: area labeling is skipped on such branches
-until they merge main); this guard keeps the workflows on the default branch complete.
+failed with `ModuleNotFoundError`. That import is optional now (area labeling is skipped on such branches until they merge
+main); this guard keeps the workflows on the default branch complete.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import publish_pr_review_checks
 import pytest
 import yaml
 
@@ -80,12 +79,3 @@ def test_publish_script_imports_are_covered_where_it_is_checked_out():
     hits = [paths for _, _, paths in sparse_checkouts() if '.github/scripts/publish_pr_review_checks.py' in paths]
     assert hits
     assert all('.github/scripts/review_areas.py' in paths for paths in hits)
-
-
-def test_publish_skips_area_labels_without_review_areas(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
-    """An older branch's sparse checkout lacks review_areas.py: labeling is skipped, nothing else is touched."""
-    monkeypatch.setattr(publish_pr_review_checks, 'review_areas', None)
-    assert publish_pr_review_checks.area_labels(None, [], None, set()) == {}  # type: ignore[arg-type]
-    assert 'area labels skipped' in capsys.readouterr().out

@@ -17,9 +17,9 @@ from typing import Literal, Protocol
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
 
-# Optional (ruling 1563): a pull request runs its own branch's copy of this workflow but this script from the default
-# branch, and a branch older than #16568 does not check `review_areas.py` out. Area labeling is then skipped until the
-# branch merges main; the status itself still publishes.
+# Optional: a pull request runs its own branch's copy of this workflow but this script from the default branch, and a
+# branch older than #16568 does not check `review_areas.py` out. Area labeling is then skipped until the branch merges
+# main; the status itself still publishes.
 try:
     import review_areas
 except ImportError:
@@ -354,7 +354,7 @@ def area_labels(
         writers: dict[str, bool] = {}
         declined: set[str] = set()
         for actor, label in github.label_removals():
-            if actor.type != 'User':
+            if actor.type != 'User' or not label.startswith(review_areas.LABEL_PREFIX):
                 continue
             if actor.login not in writers:
                 writers[actor.login] = github.permission(actor.login) in WRITE_PERMISSIONS
@@ -512,19 +512,13 @@ class ReviewChecksGhCli(GhCli):
         self._api('--method', 'POST', '--input', '-', f'{self._issue}/labels', input=json.dumps({'labels': labels}))
 
     def label_removals(self) -> list[tuple[Actor, str]]:
-        """Each removal of an area label from this pull request, with the account that removed it."""
-        if review_areas is None:
-            return []
-        prefix = review_areas.LABEL_PREFIX
+        """Each label removal from this pull request, with the account that removed it."""
         pages = _EVENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100'))
         return [
             (event.actor, event.label.name)
             for page in pages
             for event in page
-            if event.event == 'unlabeled'
-            and event.label is not None
-            and event.label.name.startswith(prefix)
-            and event.actor is not None
+            if event.event == 'unlabeled' and event.label is not None and event.actor is not None
         ]
 
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None:
