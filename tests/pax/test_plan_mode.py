@@ -242,7 +242,7 @@ async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Pa
         )
         async with prompt.opened():
             # With no completion list open, Shift+Tab toggles plan mode.
-            assert prompt.input_action('backtab') == 'toggle plan mode'
+            assert prompt.calibration.input_action('backtab') == 'toggle plan mode'
             prompt.feed('backtab')
             assert shell.plan_mode.active is True
             assert 'Plan mode on' in prompt.notice
@@ -253,12 +253,12 @@ async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Pa
             # With an open completion list, Shift+Tab cycles completions backwards without toggling plan mode.
             pipe.send_text('/he')
             await ready.wait()
-            assert prompt.input_action('backtab') == 'complete'
+            assert prompt.calibration.input_action('backtab') == 'complete'
             prompt.feed('backtab')
             assert shell.plan_mode.active is False
             prompt.feed('enter')
             assert prompt.buffer.text == '/hello'
-            assert prompt.input_action('backtab') == 'toggle plan mode'
+            assert prompt.calibration.input_action('backtab') == 'toggle plan mode'
 
     # Without `toggle_plan_mode`, `LivePrompt` keeps reverse completion.
     plain = LivePrompt(
@@ -269,7 +269,7 @@ async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Pa
         interrupts=Interrupts(signals=False),
         toolbar=lambda: [],
     )
-    assert plain.input_action('backtab') == 'complete'
+    assert plain.calibration.input_action('backtab') == 'complete'
 
 
 async def test_plan_approval_question_and_decisions() -> None:
