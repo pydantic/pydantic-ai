@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
@@ -1549,17 +1551,32 @@ class TestDualStackRouterAndClientToolsetFallback:
             closed = True
             await orig_aclose(self)
 
-        served: list[AgentProtocolRouter] = []
-
-        async def capture_router(router: AgentProtocolRouter, **kwargs: object) -> None:
-            served.append(router)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(AgentProtocolRouter, 'run', capture_router)
-            await run_acp_stdio(Agent(TestModel()))
-
         monkeypatch.setattr(PydanticAIACPv2Agent, 'aclose', track_aclose)
-        async with wire_router_v2(served[0]) as (conn, _client):
-            init = await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
-            assert init.protocol_version == 2
+        orig_super_run = AgentProtocolRouter.run
+        agent_sock, client_sock = socket.socketpair()
+        agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
+        client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
+
+        async def run_over_socketpair(router: AgentProtocolRouter, **kwargs: object) -> None:
+            server_task = asyncio.create_task(
+                orig_super_run(router, input_stream=agent_writer, output_stream=agent_reader)
+            )
+            try:
+                conn = v2.connect_to_agent(V2WireClient(), input_stream=client_writer, output_stream=client_reader)
+                init = await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+                assert init.protocol_version == 2
+                assert not closed
+            finally:
+                server_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await server_task
+
+        monkeypatch.setattr(AgentProtocolRouter, 'run', run_over_socketpair)
+        try:
+            await run_acp_stdio(Agent(TestModel()))
+        finally:
+            for writer in (client_writer, agent_writer):
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
         assert closed
