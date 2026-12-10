@@ -40,8 +40,8 @@ async def test_hosted_chat_completion(name: str, stream: bool, monkeypatch: pyte
     assert output.strip().rstrip('.') == 'OK'
 
 
-# The tests below make no request: they check which key and endpoint Pax selects, which no cassette records,
-# and there are no OrcaRouter or Synthetic credentials to record with.
+# The tests below are not VCR tests: they check which key and endpoint Pax selects, and cassette matching on
+# method and URI can't see the key.
 SERVICES = (
     ('orcarouter', 'https://api.orcarouter.ai/v1/'),
     ('refuseless', 'https://api.refuseless.com/v1/'),
