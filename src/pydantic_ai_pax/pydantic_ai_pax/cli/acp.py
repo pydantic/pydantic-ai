@@ -68,6 +68,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionModels,
     StockAgent,
     local_workspace,
+    requested_model,
     resolve_model_name,
     set_folder_authority,
     supplies_workspace,
@@ -339,7 +340,7 @@ class _SavedModelOverrides(AbstractCapability[None]):
         return CapabilityOrdering(position='innermost', wrapped_by=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
-        return lambda ctx: self.overrides(ctx.model_id or ctx.model.model_name)
+        return lambda ctx: self.overrides(requested_model(ctx))
 
 
 def _acp_model_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings]:

@@ -559,7 +559,7 @@ class _WindowsFallback(_LocalFallback[DepsT], WindowsWorkspace[DepsT]):
     """`_LocalFallback` on Windows."""
 
 
-def _requested_model(ctx: RunContext[DepsT]) -> str:
+def requested_model(ctx: RunContext[DepsT]) -> str:
     """The name a request's model goes by: what it was selected as, or its own name for an instance."""
     return ctx.model_id or ctx.model.model_name
 
@@ -581,7 +581,7 @@ class ModelDefaults(AbstractCapability[DepsT]):
         return CapabilityOrdering(position='outermost', wraps=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[DepsT]], ModelSettings]:
-        return lambda ctx: self.defaults(_requested_model(ctx)) or ModelSettings()
+        return lambda ctx: self.defaults(requested_model(ctx)) or ModelSettings()
 
 
 @dataclass
@@ -601,7 +601,7 @@ class SavedContextWindows(AbstractCapability[DepsT]):
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        name = request_context.model_id or _requested_model(ctx)
+        name = request_context.model_id or requested_model(ctx)
         window = await to_thread.run_sync(self.window, name, abandon_on_cancel=True)
         if window is None:
             return request_context
@@ -1743,7 +1743,7 @@ class Session(Generic[DepsT, OutputT]):
             return settings
 
         def for_own_model(ctx: RunContext[DepsT]) -> ModelSettings:
-            if _requested_model(ctx) not in names:
+            if requested_model(ctx) not in names:
                 return ModelSettings()
             return settings(ctx) if callable(settings) else settings
 
@@ -2193,7 +2193,7 @@ class Session(Generic[DepsT, OutputT]):
     async def _context_window(self, ctx: RunContext[DepsT]) -> int | None:
         """The streamed request's window: the one `/model settings` saved for its model, else its profile's."""
         if self.saved_context_window is not None:
-            name = _requested_model(ctx)
+            name = requested_model(ctx)
             if saved := await to_thread.run_sync(self.saved_context_window, name, abandon_on_cancel=True):
                 return saved
         return ctx.model.context_window

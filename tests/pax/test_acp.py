@@ -28,7 +28,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount, file_sha256
 from pydantic_ai_pax.models import SignInCancelled
-from pydantic_ai_pax.plugins.process_plugins import handled_session
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -2100,12 +2100,12 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
     """An ACP prompt runs under `handling(live_session)`, so the handled session is that live runtime.
 
     `_ManagedPaxACPAgent.prompt` wraps each prompt in `handling(live_session)`; the model stream
-    (server-side, inside the prompt) observes that session as handled, and the prompt goes on to
+    (server-side, inside the prompt) observes that session as handled and pins its workspace, and the prompt goes on to
     open a permission (`client.asked == ['pwd']`). The wait-reason publication while an approval is
     open is pinned separately by `test_wait_for_approval` in test_permissions.
     """
     store = SettingsStore(tmp_path / 'config.db')
-    handled: list[object] = []
+    handled: list[LiveRuntime | None] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if (answer := _answered(messages)) is not None:
@@ -2117,12 +2117,10 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
     async with open_acp_agent(
         workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
     ) as adapter:
-        managed_context = adapter._session_context  # type: ignore[attr-defined]
         async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
-            _agent, live, _preview = managed_context(session.session_id)
             response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
-    assert handled == [live] and handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()
+    assert handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()

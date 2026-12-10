@@ -124,9 +124,10 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
-    monkeypatch.delenv('HOME', raising=False)
-    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
-    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    launcher_home = tmp_path / 'launcher-home'
+    monkeypatch.setenv('HOME', str(launcher_home))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'launcher-config'))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'launcher-state'))
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', lambda args, store: None)
     observed: list[tuple[str | None, str | None, str | None, str | None]] = []
@@ -149,7 +150,9 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
             'ignore', category=RuntimeWarning, message=r"'pydantic_ai_pax.__main__' found in sys.modules.*"
         )
         runpy.run_module('pydantic_ai_pax', run_name='__main__')
-    assert observed == [(None, None, None, 'ok')], observed
+    assert observed == [
+        (str(tmp_path / 'launcher-config'), str(tmp_path / 'launcher-state'), str(launcher_home), 'ok')
+    ], observed
 
 
 @pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')

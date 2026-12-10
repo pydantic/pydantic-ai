@@ -1,6 +1,7 @@
 """Launcher values of the config-directory variables, before `.env` loads.
 
-`pax acp` loads drop-in plugins from a directory derived from these variables, so a checkout `.env` must not supply them. The snapshot travels from `__main__.main()` to `cli._launch` as an argument, so a `python -m` launch shares it without module state.
+`pax acp` loads drop-in plugins from a directory derived from these variables, so a checkout `.env` must not supply them. The snapshot travels from `__main__.main()` to `cli._launch` as an argument, so a
+`python -m` launch shares it without module state.
 """
 
 import os
