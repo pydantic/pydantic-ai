@@ -10,6 +10,7 @@ failures come back as data rather than `ActivityError`.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
@@ -226,6 +227,13 @@ class NestedCompactionWorkflow(PydanticAIWorkflow):
         return results
 
 
+@pytest.fixture(scope='module')
+async def temporal_client() -> AsyncIterator[Client]:
+    """One Temporal dev server shared across the module; each test opens its own worker."""
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        yield await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+
+
 async def _http_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     global _http_requests
     await reader.readuntil(b'\r\n\r\n')
@@ -236,7 +244,7 @@ async def _http_server(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     await writer.wait_closed()
 
 
-async def test_nested_strategies_under_temporal() -> None:
+async def test_nested_strategies_under_temporal(temporal_client: Client) -> None:
     global _http_port, _http_requests
     _http_requests = 0
     summary_calls.clear()
@@ -246,19 +254,20 @@ async def test_nested_strategies_under_temporal() -> None:
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
     try:
-        async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-            client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-            workflow_id = uuid4().hex
-            async with Worker(
-                client, task_queue='nested-compaction', workflows=[NestedCompactionWorkflow], workflow_runner=runner
-            ):
-                results = await client.execute_workflow(
-                    NestedCompactionWorkflow.run,
-                    id=workflow_id,
-                    task_queue='nested-compaction',
-                    execution_timeout=timedelta(seconds=60),
-                )
-            history = await client.get_workflow_handle(workflow_id).fetch_history()
+        workflow_id = uuid4().hex
+        async with Worker(
+            temporal_client,
+            task_queue='nested-compaction',
+            workflows=[NestedCompactionWorkflow],
+            workflow_runner=runner,
+        ):
+            results = await temporal_client.execute_workflow(
+                NestedCompactionWorkflow.run,
+                id=workflow_id,
+                task_queue='nested-compaction',
+                execution_timeout=timedelta(seconds=60),
+            )
+        history = await temporal_client.get_workflow_handle(workflow_id).fetch_history()
     finally:
         server.close()
         await server.wait_closed()
@@ -319,25 +328,26 @@ class FallbackAroundTieredWorkflow(PydanticAIWorkflow):
         )
 
 
-async def test_an_outer_fallback_moves_on_from_a_tier_that_raised_in_the_activity() -> None:
+async def test_an_outer_fallback_moves_on_from_a_tier_that_raised_in_the_activity(temporal_client: Client) -> None:
     """A tier's error crosses the activity boundary as data for the outer `FallbackCompaction`, which falls back."""
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
     summary_calls.clear()
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        workflow_id = uuid4().hex
-        async with Worker(
-            client, task_queue='nested-compaction', workflows=[FallbackAroundTieredWorkflow], workflow_runner=runner
-        ):
-            summaries = await client.execute_workflow(
-                FallbackAroundTieredWorkflow.run,
-                id=workflow_id,
-                task_queue='nested-compaction',
-                execution_timeout=timedelta(seconds=60),
-            )
-        history = await client.get_workflow_handle(workflow_id).fetch_history()
+    workflow_id = uuid4().hex
+    async with Worker(
+        temporal_client,
+        task_queue='nested-compaction',
+        workflows=[FallbackAroundTieredWorkflow],
+        workflow_runner=runner,
+    ):
+        summaries = await temporal_client.execute_workflow(
+            FallbackAroundTieredWorkflow.run,
+            id=workflow_id,
+            task_queue='nested-compaction',
+            execution_timeout=timedelta(seconds=60),
+        )
+    history = await temporal_client.get_workflow_handle(workflow_id).fetch_history()
 
     assert summaries == ['backup summary']
     assert summary_calls == ['tier', 'backup']
@@ -405,50 +415,51 @@ class BoundedPayloadWorkflow(PydanticAIWorkflow):
         return _summaries(result.all_messages())
 
 
-async def test_nested_summarizer_activity_payloads_are_bounded_and_omit_retained_tail() -> None:
+async def test_nested_summarizer_activity_payloads_are_bounded_and_omit_retained_tail(temporal_client: Client) -> None:
     """Cutoff, attachment stripping and chunking happen in workflow code; activity inputs carry only bounded prompts."""
     whole_history_bytes = len(ModelMessagesTypeAdapter.dump_json(_huge_history()))
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(
-            client, task_queue='bounded-compaction', workflows=[BoundedPayloadWorkflow], workflow_runner=runner
-        ):
-            for which, expected_activity in [
-                (0, 'agent__bounded_tiered__capability__tiers__summarize_strategy'),
-                (1, 'agent__bounded_fallback__capability__chain__summarize_strategy'),
-            ]:
-                summary_calls.clear()
-                workflow_id = uuid4().hex
-                summaries = await client.execute_workflow(
-                    BoundedPayloadWorkflow.run,
-                    which,
-                    id=workflow_id,
-                    task_queue='bounded-compaction',
-                    execution_timeout=timedelta(seconds=60),
-                )
-                history = await client.get_workflow_handle(workflow_id).fetch_history()
+    async with Worker(
+        temporal_client,
+        task_queue='bounded-compaction',
+        workflows=[BoundedPayloadWorkflow],
+        workflow_runner=runner,
+    ):
+        for which, expected_activity in [
+            (0, 'agent__bounded_tiered__capability__tiers__summarize_strategy'),
+            (1, 'agent__bounded_fallback__capability__chain__summarize_strategy'),
+        ]:
+            summary_calls.clear()
+            workflow_id = uuid4().hex
+            summaries = await temporal_client.execute_workflow(
+                BoundedPayloadWorkflow.run,
+                which,
+                id=workflow_id,
+                task_queue='bounded-compaction',
+                execution_timeout=timedelta(seconds=60),
+            )
+            history = await temporal_client.get_workflow_handle(workflow_id).fetch_history()
 
-                scheduled = [
-                    event.activity_task_scheduled_event_attributes
-                    for event in history.events
-                    if event.HasField('activity_task_scheduled_event_attributes')
-                    and '__capability__' in event.activity_task_scheduled_event_attributes.activity_type.name
-                ]
-                assert len(scheduled) == len(summary_calls) >= 2
-                assert all(attrs.activity_type.name == expected_activity for attrs in scheduled)
-                assert summaries == [f'chunk {len(summary_calls)} summary']
+            scheduled = [
+                event.activity_task_scheduled_event_attributes
+                for event in history.events
+                if event.HasField('activity_task_scheduled_event_attributes')
+                and '__capability__' in event.activity_task_scheduled_event_attributes.activity_type.name
+            ]
+            assert len(scheduled) == len(summary_calls) >= 2
+            assert all(attrs.activity_type.name == expected_activity for attrs in scheduled)
+            assert summaries == [f'chunk {len(summary_calls)} summary']
 
-                payload_bytes = [b''.join(payload.data for payload in attrs.input.payloads) for attrs in scheduled]
-                assert all(_TAIL_SENTINEL.encode() not in data for data in payload_bytes)
-                assert all(b'B' * 500 not in data for data in payload_bytes)
-                assert sum(len(data) for data in payload_bytes) < whole_history_bytes // 2
+            payload_bytes = [b''.join(payload.data for payload in attrs.input.payloads) for attrs in scheduled]
+            assert all(_TAIL_SENTINEL.encode() not in data for data in payload_bytes)
+            assert all(b'B' * 500 not in data for data in payload_bytes)
+            assert sum(len(data) for data in payload_bytes) < whole_history_bytes // 2
 
-                replayer = Replayer(
-                    workflows=[BoundedPayloadWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner
-                )
-                replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
-                assert replay.replay_failure is None
-                assert len(summary_calls) == len(scheduled)
+            replayer = Replayer(
+                workflows=[BoundedPayloadWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner
+            )
+            replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+            assert replay.replay_failure is None
+            assert len(summary_calls) == len(scheduled)
