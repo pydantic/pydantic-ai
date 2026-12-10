@@ -359,7 +359,10 @@ async def test_command_subcommands_dispatch_completion_and_validation() -> None:
 def test_a_nullable_model_setting_is_typed_the_same_in_set_and_config_set(
     tmp_path: Path, command: str, key: str, typed: str, saved: str | None
 ) -> None:
-    """Both commands take a bare model name, a JSON string or `null`."""
+    """Both commands take a bare model name, a JSON string or `null`.
+
+    Not a VCR test: typing a setting makes no provider request.
+    """
     context, _ = make_context(tmp_path)
     commands = Commands()
     commands.register(Command(name='set', description='Settings', handler=context.set_setting))
@@ -374,6 +377,10 @@ def test_a_nullable_model_setting_is_typed_the_same_in_set_and_config_set(
 def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
 ) -> None:
+    """The shell refuses these keys and names the in-session command.
+
+    Not a VCR test: the refusal happens before any provider request.
+    """
     store = SettingsStore(tmp_path / 'config.db')
     with pytest.raises(SystemExit) as error:
         _clai2(monkeypatch, store, 'config', 'set', key, 'system-one:nimble')
