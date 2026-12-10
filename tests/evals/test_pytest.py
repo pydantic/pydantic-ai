@@ -7,6 +7,7 @@ record and none of these is a VCR test.
 from __future__ import annotations
 
 import builtins
+import inspect
 import textwrap
 from dataclasses import dataclass
 from typing import Any
@@ -246,6 +247,16 @@ def test_assert_evaluation_passes_sync_omits_reasons_when_disabled() -> None:
         assert_evaluation_passes_sync(dataset, str.upper, include_reasons=False)
 
     assert 'because reasons' not in str(exc_info.value)
+
+
+def test_eval_mark_accepts_every_dataset_evaluate_argument() -> None:
+    """The marker passes `Dataset.evaluate`'s keyword arguments through, so a new one must be added here too."""
+    from pydantic_evals.pytest import _EVALUATE_KWARGS  # pyright: ignore[reportPrivateUsage]
+
+    parameters = set(inspect.signature(Dataset.evaluate).parameters) - {'self', 'task'}
+    assert _EVALUATE_KWARGS == parameters
+    for helper in (assert_evaluation_passes, assert_evaluation_passes_sync):
+        assert parameters <= set(inspect.signature(helper).parameters)
 
 
 def test_invalid_min_assertion_pass_rate_raises() -> None:
@@ -606,32 +617,43 @@ def _patch_logfire_url(monkeypatch: pytest.MonkeyPatch, url: str | None) -> None
     monkeypatch.setattr(logfire, 'url_from_eval', url_from_eval, raising=False)
 
 
+_LOGFIRE_URL = 'https://logfire-us.pydantic.dev/kludex/potato/evals/uppercase/compare?experiment=abc-def'
+
+
 def test_terminal_summary_prints_logfire_eval_links(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_logfire_url(monkeypatch, 'https://logfire-us.pydantic.dev/kludex/potato/evals/compare?experiment=abc')
+    _patch_logfire_url(monkeypatch, _LOGFIRE_URL)
     pytester.makepyfile(_with_dataset(_UPPERCASE_TEST))
 
-    result = _run(pytester)
+    result = _run(pytester, '--color=yes')
 
     result.assert_outcomes(passed=1)
     output = result.stdout.str()
-    assert 'Logfire dataset (uppercase): ' in output
-    assert '\033]8;;https://logfire-us.pydantic.dev/kludex/potato/evals/uppercase\033\\' in output
-    assert '\033[36mhttps://logfire-us.pydantic.dev/kludex/potato/evals/uppercase\033[0m' in output
-    assert 'Logfire evals overview' not in output
-    assert 'compare?experiment=abc' not in output
+    assert f'Logfire (uppercase): \033]8;;{_LOGFIRE_URL}\033\\\033[36m{_LOGFIRE_URL}\033[0m\033]8;;\033\\' in output
 
 
-@pytest.mark.parametrize('url', [None, 'https://logfire-us.pydantic.dev/kludex/potato'])
-def test_terminal_summary_ignores_unusable_logfire_url(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, url: str | None
+def test_terminal_summary_prints_plain_logfire_links_without_color(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _patch_logfire_url(monkeypatch, url)
+    _patch_logfire_url(monkeypatch, _LOGFIRE_URL)
+    pytester.makepyfile(_with_dataset(_UPPERCASE_TEST))
+
+    result = _run(pytester, '--color=no')
+
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines([f'Logfire (uppercase): {_LOGFIRE_URL}'])
+    assert '\x1b' not in result.stdout.str()
+
+
+def test_terminal_summary_skips_logfire_without_a_url(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_logfire_url(monkeypatch, None)
     pytester.makepyfile(_with_dataset(_UPPERCASE_TEST))
 
     result = _run(pytester)
 
     result.assert_outcomes(passed=1)
-    assert 'Logfire dataset' not in result.stdout.str()
+    assert 'Logfire (' not in result.stdout.str()
 
 
 def test_terminal_summary_supports_logfire_without_url_from_eval(
@@ -644,7 +666,7 @@ def test_terminal_summary_supports_logfire_without_url_from_eval(
     result = _run(pytester)
 
     result.assert_outcomes(passed=1)
-    assert 'Logfire dataset' not in result.stdout.str()
+    assert 'Logfire (' not in result.stdout.str()
 
 
 def test_terminal_summary_supports_missing_logfire(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -662,7 +684,7 @@ def test_terminal_summary_supports_missing_logfire(pytester: pytest.Pytester, mo
 
     result.assert_outcomes(passed=1)
     assert 'Pydantic Evals' in result.stdout.str()
-    assert 'Logfire dataset' not in result.stdout.str()
+    assert 'Logfire (' not in result.stdout.str()
 
 
 def test_eval_mark_rejects_parametrize(pytester: pytest.Pytester) -> None:
@@ -847,3 +869,38 @@ def test_eval_mark_runs_async_tests_under_anyio(pytester: pytest.Pytester, ini: 
 
     result.assert_outcomes(passed=1, failed=1)
     result.stdout.fnmatch_lines(['*_ test_factory _*', '*- 1 failed assertion'])
+
+
+def test_eval_mark_task_factory_shares_the_async_fixtures_loop(pytester: pytest.Pytester) -> None:
+    """Under anyio, an async fixture runs on anyio's loop, so the task it builds must run there too."""
+    pytester.makeini('[pytest]\nanyio_mode = auto\n')
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            import asyncio
+
+
+            @pytest.fixture
+            def anyio_backend() -> str:
+                return 'asyncio'
+
+
+            @pytest.fixture
+            async def fixture_loop() -> asyncio.AbstractEventLoop:
+                return asyncio.get_running_loop()
+
+
+            @pytest.mark.eval(dataset, task_factory=True)
+            async def test_factory(fixture_loop: asyncio.AbstractEventLoop):
+                async def task(text: str) -> str:
+                    assert asyncio.get_running_loop() is fixture_loop
+                    return text.upper()
+
+                return task
+            """
+        )
+    )
+
+    result = _run(pytester, '--pydantic-evals-report=none')
+
+    result.assert_outcomes(passed=1)

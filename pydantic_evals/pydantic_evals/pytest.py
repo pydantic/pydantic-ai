@@ -9,12 +9,11 @@ from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
-from urllib.parse import quote
 
 import pytest
 from typing_extensions import TypeVar
 
-from .dataset import Dataset
+from .dataset import Case, Dataset
 from .reporting import EvaluationReport
 
 if TYPE_CHECKING:
@@ -43,6 +42,7 @@ _EVALUATE_KWARGS = {
     'metadata',
     'repeat',
     'lifecycle',
+    'task_timeout',
 }
 _CONFIG_KWARGS = {
     'min_assertion_pass_rate',
@@ -130,7 +130,12 @@ async def assert_evaluation_passes(
     task_name: str | None = None,
     metadata: dict[str, Any] | None = None,
     repeat: int = 1,
-    lifecycle: type[CaseLifecycle[InputsT, OutputT, MetadataT]] | None = None,
+    lifecycle: (
+        type[CaseLifecycle[InputsT, OutputT, MetadataT]]
+        | Callable[[Case[InputsT, OutputT, MetadataT]], CaseLifecycle[InputsT, OutputT, MetadataT]]
+        | None
+    ) = None,
+    task_timeout: float | None = None,
 ) -> EvaluationReport[InputsT, OutputT, MetadataT]:
     """Run an evaluation and fail the current pytest test if the report does not satisfy the criteria."""
     report = await dataset.evaluate(
@@ -144,6 +149,7 @@ async def assert_evaluation_passes(
         metadata=metadata,
         repeat=repeat,
         lifecycle=lifecycle,
+        task_timeout=task_timeout,
     )
     _assert_report_passes(
         report,
@@ -189,7 +195,12 @@ def assert_evaluation_passes_sync(
     task_name: str | None = None,
     metadata: dict[str, Any] | None = None,
     repeat: int = 1,
-    lifecycle: type[CaseLifecycle[InputsT, OutputT, MetadataT]] | None = None,
+    lifecycle: (
+        type[CaseLifecycle[InputsT, OutputT, MetadataT]]
+        | Callable[[Case[InputsT, OutputT, MetadataT]], CaseLifecycle[InputsT, OutputT, MetadataT]]
+        | None
+    ) = None,
+    task_timeout: float | None = None,
 ) -> EvaluationReport[InputsT, OutputT, MetadataT]:
     """Run an evaluation and fail the current pytest test if the report does not satisfy the criteria."""
     report = dataset.evaluate_sync(
@@ -203,6 +214,7 @@ def assert_evaluation_passes_sync(
         metadata=metadata,
         repeat=repeat,
         lifecycle=lifecycle,
+        task_timeout=task_timeout,
     )
     _assert_report_passes(
         report,
@@ -345,11 +357,9 @@ def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int,
                 include_error_stacktrace=entry.test_config.include_error_stacktrace,
             )
         )
-        if evals_url := _logfire_evals_url(entry.report):
-            dataset_url = _logfire_dataset_eval_url(evals_url, entry.dataset_name)
-            terminalreporter.write_line(
-                f'Logfire dataset ({entry.dataset_name}): {_terminal_hyperlink(dataset_url, dataset_url)}'
-            )
+        if url := _logfire_eval_url(entry.report):
+            link = _terminal_hyperlink(url) if terminalreporter.hasmarkup else url
+            terminalreporter.write_line(f'Logfire ({entry.dataset_name}): {link}')
             terminalreporter.write_line('')
 
 
@@ -366,7 +376,8 @@ def _add_report(
     return entry
 
 
-def _logfire_evals_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
+def _logfire_eval_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
+    """The Logfire page of this evaluation run, when Logfire is configured to send it there."""
     try:
         import logfire
     except ImportError:
@@ -376,23 +387,12 @@ def _logfire_evals_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
     url_from_eval: Callable[[EvaluationReport[Any, Any, Any]], str | None] | None = getattr(
         logfire, 'url_from_eval', None
     )
-    if url_from_eval is None:
-        return None
-
-    eval_url = url_from_eval(report)
-    marker = '/evals/'
-    if eval_url is None or marker not in eval_url:
-        return None
-    project_url, _ = eval_url.split(marker, maxsplit=1)
-    return f'{project_url}/evals'
+    return None if url_from_eval is None else url_from_eval(report)
 
 
-def _logfire_dataset_eval_url(evals_url: str, eval_name: str) -> str:
-    return f'{evals_url.rstrip("/")}/{quote(eval_name, safe="")}'
-
-
-def _terminal_hyperlink(label: str, url: str) -> str:
-    return f'\033]8;;{url}\033\\\033[36m{label}\033[0m\033]8;;\033\\'
+def _terminal_hyperlink(url: str) -> str:
+    """`url` as a clickable link in a terminal that supports OSC 8 hyperlinks, colored like pytest's own markup."""
+    return f'\033]8;;{url}\033\\\033[36m{url}\033[0m\033]8;;\033\\'
 
 
 def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) -> EvalTask[Any, Any]:
@@ -511,7 +511,7 @@ def _get_eval_mark(obj: object) -> pytest.Mark | None:
     """The function's own `pytest.mark.eval(dataset, ...)` marker, if it has one.
 
     An `eval` marker whose first argument isn't a `Dataset` belongs to the project, not this plugin, so the test is
-    left as it is: the plugin is loaded into every pytest run in an environment with `pydantic-evals` installed.
+    left as it is: a project that enables the plugin can have an `eval` marker of its own.
     """
     marks = getattr(obj, 'pytestmark', ())
     eval_marks = [

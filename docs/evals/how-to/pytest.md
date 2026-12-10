@@ -213,11 +213,11 @@ Span-based evaluators such as [`HasMatchingSpan`][pydantic_evals.evaluators.HasM
 tracer provider, which configuring Logfire installs. This is the same as with `Dataset.evaluate()` outside pytest; see
 [Span-Based Evaluation](../evaluators/span-based.md).
 
-When Logfire provides a URL for the generated evaluation report, the pytest terminal summary includes a visible,
-clickable terminal link for the dataset eval page:
+When Logfire provides a URL for the evaluation run, the pytest terminal summary links to it, clickable in a terminal
+that supports links when pytest's output is colored:
 
 ```text
-Logfire dataset (uppercase): https://logfire-us.pydantic.dev/my-org/my-project/evals/uppercase
+Logfire (uppercase): https://logfire-us.pydantic.dev/my-org/my-project/evals/uppercase/compare?experiment=...
 ```
 
 If your eval task runs Pydantic AI agents and you want agent/model/tool spans inside the eval trace, also call
