@@ -234,7 +234,7 @@ async def test_a_launch_directory_workspace_is_asked_about(
 async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was_imported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`--worktree` or `--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
+    """`--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
     imported, moved = tmp_path / 'imported', tmp_path / 'moved'
     imported.mkdir()
     moved.mkdir()

@@ -212,7 +212,7 @@ async def test_an_agent_from_pax_agent_gets_only_its_own_workspace(
     elif own == 'function':
         capabilities = [DynamicCapability(lambda ctx: LocalWorkspace('.'))]
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=capabilities)
-    # `--worktree` and `--resume` move the session after the import; the agent's own workspace stays put.
+    # `--resume` moves the session after the import; the agent's own workspace stays put.
     worktree = tmp_path / '.worktrees' / 'task'
     worktree.mkdir(parents=True)
     # A conversation that last worked in another folder, such as a pre-PR `--worktree` session.
