@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from _pytest.fixtures import SubRequest
 
 from pydantic_ai import BinaryContent
 from pydantic_ai._file_input import SendableFile, unsupported_file_input
@@ -262,7 +263,7 @@ def _vertex_provider(project: str) -> GoogleCloudProvider:
 
 
 @pytest.fixture
-def probe_vertex_provider(request: pytest.FixtureRequest, vertex_provider_auth: None) -> GoogleCloudProvider | None:
+def probe_vertex_provider(request: SubRequest, vertex_provider_auth: None) -> GoogleCloudProvider | None:
     """The Google Cloud provider for a `google_vertex*` probe, and `None` for the others.
 
     The recorded URIs name the `pydantic-ai` placeholder project, so CI replays them without a real one.
