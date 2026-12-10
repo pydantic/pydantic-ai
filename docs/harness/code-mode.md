@@ -213,8 +213,10 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | Final assignment or `None` result with no print output | `{}` |
 | Print output with no final expression or a `None` result | `{'output': '<printed text>'}` |
 | Print output with a plain, non-`None` final expression | `{'output': '<printed text>', 'result': <last expression>}` |
-| Multimodal final expression with no print output | Returned natively for model processing |
-| Print output with a multimodal final expression | List with printed text followed by native multimodal content |
+| A tool's file as the final expression, with no print output | Returned natively for model processing |
+| Print output with a tool's file as the final expression | List with printed text followed by the native file |
+
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
@@ -246,7 +248,7 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension budget stays. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
 
-In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run flow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
+In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
 
@@ -629,12 +631,12 @@ Then follow the [Azure Durable Task guide](azure-durable-task.md) to drive the a
 
 Durable Task replays the orchestrator from the start each time an activity finishes, so a snippet that ran in orchestrator code couldn't have a time limit: measuring elapsed time could make replay diverge from the recorded history. Unlike Temporal, whose deadlock detector fails a workflow task that doesn't yield within 2 seconds, Durable Task also never stops orchestrator code that blocks, so nothing would stop a model-written `while True: pass`. Under Azure Durable Task, Code Mode therefore never runs a snippet in orchestrator code. It runs each turn as an activity, as in [Remote turns as activities](#remote-turns-as-activities), where `max_duration_seconds` and `max_memory` apply, and that needs:
 
-- `monty_sandbox` set to a Monty server that stores sessions.
+- `monty_sandbox` set to a trusted Monty server that stores sessions. Its snapshots can keep tool results and mounted-file contents the snippet never returns, so restrict access to the session store and give it a retention policy fit for that data.
 - No `os_access`.
 - No `mount` in `'overlay'` mode, the default, or with `write_bytes_limit`. The activity worker reads `'read-only'` and `'read-write'` mounts, so their directories must exist wherever turn activities run.
 - A `CodeMode` with an `id`, `'code_mode'` by default, that's on the agent when it's built, not one a `DynamicCapability` returns.
 
-Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the changes it needs, and so does a server that stores no sessions. Nested tool calls are activities, which `asyncio.gather` schedules concurrently, a sandbox sleep is a durable timer, and replay reads each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable Task only, until Monty has a deterministic step budget ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the `capability_options` retry policy you pass to `AzureDurableTaskDurability`. Durable Task doesn't stop a running activity, so `max_duration_seconds` is what bounds a turn; with `resource_limits='unlimited'`, only a pool factory's own `request_timeout` does.
+Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the changes it needs, and so does a server that stores no sessions. Nested calls to durable tools are activities, which `asyncio.gather` schedules concurrently; a tool that opts out with `metadata={'azure_durable_task': False}` runs inline and again on replay, so it must not write or have other side effects. A sandbox sleep is a durable timer, and replay reads each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable Task only, until Monty has a deterministic step budget ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the `capability_options` retry policy you pass to `AzureDurableTaskDurability`. Durable Task doesn't stop a running activity, so `max_duration_seconds` is what bounds a turn; with `resource_limits='unlimited'`, only a pool factory's own `request_timeout` does.
 
 Three things to know about what Azure keeps and allows here:
 
@@ -673,6 +675,8 @@ for msg in result.all_messages():
             tool_calls = metadata['tool_calls']  # dict[str, ToolCallPart]
             tool_returns = metadata['tool_returns']  # dict[str, ToolReturnPart]
 ```
+
+Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Recognizing `run_code` calls
 
