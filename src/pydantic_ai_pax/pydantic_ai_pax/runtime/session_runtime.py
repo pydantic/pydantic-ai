@@ -2290,12 +2290,10 @@ async def _prompt_with_steering(
     session: Session[DepsT, OutputT],
     text: str | None,
     images: Sequence[BinaryContent],
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None,
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
-    if steering is None:
-        return await session.prompt(text, images=images)
     send, receive = steering
 
     async def consume() -> None:
@@ -2381,9 +2379,9 @@ async def _run_prompt(
     renderers: Sequence[Renderer],
     screen: Screen,
     spinner: Callable[[], Spinner],
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
