@@ -13,7 +13,8 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
@@ -25,6 +26,7 @@ from uuid import UUID
 import anyio
 import pydantic_core
 import pytest
+from anyio.from_thread import BlockingPortal, start_blocking_portal
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, create_model
 from pydantic_core import SchemaValidator, core_schema
@@ -1329,6 +1331,51 @@ class TestCodeMode:
         [part] = request.parts
         assert isinstance(part, ToolReturnPart)
         assert (part.outcome == 'retried') is not replays
+
+    @pytest.mark.parametrize(
+        ('thread_wakeable_loop', 'portals_opened'),
+        [
+            pytest.param(False, 1, id='loop-not-wakeable'),
+            pytest.param(True, 0, id='wakeable'),
+            pytest.param(None, 0, id='no-durability'),
+        ],
+    )
+    async def test_portal_is_read_from_the_engine_spec(
+        self, thread_wakeable_loop: bool | None, portals_opened: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Monty is called through a portal only where the engine's loop can't be woken from another thread."""
+        portals: list[BlockingPortal] = []
+
+        @contextmanager
+        def recording_portal() -> Generator[BlockingPortal]:
+            with start_blocking_portal() as portal:
+                portals.append(portal)
+                yield portal
+
+        monkeypatch.setattr('pydantic_ai_harness._monty_exec.start_blocking_portal', recording_portal)
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': '1 + 1'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        capabilities: list[AbstractCapability[None]] = [CodeMode[None]()]
+        if thread_wakeable_loop is not None:
+
+            class Durability(RecordingDurability):
+                engine_spec = dc_replace(RecordingDurability.engine_spec, thread_wakeable_loop=thread_wakeable_loop)
+
+            capabilities.append(Durability())
+        agent = Agent(FunctionModel(model), name='portal_from_spec', deps_type=type(None), capabilities=capabilities)
+
+        messages = (await agent.run('go')).all_messages()
+
+        assert len(portals) == portals_opened
+        request = messages[2]
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, ToolReturnPart)
+        assert (part.outcome, part.content) == ('success', 2)
 
     async def test_ordinary_runtime_error_does_not_mention_restart(self) -> None:
         """A plain exception keeps the message it always had; the hint is not bolted onto everything."""
