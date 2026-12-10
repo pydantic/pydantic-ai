@@ -44,10 +44,10 @@ class WriteDiffs(AbstractCapability[AgentDepsT]):
     instrumentation observe, and without sending it to the model.
     """
 
-    _writes: dict[str, dict[str, str | bool]] = field(
-        default_factory=dict[str, dict[str, str | bool]], init=False, repr=False
+    _writes: dict[str, FileChangeRequestedEvent] = field(
+        default_factory=dict[str, FileChangeRequestedEvent], init=False, repr=False
     )
-    """Calls not yet stamped when the turn is saved, keyed by `tool_call_id`."""
+    """Announced writes not yet resolved at save time, keyed by `tool_call_id`."""
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
@@ -57,41 +57,35 @@ class WriteDiffs(AbstractCapability[AgentDepsT]):
             isinstance(event, FileChangeRequestedEvent)
             and event.operation == 'write'
             and event.tool_call_id is not None
-            and not event.cancelled
         ):
-            self._writes[event.tool_call_id] = {
-                'path': event.path,
-                'diff': event.diff,
-                'truncated': event.truncated,
-            }
+            self._writes[event.tool_call_id] = event
 
-    def stamp(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Persist each successful write's recorded diff in its return part's metadata, in place.
+    def stamp(self, messages: list[ModelMessage]) -> None:
+        """Persist each committed write's recorded diff in its return part's metadata, in place.
 
-        Successful calls the turn never saved (a failed save, then a resume from elsewhere) keep
-        their entry for a later save; anything else is dropped, so a cancelled or failed write
-        never gains a diff.
+        A write a later listener cancelled still returns the refusal as a normal success, so `cancelled` is only settled once every listener has run and is checked here. Entries whose call never reaches `messages` (a retry, or a turn ended without a result) are dropped, so cancelled or failed writes never gain a diff.
         """
         if not self._writes:
-            return messages
-        stamped: set[str] = set()
+            return
+        present: set[str] = set()
         for message in messages:
             if not isinstance(message, ModelRequest):
                 continue
             for part in message.parts:
                 if not isinstance(part, ToolReturnPart) or part.tool_call_id not in self._writes:
                     continue
-                stamped.add(part.tool_call_id)
+                present.add(part.tool_call_id)
                 self._stamp_part(part)
-        for tool_call_id in stamped:
+        for tool_call_id in set(self._writes) - present:
             self._writes.pop(tool_call_id, None)
-        return messages
 
     def _stamp_part(self, part: ToolReturnPart) -> None:
-        if part.outcome != 'success':
+        request = self._writes.pop(part.tool_call_id)
+        if part.outcome != 'success' or request.cancelled:
             return
+        saved: dict[str, str | bool] = {'path': request.path, 'diff': request.diff, 'truncated': request.truncated}
         existing: object = part.metadata
         if existing is None:
-            part.metadata = {WRITE_DIFF: self._writes[part.tool_call_id]}
+            part.metadata = {WRITE_DIFF: saved}
         elif _is_dict(existing):
-            part.metadata = {**existing, WRITE_DIFF: self._writes[part.tool_call_id]}
+            part.metadata = {**existing, WRITE_DIFF: saved}

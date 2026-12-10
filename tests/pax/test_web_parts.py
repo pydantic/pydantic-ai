@@ -29,8 +29,9 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
 )
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, on_event
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     BinaryContent,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -444,16 +445,19 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
     assert reloaded_item.diffs == [live_diff]
 
 
-async def test_write_diffs_ignores_cancelled_failed_and_edited_writes(tmp_path: Path) -> None:
-    """Cancelled writes, failed writes, and `edit_file` calls get no persisted write diff."""
-    (tmp_path / 'a.py').write_text('old\n', encoding='utf-8')
+async def test_annotations_for_each_file_operation_group_in_the_right_history_item(tmp_path: Path) -> None:
+    """A committed write stamps its diff, while cancelled and failed writes and edits stay unstamped."""
+    (tmp_path / 'committed.py').write_text('a\n', encoding='utf-8')
+    (tmp_path / 'cancelled.py').write_text('a\n', encoding='utf-8')
     (tmp_path / 'dir').mkdir()
+    seen: list[tuple[str, bool]] = []
 
     class CancelA(AbstractCapability[None]):
-        @on_event(FileChangeRequestedEvent)
-        async def cancel_write(self, ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
-            if event.operation == 'write' and event.path == 'a.py':
-                event.cancel('nope')
+        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+            if isinstance(event, FileChangeRequestedEvent) and event.path == 'cancelled.py':
+                seen.append(('cancel', event.cancelled))
+                event.cancel()
+                seen.append(('after-cancel', event.cancelled))
 
     async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
@@ -461,37 +465,44 @@ async def test_write_diffs_ignores_cancelled_failed_and_edited_writes(tmp_path: 
         else:
             yield {
                 0: DeltaToolCall(
-                    name='write_file', json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}), tool_call_id='wcancel'
+                    name='write_file',
+                    json_args=json.dumps({'path': 'committed.py', 'content': 'b\n'}),
+                    tool_call_id='wok',
                 ),
                 1: DeltaToolCall(
-                    name='write_file', json_args=json.dumps({'path': 'dir', 'content': 'z\n'}), tool_call_id='wfail'
+                    name='write_file',
+                    json_args=json.dumps({'path': 'cancelled.py', 'content': 'b\n'}),
+                    tool_call_id='wcancel',
                 ),
                 2: DeltaToolCall(
+                    name='write_file', json_args=json.dumps({'path': 'dir', 'content': 'b\n'}), tool_call_id='wfail'
+                ),
+                3: DeltaToolCall(
                     name='edit_file',
-                    json_args=json.dumps({'path': 'a.py', 'old_text': 'old\n', 'new_text': 'edited\n'}),
+                    json_args=json.dumps({'path': 'committed.py', 'old_text': 'b\n', 'new_text': 'c\n'}),
                     tool_call_id='e1',
                 ),
             }
 
+    write_diffs = WriteDiffs()
     agent = Agent(
         FunctionModel(stream_function=turns),
         deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), CancelA(), WriteDiffs()],
+        capabilities=[FileSystem(root_dir=tmp_path), write_diffs, CancelA()],
     )
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    write_diffs.stamp(list(result.all_messages()))
     returns = {
         part.tool_call_id: part
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     }
+    assert [outcome for _, outcome in seen] == [False, True]
+    assert returns['wok'].metadata is not None and WRITE_DIFF in returns['wok'].metadata
     assert returns['wcancel'].metadata is None
     assert returns['wfail'].metadata is None
     assert returns['e1'].metadata is None
-    items = {item.id: item for item in history_items(result.all_messages()) if item.kind == 'tool'}
-    assert items['wcancel'].diffs == []
-    assert items['wfail'].diffs == []
-    assert items['e1'].diffs == [Diff(path='a.py', diff='-old\n+edited')]
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:

@@ -1625,7 +1625,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.conversations is None:
             return
         if self.write_diffs is not None:
-            self._messages = self.write_diffs.stamp(self._messages)
+            self.write_diffs.stamp(self._messages)
         self.summary = await self.conversations.save(
             summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
         )

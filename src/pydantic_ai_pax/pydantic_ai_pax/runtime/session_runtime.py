@@ -17,7 +17,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Any, Generic, TypeVar, cast
+from typing import Generic, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -413,7 +413,6 @@ def create_shell(
     )
     _check_launch(launch_plugins, process=process, project=project, load_plugins=load_plugins, console=console)
     store, conversations = process.store, process.conversations
-    session_write_diffs = WriteDiffs()
     session = Session(
         agent,
         deps=deps,
@@ -425,7 +424,6 @@ def create_shell(
         workspace=workspace,
     )
     session.agent_folder = agent_folder
-    session.write_diffs = session_write_diffs
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
@@ -1056,7 +1054,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
-    _write_diffs: WriteDiffs[Any] = field(init=False, repr=False)
+    _write_diffs: WriteDiffs[DepsT] = field(init=False, repr=False)
     """The same instance the session stamps from; bound in `__post_init__`."""
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
