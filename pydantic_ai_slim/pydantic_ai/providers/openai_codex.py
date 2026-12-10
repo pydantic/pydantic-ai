@@ -481,8 +481,13 @@ class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):
 
     @property
     def canonical_system(self) -> str:
-        # The Codex backend and the OpenAI API accept each other's encrypted reasoning and compaction items.
-        return 'openai'
+        # The Codex backend and the OpenAI API use separate decryption keys for encrypted reasoning and compaction items.
+        return _PROVIDER_NAME
+
+    @property
+    def compatible_systems(self) -> frozenset[str]:
+        # One-way compatibility for `openai` artifacts on Codex until live-verified otherwise.
+        return frozenset({'openai'})
 
     @property
     def base_url(self) -> str:

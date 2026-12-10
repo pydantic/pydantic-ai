@@ -6208,7 +6208,7 @@ class ModelResponse:
     """The system whose keys verify the stateless signed or encrypted data in this response, when it isn't evident from `provider_name`.
 
     Set by the model from its provider's [`canonical_system`][pydantic_ai.providers.Provider.canonical_system]
-    when that differs from `provider_name`, such as `'openai'` for an `openai-codex` response. It's always set
+    when that differs from `provider_name`, such as `'anthropic'` for a `claude-code` response. It's always set
     when the provider's canonical system depends on its client: the `google` and `google-cloud` providers each serve
     both the Gemini API (`'google'`) and Google Cloud (`'google-cloud'`), and `OpenAIProvider` serves OpenAI
     (`'openai'`) or, with an `AsyncAzureOpenAI` client, Azure (`'azure'`). Bedrock Converse also sets `'bedrock'` on a

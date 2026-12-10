@@ -233,13 +233,15 @@ ACCEPT_CASES = [
         True,
     ),
     # Legacy names.
-    AcceptCase('legacy codex into openai', 'openai', thinking_response('openai-codex'), True),
+    AcceptCase('legacy codex into openai', 'openai', thinking_response('openai-codex'), False),
     AcceptCase('legacy grok into xai', 'xai', thinking_response('grok'), True),
     AcceptCase('legacy google-gla into gemini api', 'gemini-api', thinking_response('google-gla'), True),
     AcceptCase('legacy google-vertex into gemini api', 'gemini-api', thinking_response('google-vertex'), False),
     AcceptCase('legacy google-vertex into google cloud', 'google-cloud', thinking_response('google-vertex'), True),
     # Stamped responses.
-    AcceptCase('codex into openai', 'openai', thinking_response('openai-codex', canonical_system='openai'), True),
+    AcceptCase(
+        'codex into openai', 'openai', thinking_response('openai-codex', canonical_system='openai-codex'), False
+    ),
     AcceptCase('openai into codex', 'openai-codex', thinking_response('openai'), True),
     AcceptCase(
         'azure-client openai into openai',
@@ -396,7 +398,7 @@ def test_response_level_data_is_judged_by_the_response_provider(receiver: str):
 
 
 def test_stateless_artifact_system():
-    assert stateless_artifact_system(thinking_response('openai-codex'), 'openai-codex') == ('openai', True)
+    assert stateless_artifact_system(thinking_response('openai-codex'), 'openai-codex') == ('openai-codex', True)
     assert stateless_artifact_system(thinking_response('google', provider_url=VERTEX_URL), 'google') == (
         'google-cloud',
         False,
@@ -416,7 +418,7 @@ def test_stateless_artifact_system():
         pytest.param(openai_provider, 'openai', 'openai', id='openai'),
         pytest.param(azure_client_openai_provider, 'openai', 'azure', id='openai-azure-client'),
         pytest.param(lambda: GatewayOpenAIProvider(api_key='k'), 'my-gateway', 'my-gateway', id='openai-subclass'),
-        pytest.param(codex_provider, 'openai-codex', 'openai', id='openai-codex'),
+        pytest.param(codex_provider, 'openai-codex', 'openai-codex', id='openai-codex'),
         pytest.param(
             lambda: OpenAIChatGPTProvider(openai_client=AsyncOpenAI(api_key='k')),
             'openai-chatgpt',
@@ -482,7 +484,7 @@ def test_provider_canonical_system(make_provider: Callable[[], Any], name: str, 
     provider = make_provider()
     assert provider.name == name
     assert provider.canonical_system == canonical_system
-    assert provider.compatible_systems == frozenset()
+    assert provider.compatible_systems == (frozenset({'openai'}) if name == 'openai-codex' else frozenset())
 
 
 def test_bedrock_converse_canonical_system_follows_the_model():
@@ -552,7 +554,7 @@ def test_canonical_system_stamp_round_trips():
     assert RECEIVERS['anthropic']()._canonical_system_stamp is None  # pyright: ignore[reportPrivateUsage]
     assert gemini_api_model()._canonical_system_stamp == 'google'  # pyright: ignore[reportPrivateUsage]
     assert google_cloud_model()._canonical_system_stamp == 'google-cloud'  # pyright: ignore[reportPrivateUsage]
-    assert RECEIVERS['openai-codex']()._canonical_system_stamp == 'openai'  # pyright: ignore[reportPrivateUsage]
+    assert RECEIVERS['openai-codex']()._canonical_system_stamp is None  # pyright: ignore[reportPrivateUsage]
     assert RECEIVERS['claude-code']()._canonical_system_stamp == 'anthropic'  # pyright: ignore[reportPrivateUsage]
     assert vertex_client_google_model()._canonical_system_stamp == 'google-cloud'  # pyright: ignore[reportPrivateUsage]
     for receiver, stamp in (
@@ -574,11 +576,11 @@ def test_canonical_system_stamp_round_trips():
     )
     assert arn_gpt_5_6._canonical_system_stamp == 'bedrock'  # pyright: ignore[reportPrivateUsage]
     responses: list[ModelMessage] = [
-        thinking_response('openai-codex', canonical_system='openai'),
+        thinking_response('claude-code', canonical_system='anthropic'),
         thinking_response('bedrock', canonical_system='bedrock'),
     ]
     dumped = ModelMessagesTypeAdapter.dump_python(responses, mode='json')
-    assert [message['canonical_system'] for message in dumped] == ['openai', 'bedrock']
+    assert [message['canonical_system'] for message in dumped] == ['anthropic', 'bedrock']
     assert ModelMessagesTypeAdapter.validate_python(dumped) == responses
 
 
@@ -610,8 +612,8 @@ def compaction_history(provider_name: str, *, canonical_system: str | None = Non
 @pytest.mark.parametrize(
     ('history_provider', 'canonical_system', 'trims'),
     [
-        pytest.param('openai-codex', 'openai', True, id='codex'),
-        pytest.param('openai-codex', None, True, id='older-codex'),
+        pytest.param('openai-codex', 'openai-codex', False, id='codex'),
+        pytest.param('openai-codex', None, False, id='older-codex'),
         pytest.param('azure', None, False, id='azure'),
         pytest.param('openai', 'azure', False, id='azure-client'),
     ],
@@ -631,22 +633,22 @@ async def test_compaction_trim_follows_the_predicate(history_provider: str, cano
 
 
 def test_post_compaction_window_follows_the_serving_model():
-    history = compaction_history('openai-codex', canonical_system='openai')
-    serving = ModelResponse(parts=[ToolCallPart('tool', {})], provider_name='openai')
+    history = compaction_history('openai', canonical_system='openai')
+    serving = ModelResponse(parts=[ToolCallPart('tool', {})], provider_name='openai-codex')
     messages = [*history, serving]
-    openai_window = _post_compaction_window_for_response(
-        messages, serving, OpenAIResponsesModel('gpt-5.5', provider=openai_provider()).accepts_stateless_artifacts
+    codex_window = _post_compaction_window_for_response(
+        messages, serving, RECEIVERS['openai-codex']().accepts_stateless_artifacts
     )
-    assert openai_window[0].parts == history[3].parts
+    assert codex_window[0].parts == history[3].parts
     azure_window = _post_compaction_window_for_response(
         messages, serving, RECEIVERS['azure']().accepts_stateless_artifacts
     )
     assert azure_window == messages
     # Without the producer's predicate, only the serving response's own provider's compaction is a boundary.
     assert _post_compaction_window_for_response(messages, serving) == messages
-    codex_serving = ModelResponse(parts=[ToolCallPart('tool', {})], provider_name='openai-codex')
-    codex_messages = [*history, codex_serving]
-    assert _post_compaction_window_for_response(codex_messages, codex_serving)[0].parts == history[3].parts
+    openai_serving = ModelResponse(parts=[ToolCallPart('tool', {})], provider_name='openai')
+    openai_messages = [*history, openai_serving]
+    assert _post_compaction_window_for_response(openai_messages, openai_serving)[0].parts == history[3].parts
 
 
 @pytest.mark.parametrize(
@@ -666,17 +668,16 @@ def test_post_compaction_window_follows_the_serving_model():
         ),
         pytest.param(
             RECEIVERS['openai-codex'],
-            ModelResponse(parts=[], provider_name='openai-codex', canonical_system='openai'),
+            ModelResponse(parts=[], provider_name='openai-codex'),
             True,
             id='codex-own-response',
         ),
-        # A response recorded before responses carried `canonical_system`, or another model's, can't be judged by
-        # this model's predicate.
+        # A response with a mismatched `canonical_system` stamp can't be judged by this model's predicate.
         pytest.param(
             RECEIVERS['openai-codex'],
-            ModelResponse(parts=[], provider_name='openai-codex'),
+            ModelResponse(parts=[], provider_name='openai-codex', canonical_system='openai'),
             False,
-            id='codex-unstamped-response',
+            id='codex-mismatched-stamp-response',
         ),
         pytest.param(
             RECEIVERS['anthropic'],
@@ -742,12 +743,34 @@ def reasoning_history(provider_name: str, *, canonical_system: str | None = None
     ]
 
 
-async def test_openai_responses_replays_codex_encrypted_reasoning():
-    """Codex reasoning goes back as encrypted content, without the `rs_` id the Codex backend issued: the API records
-    an item under that id on the first request and rejects the next one with `item_conflict` (#15996)."""
+async def test_openai_responses_renders_codex_reasoning_as_text():
+    """OpenAI API cannot decrypt Codex reasoning, so it falls back to readable summary text."""
     model = OpenAIResponsesModel('gpt-5.5', provider=openai_provider())
     _, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        reasoning_history('openai-codex', canonical_system='openai'), {}, ModelRequestParameters()
+        reasoning_history('openai-codex', canonical_system='openai-codex'), {}, ModelRequestParameters()
+    )
+    assert items == snapshot(
+        [
+            {'role': 'user', 'content': 'hi'},
+            {
+                'role': 'assistant',
+                'content': """\
+<think>
+thought
+</think>\
+""",
+            },
+            {'role': 'assistant', 'content': 'answer'},
+            {'role': 'user', 'content': 'next'},
+        ]
+    )
+
+
+async def test_openai_codex_replays_openai_encrypted_reasoning():
+    """OpenAI reasoning goes back to Codex as encrypted content without the `rs_` id via `compatible_systems`."""
+    model = OpenAIResponsesModel('gpt-5.5', provider=codex_provider())
+    _, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        reasoning_history('openai', canonical_system='openai'), {}, ModelRequestParameters()
     )
     assert items == snapshot(
         [

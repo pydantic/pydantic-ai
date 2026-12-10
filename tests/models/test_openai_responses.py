@@ -7713,11 +7713,12 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
 
 
 @pytest.mark.parametrize(
-    ('response_provider', 'provider_url', 'part_provider', 'signature', 'expected'),
+    ('response_provider', 'provider_url', 'canonical_system', 'part_provider', 'signature', 'expected'),
     [
         pytest.param(
             'openai-codex',
             'https://chatgpt.com/backend-api/codex',
+            'openai',
             'openai-codex',
             'enc',
             {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
@@ -7726,6 +7727,7 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
         pytest.param(
             'openai',
             'https://example-gateway.test/v1',
+            None,
             'openai',
             'enc',
             {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
@@ -7734,12 +7736,14 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
         pytest.param(
             'openai',
             'https://api.openai.com/v1',
+            None,
             'openai',
             'enc',
             {'id': 'rs_x', 'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
             id='same-endpoint',
         ),
         pytest.param(
+            None,
             None,
             None,
             'openai',
@@ -7758,6 +7762,7 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
     allow_model_requests: None,
     response_provider: str | None,
     provider_url: str | None,
+    canonical_system: str | None,
     part_provider: str,
     signature: str | None,
     expected: dict[str, object],
@@ -7779,6 +7784,7 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
             ],
             provider_name=response_provider,
             provider_url=provider_url,
+            canonical_system=canonical_system,
         ),
     ]
     _, openai_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
@@ -7787,6 +7793,30 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
         model_request_parameters=ModelRequestParameters(),
     )
     assert [m for m in openai_messages if m.get('type') == 'reasoning'] == [expected]
+
+
+async def test_openai_responses_codex_reasoning_falls_back_to_summary_text(allow_model_requests: None):
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock([])))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='What is 2+2?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(content='thought', id='rs_x', signature='enc', provider_name='openai-codex'),
+                TextPart(content='4', id='msg_x', provider_name='openai-codex'),
+            ],
+            provider_name='openai-codex',
+            provider_url='https://chatgpt.com/backend-api/codex',
+        ),
+    ]
+    _, openai_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
+        messages,
+        model_settings=cast(OpenAIResponsesModelSettings, model.settings or {}),
+        model_request_parameters=ModelRequestParameters(),
+    )
+    assert [m for m in openai_messages if m.get('type') == 'reasoning'] == []
+    assert [m for m in openai_messages if m.get('content') == '<think>\nthought\n</think>'] == [
+        {'role': 'assistant', 'content': '<think>\nthought\n</think>'}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -21020,7 +21050,6 @@ async def test_forced_stream_aggregates_codex_slim_completed(allow_model_request
             timestamp=IsDatetime(),
             provider_name='openai-codex',
             provider_url='https://chatgpt.com/backend-api/codex',
-            canonical_system='openai',
             provider_details={'finish_reason': 'completed'},
             provider_response_id='resp_123',
             finish_reason='stop',
@@ -21046,7 +21075,6 @@ async def test_forced_stream_aggregates_full_completed_output(allow_model_reques
             timestamp=IsDatetime(),
             provider_name='openai-codex',
             provider_url='https://chatgpt.com/backend-api/codex',
-            canonical_system='openai',
             provider_details={'finish_reason': 'completed'},
             provider_response_id='resp_123',
             finish_reason='stop',
@@ -21081,7 +21109,6 @@ async def test_forced_stream_preserves_explicit_openai_settings(allow_model_requ
             timestamp=IsDatetime(),
             provider_name='openai-codex',
             provider_url='https://chatgpt.com/backend-api/codex',
-            canonical_system='openai',
             provider_details={'finish_reason': 'completed'},
             provider_response_id='resp_123',
             finish_reason='stop',

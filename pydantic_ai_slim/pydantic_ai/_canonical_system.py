@@ -29,9 +29,6 @@ _LEGACY_CANONICAL_SYSTEMS: dict[str, str] = {
     'google-gla': 'google',
     'google-vertex': 'google-cloud',
     'grok': 'xai',
-    # A built-in provider whose canonical system always differs from its name, for histories recorded
-    # before responses carried `canonical_system`.
-    'openai-codex': 'openai',
 }
 
 _GOOGLE_PROVIDER_NAMES = frozenset({'google', 'google-cloud'})
