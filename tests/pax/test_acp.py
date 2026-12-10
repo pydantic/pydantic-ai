@@ -24,6 +24,7 @@ from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import SignInCancelled
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -290,7 +291,12 @@ def test_login_signs_in_and_exits(
     'answer, error',
     [
         pytest.param('', 'Sign-in cancelled.', id='picker-dismissed'),
-        pytest.param('GitHub Copilot sign-in cancelled.', 'GitHub Copilot sign-in cancelled.', id='prompt-cancelled'),
+        pytest.param(
+            SignInCancelled('GitHub Copilot sign-in cancelled.'),
+            'GitHub Copilot sign-in cancelled.',
+            id='prompt-cancelled',
+        ),
+        pytest.param(SignInCancelled('Sign-in stopped. Run /login to try again.'), 'Sign-in stopped.', id='reworded'),
     ],
 )
 def test_a_cancelled_login_exits_1(
@@ -305,6 +311,21 @@ def test_a_cancelled_login_exits_1(
     result = run_cli('acp', '--login')
     assert (result.returncode, result.stdout) == (1, '')
     assert error in result.stderr
+
+
+def test_a_plain_login_message_ending_in_cancelled_exits_0(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exit status comes from `SignInCancelled`, not message wording."""
+
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        return 'Signed in; previous session cancelled.'
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    result = run_cli('acp', '--login')
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (
+        0,
+        'Signed in; previous session cancelled.',
+        '',
+    )
 
 
 def test_a_login_pax_cannot_run_exits_1(run_cli: CliRunner) -> None:
