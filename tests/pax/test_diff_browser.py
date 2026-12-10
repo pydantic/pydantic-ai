@@ -1035,6 +1035,12 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     browser.handle_key(Key.DOWN)  # onto inline note row
     req_note = browser.handle_key('ctrl-e')
     assert isinstance(req_note, OpenInEditor) and req_note.line == 1
+    # A note row still shown after its note went starts a new, empty note.
+    anchor = browser._active_note_target()[0]  # pyright: ignore[reportPrivateUsage]
+    notes = dict(browser.notes)
+    browser.notes.clear()
+    assert browser._active_note_target() == (anchor, (), '')  # pyright: ignore[reportPrivateUsage]
+    browser.notes.update(notes)
 
     # Search shortcuts while inside diff search bar: Left (cursor move), Ctrl+S, Ctrl+R, Up, Down, clear, Esc.
     browser.handle_key('/')
@@ -1385,3 +1391,11 @@ async def test_open_diff_browser_and_session_runtime_integration(
         assert await diffs([]) == ''
     finally:
         await shell.close('exit')
+
+
+def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -> None:
+    ran: list[list[str]] = []
+    browser, _ = make_browser(tmp_path, editor_cmd=['hx'], ran_editors=ran)
+    browser._launch_editor(OpenInEditor(command=('hx',), path=tmp_path / 'a:1.py'))  # pyright: ignore[reportPrivateUsage]
+    assert ran == []
+    assert "hx would read the ':' in a:1.py as a line number." == browser.notice

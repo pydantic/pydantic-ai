@@ -33,7 +33,7 @@ from pydantic_ai_pax.plugins.menus import CloseMenu
 from pydantic_ai_pax.runtime.permissions import decision
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.ui.menus import dialogs
+from pydantic_ai_pax.ui.menus import dialogs, input_menu as input_menu_module
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
@@ -1505,3 +1505,11 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[1].cancelled
+
+
+def test_a_binding_the_settings_reject_is_reported_not_saved(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
+    [problem] = input_menu_module._rebind(context, 'send', 'no-such-key')  # pyright: ignore[reportPrivateUsage]
+    assert 'no-such-key' in problem
+    assert store.load().input_bindings == InputBindings()

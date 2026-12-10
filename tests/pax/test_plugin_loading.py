@@ -24,6 +24,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     PartStartEvent,
@@ -1059,3 +1060,26 @@ async def test_served_toolsets_have_no_id_and_loaded_tools_bring_no_instructions
     assert _Served[None](serving=list).id is None
     tools = _ToolsOnly[None](FunctionToolset(), loaded=lambda: True)
     assert await tools.get_instructions(cast(RunContext[None], None)) is None
+
+
+def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
+    def later(ctx: RunContext[None]) -> str:
+        return 'later'
+
+    def per_run(ctx: RunContext[None]) -> None:
+        return None
+
+    wrapped = Capability[None](instructions=[InstructionPart('part'), later])
+    collected = AppendedInstructions(wrapped, key='plugin:x')._collect_instructions()  # pyright: ignore[reportPrivateUsage]
+    assert [(sourced.dynamic, sourced.on_change) for sourced in collected] == [(True, 'append'), (True, 'append')]
+    assert collected[0].instruction == InstructionPart('part', dynamic=True, on_change='append')
+    assert collected[1].instruction is later
+    assert not is_plain(per_run)
+
+
+def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path: Path) -> None:
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    shared, failed = cast(LoadedPlugin[None], object()), cast(LoadedPlugin[None], object())
+    process.register_shared('shared', loaded=shared)
+    process.forget_shared('shared', loaded=failed)
+    assert process.shared_plugins() == [('shared', shared)]

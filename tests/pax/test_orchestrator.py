@@ -286,6 +286,8 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert await tools.workspace_list() == 'No workspaces yet.\nKinds: local-worktree.'
         workspace = await created(tools, repository)
         assert workspace.startswith('project-')
+        # A view whose live session closed no longer counts as working in the checkout.
+        assert not await tools._in_checkout(workspace, 'closed')  # pyright: ignore[reportPrivateUsage]
         path = (await tools.workspaces().get(workspace)).path
         assert await tools.workspace_list() == (
             f'{workspace}  local-worktree  clai-{workspace}  {path}\nKinds: local-worktree.'

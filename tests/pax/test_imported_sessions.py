@@ -2018,3 +2018,18 @@ def test_resume_completes_import_sources(tmp_path: Path) -> None:
         'codex',
     ]
     assert list(shell.commands.get_completions(Document('/resume claude '), CompleteEvent())) == []
+
+
+def test_claude_code_blocks_pax_does_not_import(tmp_path: Path) -> None:
+    content = claude_code_sessions._content  # pyright: ignore[reportPrivateUsage]
+    assert content({'type': 'tool_reference', 'tool_name': 'Read'}) == 'Tool loaded: Read'
+    assert content({'type': 'server_tool_use'}) is None
+    assert content({'type': 'document', 'source': {'type': 'text', 'data': 'notes'}}) == 'notes'
+    history = HistoryBuilder()
+    at = timestamp(AT)
+    claude_code_sessions._meta(history, {'message': {'content': []}}, {}, {}, at=at)  # pyright: ignore[reportPrivateUsage]
+    claude_code_sessions._assistant(history, {'content': [{'type': 'server_tool_use'}]}, at=at)  # pyright: ignore[reportPrivateUsage]
+    assert history.build() == []
+    # Only `custom-title` and `ai-title` entries name the session, though others can hold `-title"`.
+    path = write_jsonl(tmp_path / 'titled.jsonl', [{'type': 'summary', 'sub-title': 'x'}])
+    assert claude_code_sessions._name(path) == ''  # pyright: ignore[reportPrivateUsage]
