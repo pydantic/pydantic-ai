@@ -66,10 +66,10 @@ def ipython_guidance(*, keeps_state: bool = False, restarted: bool = False) -> s
     return IPYTHON_GUIDANCE.format(state=state)
 
 
-def _has_run_code(messages: Sequence[ModelMessage]) -> bool:
-    """Whether `messages` already contains an earlier `run_code` tool call."""
+def _has_unrun_code(messages: Sequence[ModelMessage], ran_call_ids: set[str | None]) -> bool:
+    """Whether `messages` contains a `run_code` tool call that did not run in the current kernel."""
     return any(
-        isinstance(part, ToolCallPart) and part.tool_name == 'run_code'
+        isinstance(part, ToolCallPart) and part.tool_name == 'run_code' and part.tool_call_id not in ran_call_ids
         for message in messages
         if isinstance(message, ModelResponse)
         for part in message.parts
@@ -140,16 +140,20 @@ class SessionIPythonKernel:
     _kernel: IPythonKernel | None = field(default=None, init=False, repr=False)
     _conversation_id: str | None = field(default=None, init=False, repr=False)
     _cwd: str | None = field(default=None, init=False, repr=False)
-    _started_at_message: int = field(default=0, init=False, repr=False)
+    _ran_call_ids: set[str | None] = field(default_factory=set[str | None], init=False, repr=False)
 
     def keeps(self, ctx: RunContext[object]) -> bool:
         """Whether `ctx` is the session's own run, which shares this kernel across prompts."""
         active = self.session_id()
         return active is not None and ctx.conversation_id == active
 
+    def record_call(self, tool_call_id: str | None) -> None:
+        """Record a `run_code` call executed in the current session kernel."""
+        self._ran_call_ids.add(tool_call_id)
+
     def restarted(self, ctx: RunContext[object]) -> bool:
-        """Whether `ctx.messages` contains `run_code` calls from before this kernel started."""
-        return self.keeps(ctx) and _has_run_code(ctx.messages[: self._started_at_message])
+        """Whether `ctx.messages` contains `run_code` calls that never ran in this kernel."""
+        return self.keeps(ctx) and _has_unrun_code(ctx.messages, self._ran_call_ids)
 
     async def kernel_for(self, ctx: RunContext[object], *, cwd: str | None) -> IPythonKernel | None:
         """The shared session kernel for the session's own run, or `None` for sub-agents and forks."""
@@ -162,7 +166,6 @@ class SessionIPythonKernel:
             self._kernel = IPythonKernel(cwd=cwd)
             self._conversation_id = conversation_id
             self._cwd = cwd
-            self._started_at_message = len(ctx.messages)
         return self._kernel
 
     async def close(self) -> None:
@@ -170,7 +173,7 @@ class SessionIPythonKernel:
         kernel, self._kernel = self._kernel, None
         self._conversation_id = None
         self._cwd = None
-        self._started_at_message = 0
+        self._ran_call_ids.clear()
         if kernel is not None:
             await kernel.shutdown()
 
@@ -181,6 +184,7 @@ class _RunIPythonToolset(WrapperToolset[AgentDepsT]):
 
     permissions: Sequence[Permissions[AgentDepsT]] = ()
     permission_mode: Callable[[], PermissionMode] | None = None
+    session_kernel: SessionIPythonKernel | None = None
     owned_kernel: IPythonKernel | None = None
 
     async def call_tool(
@@ -188,6 +192,8 @@ class _RunIPythonToolset(WrapperToolset[AgentDepsT]):
     ) -> Any:
         if name == 'run_code':
             _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
+            if self.session_kernel is not None:
+                self.session_kernel.record_call(ctx.tool_call_id)
         return await super().call_tool(name, tool_args, ctx, tool)
 
     async def __aexit__(self, *args: object) -> bool | None:
@@ -235,7 +241,11 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
         owned = IPythonKernel(cwd=cwd) if shared is None and cwd is not None else None
         prepared = await replace(toolset, kernel=owned or shared).for_run(ctx)
         return _RunIPythonToolset(
-            prepared, permissions=self.permissions, permission_mode=self.permission_mode, owned_kernel=owned
+            prepared,
+            permissions=self.permissions,
+            permission_mode=self.permission_mode,
+            session_kernel=self.session_kernel if owned is None else None,
+            owned_kernel=owned,
         )
 
 

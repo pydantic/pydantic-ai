@@ -292,7 +292,8 @@ reads and searches the moment their line appears. A row above the status line co
 many early starts paid off, and the time they saved.
 
 Install Pax with the `ipython` extra and run `/set run.code_mode_backend ipython` to use a
-persistent local IPython kernel instead of the Monty sandbox.
+persistent local IPython kernel instead of the Monty sandbox. It runs Python on your machine with
+your own permissions, not in a sandbox, so it requires `/permissions full`.
 
 ![A run_code call reading files, with the Speculative Execution row showing hits](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/code-mode.png)
 

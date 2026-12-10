@@ -217,9 +217,11 @@ class TestCodeModeBackendSetting:
         assert isinstance(bound[2], SpeculativeExecution)
         assert isinstance(bound[3], ShowSandboxCalls)
 
-    def test_code_mode_off_binds_nothing_even_with_ipython_backend(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('speculative', [False, True])
+    def test_code_mode_off_binds_nothing_even_with_ipython_backend(self, tmp_path: Path, speculative: bool) -> None:
         store = SettingsStore(tmp_path / 'config.db')
         store.set('run.code_mode', False)
+        store.set('run.speculative_code_mode', speculative)
         store.set('run.code_mode_backend', 'ipython')
         context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
         assert Speculation(context=context, console=Console(file=io.StringIO())).capabilities([]) == []
@@ -247,7 +249,8 @@ class TestCodeModeBackendSetting:
         monkeypatch.setitem(sys.modules, 'pydantic_ai_pax.runtime.ipython_mode', None)
         assert switch.capabilities([]) == []
         rendered = output.getvalue()
-        assert 'IPython' in rendered
+        assert 'IPython code mode is unavailable:' in rendered
+        assert 'ipython_mode' in rendered
         assert 'pydantic-ai-pax[ipython]' in rendered
 
     async def test_monty_command_refuses_ipython_backend(self, tmp_path: Path) -> None:
@@ -350,6 +353,38 @@ class TestIPythonCodeModeBehavior:
             assert resumed_script.instructions[0] == resumed_script.instructions[1]
         finally:
             await resumed_shell.close('exit')
+
+    @pytest.mark.moves_cache_prefix(reason='compacting history rewrites earlier messages while the kernel stays live')
+    @pytest.mark.subprocess(reason='starts a real IPython kernel to verify compaction keeps restarted() false')
+    async def test_compacting_history_while_kernel_is_live_does_not_claim_restart(self, tmp_path: Path) -> None:
+        # Seed prior conversation turns with no `run_code` calls before the kernel runs its first cell.
+        prior_messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('earlier 1')]),
+            ModelResponse(parts=[TextPart('reply 1')]),
+            ModelRequest(parts=[UserPromptPart('earlier 2')]),
+            ModelResponse(parts=[TextPart('reply 2')]),
+        ]
+        script = _ScriptedRunner({'define': ['x = 41'], 'read': ['x + 1']})
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            await shell.session.commit_messages(prior_messages)
+            await shell.run_turn(TurnStart(text='define'), headless=True)
+            assert script.results == [{}]
+            assert 'The kernel was restarted' not in script.instructions[0]
+
+            # Compact away the earlier non-`run_code` turns so the live kernel's `run_code` turn shifts to index 0.
+            await shell.session.commit_messages(
+                [
+                    ModelRequest(parts=[UserPromptPart('summary of earlier turns')]),
+                    *shell.session.messages[len(prior_messages) :],
+                ]
+            )
+            await shell.run_turn(TurnStart(text='read'), headless=True)
+            assert script.results == [{}, 42]
+            assert 'The kernel was restarted' not in script.instructions[1]
+            assert script.instructions[0] == script.instructions[1]
+        finally:
+            await shell.close('exit')
 
     @pytest.mark.subprocess(
         reason='starts a real per-run IPython kernel to verify workspace cwd and shutdown for sub-agents/forks'

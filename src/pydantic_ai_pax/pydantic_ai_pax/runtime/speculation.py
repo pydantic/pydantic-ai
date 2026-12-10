@@ -143,15 +143,14 @@ class Speculation:
         `granted` is the run's other capabilities; the Monty sandbox mounts only what their `FileSystem` allows,
         and nothing when they are unknown (`None`).
         """
-        if not (self.enabled or self.context.settings.code_mode):
-            return []
         if self.context.settings.code_mode_backend == 'ipython':
+            if not self.context.settings.code_mode:
+                return []
             try:
                 from pydantic_ai_pax.runtime.ipython_mode import SessionIPythonKernel, ipython_capabilities
-            except ImportError:
+            except ImportError as exc:
                 self.console.print(
-                    f'IPython code mode is unavailable: IPython support is not installed. '
-                    f'Install Pax with it: {install_hint("ipython")}.',
+                    f'IPython code mode is unavailable: {exc}. Install Pax with it: {install_hint("ipython")}.',
                     style=theme.color(theme.WARNING),
                     markup=False,
                 )
@@ -163,6 +162,8 @@ class Speculation:
                 session_kernel=self._ipython_kernel,
                 permission_mode=lambda: self.context.settings.permissions,
             )
+        if not (self.enabled or self.context.settings.code_mode):
+            return []
         try:
             from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
         except ImportError as exc:
