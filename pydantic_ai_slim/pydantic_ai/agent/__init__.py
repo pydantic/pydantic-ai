@@ -1491,6 +1491,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         This allows defining agents declaratively in YAML/JSON/dict form.
         It constructs the class it's called on, so a subclass gets an instance of itself.
+        The subclass's `__init__` must accept the keyword arguments passed to it, or the call raises `TypeError`.
         Keyword arguments supplement the spec: scalar spec fields (like `name`,
         `retries`) are used as defaults that explicit arguments override, while
         `capabilities` from both sources are merged.
