@@ -766,11 +766,11 @@ async def test_slash_fork_command_end_to_end_and_without_terminal(
 
         await shell.session.prompt('forked follow-up')
         assert len(shell.session.messages) == 4
-        assert 'Resumed' in await shell.commands.execute_async(f'/resume {original_id}')
+        assert await shell.commands.execute_async(f'/resume {original_id}') == ''
         assert shell.session.conversation_id == original_id
         assert shell.session.messages == original_messages
 
-        assert 'Resumed' in await shell.commands.execute_async(f'/resume {forked_id}')
+        assert await shell.commands.execute_async(f'/resume {forked_id}') == ''
         assert shell.session.conversation_id == forked_id
         assert len(shell.session.messages) == 4
         assert shell.session.messages[:2] == original_messages[:2]

@@ -1284,6 +1284,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> str:
         """Restore a saved head without invoking the model or replaying tools.
 
+        Return a notice only when continuing a busy conversation in a fork.
+
         A session another live process is running is not taken over: this one continues the newest listed
         fork of it that no other process runs, else a new saved fork of its newest saved state, while the
         original keeps running.
@@ -1360,16 +1362,14 @@ class Session(Generic[DepsT, OutputT]):
                 snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
                 if snapshot is not None:
                     messages = snapshot.messages
-            warning = ''
             if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
                 messages = interrupted_history(messages)
             summary = saved.summary
-            notice = f'Resumed {summary.title} ({summary.id}).{warning}'
+            notice = ''
             if busy is not None:
                 notice = (
                     f'{busy} Resumed its existing fork instead: {summary.title} ({summary.id}). '
-                    f'The original keeps running there and may still change files.{warning}'
+                    'The original keeps running there and may still change files.'
                 )
             if unarchive and forking is None and summary.archived_at is not None:
                 # The session being worked in is listed again. Saving new content lists one archived while open

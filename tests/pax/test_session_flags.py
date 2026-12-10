@@ -123,7 +123,7 @@ async def test_launch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     assert not service.chosen
     assert await service.start(resume=saved, session_id=NEW_ID, fork=True) == (
-        f'Resumed saved work ({saved}).\nForked saved work ({saved}) into {NEW_ID}.'
+        f'Forked saved work ({saved}) into {NEW_ID}.'
     )
     assert session.conversation_id == NEW_ID
     assert service.chosen
@@ -139,7 +139,7 @@ async def test_launch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(SessionBrowser, 'run', cancel)
     assert await service.start(resume='', session_id=OTHER_ID, fork=True) == ''
     assert (session.conversation_id, session.messages) == (OTHER_ID, [])
-    assert 'Resumed' in await service.start(resume=saved)
+    assert await service.start(resume=saved) == ''
     assert session.conversation_id == saved
 
     # The Python API refuses what the CLI refuses, before changing the conversation.
@@ -235,7 +235,7 @@ async def test_browser_selection_forks(tmp_path: Path, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(SessionBrowser, 'run', pick)
     assert await service.start(resume='', session_id=NEW_ID, fork=True) == (
-        f'Resumed saved work ({saved}).\nForked saved work ({saved}) into {NEW_ID}.'
+        f'Forked saved work ({saved}) into {NEW_ID}.'
     )
     assert (session.conversation_id, service.chosen) == (NEW_ID, True)
     copy = await store.get(conversation_id=NEW_ID)
@@ -299,7 +299,31 @@ async def test_deferred_startup_claim_fires_once(tmp_path: Path) -> None:
         await shell.close('exit')
 
 
-async def test_fork_keeps_the_interrupted_warning(tmp_path: Path) -> None:
+async def test_browser_restore_of_current_session_is_chosen_without_a_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = session_in(tmp_path)
+    await session.prompt('saved work')
+    assert session.conversations is not None
+    service = Sessions(
+        session=session,
+        store=session.conversations,
+        context=CommandContext(
+            settings=Settings(model=None, session_namer=False),
+            store=SettingsStore(tmp_path / 'config.db'),
+            apply_setting=lambda key, settings: None,
+        ),
+    )
+
+    def pick(browser: SessionBrowser) -> str:
+        return session.conversation_id
+
+    monkeypatch.setattr(SessionBrowser, 'run', pick)
+    assert await service.start(resume='') == ''
+    assert service.chosen
+
+
+async def test_fork_of_interrupted_session_reports_only_the_explicit_fork(tmp_path: Path) -> None:
     session = session_in(tmp_path)
     store = session.conversations
     assert store is not None
@@ -312,7 +336,7 @@ async def test_fork_keeps_the_interrupted_warning(tmp_path: Path) -> None:
     notice = await Sessions(session=session_in(tmp_path), store=store, context=context).start(
         resume=interrupted.id, fork=True
     )
-    assert 'Interrupted session' in notice and 'Forked' in notice
+    assert notice.startswith('Forked ') and '\n' not in notice
 
 
 async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,7 +360,7 @@ async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert len(copy.messages) > len(original.messages) == len(saved.messages)
 
 
-async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_stderr(
+async def test_headless_resume_after_failed_turn_keeps_stderr_free_of_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -356,13 +380,12 @@ async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_s
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert 'Interrupted session' in captured.err
-    assert 'No tools were replayed' in captured.err
+    assert captured.err == ''
     assert 'success' in captured.out
     assert 'Interrupted session' not in captured.out
 
 
-async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_on_stderr(
+async def test_headless_fork_of_interrupted_session_keeps_stderr_free_of_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -372,7 +395,6 @@ async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_o
     assert store is not None
     await store.save(summary=replace(saved.summary, outcome='failed'), messages=saved.messages)
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
-    # `--fork-session` appends the fork notice on a line after the restore notice that carries the warning.
     result = await headless.run_headless(
         text='go',
         settings=Settings(model=None),
@@ -384,7 +406,7 @@ async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_o
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert 'Interrupted session' in captured.err
+    assert captured.err == ''
     assert 'success' in captured.out
     assert 'Interrupted session' not in captured.out
 

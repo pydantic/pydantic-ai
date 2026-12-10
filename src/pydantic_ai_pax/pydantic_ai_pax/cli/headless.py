@@ -44,7 +44,7 @@ def _report_pending(project: ProjectSettings) -> None:
 
 
 def _resume_warning(notice: str) -> str | None:
-    """The notice line that carries a warning (an interrupted restore or an automatic fork), else `None`.
+    """The notice line that carries an automatic-fork warning, else `None`.
 
     `--fork-session` appends the fork notice on its own line, so check each line.
     Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
@@ -80,7 +80,7 @@ async def run_headless(
     `only_plugins=()` with `launch_plugins` to load only the launched ones, as `pax --agent ... -x NAME` does).
     `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
     `resume` needs an ID.
-    Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
+    Automatic-fork warnings print on stderr; stdout stays answer-only.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
     `'json'` prints `{"output": ...}` for any output.

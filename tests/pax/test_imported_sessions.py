@@ -1352,7 +1352,7 @@ async def test_resume_command_imports_by_id_and_continues(tmp_path: Path) -> Non
     service, store = sessions_service(tmp_path)
     claude_session(tmp_path)
     notice = await service.command(['claude', CLAUDE_ID])
-    assert notice.startswith('Resumed Fix the parser')
+    assert notice == ''
     assert service.session.messages == claude_code_sessions.messages(claude_session(tmp_path))
     await service.session.prompt('What next?')
     saved = await store.get(conversation_id=service.session.summary.id)
@@ -1391,7 +1391,7 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         return claude.id
 
     monkeypatch.setattr(SessionBrowser, 'run', select)
-    assert (await service.command([])).startswith('Resumed Fix the parser')
+    assert await service.command([]) == ''
     assert seen[0][0] == 'A Pax session'
     imported_id = service.session.summary.id
     assert len(await store.listing()) == 2
@@ -1431,8 +1431,8 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         return imported_id
 
     monkeypatch.setattr(SessionBrowser, 'run', copy_replaces_original)
-    assert (await service.command(['claude'])).startswith('Resumed Fix the parser')
-    assert (await service.command([])).startswith('Resumed Fix the parser')
+    assert await service.command(['claude']) == ''
+    assert await service.command([]) == ''
 
 
 async def test_resume_browser_leaves_imports_out_when_turned_off(
@@ -1468,7 +1468,7 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
         return next(entry.id for entry in browser.entries if entry.tags == ('claude',))
 
     monkeypatch.setattr(SessionBrowser, 'run', claude_only)
-    assert (await service.command(['claude'])).startswith('Resumed Fix the parser')
+    assert await service.command(['claude']) == ''
 
 
 async def test_resume_with_a_source_lists_that_agents_sessions_past_newer_ones(
@@ -1670,7 +1670,7 @@ async def test_startup_flags_import_through_chat_and_headless(
             resume=CLAUDE_ID,
             resume_from='claude',
         )
-    assert 'Resumed Fix the parser' in output.getvalue()
+    assert 'Resumed Fix the parser' not in output.getvalue()
     codex_session(tmp_path)
     model = TestModel(call_tools=[], custom_output_text='headless answer')
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(model))
@@ -1750,9 +1750,9 @@ async def test_terminal_resume_moves_into_the_imported_project(
     await shell.session.clear()
     monkeypatch.setattr(SessionBrowser, 'run', pick_first)
     notice = await shell.sessions.command([source] if browse else [source, native_id])
-    assert notice.startswith('Resumed ')
+    assert notice.startswith('Continuing in ')
     untrusted = ', an untrusted folder: /trust shows why.'
-    assert notice.endswith(f' Continuing in {project}{"." if trusted else untrusted}')
+    assert notice.endswith(f'Continuing in {project}{"." if trusted else untrusted}')
     assert (shell.session.workspace, shell.status.workspace) == (str(project), str(project))
     assert await run_sync(Path.cwd) == other
     assert shell.context.project.root == project
@@ -1794,7 +1794,7 @@ async def test_terminal_resume_of_an_import_pax_cannot_move_to(
     await shell.loader.load_all()
     if browse:
         monkeypatch.setattr(SessionBrowser, 'run', pick_first)
-        assert ' Continuing here: ' in await shell.sessions.command(['claude'])
+        assert (await shell.sessions.command(['claude'])).startswith('Continuing here: ')
     else:
         with pytest.raises(ValueError, match=r'settings\.json'):
             await shell.sessions.command(['claude', native_id])
@@ -1917,7 +1917,7 @@ def test_update_restarts_where_the_terminal_session_moved(
     monkeypatch.setattr('sys.argv', argv)
     cli.run()
     [(workspace, notice)] = resumed
-    assert (workspace, notice.startswith('Resumed ')) == (str(project), True)
+    assert (workspace, notice) == (str(project), '')
 
 
 def test_update_imports_the_agent_where_pax_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

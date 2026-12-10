@@ -1,7 +1,9 @@
 """`/resume` shows the restored conversation in the live panel, the way its turns streamed."""
 
 import io
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import anyio
 import pytest
@@ -11,7 +13,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, capture_run_messages
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -170,11 +172,13 @@ async def test_resume_replaces_the_live_panel_with_the_restored_conversation(
     text = '\n'.join(Text.from_ansi(row).plain for row in surfaces[0].transcript.frame(width=200, height=200).rows)
     assert '> hello' not in text and 'fresh answer' not in text
     assert text.count('/new starts a session') == 1
-    assert text.index('> saved turn') < text.index('saved answer') < text.index('Resumed')
+    assert text.index('> saved turn') < text.index('saved answer')
+    assert 'Resumed' not in text
     # Like `/clear`, the exit printout forgets the replaced conversation and keeps the resumed one.
     printed = Text.from_ansi(output.getvalue().rsplit(LEAVE, 1)[1]).plain
     assert '> hello' not in printed
-    assert printed.index('> saved turn') < printed.index('Resumed') < printed.index('Goodbye.')
+    assert printed.index('> saved turn') < printed.index('Goodbye.')
+    assert 'Resumed' not in printed
 
 
 async def test_resumed_and_typed_prompts_carry_the_palette_tint(
@@ -217,13 +221,20 @@ async def test_resumed_and_typed_prompts_carry_the_palette_tint(
         assert background.triplet.hex == '#2e303f'
 
 
+@pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled', 'running'])
 async def test_startup_resume_shows_history_below_the_startup_output(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: Literal['completed', 'failed', 'cancelled', 'running']
 ) -> None:
     prior = saved_prior(tmp_path, monkeypatch)
     await prior.prompt('earlier turn')
+    assert prior.conversations is not None
+    await prior.conversations.save(summary=replace(prior.summary, outcome=outcome), messages=prior.messages)
     output = io.StringIO()
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+    with (
+        capture_run_messages() as requests,
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+    ):
         pipe.send_text('/exit\r')
         await chat(
             Agent(TestModel()),
@@ -235,7 +246,10 @@ async def test_startup_resume_shows_history_below_the_startup_output(
         )
     text = output.getvalue()
     assert text.index('/new starts a session') < text.index('> earlier turn') < text.index('saved answer')
-    assert text.index('saved answer') < text.index('Resumed')
+    assert 'Resumed' not in text
+    assert 'Interrupted session' not in text and 'No tools were replayed' not in text
+    assert requests == []
+    assert (await prior.conversations.get(conversation_id=prior.conversation_id)).messages == prior.messages
 
 
 def ping() -> str:

@@ -3773,9 +3773,12 @@ A [sandbox](#sandboxes-sandbox) run reads its saved trust there too, and stops
 if it is still locked out.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
-newest available step checkpoint and warns you to inspect external effects. A
-completed tool in a partially completed parallel batch may still have no saved
-result. An older settled checkpoint does not undo later file writes or commands.
+newest available step checkpoint. Restoring shows the saved conversation without
+a routine confirmation message or a new agent turn. Directory changes and
+busy-session forks still produce notices. Inspect external effects before
+continuing: a completed tool in a partially completed parallel batch may still
+have no saved result. An older settled checkpoint does not undo later file writes
+or commands.
 There is no automatic tool replay, side-effect deduplication, workspace rollback,
 or restoration of arbitrary plugin state.
 
@@ -4991,7 +4994,7 @@ A string output prints as it is; any other output, such as an agent's
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
-session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
+session ID; the browser cannot open. When Pax resumes a busy session in a fork,
 the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 

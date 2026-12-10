@@ -143,7 +143,7 @@ class Sessions(Generic[DepsT, OutputT]):
                 unarchive=unarchive,
                 continuation=continuation,
             )
-        return notice + moved
+        return (notice + moved).lstrip()
 
     async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
         """Move into the directory `conversation_id` was saved in, when `resume` says to; what to add to its notice."""
@@ -265,26 +265,30 @@ class Sessions(Generic[DepsT, OutputT]):
         until `finish_start()` runs after startup plugins load.
         """
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
+        restored = False
         if resume:
             if resume_from is not None:
                 # The launch already started in its directory, if it could: a startup restore never moves.
                 resume = await self.import_session(resume_from, resume, follow=False)
             # A fork continues in the copy, so an archived original stays archived.
             notice = await self.session.resume(resume, record=False, unarchive=not fork)
+            restored = True
         elif resume is not None:
-            notice = await self.command([resume_from] if resume_from else [], unarchive=not fork)
+            selection = await self.browse(resume_from, unarchive=not fork)
+            restored = selection is not None
+            notice = selection or ''
         else:
             notice = ''
-        if fork and notice:
-            # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
+        if fork and restored:
+            # Keep any busy-conversation warning alongside the explicit fork notice.
             source = self.session.summary
             forked = await self.session.fork(session_id, notify=not defer_notify)
-            notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'
+            notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'.lstrip('\n')
         elif session_id is not None:
             await self.session.clear(session_id, notify=not defer_notify)
         if defer_notify and session_id is not None:
             self._claimed_id = self.session.conversation_id
-        if notice or session_id is not None:
+        if restored or session_id is not None:
             self.launched = self.session.conversation_id
         return notice
 
@@ -403,7 +407,7 @@ class Sessions(Generic[DepsT, OutputT]):
         if args:
             conversation_id = await self.import_session(source, args[0]) if source else args[0]
             return await self.resume(conversation_id, unarchive=unarchive)
-        return await self.browse(source, unarchive=unarchive)
+        return await self.browse(source, unarchive=unarchive) or ''
 
     def _import_sources(self, source: ImportSource | None) -> tuple[ImportSource, ...]:
         """The agents the browser reads; with `sessions.import_external` off, only a named `source`."""
@@ -411,8 +415,11 @@ class Sessions(Generic[DepsT, OutputT]):
             return IMPORT_SOURCES
         return (source,) if source else ()
 
-    async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str:
-        """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`."""
+    async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str | None:
+        """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`.
+
+        Return `None` on cancellation; a successful restore can have no notice.
+        """
         entries = await self.store.listing(archived=None)
         self.namer.backfill([entry for entry in entries if entry.archived_at is None], client=self.naming)
         entries = await self._with_own_copies(entries, query='', limit=200, source=source)
@@ -481,7 +488,7 @@ class Sessions(Generic[DepsT, OutputT]):
         for deleted_id in deleted:
             await self.session.deleted(deleted_id, reason='deleted')
         if not selected:
-            return ''
+            return None
         if (imported := imports.get(selected)) is not None:
             selected = await save_import(self.store, imported, delegations=self.tasks)
         # Another session can be shown while this one runs a turn: that turn goes on.

@@ -83,7 +83,7 @@ async def test_multi_turn_restart_new_and_compaction(tmp_path: Path) -> None:
     assert (await store.get(conversation_id=first_id)).messages == session.messages
     restored = saved_session(tmp_path)
     notice = await restored.resume(first_id)
-    assert 'Resumed' in notice
+    assert notice == ''
     assert restored.messages == session.messages
     assert restored.summary.id == first_id
     third = await restored.prompt('third')
@@ -117,7 +117,7 @@ async def test_failed_first_request_keeps_accepted_prompt(tmp_path: Path) -> Non
     part = record.messages[0].parts[0]
     assert isinstance(part, UserPromptPart) and part.content == 'do not lose this'
     restored = saved_session(tmp_path)
-    assert 'Interrupted session' in await restored.resume(session.summary.id)
+    assert await restored.resume(session.summary.id) == ''
 
 
 async def test_stale_writer_and_failed_compaction_leave_memory_unchanged(tmp_path: Path) -> None:
@@ -170,7 +170,7 @@ async def test_recover_latest_frontier_without_replaying_tools(tmp_path: Path) -
     notice = await second.resume(head.id)
     assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
     await second.prompt('continue without replaying tools')
-    assert 'No tools were replayed' in notice
+    assert notice == ''
 
 
 async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path) -> None:
@@ -255,7 +255,7 @@ async def test_a_fork_this_process_left_running_is_continued_not_forked_again(tm
     third = saved_session(tmp_path)
     notice = await third.resume(head.id)
     assert third.summary.id == fork.id
-    assert notice.endswith('Interrupted session: inspect external effects before continuing. No tools were replayed.')
+    assert notice.endswith('The original keeps running there and may still change files.')
     assert len(await store.listing()) == 2
 
 

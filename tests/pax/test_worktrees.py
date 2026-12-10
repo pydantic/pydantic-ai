@@ -163,7 +163,7 @@ def test_session_belongs_to_worktree_and_can_be_resumed(repository: Path, launch
     assert summaries[0].workspace == str(workspace)
     resumed = launch(workspace, '--database', str(repository / 'config.db'), '--resume', summaries[0].id)
     assert resumed.returncode == 0, resumed.stderr
-    assert 'Resumed' in resumed.stdout
+    assert 'Resumed' not in resumed.stdout
 
 
 def test_startup_error_keeps_created_worktree(repository: Path, launch: Launcher) -> None:
