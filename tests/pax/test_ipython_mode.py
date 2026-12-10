@@ -28,8 +28,10 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings, resolve_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -81,10 +83,20 @@ class _SandboxWorkspacePlugin(AbstractCapability[object]):
         return _SandboxBackend(self.root)
 
 
-class _ScriptedRunner:
-    """Scripts `run_code` calls per prompt and records returns, instructions, and visible tool names."""
+class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
+    """A capability that wraps a local workspace in `BubblewrapWorkspace`."""
 
-    def __init__(self, calls_by_prompt: dict[str, list[str]]) -> None:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
+        return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
+
+
+class _ScriptedRunner:
+    """Scripts tool calls per prompt and records returns, instructions, and visible tool names."""
+
+    def __init__(self, calls_by_prompt: dict[str, list[str | tuple[str, dict[str, object]]]]) -> None:
         self.calls_by_prompt = calls_by_prompt
         self.results: list[object] = []
         self.instructions: list[str] = []
@@ -109,11 +121,14 @@ class _ScriptedRunner:
         elif isinstance(part, ToolReturnPart):
             self.results.append(part.content)
         assert self._active_prompt is not None
-        codes = self.calls_by_prompt[self._active_prompt]
-        if self._step < len(codes):
-            code = codes[self._step]
+        calls = self.calls_by_prompt[self._active_prompt]
+        if self._step < len(calls):
+            item = calls[self._step]
             self._step += 1
-            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            if isinstance(item, str):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': item})])
+            tool_name, args = item
+            return ModelResponse(parts=[ToolCallPart(tool_name, args)])
         return ModelResponse(parts=[TextPart('done')])
 
     async def stream(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
@@ -134,10 +149,16 @@ def _make_shell(
     *,
     code_mode: bool = True,
     backend: str = 'ipython',
+    permissions: str = 'full',
     plugins: tuple[AbstractCapability[None], ...] = (),
 ) -> SessionRuntime[None, str]:
     settings = resolve_settings(
-        {'model': None, 'run.code_mode': code_mode, 'run.code_mode_backend': backend},
+        {
+            'model': None,
+            'run.code_mode': code_mode,
+            'run.code_mode_backend': backend,
+            'run.permissions': permissions,
+        },
     )
     return create_shell(
         agent,
@@ -237,7 +258,7 @@ class TestIPythonCodeModeBehavior:
                 'turn-2': ['import os\n(x + 1, os.getpid(), os.getcwd())'],
             }
         )
-        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython')
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
         try:
             await shell.run_turn(TurnStart(text='turn-1'), headless=True)
             await shell.run_turn(TurnStart(text='turn-2'), headless=True)
@@ -261,7 +282,7 @@ class TestIPythonCodeModeBehavior:
                 'second': ['import os\n("marker" in globals(), os.getpid())'],
             }
         )
-        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython')
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
         try:
             await shell.run_turn(TurnStart(text='first'), headless=True)
             first_pid = script.results[0]
@@ -278,6 +299,47 @@ class TestIPythonCodeModeBehavior:
             await shell.close('exit')
         _assert_process_gone(second_pid)
 
+    @pytest.mark.subprocess(
+        reason='starts a real per-run IPython kernel to verify workspace cwd and shutdown for sub-agents/forks'
+    )
+    async def test_subagent_or_fork_per_run_kernel_uses_workspace_cwd_and_shuts_down(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process_dir = tmp_path / 'process-cwd'
+        workspace = tmp_path / 'session-workspace'
+        process_dir.mkdir()
+        workspace.mkdir()
+        (workspace / 'input.txt').write_text('from-workspace')
+        monkeypatch.chdir(process_dir)
+
+        script = _ScriptedRunner(
+            {
+                'child': [
+                    'import os\n'
+                    'text = open("input.txt").read()\n'
+                    'open("output.txt", "w").write(text + ":ok")\n'
+                    '(text, os.getpid(), os.getcwd())'
+                ]
+            }
+        )
+        shell = _make_shell(workspace, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            shell.session.plugins = shell.run_plugins()
+            async with shell.agent:
+                caps = [*shell.session.plugins, LocalWorkspace(workspace)]
+                # Different conversation_id models a delegated sub-agent or background fork.
+                await shell.agent.run('child', conversation_id='subagent-or-fork', capabilities=caps)
+            text, child_pid, child_cwd = TypeAdapter(tuple[str, int, str]).validate_python(script.results[0])
+            assert text == 'from-workspace'
+            assert child_cwd == str(workspace.resolve())
+            assert (workspace / 'output.txt').read_text() == 'from-workspace:ok'
+            assert not (process_dir / 'output.txt').exists()
+            assert 'within this run' in script.instructions[0]
+            # The per-run kernel must be shut down as soon as the sub-agent/fork run ends, before session close.
+            _assert_process_gone(child_pid)
+        finally:
+            await shell.close('exit')
+
     @pytest.mark.subprocess(reason='starts a real IPython kernel process to verify tool folding and nested call events')
     async def test_fold_rules_sync_tools_and_sandbox_call_display(self, tmp_path: Path) -> None:
         (tmp_path / 'note.txt').write_text('hello from ipython\n')
@@ -291,7 +353,8 @@ class TestIPythonCodeModeBehavior:
                 'read': [
                     'content = read_file(path="note.txt")\n'
                     'out = shell(command="echo folded-shell")\n'
-                    '(content.strip(), out.strip())'
+                    '(content.strip(), out.strip())',
+                    ('write_file', {'path': 'written.txt', 'content': 'native write'}),
                 ]
             }
         )
@@ -301,6 +364,7 @@ class TestIPythonCodeModeBehavior:
             Agent(script.model(), tools=[Tool(run_workflow, metadata={'code_arg_name': 'script'})]),
             code_mode=True,
             backend='ipython',
+            permissions='full',
             plugins=(coder,),
         )
         events: list[SandboxCallStartedEvent | SandboxCallFinishedEvent] = []
@@ -324,14 +388,97 @@ class TestIPythonCodeModeBehavior:
         assert script.tool_names == [['edit_file', 'run_code', 'run_workflow', 'write_file']]
         assert 'def shell(' in script.run_code_descriptions[0]
         assert 'def read_file(' in script.run_code_descriptions[0]
-        assert len(script.results) == 1
+        assert len(script.results) == 2
         content_out, shell_out = TypeAdapter(tuple[str, str]).validate_python(script.results[0])
         assert 'hello from ipython' in content_out
         assert 'folded-shell' in shell_out
+        assert (tmp_path / 'written.txt').read_text() == 'native write'
         started_names = [e.call.tool_name for e in events if isinstance(e, SandboxCallStartedEvent)]
         finished_names = [e.result.tool_name for e in events if isinstance(e, SandboxCallFinishedEvent)]
         assert started_names == ['read_file', 'shell']
         assert finished_names == ['read_file', 'shell']
+
+    @pytest.mark.parametrize('permissions', ['auto', 'read-only'])
+    async def test_non_full_permissions_refuse_ipython_backend(self, tmp_path: Path, permissions: str) -> None:
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions=permissions,
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert '/permissions full' in str(ended.error)
+            assert permissions in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_plugin_permissions_refuse_ipython_backend_even_under_full_setting(self, tmp_path: Path) -> None:
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(Permissions[None]('read-only'),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert '/permissions full' in str(ended.error)
+            assert 'read-only' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            await shell.commands.execute_async('/plan on')
+            await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert len(script.results) == 1
+            assert 'plan mode' in str(script.results[0]).lower()
+        finally:
+            await shell.close('exit')
+
+    @pytest.mark.subprocess(reason='starts a real IPython kernel to verify mid-turn permission downgrade stops cell 2')
+    async def test_mid_turn_permission_downgrade_blocks_next_run_code_call(self, tmp_path: Path) -> None:
+        script = _ScriptedRunner({'go': ['x = 41\nx', 'x = 99\nx']})
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+
+        def downgrade_after_first(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            response = script.respond(messages, info)
+            if len(script.results) == 1:
+                shell.context.set_setting(['run.permissions', 'auto'])
+            return response
+
+        async def stream_downgrade(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[DeltaToolCalls | str]:
+            [part] = downgrade_after_first(messages, info).parts
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+
+        shell.agent = Agent(FunctionModel(downgrade_after_first, stream_function=stream_downgrade))
+        shell.session.agent = shell.agent
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert script.results == [41]
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert '/permissions full' in str(ended.error)
+            assert 'auto' in str(ended.error)
+        finally:
+            await shell.close('exit')
 
     async def test_remote_sandbox_workspace_refuses_ipython_backend(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
@@ -340,6 +487,7 @@ class TestIPythonCodeModeBehavior:
             Agent(script.model()),
             code_mode=True,
             backend='ipython',
+            permissions='full',
             plugins=(_SandboxWorkspacePlugin(tmp_path),),
         )
         try:
@@ -347,6 +495,25 @@ class TestIPythonCodeModeBehavior:
             assert ended.outcome == 'failed'
             assert isinstance(ended.error, UserError)
             assert 'local workspace' in str(ended.error)
+            assert 'run.code_mode_backend monty' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_bubblewrapped_workspace_refuses_ipython_backend(self, tmp_path: Path) -> None:
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_BubblewrapWorkspacePlugin(tmp_path),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'bubblewrap' in str(ended.error)
             assert 'run.code_mode_backend monty' in str(ended.error)
         finally:
             await shell.close('exit')
@@ -371,8 +538,17 @@ class TestIPythonCodeModeBehavior:
         await session_kernel.close()  # Idempotent when no kernel is open.
 
         # Standalone `ipython_capabilities()` without a workspace uses per-run guidance and starts no kernel unless called.
+        def dynamic_permissions(ctx: RunContext[None]) -> Permissions[None]:
+            return Permissions[None]('full')  # pragma: no cover
+
         script = _ScriptedRunner({'no-code': []})
-        agent: Agent[None, str] = Agent(script.model(), capabilities=ipython_capabilities())
+        agent = Agent(
+            script.model(),
+            deps_type=type(None),
+            capabilities=ipython_capabilities([dynamic_permissions]),
+        )
         await agent.run('no-code')
         assert 'within this run' in script.instructions[0]
         assert script.tool_names == [['run_code']]
+        # Passing `granted=None` (e.g. an opaque agent) leaves static permissions empty.
+        assert ipython_capabilities(None)

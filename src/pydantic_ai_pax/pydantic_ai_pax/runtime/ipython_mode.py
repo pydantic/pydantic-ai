@@ -5,20 +5,25 @@ Folds pax's tools into harness `IPythonCodeMode` using the same fold rules as Mo
 delegate tool stays native in task-prompt runs). Imported lazily so pax startup and the default
 Monty path never require `jupyter-client` or `ipykernel`.
 
-The kernel runs full CPython on this machine, so remote/sandbox workspaces are refused.
+The kernel runs full CPython on this machine without tool permission checks, so it requires
+`/permissions full` and refuses remote/VM or bubblewrapped workspaces.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import Any, TypeGuard
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
+from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
 from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonCodeModeToolset, IPythonKernel
+from pydantic_ai_harness.permissions import PermissionMode, Permissions
 from pydantic_ai_pax.runtime.speculative_mode import FOLDED_CODE_TOOLS, ShowSandboxCalls, sandboxed_tool
 
 IPYTHON_GUIDANCE = """\
@@ -59,6 +64,50 @@ def _is_local_or_unconfigured(workspace: Workspace) -> bool:
         return True
     ref = workspace.ref
     return ref is not None and ref.provider in ('local', 'windows')
+
+
+def _is_bubblewrapped(workspace: Workspace) -> bool:
+    """Whether `workspace` has a `BubblewrapWorkspace` wrapper layer."""
+    return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
+
+
+def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
+    return isinstance(capability, AbstractCapability)
+
+
+def _bound_permissions(
+    granted: Sequence[AgentCapability[AgentDepsT]] | None,
+) -> tuple[Permissions[AgentDepsT], ...]:
+    """Every `Permissions` capability statically visible in `granted`."""
+    if granted is None:
+        return ()
+    leaves: list[AbstractCapability[AgentDepsT]] = []
+    for capability in granted:
+        if _is_capability(capability):
+            capability.apply(leaves.append)
+    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions))
+
+
+def _refuse_permissions(mode: PermissionMode) -> None:
+    raise UserError(
+        'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine '
+        f'without tool permission checks and requires `/permissions full` (current mode: `{mode}`). '
+        'Run `/permissions full`, or switch back with `/set run.code_mode_backend monty`.'
+    )
+
+
+def _require_full_permissions(
+    ctx: RunContext[AgentDepsT],
+    *,
+    permissions: Sequence[Permissions[AgentDepsT]],
+    permission_mode: Callable[[], PermissionMode] | None,
+) -> None:
+    """Refuse IPython execution unless every active permission check allows `full` access."""
+    if permission_mode is not None and (mode := permission_mode()) != 'full':
+        _refuse_permissions(mode)
+    for permission in permissions:
+        if (mode := permission.mode_for(ctx)) != 'full':
+            _refuse_permissions(mode)
 
 
 @dataclass(kw_only=True)
@@ -102,25 +151,61 @@ class SessionIPythonKernel:
 
 
 @dataclass
+class _RunIPythonToolset(WrapperToolset[AgentDepsT]):
+    """Enforce live `full` permissions on every `run_code` call and shut down any run-owned kernel on exit."""
+
+    permissions: Sequence[Permissions[AgentDepsT]] = ()
+    permission_mode: Callable[[], PermissionMode] | None = None
+    owned_kernel: IPythonKernel | None = None
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        if name == 'run_code':
+            _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
+        return await super().call_tool(name, tool_args, ctx, tool)
+
+    async def __aexit__(self, *args: object) -> bool | None:
+        try:
+            return await self.wrapped.__aexit__(*args)
+        finally:
+            if self.owned_kernel is not None:
+                await self.owned_kernel.shutdown()
+
+
+@dataclass
 class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
-    """Enforce a local workspace and bind the session's `IPythonKernel` once core resolves `ctx.workspace`."""
+    """Enforce workspace and permission rules and bind the session or per-run `IPythonKernel`."""
 
     session_kernel: SessionIPythonKernel | None = None
+    permissions: Sequence[Permissions[AgentDepsT]] = ()
+    permission_mode: Callable[[], PermissionMode] | None = None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         toolset = self.wrapped
         assert isinstance(toolset, IPythonCodeModeToolset)
+        if _is_bubblewrapped(ctx.workspace):
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on the host '
+                'outside bubblewrap and cannot be used with a bubblewrapped workspace. Turn off bubblewrap '
+                'with `/workspace bubblewrap off`, or switch back with `/set run.code_mode_backend monty`.'
+            )
         if not _is_local_or_unconfigured(ctx.workspace):
             raise UserError(
                 'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine and '
                 'requires a local workspace. Switch back with `/set run.code_mode_backend monty` or turn off '
                 'code mode with `/set run.code_mode false`.'
             )
+        _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
         cwd = None if isinstance(ctx.workspace.backend, UnavailableWorkspace) else await ctx.workspace.working_dir()
-        kernel = (
+        shared = (
             await self.session_kernel.kernel_for(ctx, cwd=cwd) if self.session_kernel is not None else toolset.kernel
         )
-        return await replace(toolset, kernel=kernel).for_run(ctx)
+        owned = IPythonKernel(cwd=cwd) if shared is None and cwd is not None else None
+        prepared = await replace(toolset, kernel=owned or shared).for_run(ctx)
+        return _RunIPythonToolset(
+            prepared, permissions=self.permissions, permission_mode=self.permission_mode, owned_kernel=owned
+        )
 
 
 @dataclass
@@ -128,11 +213,18 @@ class WorkspaceIPythonCodeMode(IPythonCodeMode[AgentDepsT]):
     """`IPythonCodeMode` bound to the session's local workspace and optional shared `SessionIPythonKernel`."""
 
     session_kernel: SessionIPythonKernel | None = None
+    permissions: Sequence[Permissions[AgentDepsT]] = ()
+    permission_mode: Callable[[], PermissionMode] | None = None
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         ipython = super().get_wrapper_toolset(toolset)
         assert ipython is not None
-        return _SessionIPythonToolset(ipython, session_kernel=self.session_kernel)
+        return _SessionIPythonToolset(
+            ipython,
+            session_kernel=self.session_kernel,
+            permissions=self.permissions,
+            permission_mode=self.permission_mode,
+        )
 
 
 @dataclass
@@ -159,12 +251,19 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
 
 
 def ipython_capabilities(
+    granted: Sequence[AgentCapability[AgentDepsT]] | None = None,
     *,
     session_kernel: SessionIPythonKernel | None = None,
+    permission_mode: Callable[[], PermissionMode] | None = None,
 ) -> list[AbstractCapability[AgentDepsT]]:
     """Fold pax tools into `IPythonCodeMode`'s `run_code` with nested call display."""
     return [
-        WorkspaceIPythonCodeMode(tools=sandboxed_tool, session_kernel=session_kernel),
+        WorkspaceIPythonCodeMode(
+            tools=sandboxed_tool,
+            session_kernel=session_kernel,
+            permissions=_bound_permissions(granted),
+            permission_mode=permission_mode,
+        ),
         IPythonExecution(session_kernel=session_kernel),
         ShowSandboxCalls(),
     ]

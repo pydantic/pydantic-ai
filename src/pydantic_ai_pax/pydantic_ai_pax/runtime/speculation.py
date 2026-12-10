@@ -156,7 +156,11 @@ class Speculation:
             if self._ipython_kernel is None:
                 self._ipython_kernel = SessionIPythonKernel(session_id=self.session_id)
             assert isinstance(self._ipython_kernel, SessionIPythonKernel)
-            return ipython_capabilities(session_kernel=self._ipython_kernel)
+            return ipython_capabilities(
+                granted,
+                session_kernel=self._ipython_kernel,
+                permission_mode=lambda: self.context.settings.permissions,
+            )
         try:
             from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
         except ImportError as exc:

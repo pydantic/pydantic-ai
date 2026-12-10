@@ -2641,15 +2641,16 @@ the host clock (through `datetime`), and no network. The model writes one snippe
 is still writing.
 
 To run `run_code` in a persistent local IPython kernel instead of Monty, install
-Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`) and
-set `/set run.code_mode_backend ipython`. Folded tools become synchronous
-functions inside the kernel (no `await`), while `write_file` and `edit_file`
-stay native and `shell` still folds in. The kernel runs full CPython on this
-machine with your local permissions (not a sandbox), keeps state in memory
-across `run_code` calls and prompts for the live session, and is shut down on
-`/new`, `/resume`, or exit. Remote and VM `/workspace` sandboxes refuse the
-IPython backend, and Monty-only features (eager and speculative execution,
-saved `sessions.repl/` state, workspace mounts, and `/monty`) do not apply.
+Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),
+enable `/permissions full`, and set `/set run.code_mode_backend ipython`. Folded
+tools become synchronous functions inside the kernel (no `await`), while
+`write_file` and `edit_file` stay native and `shell` still folds in. The kernel
+runs full CPython on this machine with your local permissions (not a sandbox),
+requires `/permissions full`, keeps state in memory across `run_code` calls and
+prompts for the live session, and is shut down on `/new`, `/resume`, or exit.
+Bubblewrapped, remote, and VM `/workspace` sandboxes refuse the IPython backend,
+and Monty-only features (eager and speculative execution, saved `sessions.repl/`
+state, workspace mounts, and `/monty`) do not apply.
 
 The sandbox keeps its variables, functions, and imports from one prompt to the
 next. Pax saves them with the session when each turn ends, so `/resume` and
