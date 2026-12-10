@@ -6,8 +6,8 @@ import asyncio
 import os
 import shlex
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -21,10 +21,13 @@ from rich.console import Console
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
 from pydantic_ai.messages import ToolReturnPart, UserPromptPart
+from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail, ToolResultInfo
@@ -633,6 +636,163 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
         msg.run_id for msg in shell.session.messages if isinstance(msg, ModelRequest) and msg.run_id is not None
     }
     assert len(request_run_ids) == 1
+
+
+async def test_deferred_tool_requests_pause_skips_when_idle_drain_and_delivers_on_resume() -> None:
+    """A run pausing on `DeferredToolRequests` leaves pending notices undrained until the approval resumes."""
+    cid = 'conv-deferred'
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: cid,
+        can_wake=lambda: True,
+        wake=lambda: True,
+    )
+    step = 0
+
+    async def status_done() -> tuple[bool, int | None]:
+        return False, 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            watcher.on_job_started(
+                _fake_job(
+                    job_id='a' * 32,
+                    conversation_id=cid,
+                    tool_name='start_command',
+                    tool_call_id='bg_deferred',
+                    status=status_done,
+                )
+            )
+            while not watcher.waiting(cid):
+                await anyio.lowlevel.checkpoint()
+            return ModelResponse(parts=[ToolCallPart('gated_tool', {}, tool_call_id='gate_1')])
+        return ModelResponse(parts=[TextPart('Done after approval.')])
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        _streaming_model(respond),
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def gated_tool() -> str:
+        return 'approved-ok'
+
+    async with watcher.opened():
+        paused = await agent.run(
+            'run gated tool',
+            conversation_id=cid,
+            capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+        )
+        assert isinstance(paused.output, DeferredToolRequests)
+        assert watcher.waiting(cid)
+        assert _job_notices(paused.all_messages()) == []
+
+        resumed = await agent.run(
+            message_history=paused.all_messages(),
+            deferred_tool_results=paused.output.build_results(approve_all=True),
+            conversation_id=cid,
+            capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+        )
+        assert resumed.output == 'Done after approval.'
+        assert not watcher.waiting(cid)
+        notices = _job_notices(resumed.all_messages())
+        assert len(notices) == 1
+        assert notices[0].job_id == 'a' * 32
+        assert 'check_command' in notices[0].content
+
+
+async def test_pending_model_response_pause_skips_when_idle_drain_and_delivers_on_resume() -> None:
+    """A run pausing on `PendingModelResponse` skips `when_idle` draining and delivers once resumed."""
+    cid = 'conv-suspended'
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: cid,
+        can_wake=lambda: True,
+        wake=lambda: True,
+    )
+    step = 0
+
+    async def status_done() -> tuple[bool, int | None]:
+        return False, 0
+
+    class _SuspendingFunctionModel(FunctionModel):
+        def continuation_delay(self, response: ModelResponse) -> float | None:
+            return 1.0 if response.state == 'suspended' else None
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: RunContext[Any] | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as stream:
+                if step == 1:
+                    stream.state = 'suspended'
+                    stream.provider_response_id = 'job-1'
+                yield stream
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            watcher.on_job_started(
+                _fake_job(
+                    job_id='b' * 32,
+                    conversation_id=cid,
+                    tool_name='start_command',
+                    tool_call_id='bg_suspended',
+                    status=status_done,
+                )
+            )
+            while not watcher.waiting(cid):
+                await anyio.lowlevel.checkpoint()
+            return ModelResponse(parts=[TextPart('working')])
+        if step == 2:
+            return ModelResponse(parts=[TextPart('Resumed.')])
+        return ModelResponse(parts=[TextPart('Saw job notice.')])
+
+    async def stream_respond(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        response = await respond(messages, info)
+        part = response.parts[0]
+        assert isinstance(part, TextPart)
+        yield part.content
+
+    agent: Agent[None, str | PendingModelResponse] = Agent(
+        _SuspendingFunctionModel(respond, stream_function=stream_respond),
+        output_type=[str, PendingModelResponse],
+    )
+
+    async with watcher.opened():
+        async with agent.iter(
+            'run suspended',
+            conversation_id=cid,
+            capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+        ) as run:
+            async for _ in run:
+                pass
+            assert run.result is not None
+            assert isinstance(run.result.output, PendingModelResponse)
+            assert list(run.pending_messages) == []
+            assert watcher.waiting(cid)
+            assert _job_notices(run.result.all_messages()) == []
+
+        resumed = await agent.run(
+            message_history=run.result.all_messages(),
+            conversation_id=cid,
+            capabilities=[ShellJobReports(watcher, conversation_id=cid)],
+        )
+        assert resumed.output == 'Saw job notice.'
+        assert not watcher.waiting(cid)
+        notices = _job_notices(resumed.all_messages())
+        assert len(notices) == 1
+        assert notices[0].job_id == 'b' * 32
+        assert 'check_command' in notices[0].content
 
 
 async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Path) -> None:
