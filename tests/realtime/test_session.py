@@ -8908,6 +8908,79 @@ def _note(source: str = 'user', *, system_role: bool) -> str:
     return lookalike_frame_note(source, preceding=False, tags=['system'], system_role=system_role)  # pyright: ignore[reportArgumentType]
 
 
+class _HeldFirstSendConnection(FakeRealtimeConnection):
+    """Holds the first send until released, then fails it if `fail_first`, so a second send can queue behind it."""
+
+    def __init__(self, events: list[RealtimeCodecEvent], *, fail_first: bool) -> None:
+        super().__init__(events)
+        self.first_send_started = asyncio.Event()
+        self.release_first_send = asyncio.Event()
+        self._fail_first = fail_first
+        self._held = False
+
+    async def send_input(self, content: RealtimeInput) -> None:
+        if not self._held:
+            self._held = True
+            self.first_send_started.set()
+            await self.release_first_send.wait()
+            if self._fail_first:
+                raise RuntimeError('send failed')
+        await super().send_input(content)
+
+
+async def test_a_failed_send_leaves_the_announcement_to_the_send_queued_behind_it() -> None:
+    """The announcement is decided under the send lock, so the send that follows a failed one still carries it."""
+    conn = _HeldFirstSendConnection([ResponseDone(), ResponseDone()], fail_first=True)
+    agent: Agent[None, str] = Agent()
+    model = FakeRealtimeModel(conn)
+
+    async with agent.realtime(model).session() as session:
+        first = asyncio.create_task(session.send(LOOKALIKE))
+        await conn.first_send_started.wait()
+        second = asyncio.create_task(session.send(LOOKALIKE))
+        await asyncio.sleep(0)  # Lets the second send reach the lock.
+        conn.release_first_send.set()
+        with pytest.raises(RuntimeError, match='send failed'):
+            await first
+        await second
+        await session.close()
+
+    announcement = lookalike_note_announcement(system_role=True)
+    note = _note(system_role=True)
+    assert conn.sent == [
+        NoteContext(f'<system>{announcement}</system>', system_prompt=announcement),
+        NoteContext(f'<system>{note}</system>', system_prompt=note),
+        LOOKALIKE,
+    ]
+
+
+async def test_concurrent_sends_announce_once_ahead_of_the_first_note() -> None:
+    """Two sends racing for the lock send the announcement once, ahead of the first note."""
+    conn = _HeldFirstSendConnection([ResponseDone(), ResponseDone()], fail_first=False)
+    agent: Agent[None, str] = Agent()
+    model = FakeRealtimeModel(conn)
+
+    async with agent.realtime(model).session() as session:
+        first = asyncio.create_task(session.send(LOOKALIKE))
+        await conn.first_send_started.wait()
+        second = asyncio.create_task(session.send(LOOKALIKE))
+        await asyncio.sleep(0)  # Lets the second send reach the lock.
+        conn.release_first_send.set()
+        await first
+        await second
+        await session.close()
+
+    announcement = lookalike_note_announcement(system_role=True)
+    note = _note(system_role=True)
+    assert conn.sent == [
+        NoteContext(f'<system>{announcement}</system>', system_prompt=announcement),
+        NoteContext(f'<system>{note}</system>', system_prompt=note),
+        LOOKALIKE,
+        NoteContext(f'<system>{note}</system>', system_prompt=note),
+        LOOKALIKE,
+    ]
+
+
 @pytest.mark.parametrize('system_role', [True, False], ids=['system-role', 'no-system-role'])
 async def test_text_that_looks_like_a_frame_gets_a_note_and_the_announcement_ahead_of_it(system_role: bool) -> None:
     """The note and the announcement are system-voice context ahead of the turn, one announcement for the session."""

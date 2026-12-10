@@ -2064,24 +2064,28 @@ class RealtimeSession:
             frame = SystemPromptContext(content, system_prompt=content.system_prompt)
         else:
             frame = TextContext(content)
-        was_announced = self._announced
-        ahead = self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed)
-        try:
-            await self._send_frame(*ahead, frame, request=request, request_at=len(ahead))
-        except BaseException:
-            # A send that was cancelled, refused or failed took nothing to the model, so the next one carries the
-            # announcement.
-            if not was_announced:
-                self._announced = False
-            raise
+        # Decided under the send lock (see `_send_frame`), so a send that fails leaves the announcement to the next one
+        # rather than to a send that was already built without it.
+        await self._send_frame(
+            frame,
+            request=request,
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed),
+        )
         return request
 
-    def _notes_ahead(self, lookalikes: _LiveLookalikes, *, needs_announcement: bool) -> list[RealtimeInput]:
-        """The inputs that go ahead of a text turn: the announcement if it's due, then a note for each lookalike."""
+    def _notes_ahead(
+        self, lookalikes: _LiveLookalikes, *, needs_announcement: bool
+    ) -> tuple[list[RealtimeInput], bool]:
+        """The inputs that go ahead of a text turn, and whether they carry the announcement.
+
+        The announcement if it's due, then a note for each lookalike. It counts as announced once they are sent.
+        """
         system_role = self._profile.get('supports_system_messages', False)
         ahead: list[RealtimeInput] = []
+        announcing = False
         if needs_announcement and (announcement := self._announcement()) is not None:
             ahead.append(announcement)
+            announcing = True
         for source, tags, naming in lookalikes:
             note = lookalike_frame_note(
                 source,
@@ -2095,7 +2099,7 @@ class RealtimeSession:
                 frame_tag=naming.get('frame_tag'),
             )
             ahead.append(self._system_voice_context(note))
-        return ahead
+        return ahead, announcing
 
     def _announcement(self) -> RealtimeInput | None:
         """The announcement of what lookalike notes mean, if the model hasn't had it and the setting allows it.
@@ -2108,7 +2112,6 @@ class RealtimeSession:
         """
         if self._announced or self._framing_announcement == 'never':
             return None
-        self._announced = True
         system_role = self._profile.get('supports_system_messages', False)
         return self._system_voice_context(lookalike_note_announcement(system_role=system_role))
 
@@ -2599,7 +2602,11 @@ class RealtimeSession:
             self._interrupted_audio_part_index = self._audio_part_index
 
     async def _send_frame(
-        self, *contents: RealtimeInput, request: ModelRequest | None = None, request_at: int = 0
+        self,
+        *contents: RealtimeInput,
+        request: ModelRequest | None = None,
+        request_at: int = 0,
+        ahead: Callable[[], tuple[list[RealtimeInput], bool]] | None = None,
     ) -> None:
         """Send inputs to the provider as one group, serialized against every other outbound frame.
 
@@ -2610,6 +2617,10 @@ class RealtimeSession:
 
         `request` is the history entry recording the input at `request_at` (the first, unless notes go ahead of a text
         turn), taken back if the provider later reports that input's content as refused (see `_handle_input_rejected`).
+
+        `ahead` builds the inputs that go ahead of `contents`, under the lock, together with whether they carry the
+        announcement of what lookalike notes mean; that counts as made only once they've been sent, so a failed send
+        leaves it to the next one.
 
         An input that asks for a response (a text turn, a `CreateResponse`, a tool's result) is checked against
         `request_limit` first, under the lock: what the core counts ahead then includes every input sent before it.
@@ -2625,6 +2636,7 @@ class RealtimeSession:
         # parked failure out of `_send_tool_result` and the teardown `CancelResponse`, neither of
         # which is a caller that asked to send.
         async with self._send_lock:
+            contents, request_at, announcing = self._with_notes_ahead(ahead, contents, request_at)
             if replies := sum(self._asks_reply(content) for content in contents):
                 self._check_request_limit(extra=replies)
             first_input = self._inputs_sent
@@ -2652,6 +2664,8 @@ class RealtimeSession:
                         # gone out, as a turn the provider ended while it was on its way (which the pump can
                         # record meanwhile) was ended without it, and a chunk whose send fails is in no turn.
                         self._apply_core(AudioSent(data=bytes(content.data)))
+                if announcing:
+                    self._announced = True
             except BaseException as e:
                 # The caller takes back what it sent, so the core does too.
                 self._apply_core(InputWithdrawn(input_ids=tuple(range(first_input, self._inputs_sent))))
@@ -2664,6 +2678,18 @@ class RealtimeSession:
                     model_name=self._error_model_name,
                     message=f'Realtime connection failed while sending: {e}',
                 ) from e
+
+    def _with_notes_ahead(
+        self,
+        ahead: Callable[[], tuple[list[RealtimeInput], bool]] | None,
+        contents: tuple[RealtimeInput, ...],
+        request_at: int,
+    ) -> tuple[tuple[RealtimeInput, ...], int, bool]:
+        """`contents` with the inputs `ahead` builds in front, where the request now sits, and whether they announce."""
+        if ahead is None:
+            return contents, request_at, False
+        notes, announcing = ahead()
+        return (*notes, *contents), request_at + len(notes), announcing
 
     def _apply_settled(self, settled: Sequence[LifecycleEvent]) -> None:
         """Apply what a send itself settled (where the input joined the conversation, say).
