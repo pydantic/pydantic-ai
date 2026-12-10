@@ -1079,6 +1079,54 @@ async def test_pagination_page_limit_raises_on_runaway_cursors(
     assert page_counter == 2
 
 
+async def test_pagination_stops_on_empty_cursor() -> None:
+    """Empty-string `next_cursor` terminates pagination immediately instead of issuing a second request."""
+    agent = Agent()
+    version_calls = 0
+    tool_list_calls = 0
+
+    @agent.tool_plain
+    async def hello() -> str:
+        """Say hello."""
+        raise NotImplementedError  # pragma: no cover
+
+    def _empty_version_cursor(request: httpx2.Request) -> httpx2.Response | None:
+        nonlocal version_calls
+        if request.url.path == f'/v1/agent/agents/{AGENT_ID}/versions':
+            version_calls += 1
+            return httpx2.Response(
+                200,
+                json={
+                    'versions': [{'version_number': 1, 'config_hash': 'h1', 'is_live': False}],
+                    'has_more': True,
+                    'next_cursor': '',
+                },
+            )
+        return None
+
+    rest_v = FakeFishRest(custom_handler=_empty_version_cursor)
+    model_v = _make_model(rest_v, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'sync'})
+    with pytest.raises(UserError, match='has no published version yet'):
+        async with agent.realtime(model_v).session():
+            pass  # pragma: no cover
+    assert version_calls == 1
+
+    def _empty_tool_cursor(request: httpx2.Request) -> httpx2.Response | None:
+        nonlocal tool_list_calls
+        if request.url.path == '/v1/agent/tools' and request.method == 'GET':
+            tool_list_calls += 1
+            return httpx2.Response(200, json={'tools': [], 'has_more': True, 'next_cursor': ''})
+        return None
+
+    rest_t = FakeFishRest(custom_handler=_empty_tool_cursor)
+    transport_t = FakeLiveKitTransport()
+    model_t = _make_model(rest_t, transport_t, settings={'fishaudio_agents_tool_sync': 'sync'})
+    async with agent.realtime(model_t).session() as session:
+        transport_t.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    assert tool_list_calls == 1
+
+
 # --- Live session protocol tests ------------------------------------------------------------------
 # Not VCR: deterministically pins wire-codec state transitions (barge-in, straggler/abandoned segments,
 # tool-call batching, malformed frames, reconnects, and error/hangup races) that a live WebRTC call
@@ -3842,6 +3890,60 @@ async def test_livekit_transport_surfaces_unexpected_background_pump_exception(m
     room.text_handlers['lk.transcription'](_CrashingReader(), 'user_1')
     assert await transport.next_event() == _DisconnectEvent(reason='background task error: unexpected stream crash')
     await transport.close()
+
+
+async def test_livekit_transport_close_drains_on_native_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A native `asyncio.Task.cancel()` during `stream.aclose()` still drains owned tasks and disconnects the room."""
+    aclose_started = anyio.Event()
+    release_aclose = anyio.Event()
+    pump_started = anyio.Event()
+
+    class _BlockingCloseStream:
+        def __aiter__(self) -> _BlockingCloseStream:
+            return self
+
+        async def __anext__(self) -> _FakeFrameEvent:
+            pump_started.set()
+            await anyio.Event().wait()
+            raise StopAsyncIteration  # pragma: no cover
+
+        async def aclose(self) -> None:
+            aclose_started.set()
+            await release_aclose.wait()
+
+    room = _FakeRoom()
+    _patch_livekit_sdk(monkeypatch, room)
+    stream = _BlockingCloseStream()
+
+    def _from_track(**_kw: Any) -> _BlockingCloseStream:
+        return stream
+
+    monkeypatch.setattr(rt_fish.rtc.AudioStream, 'from_track', staticmethod(_from_track))
+
+    with no_leaked_tasks():
+        transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+        await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+        room.handlers['track_subscribed'](_FakeTrack(rt_fish.rtc.TrackKind.KIND_AUDIO, sid='tr_native'), None, None)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await pump_started.wait()
+        (owned_task,) = tuple(transport._tasks)  # pyright: ignore[reportPrivateUsage]
+
+        close_caller = asyncio.create_task(transport.close())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await aclose_started.wait()
+
+        # Native asyncio cancellation arrives while `stream.aclose()` is suspended.
+        close_caller.cancel()
+        release_aclose.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(asyncio.CancelledError):
+            await close_caller
+
+        assert owned_task.done()
+        assert room.disconnected is True
+        assert transport._close_task is not None  # pyright: ignore[reportPrivateUsage]
+        assert transport._close_task.done()  # pyright: ignore[reportPrivateUsage]
+        # Subsequent idempotent `close()` returns cleanly.
+        await transport.close()
 
 
 async def test_fixed_opener_stays_single_response() -> None:

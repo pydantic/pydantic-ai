@@ -573,6 +573,7 @@ class _LiveKitRoomTransport:
         self._connected = False
         self._reconnecting = False
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._local_identity = ''
 
     def _enqueue(self, event: _TransportEvent) -> None:
@@ -973,31 +974,45 @@ class _LiveKitRoomTransport:
             return _DisconnectEvent(reason='transport closed')
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._connected = False
-        self._reconnecting = False
-        self._disconnected_event.set()
-        streams = list(self._audio_streams_by_key.values())
-        self._audio_streams_by_key.clear()
-        self._events_send.close()
-        with contextlib.suppress(ValueError, *_LIVEKIT_RUNTIME_ERRORS):
-            self._room.unregister_text_stream_handler(_TRANSCRIPTION_TOPIC)
-        with anyio.CancelScope(shield=True):
-            for stream in streams:
-                with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
-                    await stream.aclose()
-            if self._tasks:
-                await _utils.cancel_and_drain(*list(self._tasks))
-                self._tasks.clear()
-            if self._audio_source is not None:
-                with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
-                    await self._audio_source.aclose()
-                self._audio_source = None
+        if self._close_task is None:
+            self._closed = True
+            self._connected = False
+            self._reconnecting = False
+            self._disconnected_event.set()
+            streams = list(self._audio_streams_by_key.values())
+            self._audio_streams_by_key.clear()
+            self._events_send.close()
+            with contextlib.suppress(ValueError, *_LIVEKIT_RUNTIME_ERRORS):
+                self._room.unregister_text_stream_handler(_TRANSCRIPTION_TOPIC)
+            self._close_task = asyncio.create_task(self._close_resources(streams))
+        cancel_err: asyncio.CancelledError | None = None
+        try:
+            with anyio.CancelScope(shield=True):
+                while not self._close_task.done():
+                    try:
+                        await asyncio.wait((self._close_task,))
+                    except asyncio.CancelledError as e:
+                        cancel_err = e
+            self._close_task.result()
+            if cancel_err is not None:
+                raise cancel_err
+        finally:
+            del cancel_err
+
+    async def _close_resources(self, streams: list[rtc.AudioStream]) -> None:
+        for stream in streams:
             with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
-                await self._room.disconnect()
-            self._events_receive.close()
+                await stream.aclose()
+        if self._tasks:
+            await _utils.cancel_and_drain(*list(self._tasks))
+            self._tasks.clear()
+        if self._audio_source is not None:
+            with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
+                await self._audio_source.aclose()
+            self._audio_source = None
+        with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
+            await self._room.disconnect()
+        self._events_receive.close()
 
 
 @asynccontextmanager
@@ -1282,7 +1297,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             for version in page.versions:
                 if version.is_live:
                     return version
-            if not page.has_more or page.next_cursor is None or page.next_cursor in seen_cursors:
+            if not page.has_more or not page.next_cursor or page.next_cursor in seen_cursors:
                 break
             seen_cursors.add(page.next_cursor)
             cursor = page.next_cursor
@@ -1348,7 +1363,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             _raise_for_status(response, self.agent_id)
             page = _WorkspaceToolsResponse.model_validate_json(response.content)
             workspace_tools.update({tool.tool_id: tool for tool in page.tools})
-            if not page.has_more or page.next_cursor is None or page.next_cursor in seen_cursors:
+            if not page.has_more or not page.next_cursor or page.next_cursor in seen_cursors:
                 break
             seen_cursors.add(page.next_cursor)
             cursor = page.next_cursor
