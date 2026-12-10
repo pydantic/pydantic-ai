@@ -57,9 +57,11 @@ class FallbackCompaction(ComposingCompaction[AgentDepsT]):
     `Exception`, so cancellation and other `BaseException` subclasses are never caught. It decides how
     to compact, not when: add `CompactionThreshold` to compact as the conversation grows.
 
-    Under durable execution, a strategy with durable operations of its own (`SummarizingCompaction`,
-    `RelevanceCompaction`, `ResetCompaction`) runs as this capability's `compact_strategy` operation,
-    which requires an explicit `id`. Every other strategy runs in workflow code.
+    Under durable execution, a nested `SummarizingCompaction` computes its cutoff and bounded prompt
+    chunks in workflow code and records each summary call as this capability's `summarize_strategy`
+    operation; any other strategy with durable operations (`RelevanceCompaction`, `ResetCompaction`)
+    runs as `compact_strategy`. Both require an explicit `id`. Every other strategy runs in workflow
+    code.
     """
 
     strategy_id = 'fallback'

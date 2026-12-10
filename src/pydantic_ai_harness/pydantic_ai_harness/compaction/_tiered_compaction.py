@@ -49,9 +49,10 @@ class TieredCompaction(ComposingCompaction[AgentDepsT]):
     and its metadata lists the handlers that ran, under `'tiers'`. It decides how far to compact, not
     when: add `CompactionThreshold` to compact as the conversation grows.
 
-    Under durable execution, a tier with durable operations of its own (`SummarizingCompaction`,
-    `RelevanceCompaction`, `ResetCompaction`) runs as this capability's `compact_strategy` operation,
-    which requires an explicit `id`. Every other tier runs in workflow code.
+    Under durable execution, a nested `SummarizingCompaction` computes its cutoff and bounded prompt
+    chunks in workflow code and records each summary call as this capability's `summarize_strategy`
+    operation; any other tier with durable operations (`RelevanceCompaction`, `ResetCompaction`) runs
+    as `compact_strategy`. Both require an explicit `id`. Every other tier runs in workflow code.
 
     Example:
         ```python

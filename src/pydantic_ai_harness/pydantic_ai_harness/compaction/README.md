@@ -403,7 +403,8 @@ the [handler](#tracing) of the strategy that compacted. `max_tokens`, `max_fract
 `context_window` and `fallback_context_window` only size [background
 compaction](#background-compaction-experimental): without `background_start`, they raise a
 `TypeError`. Under durable execution, a strategy in the chain with durable operations runs as
-`FallbackCompaction`'s `compact_strategy` operation, which needs an explicit `id=` (see
+`FallbackCompaction`'s `summarize_strategy` (for `SummarizingCompaction`) or `compact_strategy`
+operation, which needs an explicit `id=` (see
 [nested strategies under durable execution](#nested-strategies-under-durable-execution)).
 
 ### Background compaction (experimental)
@@ -1073,11 +1074,14 @@ can fall back. `skip_on` was removed with the `'tier_failed'` skip it selected.
 
 A tier is not registered on the agent, so a `SummarizingCompaction`, `RelevanceCompaction` or
 `ResetCompaction` tier can't bind its own durable operations. Under durable execution,
-`TieredCompaction` runs each tier that has durable operations as its own `compact_strategy` durable
-operation instead, so a replay reuses the tier's result instead of calling the summarizer again.
-`FallbackCompaction` does the same for each strategy in its chain. The operation is named after the
-composite's `id`, such as `<agent>__capability__tiers.compact_strategy` for
-`TieredCompaction(..., id='tiers')`, and takes the strategy's position as an argument. A composite
+`TieredCompaction` runs a nested `SummarizingCompaction`'s cutoff, chunking, pinning and receipt
+assembly in workflow code and checkpoints only each bounded summary prompt as its own
+`summarize_strategy` durable operation, so neither the retained tail nor raw attachments enter the
+activity payload and a replay reuses the recorded summary without calling the summarizer again. Any
+other tier with durable operations (`RelevanceCompaction`, `ResetCompaction`) runs as
+`compact_strategy`. `FallbackCompaction` does the same for each strategy in its chain. Operations
+are named after the composite's `id`, such as `<agent>__capability__tiers.summarize_strategy` for
+`TieredCompaction(..., id='tiers')`, and take the strategy's position as an argument. A composite
 nested in another runs in workflow code, and its strategies are recorded under the outermost one's
 `id`. Every other strategy, like `ClearToolResults` or `SlidingWindowCompaction(receipts=True)`,
 runs in workflow code and adds no durable unit.
@@ -1090,9 +1094,10 @@ composite without such a strategy, no `id` is needed.
 An exception that `fallback_on` handles (on the composite or an outer `FallbackCompaction`) comes
 back from the operation as data -- keeping only the class names, `status_code` and `model_name`,
 with no provider response body -- and is restored against the handled classes and `AgentRunError`
-subclasses rather than arriving as the engine's error. Under Temporal the operation runs in an
-activity whose run context omits `capabilities`, so a nested `SummarizingCompaction(receipts=True)`
-or `RelevanceCompaction(receipts=True)` fails there.
+subclasses rather than arriving as the engine's error. Under Temporal, `compact_strategy` runs in an
+activity whose run context omits `capabilities`, so a nested `RelevanceCompaction(receipts=True)`
+fails there; a nested `SummarizingCompaction(receipts=True)` assembles its receipt in workflow code
+and works there too.
 
 Upgrading: before this change, a nested summarizer's model call failed in Temporal's workflow
 sandbox (#14743), and on DBOS, Prefect and the Harness engines it ran in workflow code without being

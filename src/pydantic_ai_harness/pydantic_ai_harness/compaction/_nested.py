@@ -2,9 +2,9 @@
 
 A strategy nested in `TieredCompaction` or `FallbackCompaction` is not registered on the agent, so its own
 `@durable_operation` methods (such as `SummarizingCompaction._summarize`) don't bind. The composite runs in
-workflow code, and calls each nested strategy that has durable operations through its own `compact_strategy`
-operation instead, naming the strategy by its path of indices from the outermost composite registered on the
-agent. Every other strategy, receipts and all, still runs in workflow code.
+workflow code: a nested `SummarizingCompaction` computes its cutoff and bounded prompt chunks in workflow code
+and checkpoints only each summary request via `summarize_strategy`; any other nested strategy with durable
+operations runs via `compact_strategy`. Every other strategy, receipts and all, stays in workflow code.
 """
 
 from __future__ import annotations
@@ -26,7 +26,13 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._capability_operation import get_durable_operation_marker
-from pydantic_ai.exceptions import AgentRunError, UserError
+from pydantic_ai.exceptions import (
+    AgentRunError,
+    FallbackExceptionGroup,
+    ModelAPIError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import CompactionReason, ModelMessage
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
@@ -37,10 +43,14 @@ from pydantic_ai_harness._inherited_settings import inherit_run_model_settings, 
 from pydantic_ai_harness.compaction._handler import (
     context_for_compaction,
     current_spent_earlier,
+    is_manual,
     latest_compaction,
     spent_earlier,
+    sum_usage,
     untraced,
 )
+from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction, run_summary_prompt
+from pydantic_ai_harness.compaction._summary import WrittenSummary
 
 _DOCS_URL = 'https://pydantic.dev/docs/ai/harness/compaction/#nested-strategies-under-durable-execution'
 
@@ -145,16 +155,20 @@ def _declares_durable_operations(cls: type) -> bool:
     )
 
 
-def _dispatches(ctx: RunContext[Any], capability_id: str | None) -> bool:
-    """Whether the run installed a durable dispatcher for *capability_id*'s `compact_strategy` operation."""
+def _dispatches(ctx: RunContext[Any], capability_id: str | None, operation: str) -> bool:
+    """Whether the run installed a durable dispatcher for *capability_id*'s *operation*."""
     # Read like `durable_operation_dispatch` does, tolerating a stand-in context that has no dispatchers.
     operations: dict[tuple[str, str], object] | None = getattr(ctx, '_durable_operations', None)
-    return operations is not None and capability_id is not None and (capability_id, 'compact_strategy') in operations
+    return operations is not None and capability_id is not None and (capability_id, operation) in operations
 
 
 def _is_composite(strategy: AbstractCapability[AgentDepsT]) -> TypeIs[ComposingCompaction[AgentDepsT]]:
     # The typed input lets the guard keep the type parameter, which a plain `isinstance` loses to `Unknown`.
     return isinstance(strategy, ComposingCompaction)
+
+
+def _is_summarizer(strategy: AbstractCapability[AgentDepsT]) -> TypeIs[SummarizingCompaction[AgentDepsT]]:
+    return isinstance(strategy, SummarizingCompaction)
 
 
 def _is_model(model: object) -> TypeIs[Model[Any]]:
@@ -212,14 +226,22 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 f'`{name}(..., id=...)` and keep it fixed while workflows are live. See {_DOCS_URL}'
             )
 
+    def _strategy_at(self, path: Sequence[int]) -> AbstractCapability[AgentDepsT]:
+        parent: ComposingCompaction[AgentDepsT] = self
+        for index in path[:-1]:
+            child = parent._nested_strategies()[index]
+            assert _is_composite(child), 'a nested path only passes through composites'
+            parent = child
+        return parent._nested_strategies()[path[-1]]
+
     async def _compact_nested(
         self, index: int, ctx: RunContext[AgentDepsT], request: CompactionRequest
     ) -> CompactionResult | None:
         """Compact with the nested strategy at *index*, through a durable operation when it has its own.
 
-        An exception handled by any composite on the path raised in the operation comes back as data and is
-        raised again here as its original class. Without a durable dispatcher for the operation the strategy
-        runs inline, as it would outside durable execution.
+        A nested `SummarizingCompaction` prepares its cutoff and bounded prompt chunks in workflow code and
+        records only each prompt call via `summarize_strategy`. Any other strategy with durable operations runs
+        via `compact_strategy`. Without a durable dispatcher the strategy runs inline.
         """
         strategy = self._nested_strategies()[index]
         route = _route.get()
@@ -230,7 +252,9 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 return await strategy.compact_history(ctx, request)
             finally:
                 _route.reset(token)
-        if not _has_durable_operations(strategy) or not _dispatches(ctx, root.id):
+        if _is_summarizer(strategy) and _dispatches(ctx, root.id, 'summarize_strategy'):
+            return await root._compact_nested_summarizer(ctx, strategy, path, request)
+        if not _has_durable_operations(strategy) or not _dispatches(ctx, root.id, 'compact_strategy'):
             return await strategy.compact_history(ctx, request)
         conversation = request.conversation_request
         result = await root._compact_strategy(
@@ -246,6 +270,35 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             raise result.restore(root._handled_errors_along(path))
         return None if result is None else _restore_result(result, request.messages)
 
+    async def _compact_nested_summarizer(
+        self,
+        ctx: RunContext[AgentDepsT],
+        strategy: SummarizingCompaction[AgentDepsT],
+        path: Sequence[int],
+        request: CompactionRequest,
+    ) -> CompactionResult | None:
+        """Run *strategy*'s cutoff, chunking, and assembly in workflow code, checkpointing only prompt calls."""
+        compaction_ctx = context_for_compaction(ctx, request)
+        handled = self._summary_handled_errors(path, request.reason)
+
+        async def run_prompt(
+            prompt: str, inherited_settings: dict[str, object] | None, spent: RequestUsage | None
+        ) -> WrittenSummary:
+            prior = [usage for usage in (current_spent_earlier(), spent) if usage is not None]
+            outcome = await self._summarize_strategy(
+                compaction_ctx,
+                list(path),
+                prompt,
+                request.reason,
+                inherited_settings=inherited_settings,
+                spent=sum_usage(prior) if prior else None,
+            )
+            if isinstance(outcome, StrategyFailure):
+                raise outcome.restore(handled)
+            return outcome
+
+        return await strategy._compact(compaction_ctx, request, run_prompt=run_prompt)  # pyright: ignore[reportPrivateUsage]
+
     def _handled_errors_along(self, path: Sequence[int]) -> tuple[type[Exception], ...]:
         """The errors this composite and every composite on *path* below it handle.
 
@@ -260,6 +313,39 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             composite = child
             handled.extend(composite._handled_errors())
         return tuple(dict.fromkeys(handled))
+
+    def _summary_handled_errors(self, path: Sequence[int], reason: CompactionReason) -> tuple[type[Exception], ...]:
+        """Errors captured as `StrategyFailure` for a nested summarizer: composites' plus its auto-skip errors."""
+        handled = self._handled_errors_along(path)
+        if is_manual(reason):
+            return handled
+        return tuple(dict.fromkeys((*handled, UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup)))
+
+    @durable_operation('summarize_strategy')
+    async def _summarize_strategy(
+        self,
+        ctx: RunContext[AgentDepsT],
+        path: list[int],
+        prompt: str,
+        reason: CompactionReason,
+        *,
+        inherited_settings: dict[str, object] | None = None,
+        spent: RequestUsage | None = None,
+    ) -> WrittenSummary | StrategyFailure:
+        """Run one bounded summary *prompt* for the nested `SummarizingCompaction` at *path*."""
+        strategy = self._strategy_at(path)
+        assert _is_summarizer(strategy), '`summarize_strategy` only runs a `SummarizingCompaction`'
+        handled = self._summary_handled_errors(path, reason)
+        try:
+            return await run_summary_prompt(
+                strategy,
+                ctx,
+                prompt,
+                inherited_settings=inherited_settings,
+                uncounted_usage=spent,
+            )
+        except handled as error:
+            return StrategyFailure.record(error)
 
     @durable_operation('compact_strategy')
     async def _compact_strategy(
@@ -278,12 +364,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         *path* holds the strategy's index in each composite from this one down, so it names the same strategy
         on every replay of the same configuration.
         """
-        parent: ComposingCompaction[AgentDepsT] = self
-        for index in path[:-1]:
-            child = parent._nested_strategies()[index]
-            assert _is_composite(child), 'a nested path only passes through composites'
-            parent = child
-        strategy = parent._nested_strategies()[path[-1]]
+        strategy = self._strategy_at(path)
         model = ctx.model
         assert _is_model(model), 'a compaction is for a request-response model'
         settings = inherited_settings_adapter().validate_python(model_settings) if model_settings else None

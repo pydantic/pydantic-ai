@@ -1,15 +1,17 @@
 """Regression tests for #14743: a summarizer nested in a composing strategy is recorded as a durable operation.
 
 A strategy nested as a `TieredCompaction` tier or in a `FallbackCompaction` chain is not registered on the
-agent, so its own durable operations don't bind; the outermost composite runs it as its `compact_strategy`
-operation instead, which needs the composite's `id`. A direct summarizer keeps its own `summarize`
-operation, and an anonymous composition without durable operations adds no step.
+agent, so its own durable operations don't bind; the outermost composite runs a nested `SummarizingCompaction`'s
+bounded summary prompts via `summarize_strategy` (and any other nested durable strategy via `compact_strategy`),
+which needs the composite's `id`. A direct summarizer keeps its own `summarize` operation, and an anonymous
+composition without durable operations adds no step.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Coroutine, Generator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -22,11 +24,28 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, ModelSettings
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    durable_operation,
+)
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    CompactionPart,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
     FallbackCompaction,
@@ -116,6 +135,34 @@ def _all_candidates_down(label: str) -> SummarizingCompaction[None]:
     )
 
 
+@dataclass(kw_only=True)
+class _CustomDurableStrategy(AbstractCapability[None]):
+    """A non-summarizer strategy with a durable operation, routed through `compact_strategy` when nested."""
+
+    label: str
+    fail: bool = False
+    decline: bool = False
+    id: str | None = 'custom_durable'
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        return await self._run(ctx, request.messages)
+
+    @durable_operation('run')
+    async def _run(self, ctx: RunContext[None], messages: list[ModelMessage]) -> CompactionResult | None:
+        _summary_calls.append(self.label)
+        if self.fail:
+            raise ModelAPIError(self.label, 'custom failed')
+        if self.decline:
+            return None
+        part = CompactionPart(content=f'{self.label} custom')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), messages[-1]],
+            part=part,
+            handler='custom',
+            kept_from=1,
+        )
+
+
 def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
@@ -182,6 +229,13 @@ _cheap_tiers_only = _workflow(
     'cheap_tiers_only',
     _agent('cheap_tiers_only', TieredCompaction(tiers=[ClearToolResults()], target_tokens=1)),
 )
+_declining_summarizer = _workflow(
+    'declining_summarizer',
+    _agent(
+        'declining_summarizer',
+        TieredCompaction(tiers=[_summarizer('unused', keep_messages=20)], target_tokens=1, id='tiers'),
+    ),
+)
 _exhausted = _workflow(
     'exhausted_fallback',
     _agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], id='chain')),
@@ -231,6 +285,20 @@ _needs_args = _workflow(
     ),
     compact=True,
 )
+_custom_durable_fallback = _workflow(
+    'custom_durable_fallback',
+    _agent(
+        'custom_durable_fallback',
+        FallbackCompaction(
+            [
+                _CustomDurableStrategy(label='declined', decline=True),
+                _CustomDurableStrategy(label='failed', fail=True),
+                _CustomDurableStrategy(label='winner'),
+            ],
+            id='chain',
+        ),
+    ),
+)
 _anonymous_tiered = _workflow(
     'anonymous_nested_tiered',
     _agent('anonymous_nested_tiered', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
@@ -277,6 +345,87 @@ async def _nested_settings_workflow() -> str:
     ).output
 
 
+_TAIL_SENTINEL = 'RETAINED_TAIL_SENTINEL_NEVER_IN_SUMMARY_OP'
+_bounded_prompts: list[str] = []
+
+
+def _bounded_summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    prompt = ''.join(
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    )
+    _bounded_prompts.append(prompt)
+    return ModelResponse(parts=[TextPart(f'chunk {len(_bounded_prompts)} summary')])
+
+
+def _huge_history() -> list[ModelMessage]:
+    """2,000 messages plus binary attachments and a large retained tail."""
+    messages: list[ModelMessage] = []
+    # Older messages with bulky binary attachments (stripped from the text transcript before the op).
+    for index in range(998):
+        if index < 4:
+            messages.append(
+                ModelRequest(
+                    parts=[
+                        UserPromptPart(
+                            [f'turn {index}', BinaryContent(data=b'B' * 8_000, media_type='application/octet-stream')]
+                        )
+                    ]
+                )
+            )
+        else:
+            messages.append(ModelRequest(parts=[UserPromptPart(f'turn {index} ' + 'a' * 120)]))
+        messages.append(ModelResponse(parts=[TextPart(f'reply {index} ' + 'b' * 120)]))
+    # Retained tail: must never appear in any recorded summary operation payload.
+    messages.append(ModelRequest(parts=[UserPromptPart(f'{_TAIL_SENTINEL} ' + 'Z' * 20_000)]))
+    messages.append(ModelResponse(parts=[TextPart(f'{_TAIL_SENTINEL} response ' + 'Z' * 20_000)]))
+    return messages
+
+
+def _bounded_summarizer() -> SummarizingCompaction[None]:
+    return SummarizingCompaction(
+        model=FunctionModel(_bounded_summarize, profile=ModelProfile(context_window=60_000)),
+        keep_messages=4,
+    )
+
+
+_huge_tiered_agent = _agent(
+    'huge_tiered',
+    TieredCompaction(tiers=[_bounded_summarizer()], target_tokens=1, id='tiers'),
+)
+_huge_fallback_agent = _agent(
+    'huge_fallback',
+    FallbackCompaction([_bounded_summarizer()], id='chain'),
+)
+
+
+@DBOS.workflow(name='huge_tiered')
+async def _huge_tiered() -> list[str]:
+    result = await _huge_tiered_agent.run('continue', message_history=_huge_history())
+    return [
+        part.content
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CompactionPart) and part.content is not None
+    ]
+
+
+@DBOS.workflow(name='huge_fallback')
+async def _huge_fallback() -> list[str]:
+    result = await _huge_fallback_agent.run('continue', message_history=_huge_history())
+    return [
+        part.content
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CompactionPart) and part.content is not None
+    ]
+
+
 async def _run_twice(
     dbos: DBOS, workflow: Callable[[], Coroutine[object, object, list[str]]]
 ) -> tuple[list[str], list[str]]:
@@ -290,20 +439,20 @@ async def _run_twice(
     return first, [step for step in steps if '__capability__' in step]
 
 
-async def test_tiered_records_a_nested_summarizer_as_its_compact_strategy_step(dbos: DBOS) -> None:
+async def test_tiered_records_a_nested_summarizer_as_its_summarize_strategy_step(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _tiered)
 
     assert summaries == ['tier summary']
     assert _summary_calls == ['tier']
-    assert operations == ['nested_tiered__capability__tiers.compact_strategy']
+    assert operations == ['nested_tiered__capability__tiers.summarize_strategy']
 
 
-async def test_fallback_records_a_nested_summarizer_as_its_compact_strategy_step(dbos: DBOS) -> None:
+async def test_fallback_records_a_nested_summarizer_as_its_summarize_strategy_step(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _fallback)
 
     assert summaries == ['chain summary']
     assert _summary_calls == ['chain']
-    assert operations == ['nested_fallback__capability__chain.compact_strategy']
+    assert operations == ['nested_fallback__capability__chain.summarize_strategy']
 
 
 async def test_fallback_nested_in_tiered_records_under_the_outer_id(dbos: DBOS) -> None:
@@ -311,7 +460,7 @@ async def test_fallback_nested_in_tiered_records_under_the_outer_id(dbos: DBOS) 
 
     assert summaries == ['inner summary']
     assert _summary_calls == ['inner']
-    assert operations == ['nested_tiered_fallback__capability__tiers.compact_strategy']
+    assert operations == ['nested_tiered_fallback__capability__tiers.summarize_strategy']
 
 
 async def test_two_summarizer_tiers_keep_escalating(dbos: DBOS) -> None:
@@ -320,7 +469,7 @@ async def test_two_summarizer_tiers_keep_escalating(dbos: DBOS) -> None:
 
     assert summaries == ['strong summary']
     assert _summary_calls == ['cheap', 'strong']
-    assert operations == ['nested_two_tiers__capability__tiers.compact_strategy'] * 2
+    assert operations == ['nested_two_tiers__capability__tiers.summarize_strategy'] * 2
 
 
 async def test_direct_summarizer_keeps_its_summarize_step(dbos: DBOS) -> None:
@@ -335,6 +484,15 @@ async def test_anonymous_tiers_without_durable_operations_add_no_step(dbos: DBOS
     summaries, operations = await _run_twice(dbos, _cheap_tiers_only)
 
     assert summaries == []
+    assert operations == []
+
+
+async def test_declining_nested_summarizer_schedules_no_step(dbos: DBOS) -> None:
+    """When cutoff preparation declines in workflow code, no `summarize_strategy` step is scheduled."""
+    summaries, operations = await _run_twice(dbos, _declining_summarizer)
+
+    assert summaries == []
+    assert _summary_calls == []
     assert operations == []
 
 
@@ -356,7 +514,7 @@ async def test_fallback_matches_a_handled_class_that_cant_be_imported(dbos: DBOS
 
     assert summaries == ['next summary']
     assert _summary_calls == ['timeout', 'next']
-    assert operations == ['local_error_fallback__capability__chain.compact_strategy'] * 2
+    assert operations == ['local_error_fallback__capability__chain.summarize_strategy'] * 2
 
 
 async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBOS) -> None:
@@ -376,7 +534,7 @@ async def test_fallback_matches_an_exception_group_after_crossing_the_step(dbos:
 
     assert summaries == ['next summary']
     assert _summary_calls == ['group', 'group', 'next']
-    assert operations == ['group_error_fallback__capability__chain.compact_strategy'] * 2
+    assert operations == ['group_error_fallback__capability__chain.summarize_strategy'] * 2
 
 
 async def test_an_outer_fallback_moves_on_from_a_tier_that_raised(dbos: DBOS) -> None:
@@ -385,7 +543,7 @@ async def test_an_outer_fallback_moves_on_from_a_tier_that_raised(dbos: DBOS) ->
 
     assert summaries == ['backup summary']
     assert _summary_calls == ['tier', 'backup']
-    assert operations == ['fallback_around_tiered__capability__outer.compact_strategy'] * 2
+    assert operations == ['fallback_around_tiered__capability__outer.summarize_strategy'] * 2
 
 
 async def test_an_error_that_cant_be_rebuilt_falls_back_to_a_base_class(dbos: DBOS) -> None:
@@ -394,7 +552,16 @@ async def test_an_error_that_cant_be_rebuilt_falls_back_to_a_base_class(dbos: DB
 
     assert summaries == ['next summary']
     assert _summary_calls == ['odd', 'next']
-    assert operations == ['needs_args_fallback__capability__chain.compact_strategy'] * 2
+    assert operations == ['needs_args_fallback__capability__chain.summarize_strategy'] * 2
+
+
+async def test_non_summarizer_durable_strategy_uses_compact_strategy_step(dbos: DBOS) -> None:
+    """A non-`SummarizingCompaction` durable strategy keeps using `compact_strategy` with decline and fallback."""
+    summaries, operations = await _run_twice(dbos, _custom_durable_fallback)
+
+    assert summaries == ['winner custom']
+    assert _summary_calls == ['declined', 'failed', 'winner']
+    assert operations == ['custom_durable_fallback__capability__chain.compact_strategy'] * 3
 
 
 async def test_nested_summarizer_inherits_allowlisted_run_settings(dbos: DBOS) -> None:
@@ -409,6 +576,23 @@ async def test_nested_summarizer_inherits_allowlisted_run_settings(dbos: DBOS) -
         ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
         ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
     ]
+
+
+async def test_nested_summarizer_records_bounded_prompts_not_full_history(dbos: DBOS) -> None:
+    """A huge history is cut and chunked in workflow code; neither the retained tail nor attachments enter the step."""
+    whole_history_bytes = len(ModelMessagesTypeAdapter.dump_json(_huge_history()))
+    for workflow, expected_step in [
+        (_huge_tiered, 'huge_tiered__capability__tiers.summarize_strategy'),
+        (_huge_fallback, 'huge_fallback__capability__chain.summarize_strategy'),
+    ]:
+        _bounded_prompts.clear()
+        summaries, operations = await _run_twice(dbos, workflow)
+        assert summaries == [f'chunk {len(_bounded_prompts)} summary']
+        assert len(operations) == len(_bounded_prompts) >= 2
+        assert all(op == expected_step for op in operations)
+        assert all(_TAIL_SENTINEL not in prompt for prompt in _bounded_prompts)
+        assert all('B' * 500 not in prompt for prompt in _bounded_prompts)
+        assert sum(len(prompt) for prompt in _bounded_prompts) < whole_history_bytes // 2
 
 
 def test_a_failure_never_imports_a_recorded_class() -> None:
