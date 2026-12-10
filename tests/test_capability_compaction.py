@@ -3315,7 +3315,7 @@ async def test_a_request_for_a_capability_dropped_on_every_step_warns_once():
         async def before_model_request(
             self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            ctx.request_compaction(reason='threshold', handler=self.stranger)
+            ctx.request_compaction(reason='threshold', capability=self.stranger)
             return request_context
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
