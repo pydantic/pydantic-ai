@@ -899,8 +899,8 @@ def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-async def test_a_scoped_request_is_served_only_by_its_handler():
-    """Only the handler compacts, even after a capability ahead of it that would; the record names it."""
+async def test_a_scoped_request_is_served_only_by_its_capability():
+    """Only the scoped capability compacts, even after a capability ahead of it that would; the record names it."""
     asked: list[str] = []
     second = Ordered('second', asked)
 
@@ -1001,7 +1001,7 @@ async def test_merged_scoped_requests(
     assert {(handlers, fb) for _, handlers, fb in seen} == {(scope, fallback)}
 
 
-async def test_a_fallback_needs_a_handler():
+async def test_a_fallback_needs_a_capability():
     with pytest.raises(
         UserError, match='`fallback=True` only applies to a compaction request scoped to a `capability`'
     ):
@@ -3249,9 +3249,9 @@ async def test_an_unserved_compaction_requested_again_later_in_the_run_doesnt_wa
     assert len([warning for warning in caught if 'compact_history' in str(warning.message)]) == 1
 
 
-def test_stored_run_state_keeps_a_pending_request_for_any_capability_but_not_one_for_a_handler():
-    """A restarted run gets a pending request for any capability back. One for a handler isn't stored: its handlers
-    are live capabilities, and restored for any capability, one it was kept from could serve it."""
+def test_stored_run_state_keeps_an_unscoped_pending_request_but_not_a_scoped_one():
+    """A restarted run gets a pending request for any capability back. One scoped with `capability=` isn't stored: its
+    capabilities are live objects, and restored unscoped, one it was kept from could serve it."""
     adapter = pydantic.TypeAdapter(_agent_graph.GraphAgentState)
 
     def restored(requested: RequestedCompaction) -> RequestedCompaction | None:
