@@ -39,7 +39,8 @@ from douwebot_opencode_run import (
     Provider,
     run_with_fallback,
 )
-from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
+from pr_review_checks import AREA_LABELER, CHECKS, GENERAL, ReviewCheck, changed_files, select
+from review_areas import AREAS
 from run_pr_review_check import (
     Usage,
     build_prompt,
@@ -466,7 +467,7 @@ def exported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, 
     (tmp_path / 'workspace' / 'pr-head').mkdir(parents=True)
     stubs: dict[str, object] = {
         'changed_files': [],
-        'select': {'general': ['a.py']},
+        'select_checks': {'general': ['a.py']},
         'write_context': tmp_path,
         'build_prompt': '',
     }
@@ -1625,3 +1626,48 @@ def test_private_report_reaches_slack_escaped(monkeypatch: pytest.MonkeyPatch) -
     assert "&lt;https://x|y&gt; &lt;!channel&gt; &amp; '''done'''" in text
     assert '<' not in text and text.count('```') == 2
     assert len(text) < 3200
+
+
+def test_labeler_result_keeps_areas_and_no_findings_or_private_report(tmp_path: Path) -> None:
+    """The labeler reports areas only: a finding or a private report it adds goes nowhere."""
+    answer = json.loads(_result('a.py'))
+    answer |= {'areas': [{'area': 'pax', 'evidence': 'Edits Pax.'}], 'private_report': 'pre-existing issue'}
+    result, private_report = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert (result.findings, result.dropped, private_report) == ([], {}, '')
+    assert [(claim.area, claim.evidence) for claim in result.areas] == [('pax', 'Edits Pax.')]
+
+
+def test_other_checks_drop_areas(tmp_path: Path) -> None:
+    """Only the labeler's areas leave the job."""
+    answer = json.loads(_result()) | {'areas': [{'area': 'pax', 'evidence': 'x'}]}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert result.areas == []
+
+
+def test_odd_areas_never_invalidate_an_answer(tmp_path: Path) -> None:
+    """Every check's answer carries `areas`, so a made-up id or a long list must not reject a security check's answer."""
+    junk = [{'area': 'x' * 500, 'evidence': 'y'}] * 100
+    answer = json.loads(_result()) | {'areas': junk}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert (result.outcome, result.areas) == ('COMPLETE', [])
+
+
+def test_labeler_keeps_only_known_areas(tmp_path: Path) -> None:
+    """The labeler drops ids outside the table rather than failing its answer."""
+    claims = [{'area': 'x' * 500, 'evidence': 'y'}, {'area': 'pax', 'evidence': 'Edits Pax.'}]
+    answer = json.loads(_result('a.py')) | {'areas': claims}
+    result, _ = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert [claim.area for claim in result.areas] == ['pax']
+
+
+def test_labeler_prompt_lists_every_area() -> None:
+    """The prompt carries the area table, so the model can only pick ids the publisher accepts."""
+    workspace = Path(__file__).parents[2]
+    context = workspace / '.github' / '.pr-review-checks' / 'area-labeler'
+    prompt = build_prompt(AREA_LABELER, context, workspace, pr_number=1, repository='o/r', cli='opencode')
+    assert all(f'`{area.id}`' in prompt for area in AREAS)
+    assert '{areas}' not in prompt

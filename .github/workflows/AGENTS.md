@@ -463,7 +463,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   also reviews `THREAT_MODEL.md`, every `AGENTS.md` and `CLAUDE.md`, every file under an
   `agent_docs/`, `.agents/`, `.claude/` or `.opencode/` directory, and a file renamed from one, even
   when another check owns them. These are the instruction layer the review job strips from the
-  head. A change only to the documentation `is_content` lists selects nothing and passes. Files
+  head. A change only to the documentation `is_content` lists selects no security check and passes, but still gets the `area-labeler`. Files
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
 - Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
@@ -520,6 +520,22 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   an `INCOMPLETE` check, or a check without a result fails the status. `medium` findings do not.
   The artifact service can list a finalized upload seconds late, so when every review job
   succeeded and a result is still missing, `publish` waits 30 s and downloads the results once more.
+- The `area-labeler` check runs on every head with a changed file, content-only changes included, and
+  claims the review areas the pull request touches. `review_areas.py` is the one table of the 14 areas, with
+  their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
+  `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
+  report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
+  `area-review:<id>` for each, and adds each area the changed paths, or a renamed file's previous path, put in
+  the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
+  alone, and a label that a `User` with write access removed is not added again, because that removal is a
+  maintainer's decision. Each new label and its evidence line go in the review comment, which the new label
+  alone is enough to post. A labeler run that failed (no result) leaves only the floor labels. An INCOMPLETE
+  run's claims still count, since over-claiming is preferred and a maintainer's removal is the waiver. The
+  labeler never fails the status or the publish: a label API error is logged, and a review that only adds labels
+  is posted on a best-effort basis. Model text is untrusted data, so evidence is length-limited, flattened to
+  one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
+  label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
+  creates the 14 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
