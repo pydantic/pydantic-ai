@@ -2,9 +2,6 @@
 
 from collections.abc import Callable
 
-from pydantic import JsonValue
-
-from pydantic_ai_pax.config.model_references import plugin_model_references
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -22,15 +19,6 @@ def display_label_problem(text: str) -> str | None:
         if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in text)
         else None
     )
-
-
-def plugin_model_pins(plugin_id: str, settings: JsonValue, *, model: str) -> list[str]:
-    """Explicit summary and delegate model selections to repair before an ID moves."""
-    return [
-        terminal_text(f'{plugin_id}.{path}', keep='')
-        for path, target in plugin_model_references(settings).items()
-        if target == model
-    ]
 
 
 def model_id_problem(

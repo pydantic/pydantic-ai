@@ -355,7 +355,9 @@ class ModelMenu:
         model = self.model_for(item.value)
         if model is None:
             return ''
-        overrides = self.context.store.model_settings(model.name)
+        overrides: dict[str, JsonValue] = {
+            key: value for key, value in self.context.store.model_settings(model.name).items() if key != 'display_name'
+        }
         window = saved_context_window(self.context.store, model.name) or model.context_window
         lines = [
             model.label,
@@ -782,7 +784,7 @@ def model_settings_summary(*, store: SettingsStore, model: str, settings_as: str
     values = {**model_defaults(model=settings_as or model, saved=saved), **chosen_codex_speed(saved)}
     # Never empty: every model has at least Pax's prompt caching default.
     lines = [model_label(store, model), '', 'Configured settings:']
-    lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in values.items())
+    lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in values.items() if key != 'display_name')
     return '\n'.join(lines)
 
 

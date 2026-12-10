@@ -50,6 +50,11 @@ def plugin_model_references(settings: JsonValue) -> dict[str, str]:
     return models
 
 
+def plugin_model_pins(plugin_id: str, settings: JsonValue, *, model: str) -> list[str]:
+    """Explicit summary and delegate model selections to repair before an ID moves."""
+    return [f'{plugin_id}.{path}' for path, target in plugin_model_references(settings).items() if target == model]
+
+
 def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonValue] = ()) -> set[str]:
     """Live model selections in preferences and known plugin settings, excluding historical identities."""
     models = {value for key in MODEL_REFERENCES[:-1] if isinstance(value := values.get(key), str)}

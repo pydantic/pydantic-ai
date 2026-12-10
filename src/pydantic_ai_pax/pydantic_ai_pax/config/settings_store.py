@@ -18,7 +18,7 @@ from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
 from pydantic_ai_pax.config.model_references import (
     MODEL_REFERENCES,
     model_references,
-    plugin_model_references,
+    plugin_model_pins,
     renamed_members,
     renamed_references,
 )
@@ -711,10 +711,9 @@ def _rename_stored_model_references(connection: sqlite3.Connection, *, old: str,
 def _check_model_plugin_pins(connection: sqlite3.Connection, *, model: str) -> None:
     """Refuse known plugin references before changing any row, rechecked under the rename transaction."""
     pins = [
-        f'{plugin_id}.{path}'
+        pin
         for plugin_id, declaration in connection.execute('SELECT id, declaration FROM plugins')
-        for path, target in plugin_model_references(_saved_declaration(declaration).get('settings')).items()
-        if target == model
+        for pin in plugin_model_pins(plugin_id, _saved_declaration(declaration).get('settings'), model=model)
     ]
     if pins:
         raise ValueError(

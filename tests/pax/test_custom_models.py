@@ -17,7 +17,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
-from pydantic_ai_pax.config.model_references import model_references, renamed_references
+from pydantic_ai_pax.config.model_references import model_references, plugin_model_pins, renamed_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -27,7 +27,6 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.model_identity import (
     display_label_problem,
     model_label,
-    plugin_model_pins,
 )
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
@@ -942,3 +941,17 @@ def test_add_model_defaults_to_a_provider_and_catalog_model(tmp_path: Path) -> N
     empty = empty_menu.build().highlighted
     assert empty is not None
     assert empty.label == 'Custom model...'
+
+
+def test_display_label_is_not_a_request_setting_in_previews(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:custom', settings={'display_name': 'Work', 'temperature': 0.5})
+    menu = model_menu.ModelMenu(context)
+    item = next(item for item in menu.items() if item.value == 'openai:custom')
+    details = menu.details(item)
+    summary = model_menu.model_settings_summary(store=context.store, model='openai:custom')
+    assert 'Work (openai:custom)' in summary
+    assert 'temperature=0.5' in details
+    assert 'Temperature: 0.5' in summary
+    assert 'display_name=' not in details
+    assert 'Display Name:' not in summary
