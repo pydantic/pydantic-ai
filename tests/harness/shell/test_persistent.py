@@ -384,7 +384,7 @@ class TestShellTool:
             await wait_for_exit(finished[2].pid)
 
     async def test_event_result_and_metadata_share_one_status_read(self, tmp_path: Path) -> None:
-        """A command exiting after the final status read does not make the result or metadata disagree with the event."""
+        """A command exiting after the final status read keeps the event, result, and metadata in agreement."""
         release = tmp_path / 'release.pipe'
         os.mkfifo(release)
         recorder = Recorder()
