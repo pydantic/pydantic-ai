@@ -80,7 +80,7 @@ _OBSERVED: dict[str, list[str]] = {}
 class _Script(Protocol):
     """What the suite runs for a case: the tool calls its model makes, and what they run against.
 
-    S1 makes the public counterpart; until then a subclass supplies these from its own cases.
+    A later release makes the public counterpart; until then a subclass supplies these from its own cases.
     """
 
     @property
@@ -103,27 +103,8 @@ class _Script(Protocol):
         ...
 
 
-class _ScenarioScript(Protocol):
+class _ScenarioScript(_Script, Protocol):
     """What the suite runs for a scenario: a case's script, and what a correct run observes."""
-
-    @property
-    def made(self) -> Sequence[_ToolCall]:
-        """The tool calls the suite's model makes, one per response, before it answers."""
-        ...
-
-    @property
-    def follow_ups(self) -> int:
-        """How many more model requests the calls' results cause in all, such as a background call's later result."""
-        ...
-
-    @property
-    def model_profile(self) -> ModelProfile | None:
-        """The profile of the suite's model, for a capability that reads it, such as the image types a model accepts."""
-        ...
-
-    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
-        """The capabilities and toolsets the calls run against, built offline in `directory`."""
-        ...
 
     @property
     def observed(self) -> Sequence[str]:
@@ -297,7 +278,8 @@ class DurableEngineSuite:
     def expected_units(self, name: str) -> Sequence[str] | None:
         """The units a run of the case `name` records besides its model requests, in order, to pin their names.
 
-        `None`, the default, leaves them unpinned. Pinning needs `model_request_unit` too.
+        `None`, the default, leaves them unpinned. Pinning them needs `model_request_unit` as well: a case this pins
+        fails while `model_request_unit` returns `None` for it.
         """
         return None
 
@@ -404,19 +386,32 @@ class DurableEngineSuite:
         if observed is not None and tuple(run.observed) != observed:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')
         expected = self.expected_units(name)
-        if expected is not None and (model_request := self.model_request_unit(name)) is not None:
-            requests = run.units.count(model_request)
-            if requests != len(script.made) + script.follow_ups + 1:
-                breaks.append(
-                    f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
-                    'one to answer'
-                )
-            recorded = tuple(unit for unit in run.units if unit != model_request)
-            if recorded != tuple(expected):
-                breaks.append(
-                    f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
-                    'earlier release recovers by: change it only with a compatibility note'
-                )
+        if expected is not None:
+            breaks += self._unit_breaks(name, script, run, expected)
+        return breaks
+
+    def _unit_breaks(self, name: str, script: _Script, run: EngineRun, expected: Sequence[str]) -> list[str]:
+        """How the first run's units break the pin of `expected_units`: one model request per response, and the rest."""
+        model_request = self.model_request_unit(name)
+        if model_request is None:
+            pytest.fail(
+                f'`expected_units` pins {name!r}, but `model_request_unit` returns `None`, so the suite cannot tell '
+                'the model requests from the units it pins',
+                pytrace=False,
+            )
+        breaks: list[str] = []
+        requests = run.units.count(model_request)
+        if requests != len(script.made) + script.follow_ups + 1:
+            breaks.append(
+                f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
+                'one to answer'
+            )
+        recorded = tuple(unit for unit in run.units if unit != model_request)
+        if recorded != tuple(expected):
+            breaks.append(
+                f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
+                'earlier release recovers by: change it only with a compatibility note'
+            )
         return breaks
 
     async def _recovery_breaks(

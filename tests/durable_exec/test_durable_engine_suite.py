@@ -312,6 +312,21 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
     ]
 
 
+async def test_pinned_units_need_the_model_request_unit(tmp_path: Path) -> None:
+    """A suite that pins a case's units but not its model request unit fails, rather than pinning nothing.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('tool',)
+
+    suite = _suite(cases={'case': _Script()}, expected_units=expected_units)
+    run = EngineRun('', ANSWER, ['model', 'tool', 'model'])
+    with pytest.raises(pytest.fail.Exception, match="`expected_units` pins 'case', but `model_request_unit` returns"):
+        await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
+
+
 async def test_the_first_run_must_observe_what_a_scenario_expects(tmp_path: Path) -> None:
     """A scenario's run, which its recorder watches, must observe what the scenario expects; its request is counted.
 
