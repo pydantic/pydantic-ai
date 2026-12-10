@@ -1952,9 +1952,13 @@ class _ToolArgsDataclassEntry:
     a: int
 
 
-def _raise_missing_argument(ctx: RunContext[Any], x: int, **_: Any) -> None:
-    # A hand-built error, as an args validator using `validate_call` might raise for a missing argument.
-    raise ValidationError.from_exception_data('args', [{'type': 'missing_argument', 'loc': ('y',), 'input': {}}])
+def _raise_missing(error_type: str) -> Callable[..., None]:
+    # A hand-built error, as an args validator using `validate_call` might raise for a missing argument: a tool's own
+    # schema reports a missing key as `missing`, so only a validator produces these types.
+    def validator(ctx: RunContext[Any], x: int, **_: Any) -> None:
+        raise ValidationError.from_exception_data('args', [{'type': error_type, 'loc': ('y',), 'input': {}}])
+
+    return validator
 
 
 def _raise_extra_key_without_location(ctx: RunContext[Any], x: int, **_: Any) -> None:
@@ -2012,12 +2016,15 @@ _UNKNOWN_KEYS = 'pydantic_ai.tool.validation_failure.unknown_keys'
             {_KIND: 'unknown_keys_only'},
             id='args-validator-unknown-key-without-location',
         ),
-        pytest.param(
-            {'x': 1},
-            True,
-            _raise_missing_argument,
-            {_KIND: 'missing_required_only'},
-            id='args-validator-missing-argument',
+        *(
+            pytest.param(
+                {'x': 1},
+                True,
+                _raise_missing(error_type),
+                {_KIND: 'missing_required_only'},
+                id=f'args-validator-{error_type}',
+            )
+            for error_type in ('missing_argument', 'missing_keyword_only_argument', 'missing_positional_only_argument')
         ),
         pytest.param({'x': 'not-an-int'}, True, None, {_KIND: 'type_mismatch_only'}, id='type-mismatch'),
         pytest.param({}, True, None, {_KIND: 'missing_required_only'}, id='missing-required'),
