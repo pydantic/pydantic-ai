@@ -224,8 +224,8 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
                 'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
                 'dbos_parallel.workspace_create_token',
                 'dbos_parallel__capability__workspace.call',
-                'DBOS.patch-pydantic_ai:concurrent_units',
                 'DBOS.patch-pydantic_ai:child_workflow_usage',
+                'DBOS.patch-pydantic_ai:concurrent_units',
                 'dbos_parallel__model.request',
                 'dbos_parallel__concurrent_unit',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
@@ -507,7 +507,8 @@ async def test_dbos_background_calls_in_a_workspace_run_get_one_unit_each(dbos: 
     seen_by_model.clear()
     provider.reset()
     workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id):
+    # `ctx.in_flight` is unavailable on DBOS, so the background calls run in the foreground, still each in a unit.
+    with SetWorkflowID(workflow_id), pytest.warns(UserWarning, match=r'runs .noter. in the foreground'):
         assert await background_unit_workflow() == 'done'
     assert sorted(body_runs) == ['a', 'b', 'c']
     units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
@@ -576,6 +577,7 @@ async def test_dbos_recovery_after_a_crash_in_ensure_finds_the_environment_it_cr
             'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
             'dbos_token.workspace_create_token',
             'dbos_token__capability__workspace.call',
+            'DBOS.patch-pydantic_ai:concurrent_units',
             'dbos_token__model.request',
         ]
     )
