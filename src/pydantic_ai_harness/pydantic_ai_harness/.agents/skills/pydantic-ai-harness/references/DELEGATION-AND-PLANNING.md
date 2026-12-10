@@ -279,8 +279,9 @@ orchestrator = Agent(
   Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
   `DelegationTaskEvent(event=...)`.
 - Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
-  it before ending (a `DeferredToolRequests` pause too); a top-level run of an app-bound owner only lists it as
-  `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
+  it before ending (a `DeferredToolRequests` pause too), and an output tool call made while they run doesn't end
+  the run: it's refused with a free retry until their reports arrive. A top-level run of an app-bound owner only
+  lists it as `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,

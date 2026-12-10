@@ -237,7 +237,7 @@ export EXA_API_KEY=...
 
 Plugins are Python code that runs as you, so only install ones you trust.
 
-To write your own, read the [plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md).
+To write your own, read the [plugin authoring guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md).
 Or ask Pax: it has a guide to its own plugin API, so you can ask it to "make a plugin
 that adds a `/standup` command".
 
@@ -517,8 +517,9 @@ closes; it stays saved, so click it to pick it up again. See
 ## Pax in your own code
 
 - `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
-  [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, with the agent and deps a
+  factory function returns, or with an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`);
+  add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
@@ -588,6 +589,8 @@ covers everything in detail:
 - [Plugins and integrations](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#plugins-and-integrations):
   MCP, notifications, herdr, Agent of Empires, and telemetry
 - [The plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md):
+  installing, managing, and the built-in plugins
+- [Writing plugins](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md):
   every plugin method, event, and rule
 
 The screenshots are real Pax sessions. Every shot but the hero at the top uses a scripted model

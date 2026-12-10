@@ -4340,7 +4340,9 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
 
     Carrying more fields by default must not require subclasses to be updated: the fields the
     subclass includes (including its own extra ones) are available, and the ones it leaves out
-    raise the error that points at `serialize_run_context`.
+    (here `prompt`, `conversation_id` and `instrumentation_version`) raise the error that points at
+    `serialize_run_context`. `trace_include_content` is the exception: when it isn't carried it defaults
+    to `False`, so the activity records no content rather than raising.
     """
     ctx = RunContext(
         deps=None,
@@ -4378,6 +4380,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
     with pytest.raises(UserError, match="'capabilities' is not available"):
         _ = reconstructed._deferred_capability_ids  # pyright: ignore[reportPrivateUsage]
     assert reconstructed.__dict__['custom'] == 'from-subclass'
+    assert reconstructed.trace_include_content is False
     for name in ('prompt', 'conversation_id', 'instrumentation_version'):
         with pytest.raises(UserError, match=f'{name!r} is not available on {LegacyFieldsRunContext.__name__!r}'):
             getattr(reconstructed, name)
@@ -4387,6 +4390,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
     assert sorted(field.name for field in fields(copied)) == snapshot(
         [
             '_anchored_evidence',
+            '_answered_by',
             '_compaction_requests',
             '_dispatched_tool_name',
             '_durable_operations',
@@ -4406,6 +4410,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             'run_id',
             'tool_manager',
             'tool_name',
+            'trace_include_content',
             'usage',
             'usage_limits',
             'workspace',

@@ -289,6 +289,7 @@ with workflow.unsafe.imports_passed_through():
         preamble_text_before_output_tool,
         run_and_stream,
     )
+    from ..queued_output import output_outcomes, queued_output_agent, streamed_output, streamed_queued_output_agent
     from ..streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
@@ -5250,6 +5251,144 @@ async def test_durability_run_stream_gives_a_deferred_call_to_handlers_behind_a_
         monkeypatch.setattr(TemporalDurability, '_hands_streamed_deferred_calls_to_handlers', ungated)
         replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
         assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+_queued_output_agent = queued_output_agent(
+    'durability_queued_output_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class QueuedOutputWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await output_outcomes(_queued_output_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_refuses_an_output_with_queued_content_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker refuses an output tool call made while content is queued.
+
+    A history recorded before accepted that output, and the end-of-run drain sent the content in another model
+    request. That's the same activities with a different request, which Temporal doesn't check, so the gate is what
+    keeps such a history replaying as it ran. Faking `workflow.patched` off for this patch stands in for the code
+    before the upgrade, which never called it. Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:refuse_output_while_pending' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[QueuedOutputWorkflow],
+        plugins=[AgentPlugin(_queued_output_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            QueuedOutputWorkflow.run,
+            id=f'{QueuedOutputWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == (['retried', 'success'] if patched else ['success', 'success'])
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    model_request = 'agent__durability_queued_output_agent__model_request'
+    tool_call = 'agent__durability_queued_output_agent__toolset__<agent>__call_tool'
+    assert scheduled_activity_types(history) == [model_request, tool_call, model_request]
+
+    replay = await Replayer(
+        workflows=[QueuedOutputWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+_streamed_queued_output_agent = streamed_queued_output_agent(
+    'durability_streamed_queued_output_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class StreamedQueuedOutputWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return await streamed_output(_streamed_queued_output_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_run_stream_refuses_a_streamed_output_with_queued_content_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker has `run_stream()` refuse an output tool call streamed while content is queued.
+
+    A history recorded before committed that output when it streamed in, so it replays that way. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it.
+    Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:refuse_output_while_pending' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StreamedQueuedOutputWorkflow],
+        plugins=[AgentPlugin(_streamed_queued_output_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StreamedQueuedOutputWorkflow.run,
+            id=f'{StreamedQueuedOutputWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ('second' if patched else 'first')
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    activities = scheduled_activity_types(history)
+    if patched:
+        assert activities == snapshot(
+            [
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+                'agent__durability_streamed_queued_output_agent__toolset__<agent>__call_tool',
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+            ]
+        )
+    else:
+        assert activities == snapshot(
+            [
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+                'agent__durability_streamed_queued_output_agent__toolset__<agent>__call_tool',
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+            ]
+        )
+
+    replay = await Replayer(
+        workflows=[StreamedQueuedOutputWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_durability_refuses_an_output_with_queued_content_outside_a_workflow() -> None:
+    """Outside a workflow nothing was recorded, so the output is refused without asking `workflow.patched`."""
+    assert await output_outcomes(_queued_output_agent) == ['retried', 'success']
+
+
+async def test_durability_run_stream_refuses_a_streamed_output_with_queued_content_outside_a_workflow() -> None:
+    """Outside a workflow, `run_stream()` refuses the streamed output without asking `workflow.patched`."""
+    assert await streamed_output(_streamed_queued_output_agent) == 'second'
 
 
 _run_stream_events_durable_agent = Agent(

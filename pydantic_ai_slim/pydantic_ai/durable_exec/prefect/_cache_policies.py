@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
+from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BaseToolCallPart,
@@ -278,6 +279,9 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     unset: set[str] = set()
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         unset.add('ui_visibility')
+    if isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
+        unset.add('destination')
     if isinstance(obj, ToolReturnPart) and not obj.attachments:
         unset.add('attachments')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
