@@ -1519,7 +1519,7 @@ class PluginHost(Generic[DepsT]):
         Never save a secret: keep it in `/keys` and save a `KeyReference` naming it. A host built
         outside the loader keeps the change for this load only. Raises `ValueError`, saving nothing,
         when the dump is not a JSON object that validates back into the model, as `host.settings`
-        will need on the next load.
+        will need on the next load, or when the `requires` function given to `host.settings` returns a bad tag for it.
         """
         try:
             saved = _SAVED_SETTINGS.validate_python(settings.model_dump(mode='json', by_alias=True))
