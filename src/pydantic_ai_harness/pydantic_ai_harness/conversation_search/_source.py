@@ -31,6 +31,7 @@ from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from pydantic_ai.messages import (
+    CompactionPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -268,9 +269,9 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
 def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """*messages* without what compaction wrote into them, which is never indexed.
 
-    That is the summary `SummarizingCompaction` marks as its own, the notice and current state `ResetCompaction`
-    leaves, and any strategy's receipt: each compaction writes a new one in place of the last. A `CompactionPart` an
-    application wrote itself stays searchable. In a history saved before `SummarizingCompaction` wrote one, the
+    That is the summary `SummarizingCompaction` marks as its own, a truncation's note, the notice and current state
+    `ResetCompaction` leaves, and any strategy's receipt: each compaction writes a new one in place of the last. A
+    summary an application wrote itself stays searchable. In a history saved before `SummarizingCompaction` wrote one, the
     summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts are removed, since continuing a history
     merges their requests with the real turns next to them; a request left with nothing else is dropped.
     """
@@ -286,7 +287,9 @@ def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[Model
 
 
 def _is_compaction_artifact(part: ModelRequestPart) -> bool:
-    return is_summary_part(part) or _is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
+    if isinstance(part, CompactionPart):
+        return part.kind == 'truncation' or is_summary_part(part)
+    return _is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
 
 
 def _is_legacy_summary(part: ModelRequestPart) -> bool:
