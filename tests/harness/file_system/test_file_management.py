@@ -15,7 +15,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
     DEFAULT_TOOL_NAMES,
     FILE_MANAGEMENT_TOOL_NAMES,
@@ -598,6 +598,17 @@ class TestCreateParents:
         assert (root / 'out' / 'charts' / 'sales.csv').read_text() == 'week,sales\n'
         assert (root / 'copies' / 'deep' / 'a.txt').read_text() == 'alpha\n'
         assert (root / 'moved' / 'b.txt').read_text() == 'beta\n'
+
+    async def test_a_missing_filesystem_root_ends_the_parent_walk(self, root: Path) -> None:
+        class Vanished(LocalWorkspaceBackend):
+            """Finds nothing at any path, up to the filesystem root, as when a drive goes away."""
+
+            async def stat(self, path: str) -> FileEntry:
+                raise FileNotFoundError(path)
+
+        with pytest.raises(ModelRetry, match='No parent directory of the path exists'):
+            await _toolset(root, create_parents=True).write_file('out/new.txt', 'x\n', workspace=Vanished(root))
+        assert not (root / 'out').exists()
 
     @pytest.mark.parametrize(
         ('path', 'message', 'created'),

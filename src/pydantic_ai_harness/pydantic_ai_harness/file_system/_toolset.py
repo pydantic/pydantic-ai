@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
+from typing import Concatenate, Literal, ParamSpec, TypeVar
 
 import anyio
 import anyio.to_thread
@@ -558,17 +558,22 @@ async def missing_parents(scope: _Scope, resolved: str) -> tuple[FileEntry, list
     """The nearest existing ancestor of `resolved`, and the missing directories below it, innermost first.
 
     The one walk deciding which directories `create_parents` makes, both for creating them and for what
-    `Permissions` asks about.
+    `Permissions` asks about, which it reaches through `parents_to_create` and
+    `FileSystemToolset._parents_to_create`.
     """
     missing: list[str] = []
     current = scope.paths.dirname(resolved)
-    # The filesystem root always exists, so the walk ends.
     while True:
         try:
             return await scope.workspace.stat(current), missing
         except (FileNotFoundError, NotADirectoryError):
             missing.append(current)
-            current = scope.paths.dirname(current)
+            # A root is its own parent, and may be missing too, such as a Windows drive that went away.
+            if (parent := scope.paths.dirname(current)) == current:
+                raise FileNotFoundError(
+                    'No parent directory of the path exists, up to the filesystem root; the workspace may be gone.'
+                ) from None
+            current = parent
 
 
 def root_spelling(root_dir: Path | None) -> str | None:
@@ -2774,9 +2779,13 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         return result.stdout.removesuffix('\n')
 
 
-async def parents_to_create(file_system: FileSystemToolset[Any], workspace: WorkspaceBackend, path: str) -> list[str]:
+async def parents_to_create(
+    file_system: FileSystemToolset[AgentDepsT], workspace: WorkspaceBackend, path: str
+) -> list[str]:
     """The missing parents a write to `path` through `file_system` would create, relative to its root, outermost first.
 
     For `Permissions`, which asks about them with the write; see `FileSystemToolset._parents_to_create`.
     """
+    # The method stays private because `FileSystemToolset` is public API and only `Permissions` needs this answer;
+    # this function in the private `_toolset` module is its one way in, without widening the toolset's API.
     return await file_system._parents_to_create(workspace, path)  # pyright: ignore[reportPrivateUsage]
