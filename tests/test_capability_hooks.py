@@ -1762,6 +1762,41 @@ class TestStreamingHooks:
             )
         )
 
+    async def test_interrupted_text_response_is_not_taken_as_output_when_resumed(self):
+        """A resumed run doesn't take a cut-off text response as its output: it asks the model again.
+
+        With no prompt, no instructions and no tool call to close out, the request after the unchecked text is empty,
+        so the model sees the conversation end on that text.
+        """
+        requests_seen: list[list[ModelMessage]] = []
+
+        async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'A partial ans'
+            raise RuntimeError('stream broke')
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests_seen.append(messages)
+            return ModelResponse(parts=[TextPart('A complete answer.')])
+
+        agent = Agent(FunctionModel(model_function, stream_function=stream_function))
+
+        with capture_run_messages() as messages:
+            with pytest.raises(RuntimeError, match='stream broke'):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()  # pragma: no cover
+
+        assert isinstance(messages[-1], ModelResponse)
+        assert messages[-1].state == 'interrupted'
+
+        result = await agent.run(message_history=messages)
+        assert result.output == 'A complete answer.'
+        [sent] = requests_seen
+        cut_off, after = sent[-2:]
+        assert isinstance(cut_off, ModelResponse)
+        assert (cut_off.state, cut_off.parts) == ('interrupted', [TextPart('A partial ans')])
+        assert isinstance(after, ModelRequest)
+        assert after.parts == []
+
 
 class TestWrapRunEventStream:
     """Tests for the wrap_run_event_stream hook."""
