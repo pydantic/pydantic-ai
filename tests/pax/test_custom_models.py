@@ -143,7 +143,7 @@ def test_model_id_collision_never_overwrites(tmp_path: Path, occupied: str) -> N
 def test_in_flight_provider_id_change_is_refused(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
-    context.running = lambda: True
+    context.running_models = lambda: ['openai:old']
     source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
     rows = {row.key: row for row in source.rows()}
     assert 'running turn finishes' in source.apply(rows['model_id'], 'new')
@@ -228,7 +228,7 @@ def test_live_model_references_and_project_pins(tmp_path: Path, running: bool) -
     other = CommandContext(settings=context.store.load(), store=context.store, apply_setting=lambda key, settings: None)
     other.set_setting(['model', 'openai:old'])
     other.project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', overrides={'model': 'openai:old'})
-    other.running = lambda: running
+    other.running_models = lambda: ['openai:old'] if running else []
     context.model_contexts = lambda: [other]
     source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
     row = next(row for row in source.rows() if row.key == 'model_id')
@@ -410,3 +410,23 @@ def test_project_plugin_pin_is_a_visible_refusal(tmp_path: Path) -> None:
 )
 def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(plugin_id: str, settings: JsonValue) -> None:
     assert plugin_model_pins(plugin_id, settings, model='openai:old') == []
+
+
+def test_running_turn_allows_unrelated_identity_edits_and_keeps_captured_ids(tmp_path: Path) -> None:
+    from pydantic_ai_pax.runtime.session_runtime import _turn_model_ids  # pyright: ignore[reportPrivateUsage]
+
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='fallback', models=['openai:active', 'openai:backup'])
+    context.set_setting(['model', 'chain:fallback'])
+    captured = _turn_model_ids(context, 'chain:fallback')
+    assert set(captured) == {'chain:fallback', 'openai:active', 'openai:backup'}
+    context.running_models = lambda: captured
+    context.store.add_model(name='openai:unrelated')
+    context.rename_model('openai:unrelated', 'openai:renamed')
+    assert 'openai:renamed' in context.store.models()
+    context.set_setting(['model', 'openai:next'])
+    context.store.save_chain(name='fallback', models=['openai:next'])
+    with pytest.raises(ValueError, match='running turn finishes'):
+        context.rename_model('openai:backup', 'openai:renamed-backup')
+    assert context.store.chains() == {'fallback': ['openai:next']}
+    assert 'openai:renamed-backup' not in context.store.models()

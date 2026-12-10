@@ -56,8 +56,8 @@ class CommandContext:
     """
     model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
     """Other live contexts sharing this model store, read when a provider ID changes."""
-    running: Callable[[], bool] = lambda: False
-    """Whether a turn still uses this session's model identity."""
+    running_models: Callable[[], Collection[str]] = lambda: ()
+    """Model identities captured by this session's current turn, including fallback members."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
@@ -227,7 +227,7 @@ class CommandContext:
             updates: list[tuple[CommandContext, dict[str, JsonValue], Settings]] = []
             for context in contexts:
                 changed, settings = _renamed_model_settings(context, old=old, new=new)
-                if (context is self or changed) and context.running():
+                if old in context.running_models():
                     raise ValueError('Wait until the running turn finishes before changing the provider model ID.')
                 updates.append((context, changed, settings))
                 if renamed_references(context.project.overrides, old=old, new=new):
