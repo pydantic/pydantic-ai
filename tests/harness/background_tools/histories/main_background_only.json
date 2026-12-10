@@ -25,7 +25,7 @@
         },
         "workflowTaskTimeout": "10s",
         "originalExecutionRunId": "01a25295-08cc-74e6-997d-ecf386b85423",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "firstExecutionRunId": "01a25295-08cc-74e6-997d-ecf386b85423",
         "attempt": 1,
         "firstWorkflowTaskBackoff": "0s",
@@ -54,7 +54,7 @@
       "taskId": "1048593",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "2",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "133c9978-0f80-45ac-b60d-9dbb1721bc56",
         "historySizeBytes": "288",
         "workerVersion": {
@@ -70,7 +70,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "2",
         "startedEventId": "3",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "c2f8d3e73e762d2f47817bf042341eb8"
         },
@@ -201,7 +201,7 @@
       "taskId": "1048606",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "7",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "17f896a6-78b5-4b21-97c9-2c3702669c25",
         "attempt": 1,
         "workerVersion": {
@@ -227,7 +227,7 @@
         },
         "scheduledEventId": "7",
         "startedEventId": "8",
-        "identity": "3354@runnervm5g69j"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -237,7 +237,7 @@
       "taskId": "1048608",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "3354@runnervm5g69j-5f4216b3aae5444fa0234733018e7e2a",
+          "name": "record-durable-histories-5f4216b3aae5444fa0234733018e7e2a",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "record-main"
         },
@@ -252,7 +252,7 @@
       "taskId": "1048612",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "10",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "05eb4a64-e953-4839-b9f8-46327f57f5b3",
         "historySizeBytes": "6271",
         "workerVersion": {
@@ -268,7 +268,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "10",
         "startedEventId": "11",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "c2f8d3e73e762d2f47817bf042341eb8"
         },
@@ -415,7 +415,7 @@
       "taskId": "1048625",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "14",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "28f5e9bc-c202-436a-b396-179d1ac4913e",
         "attempt": 1,
         "workerVersion": {
@@ -441,7 +441,7 @@
         },
         "scheduledEventId": "14",
         "startedEventId": "15",
-        "identity": "3354@runnervm5g69j"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -451,7 +451,7 @@
       "taskId": "1048627",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "3354@runnervm5g69j-5f4216b3aae5444fa0234733018e7e2a",
+          "name": "record-durable-histories-5f4216b3aae5444fa0234733018e7e2a",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "record-main"
         },
@@ -466,7 +466,7 @@
       "taskId": "1048631",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "17",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "b0dbe1bc-fe13-4abd-b82e-5568aa5d575e",
         "historySizeBytes": "16386",
         "workerVersion": {
@@ -482,7 +482,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "17",
         "startedEventId": "18",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "c2f8d3e73e762d2f47817bf042341eb8"
         },
@@ -497,7 +497,7 @@
       "taskId": "1048637",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "13",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "78f6b47d-c7d6-4288-991d-76ce77562c45",
         "attempt": 1,
         "workerVersion": {
@@ -523,7 +523,7 @@
         },
         "scheduledEventId": "13",
         "startedEventId": "20",
-        "identity": "3354@runnervm5g69j"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -533,7 +533,7 @@
       "taskId": "1048639",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "3354@runnervm5g69j-5f4216b3aae5444fa0234733018e7e2a",
+          "name": "record-durable-histories-5f4216b3aae5444fa0234733018e7e2a",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "record-main"
         },
@@ -548,7 +548,7 @@
       "taskId": "1048643",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "22",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "7e486d38-9f3a-41f0-b961-5941e5ca3c99",
         "historySizeBytes": "16958",
         "workerVersion": {
@@ -564,7 +564,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "22",
         "startedEventId": "23",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "c2f8d3e73e762d2f47817bf042341eb8"
         },
@@ -645,7 +645,7 @@
       "taskId": "1048653",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "25",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "6b141b21-a8f7-4e26-beca-02ea4f2b96aa",
         "attempt": 1,
         "workerVersion": {
@@ -671,7 +671,7 @@
         },
         "scheduledEventId": "25",
         "startedEventId": "26",
-        "identity": "3354@runnervm5g69j"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -681,7 +681,7 @@
       "taskId": "1048655",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "3354@runnervm5g69j-5f4216b3aae5444fa0234733018e7e2a",
+          "name": "record-durable-histories-5f4216b3aae5444fa0234733018e7e2a",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "record-main"
         },
@@ -696,7 +696,7 @@
       "taskId": "1048659",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "28",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "requestId": "db4f4b78-6cf5-4fd5-b69e-2779733669b8",
         "historySizeBytes": "26940",
         "workerVersion": {
@@ -712,7 +712,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "28",
         "startedEventId": "29",
-        "identity": "3354@runnervm5g69j",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "c2f8d3e73e762d2f47817bf042341eb8"
         },
