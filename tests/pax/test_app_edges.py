@@ -24,7 +24,10 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import chat
-from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.app import (
+    _report_reload_failure,  # pyright: ignore[reportPrivateUsage]
+    create_stock_agent,
+)
 from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command
@@ -383,3 +386,12 @@ async def test_banner_keeps_brand_colours_under_every_theme(
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
+
+
+@pytest.mark.parametrize(
+    'name, hinted', [('pydantic_ai_harness.coder', True), ('pydantic_ai_pax.app', False), (None, False)]
+)
+def test_a_failed_reload_points_at_a_restart_only_for_the_harness(name: str | None, hinted: bool) -> None:
+    output = io.StringIO()
+    _report_reload_failure(ImportError('gone', name=name), console=Console(file=output, width=200))
+    assert ('Harness is not refreshed by /reload.' in output.getvalue()) is hinted

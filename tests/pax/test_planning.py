@@ -4,6 +4,7 @@ import io
 import stat
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
+from typing import cast
 
 import anyio
 import pytest
@@ -28,11 +29,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.planning import PlanItem, Planning, SqlitePlanStore, TaskStatus
+from pydantic_ai_harness.planning import PlanCreatedEvent, PlanItem, Planning, SqlitePlanStore, TaskStatus
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, render_plan_panel
+from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, PlanPanels, render_plan_panel
 from pydantic_ai_pax.cli import headless, web
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -645,3 +646,10 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
     ]
     # Loading it from the shell creates the plans' database beside the settings.
     assert (tmp_path / PLAN_DATABASE).exists()
+
+
+async def test_a_plan_change_without_a_tool_call_draws_nothing() -> None:
+    panels = PlanPanels[None]()
+    event = PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None)
+    await panels._changed(cast(RunContext[None], None), event)  # pyright: ignore[reportPrivateUsage]
+    assert panels._panels == {}  # pyright: ignore[reportPrivateUsage]

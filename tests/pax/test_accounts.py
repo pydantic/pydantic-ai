@@ -610,6 +610,7 @@ def test_listed_accounts_are_validated() -> None:
     )
     assert later.accounts[0].account == 'openai'
     assert account_settings(later.accounts, 'openai:gpt-5') == {'max_tokens': 5, 'future_field': 1}
+    assert Settings.model_validate({'accounts': [{'account': 'openai', 'settings': {}}]}).accounts[0].settings == {}
     for bad, message in [
         ({'account': 'openai@*'}, 'name one account'),
         ({'account': 'openai@Work'}, 'Profile'),
@@ -828,3 +829,8 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
     assert alias[0].account == 'openai-codex@work'
     with pytest.raises(ValidationError, match='listed more than once: openai-codex@work'):
         Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
+
+
+def test_a_listed_account_cannot_be_moved() -> None:
+    listed = Account(provider='openai', profile=None, label=None, plugin_login=None, signed_in=True, listed=True)
+    assert accounts_menu._moves(listed, [listed]) == []  # pyright: ignore[reportPrivateUsage]

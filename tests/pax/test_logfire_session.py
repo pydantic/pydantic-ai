@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import anyio
+import logfire
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -27,6 +28,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.builtin_plugins import logfire_session
+from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command
@@ -705,3 +707,16 @@ async def test_git_email_gives_up_while_git_is_looked_up(monkeypatch: pytest.Mon
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
     monkeypatch.setattr(logfire_session, 'move_on_after', timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
+
+
+async def test_a_tracing_started_twice_is_tracked_once_and_matches_only_its_own_errors() -> None:
+    tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
+    tracing.start(None)
+    tracing.start(None)
+    assert logfire_session._live_tracings().count(tracing) == 1  # pyright: ignore[reportPrivateUsage]
+    first, second = ValueError('first'), ValueError('second')
+    tracing._run_errors.extend([first, second])  # pyright: ignore[reportPrivateUsage]
+    assert tracing.raised_in_run(second)
+    assert not tracing.raised_in_run(second)
+    assert tracing.raised_in_run(first)
+    tracing.end('exit')

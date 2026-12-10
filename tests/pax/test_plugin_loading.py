@@ -41,12 +41,13 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.builtin_plugins.plugin_loading import PluginLoadingPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LoadedPlugin, SessionStart
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
@@ -57,6 +58,7 @@ from pydantic_ai_pax.runtime.plugin_loading import (
     LoadAuthoredPlugin,
     _Owned,  # pyright: ignore[reportPrivateUsage]
     _Served,  # pyright: ignore[reportPrivateUsage]
+    _ToolsOnly,  # pyright: ignore[reportPrivateUsage]
     is_plain,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -1046,3 +1048,14 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
     else:
         assert returns(script.requests[2]) == [TOOL_UNANSWERED]
         assert all('greet' not in tools for tools in script.tools)
+
+
+def test_loading_plugins_offers_nothing_outside_a_session() -> None:
+    host = PluginHost[None](name='plugin_loading', console=Console(file=io.StringIO()), settings={})
+    assert load_plugin(PluginLoadingPlugin, host).capabilities == ()
+
+
+async def test_served_toolsets_have_no_id_and_loaded_tools_bring_no_instructions() -> None:
+    assert _Served[None](serving=list).id is None
+    tools = _ToolsOnly[None](FunctionToolset(), loaded=lambda: True)
+    assert await tools.get_instructions(cast(RunContext[None], None)) is None
