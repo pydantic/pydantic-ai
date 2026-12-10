@@ -25,6 +25,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
 
@@ -284,6 +285,41 @@ def caused_by_missing_dependency(exc: BaseException) -> bool:
     return False
 
 
+def import_package_modules(
+    packages: Sequence[str], *, optional: Sequence[str] = ()
+) -> list[tuple[str, ModuleType | None]]:
+    """Import every module under `packages` and `optional`, returning each name with its module.
+
+    A module whose optional dependency group is not installed has `None` in place of the module, and
+    a package in `optional` that is not installed at all is left out. Any other import error is raised.
+    """
+    imported: list[tuple[str, ModuleType | None]] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        for package_name in (*packages, *optional):
+            try:
+                package = importlib.import_module(package_name)
+            except ModuleNotFoundError as exc:
+                if package_name not in optional or exc.name != package_name:
+                    raise
+                continue
+            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
+                try:
+                    module = importlib.import_module(module_info.name)
+                except Exception as exc:
+                    if not caused_by_missing_dependency(exc):
+                        # A real failure -- a broken module, a bad constant -- has to surface.
+                        # Swallowing it drops the module's contents from the walk, and a check over them
+                        # then passes because what it should have caught is invisible rather than absent.
+                        # That is not hypothetical: it is how `AWSLambdaDurability` reached this branch
+                        # with no policy entry while the exhaustiveness check was green locally.
+                        raise
+                    imported.append((module_info.name, None))
+                else:
+                    imported.append((module_info.name, module))
+    return imported
+
+
 def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[AbstractCapability[None]]], list[str]]:
     """Every capability class in `packages`, public or not, and the modules the walk skipped.
 
@@ -294,28 +330,15 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
     found: dict[str, type[AbstractCapability[None]]] = {}
     classes: set[type[AbstractCapability[None]]] = set()
     skipped: list[str] = []
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        for package_name in packages:
-            package = importlib.import_module(package_name)
-            owner = f'{package_name.split(".")[0]}.'
-            for module_info in pkgutil.walk_packages(package.__path__, f'{package_name}.'):
-                try:
-                    module = importlib.import_module(module_info.name)
-                except Exception as exc:
-                    if not caused_by_missing_dependency(exc):
-                        # A real failure -- a broken module, a bad constant -- has to surface.
-                        # Swallowing it drops the capability from `found`, and the exhaustiveness check
-                        # then passes because the capability it should have caught is invisible
-                        # rather than absent. That is not hypothetical: it is how `AWSLambdaDurability`
-                        # reached this branch with no policy entry while that check was green locally.
-                        raise
-                    skipped.append(module_info.name)
-                    continue
-                for obj in vars(module).values():
-                    if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
-                        found[obj.__name__] = obj
-                        classes.add(obj)
+    for module_name, module in import_package_modules(packages):
+        if module is None:
+            skipped.append(module_name)
+            continue
+        owner = f'{module_name.split(".")[0]}.'
+        for obj in vars(module).values():
+            if _is_capability_class(obj) and obj is not AbstractCapability and obj.__module__.startswith(owner):
+                found[obj.__name__] = obj
+                classes.add(obj)
     # `CASES` is keyed by name, so two classes sharing one would collapse into a single entry and let
     # whichever lost ship with no case at all -- the exact gap this guards.
     assert len(found) == len(classes), (
@@ -1088,6 +1111,10 @@ _FOREGROUND = (
 _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is the default"
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
+_DBOS_NO_IN_FLIGHT = (
+    '`ctx.in_flight` is unavailable under DBOS (#14500), so `BackgroundTools` runs the tool in the foreground, with a '
+    '`UserWarning`, and returns its result inline'
+)
 _HATCHET_UNTESTED = Support('untested', 'no test runs the scenario under Hatchet yet', issue=UNTESTED_ENGINES_ISSUE)
 
 
@@ -1104,7 +1131,7 @@ def _d1_scenario(*, dbos: Support, temporal: Support, expected: str) -> dict[Eng
 SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
     'BackgroundTools.runs_in_background': {
         'temporal': Support('supported'),
-        'dbos': Support('supported'),
+        'dbos': Support('limited', _DBOS_NO_IN_FLIGHT),
         'prefect': Support('supported'),
         'aws_lambda': Support('limited', _FOREGROUND),
         'absurd': Support('limited', _SEQUENTIAL_DEFAULT),
@@ -1115,7 +1142,7 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
     },
     'BackgroundTools.survives_approval_wait': {
         'temporal': Support('supported'),
-        'dbos': Support('supported'),
+        'dbos': Support('limited', f'{_DBOS_NO_IN_FLIGHT}, so no call is in flight across the wait'),
         'prefect': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'aws_lambda': Support('limited', f'{_FOREGROUND}, so no call is in flight across the wait'),
         'absurd': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
