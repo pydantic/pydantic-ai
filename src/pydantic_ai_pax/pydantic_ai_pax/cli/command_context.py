@@ -241,7 +241,7 @@ class CommandContext:
             self.store.rename_model(old=old, new=new, before_commit=check_activity)
             for context, changed, settings in updates:
                 for key in changed:
-                    context._apply(key, settings)
+                    context._apply(key, settings, broadcast=False)
         return (
             f'Update {", ".join(sorted(projects))}: it still pins {old} and will restore it at next start.'
             if projects
@@ -331,11 +331,12 @@ class CommandContext:
         self.settings = Settings.model_validate(updated)
         self.apply_setting(key, self.settings)
 
-    def _apply(self, key: str, settings: Settings) -> None:
+    def _apply(self, key: str, settings: Settings, *, broadcast: bool = True) -> None:
         self.settings = settings
         self.apply_setting(key, settings)
         telemetry.record('setting {setting} changed', setting=key, value=_shown(key, settings))
-        self.saved(key)
+        if broadcast:
+            self.saved(key)
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'

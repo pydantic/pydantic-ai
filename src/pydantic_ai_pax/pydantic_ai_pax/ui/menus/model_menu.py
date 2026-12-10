@@ -566,6 +566,9 @@ async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
     while True:
         try:
             return await run_worker(partial(_run_provider, menu, runners, messages, focus=focus))
+        except _CreateCustom as request:
+            if await _create_and_configure(menu.context, request, runners, messages) is not None:
+                return True
         except _OpenSettings as request:
             focus, edited = await edit_model_settings(menu.context, request.model, runners)
             messages += edited

@@ -12,7 +12,7 @@ from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.model_identity import (
@@ -30,6 +30,7 @@ from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker,
 from tests.pax import test_forks
 from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
+from tests.pax.test_live_runtimes import Fleet
 
 CLOSE = MenuResult(cancelled=True)
 
@@ -539,3 +540,41 @@ async def test_pooled_fallback_chain_blocks_a_member_identity_edit(tmp_path: Pat
         model.release.set()
         await turn
         await shell.close('exit')
+
+
+async def test_identity_migration_preserves_each_live_sessions_chain_settings(tmp_path: Path) -> None:
+    fleet = Fleet(tmp_path, load_plugins=False, builtin=())
+    runtimes = tuple(fleet.build(fleet.folder(name)) for name in ('a', 'b', 'c'))
+    configurations: tuple[dict[str, list[str]], ...] = (
+        {'alpha': ['openai:old', 'openai:backup']},
+        {'beta': ['openai:old', 'openai:backup']},
+        {'gamma': ['openai:other', 'openai:backup']},
+    )
+    try:
+        for runtime, chains in zip(runtimes, configurations):
+            runtime.context.settings = Settings(model='openai:old', chains=chains)
+        runtimes[0].context.store.add_model(name='openai:old')
+        runtimes[0].context.rename_model('openai:old', 'openai:new')
+        assert runtimes[0].context.settings.chains == {'alpha': ['openai:new', 'openai:backup']}
+        assert runtimes[1].context.settings.chains == {'beta': ['openai:new', 'openai:backup']}
+        assert runtimes[2].context.settings.chains == {'gamma': ['openai:other', 'openai:backup']}
+    finally:
+        for runtime in runtimes:
+            await runtime.close('exit')
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_custom_model_after_returning_from_settings(tmp_path: Path, cancel: bool) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    custom = model_menu._AddModel.CUSTOM  # pyright: ignore[reportPrivateUsage]
+    edit = model_menu._EditSettings(model='openai:old')  # pyright: ignore[reportPrivateUsage]
+    script = Script(
+        lists=[pick('openai'), pick(edit), CLOSE, pick(custom), *([CLOSE, CLOSE] if cancel else [CLOSE])],
+        choices=[],
+        texts=[TextInputResult(cancelled=True)] if cancel else [typed('after-settings'), typed('Work')],
+    )
+    result = await model_menu.open_add_model_menu(context, console=QUIET, runners=script.runners)
+    assert context.settings.model == ('openai:old' if cancel else 'openai:after-settings')
+    assert ('openai:after-settings' in context.store.models()) is not cancel
+    assert 'Saved model' in result if not cancel else result == 'No changes.'
