@@ -13,7 +13,8 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
@@ -25,6 +26,7 @@ from uuid import UUID
 import anyio
 import pydantic_core
 import pytest
+from anyio.from_thread import BlockingPortal, start_blocking_portal
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, create_model
 from pydantic_core import SchemaValidator, core_schema
@@ -1329,6 +1331,73 @@ class TestCodeMode:
         [part] = request.parts
         assert isinstance(part, ToolReturnPart)
         assert (part.outcome == 'retried') is not replays
+
+    @pytest.mark.parametrize(
+        ('engine', 'thread_wakeable_loop'),
+        [
+            ('Temporal', False),
+            ('Azure Durable Task', False),
+            ('DBOS', True),
+            ('Hatchet', True),
+            ('AWS Lambda', True),
+            ('Absurd', True),
+            ('pgtask', True),
+            ('Prefect', True),
+            ('Render Workflows', True),
+            (None, True),
+        ],
+    )
+    async def test_portal_is_read_from_the_engine_spec(
+        self, engine: str | None, thread_wakeable_loop: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Monty is called through a portal only where the engine's loop can't be woken from another thread.
+
+        Each fake engine copies one built-in engine's `thread_wakeable_loop`, which the engines' own test modules pin,
+        for example `tests/durable_exec/temporal/test_durability.py` (`False`); `None` runs without durability. Under
+        Azure Durable Task every turn runs in an activity, so the portal is only reached here, without its
+        orchestration. Where it's used, the elapsed-time limit is dropped too, since such engines replay their code.
+        """
+        portals: list[BlockingPortal] = []
+
+        @contextmanager
+        def recording_portal() -> Iterator[BlockingPortal]:
+            with start_blocking_portal() as portal:
+                portals.append(portal)
+                yield portal
+
+        monkeypatch.setattr('pydantic_ai_harness._monty_exec.start_blocking_portal', recording_portal)
+
+        class Durability(RecordingDurability):
+            engine_spec = dc_replace(
+                RecordingDurability.engine_spec,
+                engine_name=engine or 'none',
+                thread_wakeable_loop=thread_wakeable_loop,
+                # Kept apart from the portal, so only the portal can drop the limit below.
+                replays_orchestrator_code=False,
+            )
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                busy = 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': busy})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        code_mode = CodeMode[None](resource_limits={'max_duration_seconds': 1e-6})
+        agent = Agent(
+            FunctionModel(model),
+            name='portal_from_spec',
+            deps_type=type(None),
+            capabilities=[code_mode] if engine is None else [code_mode, Durability()],
+        )
+
+        messages = (await agent.run('go')).all_messages()
+
+        assert len(portals) == (0 if thread_wakeable_loop else 1)
+        request = messages[2]
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, ToolReturnPart)
+        assert (part.outcome == 'retried') is thread_wakeable_loop
 
     async def test_ordinary_runtime_error_does_not_mention_restart(self) -> None:
         """A plain exception keeps the message it always had; the hint is not bolted onto everything."""
