@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
+from typing import cast
 
 import anyio
 import pytest
@@ -1123,7 +1124,8 @@ async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results
 
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]
-    # Only the `DeferredToolResultsEvent` handler clears the row here: the run never completed.
+    # The gate deletes the row strictly before the approved call executes, so even though the
+    # turn was cancelled after execution the checkpoint is already gone.
     assert await store.get(conversation_id) is None
 
     asked_again: list[PermissionRequest] = []
@@ -1139,3 +1141,53 @@ async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results
     assert restarted.session.pending_deferred is None
     assert asked_again == []
     assert ran == [COMMAND]
+
+
+async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
+    """Two restored calls executing concurrently share one checkpoint delete.
+
+    Neither handler runs before the delete completes, and the delete coroutine is awaited once:
+    a slow delete cannot let a second call slip past while the first is still deleting.
+    """
+    import asyncio
+
+    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai_pax.runtime.session import _PendingCheckpointGate  # pyright: ignore[reportPrivateUsage]
+
+    order: list[str] = []
+    delete_started = asyncio.Event()
+    release_delete = asyncio.Event()
+
+    async def slow_delete() -> None:
+        order.append('delete-start')
+        delete_started.set()
+        await release_delete.wait()
+        order.append('delete-done')
+
+    tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
+
+    async def handler(args: dict[str, object]) -> str:
+        order.append('handler')
+        return 'ok'
+
+    class _Ctx:
+        pass
+
+    gate = _PendingCheckpointGate[object](slow_delete, frozenset({'a'}))
+
+    async def call_once() -> str:
+        return await gate.wrap_tool_execute(
+            cast('RunContext[object]', _Ctx()),
+            call=ToolCallPart(tool_name='remove_file', tool_call_id='a', args={}),
+            tool_def=tool_def,
+            args={},
+            handler=handler,
+        )
+
+    first = asyncio.create_task(call_once())
+    second = asyncio.create_task(call_once())
+    await asyncio.wait_for(delete_started.wait(), READINESS_WAIT_TIMEOUT)
+    assert order == ['delete-start']
+    release_delete.set()
+    assert await asyncio.gather(first, second) == ['ok', 'ok']
+    assert order == ['delete-start', 'delete-done', 'handler', 'handler']

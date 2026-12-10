@@ -1,5 +1,6 @@
 """Conversation state and run-scoped capability plugins."""
 
+import asyncio
 import logging
 import os
 import sqlite3
@@ -36,7 +37,7 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ApprovalRequired, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
@@ -238,11 +239,17 @@ class _PendingCheckpointGate(AbstractCapability[DepsT]):
     immediately before the approved call's handler: after approval, before execution. A lock error
     propagates and no call runs. Keyed on the restored call IDs, so a fresh approval in the same run
     is never gated.
+
+    Concurrent restored calls share one delete: the first caller starts it, the rest await the same
+    task, so a second call can never run its handler while the delete is still in flight. One that
+    defers or fails validation leaves the gate armed for the retry; one that succeeds disarms it.
     """
 
     def __init__(self, delete_checkpoint: Callable[[], Awaitable[None]], call_ids: frozenset[str]) -> None:
         self._delete_checkpoint = delete_checkpoint
         self._call_ids = call_ids
+        self._deleting: asyncio.Task[None] | None = None
+        self._deleted = False
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
@@ -263,21 +270,52 @@ class _PendingCheckpointGate(AbstractCapability[DepsT]):
         args: dict[str, Any],
         handler: Callable[[dict[str, Any]], Awaitable[Any]],
     ) -> Any:
-        if not self._call_ids or self._delete_checkpoint is None or call.tool_call_id not in self._call_ids:
+        if not self._call_ids or self._deleted or call.tool_call_id not in self._call_ids:
             return await handler(args)
-        delete, self._delete_checkpoint = self._delete_checkpoint, None
-        await delete()
+        delete = self._delete_checkpoint
+        assert delete is not None
+        if self._deleting is None:
+            self._deleting = asyncio.ensure_future(delete())
+        deleting = self._deleting
         try:
-            return await handler(args)
-        except ApprovalRequired:
-            # Delayed (pre-)approval: nothing executed, so the checkpoint must survive for the retry.
-            self._delete_checkpoint = delete
+            await deleting
+        except BaseException:
+            if self._deleting is deleting and not deleting.done():
+                deleting.cancel()
             raise
+        # Delete committed: disarm regardless of handler outcome. A deferral/validation failure here
+        # means the call did not run, but the row is already gone (barrier awaited above, which also
+        # cleared `_pending_checkpoint`), so cancel/settle are no-ops and nothing resurrects the row.
+        # The retry path re-checkpoints on its own `DeferredToolRequestsEvent` if it pauses again.
+        self._deleted = True
+        self._delete_checkpoint = None
+        self._deleting = None
+        return await handler(args)
 
-    async def before_tool_execute(
-        self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
-        return args
+
+class _GateAroundGroup(WrapperCapability[DepsT]):
+    """Gate a sole `CombinedCapability` group without flattening it (#16708).
+
+    A second run-level sibling would make core flatten the group and discard its overrides
+    (incl. `get_workspace`). Wrapping it keeps the group intact; `wrap_tool_execute` delegates
+    to the gate's barrier so the strict delete still precedes execution.
+    """
+
+    def __init__(self, gate: _PendingCheckpointGate[DepsT], wrapped: AbstractCapability[DepsT]) -> None:
+        object.__setattr__(self, 'wrapped', wrapped)
+        self._gate = gate
+        self.__post_init__()
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: Callable[[dict[str, Any]], Awaitable[Any]],
+    ) -> Any:
+        return await self._gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
 
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
@@ -1212,6 +1250,7 @@ class Session(Generic[DepsT, OutputT]):
         )
         self._pending_deferred: DeferredToolRequests | None = None
         self._pending_checkpoint = False
+        self._gating_ids: frozenset[str] | None = None
         """Whether a `pending_deferred` row may exist for the current conversation, so clears can skip the table."""
         self._tracking_deferred = False
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
@@ -2227,8 +2266,8 @@ class Session(Generic[DepsT, OutputT]):
                             )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
-                        await self._clear_pending_deferred()
                         await self._save_completed_turn()
+                        await self._clear_pending_deferred()
                         return result
                     except get_cancelled_exc_class() as cancelled:
                         self._accepting_steering = False
@@ -2298,6 +2337,8 @@ class Session(Generic[DepsT, OutputT]):
             # A settle that lost to a lock left the row pending (flag held); retry it now that the turn
             # is over, so a cancelled pause is never re-asked on the next restart. Only a row still in
             # `pending` state needs settling — an already-`cancelled` row is deleted, not just re-settled.
+            # `get`/`settle` degrade on lock (return `None`/`False`), so a locked store simply defers
+            # to the next turn's clear, mirroring `_save_completed_turn`.
             pending = await self.pending_deferred_store.get(self.summary.id)
             if pending is None or pending.cancelled:
                 await self._delete_pending_checkpoint()
@@ -2306,7 +2347,12 @@ class Session(Generic[DepsT, OutputT]):
                 await self._delete_pending_checkpoint()
 
     async def _settle_pending_checkpoint(self) -> None:
-        """Settle the saved pause after a user cancel, so restart never re-asks it; a no-op without a checkpoint."""
+        """Settle the saved pause after a user cancel, so restart never re-asks it; a no-op without a checkpoint.
+
+        Settle only (row survives as `cancelled`): restarting then flags it for deletion on the next
+        turn-path clear instead of restoring it. Deleting here would erase the settle that
+        `test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt` pins.
+        """
         if self._pending_checkpoint and self.pending_deferred_store is not None:
             if await self.pending_deferred_store.settle(self.summary.id):
                 self._pending_checkpoint = False
@@ -2318,7 +2364,16 @@ class Session(Generic[DepsT, OutputT]):
         if not (self._pending_checkpoint and self.pending_deferred_store is not None and pending is not None):
             return capabilities
         restored_ids = frozenset(c.tool_call_id for c in (*pending.approvals, *pending.calls))
-        return [_PendingCheckpointGate[DepsT](self._delete_checkpoint_row, restored_ids), *capabilities]
+        self._gating_ids = restored_ids
+        gate = _PendingCheckpointGate[DepsT](self._delete_checkpoint_row, restored_ids)
+        if _would_flatten_group(capabilities):
+            # Sole non-deferred `CombinedCapability` subclass (#16708): appending a second run-level
+            # capability would make core flatten the group and discard its overrides (incl.
+            # `get_workspace`). Wrap the group behind the gate instead of a sibling, so its own
+            # composition (and workspace) survives and the delete still precedes execution.
+            sole = cast('AbstractCapability[DepsT]', capabilities[0])
+            return [_GateAroundGroup(gate, sole)]
+        return [gate, *capabilities]
 
     async def _delete_checkpoint_row(self) -> None:
         """Strictly delete the checkpoint row; lock errors propagate so no approved call executes."""
@@ -2428,15 +2483,22 @@ class Session(Generic[DepsT, OutputT]):
             # Checkpoint only when every call in the paused response is itself pending: a sibling that
             # already ran has no saved return yet, so resuming would silently re-execute it. Mixed
             # batches keep the interrupted-history fallback (no automatic tool replay).
-            paused = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            # Suppress when the gate already handled this pause: after a resumed approved call executes,
+            # core re-emits a requests event for the same pause in the same run, and re-checkpointing
+            # would resurrect the row the gate just strictly deleted.
             pending_ids = {c.tool_call_id for c in (*event.requests.approvals, *event.requests.calls)}
-            if paused is not None and all(
+            paused = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            if paused is None or not all(
                 part.tool_call_id in pending_ids for part in paused.parts if isinstance(part, ToolCallPart)
             ):
-                await self.pending_deferred_store.save(
-                    self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
-                )
-                self._pending_checkpoint = True
+                return
+            # A gated pause's row was strictly deleted before execution; never re-checkpoint it.
+            if self._gating_ids is not None and pending_ids <= self._gating_ids:
+                return
+            await self.pending_deferred_store.save(
+                self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
+            )
+            self._pending_checkpoint = True
         elif isinstance(event, DeferredToolResultsEvent) and self._pending_checkpoint:
             # The gate deletes strictly before execution; a surviving row here means the call deferred
             # (re-armed), so leave it for the retry. Turn completion clears via `_clear_pending_deferred`.
