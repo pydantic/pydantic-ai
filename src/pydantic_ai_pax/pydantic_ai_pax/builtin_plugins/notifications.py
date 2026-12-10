@@ -10,7 +10,9 @@ import anyio
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
+from pydantic_ai.messages import DeferredToolRequestsEvent
 from pydantic_ai_harness.ask_user import AskUserRequestedEvent
+from pydantic_ai_harness.permissions import permission_requests
 from pydantic_ai_pax.plugins import NoSettings, Plugin, PluginHost, TurnEnd
 from pydantic_ai_pax.ui.terminal_osc import osc_notification, terminal_writable, write_terminal_osc
 
@@ -37,8 +39,8 @@ async def notify(message: str) -> bool:
 
 
 @dataclass
-class _QuestionNotice(AbstractCapability[None]):
-    """Notify before the question picker waits for an answer."""
+class _WaitNotice(AbstractCapability[None]):
+    """Notify before a question or approval picker waits for the user."""
 
     send: Callable[[str], Awaitable[None]]
 
@@ -46,9 +48,14 @@ class _QuestionNotice(AbstractCapability[None]):
     async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
         await self.send('Your input is needed.')
 
+    @on_event(DeferredToolRequestsEvent)
+    async def _held(self, ctx: RunContext[None], event: DeferredToolRequestsEvent) -> None:
+        if permission_requests(event.requests):
+            await self.send('Approval needed.')
+
 
 class NotificationsPlugin(Plugin):
-    """Notify on completed and failed turns, and before the question picker waits."""
+    """Notify on completed and failed turns, and before a question or approval picker waits."""
 
     def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
         super().__init__(host, settings)
@@ -56,7 +63,7 @@ class NotificationsPlugin(Plugin):
         self.local = host.console.is_terminal and not (os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (_QuestionNotice(self._send),) if self.local or terminal_writable(self.host.console) else ()
+        return (_WaitNotice(self._send),) if self.local or terminal_writable(self.host.console) else ()
 
     async def _send(self, message: str) -> None:
         if self.local and await notify(message):

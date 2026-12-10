@@ -3356,6 +3356,13 @@ Pax reads `repo/src/.agents/skills` and `repo/src/.claude/skills`, then
 `repo/.agents/skills`. Outside a git repository, only the launch directory is
 searched.
 
+The model's catalog comes from the folder each run works in: a run whose
+workspace is another folder, such as an ACP session's or an `--agent` agent's own
+`LocalWorkspace`, reads that folder and its parents up to its own git root. The
+`/skill-name` commands and startup notices come from the launch directory. A
+non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
+directory's folders.
+
 Folders that do not exist are skipped. Skills need a local workspace, so they
 are off on Windows. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
@@ -4557,8 +4564,9 @@ the servers and runs the same form and subcommands in the page.
 ### Desktop notifications
 
 The built-in `notifications` plugin is enabled by default. Interactive sessions
-send a desktop notification when a turn finishes or fails, and when the model
-asks a question through `ask_user`. Cancelled turns do not notify. Messages use
+send a desktop notification when a turn finishes or fails, when `/permissions`
+holds a tool call for approval, and when the model asks a question through
+`ask_user`. Cancelled turns do not notify. Messages use
 the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 
 macOS uses the system `osascript` notification service. Allow notifications for
@@ -5128,10 +5136,8 @@ What it serves:
   non-chain models through ACP's `model` config option; a saved model that depends on
   `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
-  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
-  Skills in that folder are too, but those in the folders above it, up to the repository root, still
-  come from the folder `pax acp` started in
-  ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. So are its
+  Agent Skills, read there and in each folder above it up to its own repository root.
 - **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
   the client shows each one as a permission request. An "always allow" answer covers the same call for
   the rest of that session. Your saved `run.permissions` does not apply.

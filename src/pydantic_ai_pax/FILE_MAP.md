@@ -251,5 +251,6 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/rendering/spinners.py` | the working-animation catalogue: builtins, plugin `get_spinners`, the user's `spinners.json`, `Spinners` |
 | `ui/rendering/spinner_frames.py` | frame data for the Code Puppy cli-spinners pack |
 | `ui/menus/spinner_picker.py` | `/spinner`: animated picker, by-name selection with speed, `init` |
+| `builtin_plugins/run_waits.py` | `RunWaits` and `RunWaitsCapability`, tracking per-run open `ask_user` questions and `/permissions` approvals for `terminal_status`, `aoe`, and `herdr` |
 
 The other built-in plugin implementations (`timers`, `notifications`, `terminal_status`, `herdr`, `aoe`, `github`, `pylon`, `google_workspace`, `day_ai`, `ordinal`, `notion`, `logfire_mcp` (shown as Logfire; its id cannot become `logfire`, the `observability` plugin's stored id), `posthog`, `grain`, `linear`, `web_search` (harness `KeenableSearch`, deferred), and `browser` (harness `PlaywrightBrowser`, deferred, with a capability-load Chromium check and permission guard)) also live in `builtin_plugins/`. The loader redirects old factory paths in saved declarations to this package.

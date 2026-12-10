@@ -8,11 +8,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
 
-from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
-from pydantic_ai.messages import DeferredToolRequestsEvent, DeferredToolResultsEvent
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
-from pydantic_ai_harness.permissions import permission_requests
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
 from pydantic_ai_harness.planning import (
     PlanCreatedEvent,
     PlanDeletedEvent,
@@ -21,6 +18,7 @@ from pydantic_ai_harness.planning import (
     PlanUpdatedEvent,
     TaskStatus,
 )
+from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     FieldRow,
@@ -148,10 +146,7 @@ class _Status:
     conversation_id: str
     conversation_title: str | None = None
     turns: int = 0
-    approvals: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
-    """The tool calls of each run, by run ID, that `Permissions` holds for the user to approve."""
-    questions: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
-    """The open questions of each run, by run ID."""
+    waits: RunWaits = field(init=False)
     plan_items: tuple[PlanItem, ...] = ()
     """The current conversation's plan steps from the active run, for OSC 9;4 progress and live OSC 0 titles."""
     live: LiveRuntime | None = None
@@ -169,6 +164,9 @@ class _Status:
             return shared
         return self.title
 
+    def __post_init__(self) -> None:
+        self.waits = RunWaits(on_change=self.report)
+
     def session_changed(self) -> None:
         """Report when a sign-in wait opens or closes, or the terminal starts showing the session."""
         signing_in = self.live is not None and self.live.waiting_for == SIGNING_IN
@@ -179,9 +177,9 @@ class _Status:
             self.report(force_title=became_shown)
 
     def _osc7501(self) -> str:
-        if any(self.approvals.values()):
+        if self.waits.has_approvals:
             return _PERMISSION
-        if any(self.questions.values()):
+        if self.waits.has_questions:
             return _QUESTION
         if self.signing_in:
             return _AUTH
@@ -198,7 +196,7 @@ class _Status:
         return mode == 'on' or (mode == 'auto' and supports_osc_title_stack())
 
     def _progress_state(self) -> tuple[ProgressState, int | None]:
-        if any(self.approvals.values()) or any(self.questions.values()) or self.signing_in:
+        if self.waits.waiting or self.signing_in:
             return ProgressState.PAUSED, None
         if self.turns:
             if (percent := _plan_progress_percent(self.plan_items)) is not None:
@@ -262,41 +260,10 @@ class _Status:
 
 
 @dataclass
-class _RunWaits(AbstractCapability[None]):
-    """Track each run's open `ask_user` questions, approvals, and plan progress."""
+class _PlanProgress(AbstractCapability[None]):
+    """Track the active run's plan items for OSC 9;4 progress and live OSC 0 titles."""
 
     status: _Status
-
-    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        try:
-            return await handler()
-        finally:
-            # A cancelled run's open questions and approvals get no answer event.
-            questions = self.status.questions.pop(ctx.run_id, None)
-            if self.status.approvals.pop(ctx.run_id, None) or questions:
-                self.status.report()
-
-    @on_event(DeferredToolRequestsEvent)
-    async def _held(self, ctx: RunContext[None], event: DeferredToolRequestsEvent) -> None:
-        if held := permission_requests(event.requests):
-            self.status.approvals.setdefault(ctx.run_id, set()).update(request.call.tool_call_id for request in held)
-            self.status.report()
-
-    @on_event(DeferredToolResultsEvent)
-    async def _decided(self, ctx: RunContext[None], event: DeferredToolResultsEvent) -> None:
-        if held := self.status.approvals.get(ctx.run_id):
-            held.difference_update(event.results.approvals)
-            self.status.report()
-
-    @on_event(AskUserRequestedEvent)
-    async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.status.questions.setdefault(ctx.run_id, set()).add(event.request.id)
-        self.status.report()
-
-    @on_event(AskUserAnsweredEvent)
-    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.status.questions.get(ctx.run_id, set()).discard(event.request_id)
-        self.status.report()
 
     @on_event(PlanCreatedEvent, PlanUpdatedEvent, PlanDeletedEvent)
     async def _plan_changed(
@@ -333,7 +300,7 @@ class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
         self._unlisten: Callable[[], None] = lambda: None
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (_RunWaits(self._status),)
+        return (RunWaitsCapability(self._status.waits), _PlanProgress(self._status))
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(
