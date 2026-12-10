@@ -326,6 +326,22 @@ class TestOwnerOnlySpills:
             await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
         assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
 
+    async def test_refused_directory_takes_the_spill_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+        limits = ToolOutputLimits(bands=[Band(over=100, action=Spill(then=Truncate(max_chars=150)))])
+        agent = Agent(FunctionModel(_call_big_tool), capabilities=[limits, LocalWorkspace(tmp_path)])
+
+        @agent.tool_plain
+        def big_tool() -> str:
+            return 'x' * 1_000
+
+        result = await agent.run('go')
+
+        [part] = _returns(result.all_messages(), 'big_tool')
+        assert isinstance(part.content, str) and 'truncated' in part.content
+        assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
+
     async def test_other_backends_keep_their_modes(self, tmp_path: Path):
         handle = await WorkspaceOverflowStore().write(Workspace(_FilesystemOnly(tmp_path)), 'run/call.0', b'data')
         assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o755'
