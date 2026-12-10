@@ -7247,6 +7247,48 @@ async def test_answered_calls_leave_the_kinds_and_answerers_reach_the_results_ev
     assert results_event.results.answered_by == {'question': 'alice'}
 
 
+async def test_an_approved_call_that_then_asks_is_attributed_only_by_its_answer() -> None:
+    """An approval's answerer doesn't carry over to a later inline answer of the same call that names nobody."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='call-1')])
+
+    def answer_inline(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        # Declines the first run's approval request, so the run pauses; answers the question the approved call asks.
+        if not any(call.tool_call_id == 'call-1' for call in requests.calls):
+            return None
+        return requests.build_results(calls={'call-1': 'deleted after asking'})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(answer_inline)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise CallDeferred(kind='question')
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': True}, answered_by={'call-1': 'alice'}),
+    )
+
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-1'
+    ]
+    assert part.content == 'deleted after asking'
+    assert part.answered_by is None
+
+
 def answered_by_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
     """An agent whose first response calls an approval tool and an external tool; it answers once they return."""
 

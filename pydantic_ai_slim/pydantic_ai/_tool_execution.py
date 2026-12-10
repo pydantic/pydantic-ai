@@ -1586,6 +1586,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         yield _messages.DeferredToolResultsEvent(handler_results)
         handler_tool_call_results = handler_results.to_tool_call_results()
+        # A call this handler resolves is attributed only by this resolution: an earlier answerer of the same call
+        # (say, the approver of a tool that then asked a question) mustn't carry over to an answer that names none.
+        for tool_call_id in handler_tool_call_results:
+            self.tool_call_answered_by.pop(tool_call_id, None)
         self.tool_call_answered_by.update(handler_results.answered_by)
         resolved_calls = [
             call
