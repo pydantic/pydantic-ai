@@ -40,6 +40,7 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
+from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
+    from .in_flight import InFlightRegistry
     from .models import AbstractModel
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
@@ -404,6 +406,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     where [`emit`][pydantic_ai.tools.RunContext.emit] raises.
     """
 
+    _in_flight: InFlightRegistry | None = field(default=None, repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's registry of in-flight work, exposed as [`in_flight`][pydantic_ai.tools.RunContext.in_flight].
+    Holds live tasks, so it is runtime-only: `None` in synthetic contexts that aren't backed by a running
+    agent, and not available across durable-execution serialization boundaries.
+    """
+
     _pending_immediate_dispatches: dict[int, list[anyio.Event]] = field(
         default_factory=dict[int, list[anyio.Event]], repr=False
     )
@@ -580,6 +590,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _answered_by: str | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
+    approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -600,6 +617,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     under the wrapper's names. Excluded from equality because it is listing bookkeeping, not run
     state.
     """
+
+    @property
+    def instrumentation(self) -> RunInstrumentation:
+        """What a capability adds to the run's trace: spans, decisions and attributes on the tool call's span.
+
+        For capabilities only, so every span carries the capability's `pydantic_ai.capability.id`; application code
+        should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
+        """
+        return RunInstrumentation(self)
 
     @property
     def model_id(self) -> str | None:
@@ -672,6 +698,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
     @property
     def _durability(self) -> BaseDurabilityCapability[object] | None:
         return find_durability(self.agent.root_capability if self.agent is not None else None)
+
+    @property
+    def _run_durability(self) -> BaseDurabilityCapability[object] | None:
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
     def last_attempt(self) -> bool:
@@ -834,6 +865,26 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `capabilities` registry this reads does not cross that boundary.
         """
         return {id for id, cap in self.capabilities.items() if cap.defer_loading is True}
+
+    @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call being run, or `{}` when the message history doesn't identify that call."""
+        try:
+            history = self.messages
+        except UserError:  # A durable unit's context may carry no history.
+            history = []
+        # The call is in the latest response with its ID, as an ID may repeat across responses. If that response
+        # repeats it too, the call can't be told apart.
+        calls = next(
+            (
+                matches
+                for message in reversed(history)
+                if isinstance(message, _messages.ModelResponse)
+                and (matches := [part for part in message.tool_calls if part.tool_call_id == self.tool_call_id])
+            ),
+            list[_messages.ToolCallPart](),
+        )
+        return calls[0].args_as_dict() if len(calls) == 1 else {}
 
     @property
     def available_tool_names(self) -> set[str]:
@@ -1361,9 +1412,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         The next attempt runs the capabilities' [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
         hooks for the model that will serve it, in capability order, and sends the history the first one
         returns. Called from a `prepare_model_request` hook, that's the attempt being prepared; from
-        `before_model_request`, the step's first attempt; from a tool or `after_model_request`, the next
-        request's. A suspended response being resumed is never compacted, so the request waits for the
-        step after it.
+        `process_history` or `before_model_request`, the step's first attempt; from a tool or
+        `after_model_request`, the next request's. A suspended response being resumed is never compacted, so
+        the request waits for the step after it.
 
         The request stays pending until an attempt is sent with it: if the attempt it was made for fails
         and another model serves the request, that attempt compacts again, for its own model. A
@@ -1534,6 +1585,49 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 'This `RunContext` has no run to cancel.'
             )
         cancellation.cancel()
+
+    @property
+    def in_flight(self) -> InFlightRegistry:
+        """The run's registry of [work that outlives the step that started it](../capabilities/custom.md#in-flight-work).
+
+        A tool or capability that starts work the model hears about later, like a tool running in the
+        background, tracks it here, so the run waits for it before it ends, or cancels it, and a UI can show
+        what is still running.
+
+        In a durable run (see [`in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context]), work
+        started from the durable container runs there alongside the run, and the durable units it calls are
+        recorded as the run's own are. A wait for an external event that the engine records, like a
+        [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume
+        token, applies each piece of work's `on_end` (see [`InFlightOnEnd`][pydantic_ai.in_flight.InFlightOnEnd]).
+
+        Raises:
+            UserError: If this `RunContext` isn't backed by a running agent in this process (e.g. the synthetic
+                context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
+                execution unit, where work it starts would be lost on replay, or the run is durable on an engine
+                that identifies each recorded unit by the order it starts in: DBOS, Hatchet, AWS Lambda, Absurd
+                and pgtask, until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
+        """
+        queue = self.pending_messages
+        if isinstance(queue, EnqueueGuard):
+            raise queue.in_flight_error()
+        if (durability := self._run_durability) is not None and durability.in_durable_context:
+            if durability.engine_spec._steps_identified_by_start_order:  # pyright: ignore[reportPrivateUsage]
+                engine, unit = durability.engine_name, durability.durable_unit_noun
+                raise UserError(
+                    f'`ctx.in_flight` is not supported in {engine} runs yet: {engine} identifies each recorded {unit} '
+                    f'by the order it starts in, so on recovery work running alongside the run could start its '
+                    f'{durability.durable_unit_plural} in a different order and read the recorded result of another '
+                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call '
+                    'itself instead.'
+                )
+        # Read via `__dict__`, like `_cancellation` in `cancel`: the registry never crosses a durable boundary.
+        registry: InFlightRegistry | None = self.__dict__.get('_in_flight')
+        if registry is None:
+            raise UserError(
+                '`ctx.in_flight` is only available during an agent run (from tools or capability hooks) in the same '
+                'process as the run itself. This `RunContext` has no run to track work for.'
+            )
+        return registry
 
     def remaining_time(self) -> float | None:
         """Return the seconds left until [`deadline`][pydantic_ai.tools.RunContext.deadline], or `None` if the run has none.

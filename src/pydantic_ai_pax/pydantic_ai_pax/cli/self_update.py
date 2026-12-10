@@ -35,6 +35,7 @@ from anyio import CancelScope, open_process, run_process, to_thread
 from pydantic import StringConstraints, TypeAdapter
 from typing_extensions import TypedDict
 
+from pydantic_ai import _version_check
 from pydantic_ai_pax.cli.install import (
     COMMAND,
     DISTRIBUTION,
@@ -62,14 +63,17 @@ PACKAGES = (
 )
 """Requirements installed together from one commit's sdists; `scripts/build_bleeding.sh` builds the same list."""
 BLEEDING_URL = 'https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding'
-"""The release the `clai2-bleeding` workflow publishes: one sdist per package and the manifest."""
-BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+"""The release the `pax-bleeding` workflow publishes: one sdist per package and the manifest."""
+BLEEDING_URL_VARIABLE = 'PAX_BLEEDING_URL'
 """Points `main` at another copy of the release, such as a fork's or a local folder served over HTTP."""
+_LEGACY_BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+"""Fallback variable for `BLEEDING_URL_VARIABLE`."""
 MANIFEST = 'clai2-bleeding.json'
 """Names the commit the release's sdists were built from."""
 _COMMIT_ARCHIVE = re.compile(r'.*[/-]([0-9a-f]{40})\.tar\.gz')
 """A `main` sdist, or the commit archive earlier builds installed: the full commit ends the file name."""
 PYPI_URL = 'https://pypi.org/pypi/pydantic-ai-pax/json'
+"""Where `stable` looks: every install, and the update status whenever the version check doesn't answer."""
 TIMEOUT = 10.0
 """Seconds a release lookup may take."""
 
@@ -91,18 +95,37 @@ class _PyPIProject(TypedDict):
     info: _ProjectInfo
 
 
+_Version = Annotated[str, StringConstraints(pattern=r'^\d+(\.\d+)*$')]
+"""A final release, the only text from the endpoint the status row prints; anything else falls back to PyPI."""
+
+
+class _Release(TypedDict):
+    latest: _Version
+
+
+class _Registries(TypedDict):
+    pypi: dict[str, object]
+    """Only Pax's entry is read, so another package's never keeps Pax from its answer."""
+
+
 class _Manifest(TypedDict):
     commit: Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{40}$')]
 
 
 _DIRECT_URL = TypeAdapter(_DirectURL)
 _PYPI_PROJECT = TypeAdapter(_PyPIProject)
+_REGISTRIES = TypeAdapter(_Registries)
+_RELEASE = TypeAdapter(_Release)
 _MANIFEST = TypeAdapter(_Manifest)
 
 
 def bleeding_url(*, environ: Mapping[str, str] = os.environ) -> str:
-    """The `clai2-bleeding` release's download folder: `CLAI_BLEEDING_URL` when set, otherwise Pax's own release."""
-    return environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/') or BLEEDING_URL
+    """The `clai2-bleeding` release's download folder: `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`), else Pax's own release."""
+    return (
+        environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or environ.get(_LEGACY_BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or BLEEDING_URL
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -167,6 +190,31 @@ def latest(channel: UpdateChannel, *, transport: 'httpx.BaseTransport | None' = 
             return _PYPI_PROJECT.validate_json(response.content)['info']['version']
         response = client.get(f'{bleeding_url()}/{MANIFEST}').raise_for_status()
     return _MANIFEST.validate_json(response.content)['commit']
+
+
+def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | None:
+    """The newest Pax release from Pydantic AI's version check, or `None` when PyPI should answer instead.
+
+    The check keeps the library's limits: only once a banner has announced it, and at most once per 24 hours
+    shared with the banner, see https://pydantic.dev/docs/ai/production/network-requests/. Every other lookup,
+    and any that fails, goes to PyPI.
+    """
+    import httpx
+
+    if (checked_at := _version_check.claim_due_check()) is None:
+        return None
+    try:
+        with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
+            response = client.get(
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent()}
+            ).raise_for_status()
+        body = response.json()
+        _version_check.record_response(checked_at, body)
+        if (entry := _REGISTRIES.validate_python(body)['pypi'].get(DISTRIBUTION)) is None:
+            return None
+        return _RELEASE.validate_python(entry)['latest']
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -343,7 +391,7 @@ def _start_detached(argv: Sequence[str], env: Mapping[str, str]) -> None:  # pra
     subprocess.Popen(argv, creationflags=_CREATE_NEW_CONSOLE, close_fds=True, env=env)
 
 
-_SCRIPT_VARIABLE = 'CLAI_UPDATE_SCRIPT'
+_SCRIPT_VARIABLE = 'PAX_UPDATE_SCRIPT'
 
 
 def install_after_exit(
@@ -591,6 +639,8 @@ class Updates:
     channel: Callable[[], UpdateChannel]
     current: Installed = field(default_factory=installed)
     fetch: Callable[[UpdateChannel], str] = latest
+    checked: Callable[[], str | None] = checked_latest
+    """The day's version check, which only `check` uses, for a `uv tool` install: `/update` installs what `fetch` finds."""
     spawn: Callable[[Callable[[], None]], None] = _in_thread
     """Runs the background check; tests run it inline."""
     clock: Callable[[], float] = time.monotonic
@@ -696,9 +746,10 @@ class Updates:
     def segment(self) -> str:
         """A status-row hint once a background check finds an update; checks again on a channel change or after an hour.
 
-        Only `uv tool` installs check, so a source checkout never contacts PyPI or GitHub on its own.
+        Only `uv tool` installs check, so a source checkout never contacts PyPI or GitHub on its own; neither does
+        any install with `PYDANTIC_AI_NO_VERSION_CHECK` or `DO_NOT_TRACK` set. `/update` still looks when asked.
         """
-        if not self.current.tool:
+        if not self.current.tool or not _version_check.version_check_enabled():
             return ''
         found = self.check()
         if found is None or found.update is None:
@@ -726,9 +777,14 @@ class Updates:
 
     def _check(self, channel: UpdateChannel, done: threading.Event) -> None:
         import httpx
+        from packaging.version import Version
 
         try:
-            update = find_update(channel, self.current, self.fetch(channel))
+            # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
+            version = self.checked() if channel == 'stable' and self.current.tool else None
+            if version is None or Version(version) <= Version(self.current.version):
+                version = self.fetch(channel)
+            update = find_update(channel, self.current, version)
             found = UpdateCheck(channel=channel, update=update, checked=self.clock())
         except (httpx.HTTPError, ValueError) as exc:
             # Offline or rate-limited: no footer notice. The menu says why, and `/update now` reports it too.
