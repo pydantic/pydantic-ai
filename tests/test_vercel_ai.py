@@ -17110,6 +17110,28 @@ def test_tool_result_attachments_keep_their_capability_id_server_side():
     assert reloaded_return.attachments == [replace(attachment, capability_id=None)]
 
 
+def test_tool_result_uploaded_file_attachments_stay_server_side():
+    """An `UploadedFile` attachment's `file_id` is usable with the server's credentials, so the client isn't sent it."""
+    uploaded = ToolResultAttachment(
+        content=UploadedFile(file_id='file-abc', provider_name='openai', media_type='application/pdf'),
+        tool_call_id='c1',
+        tool_name='look',
+    )
+    note = ToolResultAttachment(content='A note.', tool_call_id='c1', tool_name='look')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look.')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='look', tool_call_id='c1', args={})]),
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='look', content='ok', tool_call_id='c1', attachments=[uploaded, note])]
+        ),
+    ]
+    tool_part = VercelAIAdapter.dump_messages(history)[1].parts[0]
+    assert isinstance(tool_part, ToolOutputAvailablePart)
+    assert tool_part.call_provider_metadata == snapshot(
+        {'pydantic_ai': {'attachments': [{'content': 'A note.', 'tool_call_id': 'c1', 'tool_name': 'look'}]}}
+    )
+
+
 def test_load_messages_reads_args_of_tool_input_error_part_from_raw_input():
     """The AI SDK keeps the input of a call closed by `tool-input-error` as `rawInput` only, so the args load from it.
 

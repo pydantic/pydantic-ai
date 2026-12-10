@@ -1682,8 +1682,15 @@ def _parse_json(value: object) -> object:
 
 
 def _dumped_attachments(tool_result: ToolReturnPart | None) -> list[Any] | None:
-    """A tool return's attachments for the call's metadata channel, so a client-held history keeps them as its data."""
-    return dump_tool_result_attachments(tool_result.attachments) if tool_result is not None else None
+    """A tool return's attachments for the call's metadata channel, so a client-held history keeps them as its data.
+
+    An `UploadedFile` attachment is left out: its `file_id` is a provider-held reference the server's credentials can
+    use, which the AG-UI adapter also leaves out of a tool return by default.
+    """
+    if tool_result is None:
+        return None
+    attachments = [a for a in tool_result.attachments if not isinstance(a.content, UploadedFile)]
+    return dump_tool_result_attachments(attachments)
 
 
 def _tool_part_args(part: ToolUIPart | DynamicToolUIPart) -> str | dict[str, Any] | None:
