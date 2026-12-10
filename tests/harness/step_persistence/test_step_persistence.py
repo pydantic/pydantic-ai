@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, ParamSpec, cast
@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, ModelRetry, RunContext, ToolFailed
 from pydantic_ai._agent_graph import GraphAgentState
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -49,6 +49,7 @@ from pydantic_ai_harness.step_persistence import (
     FileStepStore,
     InMemoryStepStore,
     RunRecord,
+    SnapshotSavedEvent,
     SqliteStepStore,
     StepEvent,
     StepPersistence,
@@ -1661,7 +1662,9 @@ class TestOnRunErrorSnapshot:
     These run-level tests assert the resume point a failed run ends up with,
     not which hook wrote it. Since `after_node_run` folds the pending request
     into its `CallToolsNode` snapshot (#373), a resolved tool cycle is already
-    durable before any error path runs.
+    durable before any error path runs. The dedup tests additionally pin that
+    an unchanged history is written and announced once per save site by
+    counting snapshots, `SnapshotSavedEvent`s, and idempotency keys.
     """
 
     async def test_rescues_provider_valid_history_when_next_model_request_raises(self) -> None:
@@ -1870,6 +1873,116 @@ class TestOnRunErrorSnapshot:
 
         assert await store.latest_snapshot(run_id='r1') is None
         assert [e.kind for e in await store.list_events(run_id='r1')] == ['run_failed']
+
+    async def test_on_run_error_skips_identical_snapshot_default(self) -> None:
+        # With capture_frontier=False, an error after a settled save with unchanged history must not repeat it.
+        store = InMemoryStepStore()
+        fail_hooks = Hooks()
+
+        @fail_hooks.on.after_node_run
+        async def fail_after_tools(
+            ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+        ) -> NodeResult[None]:
+            if isinstance(node, CallToolsNode):
+                assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+                raise RuntimeError('post-boundary failed')
+            return result
+
+        agent_default = Agent(
+            TestModel(custom_output_text='ok'),
+            capabilities=[fail_hooks, StepPersistence(store=store)],
+        )
+        default_buffer: Sequence[object] = ()
+        with pytest.raises(RuntimeError, match='post-boundary failed'):
+            async with agent_default.iter('prompt', run_id='err-default') as default_run:
+                default_buffer = default_run.ctx.state.event_stream_buffer
+                async for _ in default_run:
+                    pass
+        assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+        assert sum(isinstance(e, SnapshotSavedEvent) for e in default_buffer) == 1
+        assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-default'))
+
+    async def test_on_run_error_saves_changed_history(self) -> None:
+        store = InMemoryStepStore()
+
+        def redact_tool_returns(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [
+                replace(
+                    m,
+                    parts=[replace(p, content='[redacted]') if isinstance(p, ToolReturnPart) else p for p in m.parts],
+                )
+                if isinstance(m, ModelRequest)
+                else m
+                for m in messages
+            ]
+
+        async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(m, ModelResponse) for m in messages):
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+            raise RuntimeError('second request failed')
+
+        agent = Agent(
+            FunctionModel(fail_on_second),
+            capabilities=[ProcessHistory(redact_tool_returns), StepPersistence(store=store)],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'raw-secret'
+
+        event_buffer: Sequence[object] = ()
+        with pytest.raises(RuntimeError, match='second request failed'):
+            async with agent.iter('go', run_id='err-changed') as run:
+                event_buffer = run.ctx.state.event_stream_buffer
+                async for _ in run:
+                    pass
+        snapshots = await store.list_snapshots(run_id='err-changed', include_interrupted=True)
+        assert len(snapshots) == 2
+        assert sum(isinstance(e, SnapshotSavedEvent) for e in event_buffer) == 2
+        last_request = snapshots[-1].messages[-1]
+        assert isinstance(last_request, ModelRequest)
+        last_part = last_request.parts[-1]
+        assert isinstance(last_part, ToolReturnPart)
+        assert last_part.content == '[redacted]'
+        assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-changed'))
+
+    async def test_on_run_error_saves_trimmed_prefix_history(self) -> None:
+        store = InMemoryStepStore()
+        prior: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='old')]),
+            ModelResponse(parts=[TextPart(content='old reply')]),
+        ]
+
+        def trim_to_prefix(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[:3] if len(messages) > 3 else messages
+
+        calls = 0
+
+        async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+            raise RuntimeError('second request failed')
+
+        agent = Agent(
+            FunctionModel(fail_on_second),
+            capabilities=[ProcessHistory(trim_to_prefix), StepPersistence(store=store)],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'ok'
+
+        with pytest.raises(RuntimeError, match='second request failed'):
+            await agent.run('go', message_history=prior, run_id='err-trimmed')
+
+        snapshots = await store.list_snapshots(run_id='err-trimmed', include_interrupted=True)
+        assert [(s.idempotency_key, len(s.messages)) for s in snapshots] == [
+            ('0:1:complete', 5),
+            ('1:1:complete', 3),
+        ]
+        assert snapshots[-1].messages == snapshots[0].messages[:3]
 
     async def test_failure_writes_survive_anyio_cancel(self, tmp_path: Path) -> None:
         """An `anyio` scope cancelling the run does not cut the error-path writes short.
