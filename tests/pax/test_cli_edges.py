@@ -241,7 +241,7 @@ def test_no_splash_env_prefers_pax_and_accepts_clai(
     assert requested == [expected_enabled]
 
 
-def test_a_launch_from_main_imports_with_the_collector_off_and_stops_its_splash(
+def test_a_launch_imports_with_the_collector_off_and_stops_its_splash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Stopped(Exception):
@@ -260,7 +260,8 @@ def test_a_launch_from_main_imports_with_the_collector_off_and_stops_its_splash(
     for name in ('disable', 'freeze', 'enable'):
         monkeypatch.setattr(gc, name, lambda name=name: calls.append(name))
     monkeypatch.setattr(cli, '_resolve_paths', resolve_paths)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
     with pytest.raises(Stopped):
-        cli._launch(argparse.Namespace(), argparse.ArgumentParser(), StoppedSplash(enabled=False))  # pyright: ignore[reportPrivateUsage]
+        cli.run(splash=StoppedSplash(enabled=False))
     # The imports ran between `disable` and `freeze`; the paths resolve with the collector back on.
     assert calls == ['disable', 'freeze', 'enable', 'stop', 'resolve']
