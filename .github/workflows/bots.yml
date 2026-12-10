@@ -697,10 +697,10 @@ jobs:
           # WebFetch is limited to the official docs hosts of the providers Pydantic AI supports (each one its
           # provider module or docs page links to), the Pydantic and Logfire docs, PyPI and GitHub (for the SDK
           # source pinned in `uv.lock`), so a page a PR links to can't steer the review. A domain rule matches one
-          # exact host, so subdomains are listed one by one. A domain rule can't
-          # narrow a host to a path, and four of these serve user content: github.com and
-          # raw.githubusercontent.com (any repo), pypi.org (every project page renders its uploader's long
-          # description) and huggingface.co (model cards, Spaces). For those the prompt is the narrowing: its
+          # exact host, so subdomains are listed one by one, and it can't narrow a host to a path. Four of these
+          # serve user content: github.com and raw.githubusercontent.com (any repo), pypi.org (every project page
+          # renders its uploader's long description) and huggingface.co (model cards, Spaces). `test_pr_gates.py`
+          # fails if a bare `WebFetch` comes back. For the four hosts above the prompt is the narrowing: its
           # "Fetching web pages" paragraph (only the provider's own organization or package, never a PR link) and
           # the provider-behavior bullet (SDK source from the official SDK repository, docs the reviewer locates).
           claude_args: |
