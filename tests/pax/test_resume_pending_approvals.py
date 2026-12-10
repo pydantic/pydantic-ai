@@ -399,6 +399,38 @@ async def test_resume_after_crash_reasks_pending_question(tmp_path: Path) -> Non
     assert 'staging' in output.getvalue()
 
 
+async def test_pending_row_previews_pending_counts_and_paused_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A still-pending pause previews its pending counts and the paused prompt, not the running head.
+
+    Drives `/sessions` against the crash snapshot, where the saved conversation is still `running`
+    and its pending row is live, so `_preview` takes the pending branch: the counts line shows and
+    the rendered history is the checkpoint's paused messages rather than the saved head.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'preview_before', tmp_path / 'preview_after', _removing_agent(ran)
+    )
+
+    probe, _ = _shell(workspace, tmp_path / 'preview_after', _removing_agent(ran))
+    previews: list[str] = []
+
+    def inspect_preview(browser: SessionBrowser) -> str:
+        previews.append(browser.preview(conversation_id))
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
+    assert await probe.sessions.command([]) == ''
+    await probe.close('exit')
+
+    assert len(previews) == 1
+    assert 'Pending approvals: 1. Pending questions: 0.' in previews[0]
+    assert 'clean up' in previews[0]
+
+
 async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1044,13 +1076,14 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
-async def test_locked_delete_at_deferred_results_blocks_executing_approved_call(
+async def test_locked_gate_delete_blocks_executing_approved_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lock error deleting the checkpoint at `DeferredToolResultsEvent` stops the approved call from running.
+    """A lock error in the gate's pre-execution delete stops the approved call from running.
 
-    Core executes approved deferred calls right after that event, so the delete is fail-closed here:
-    the lock error propagates out of the event stream before any execution.
+    The row is deleted by `_PendingCheckpointGate.wrap_tool_execute`, immediately before the
+    approved call's handler runs; the lock error propagates out of that hook, so no call executes
+    while its checkpoint row survives.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1085,8 +1118,13 @@ async def test_locked_delete_at_deferred_results_blocks_executing_approved_call(
     await resumed.close('exit')
 
 
-async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results(tmp_path: Path) -> None:
-    """Cancelling after the tool ran but before completion clears the row via `DeferredToolResultsEvent` alone."""
+async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp_path: Path) -> None:
+    """Cancelling after the tool ran leaves the row already deleted by the gate before execution.
+
+    The gate deletes the checkpoint strictly before the approved call executes, so the post-run
+    cancel settles nothing: the row is gone because it was deleted pre-execution, not because the
+    turn completed or a deferred-results event cleared it.
+    """
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
