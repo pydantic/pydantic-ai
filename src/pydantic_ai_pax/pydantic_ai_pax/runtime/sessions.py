@@ -544,6 +544,8 @@ class Sessions(Generic[DepsT, OutputT]):
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         await self.namer.auxiliary_usage.delete(source.id)
+        if self.session.pending_deferred_store is not None:
+            await self.session.pending_deferred_store.delete(source.id)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
 
@@ -557,7 +559,20 @@ class Sessions(Generic[DepsT, OutputT]):
             saved = SavedConversation(summary=imported.summary, messages=await run_sync(imported.messages))
         meta = saved.summary
         effects = ''
-        if self.session.step_store and meta.run_id and meta.outcome in ('running', 'failed', 'cancelled'):
+        if meta.run_id and meta.outcome in ('running', 'cancelled') and self.session.pending_deferred_store is not None:
+            pending = await self.session.pending_deferred_store.get(conversation_id)
+            if pending is not None and pending.run_id == meta.run_id:
+                saved.messages = pending.messages
+                effects = (
+                    f'Pending approvals: {len(pending.requests.approvals)}. '
+                    f'Pending questions: {len(pending.requests.calls)}.\n'
+                )
+        if (
+            not effects
+            and self.session.step_store
+            and meta.run_id
+            and meta.outcome in ('running', 'failed', 'cancelled')
+        ):
             recovery = await inspect_recovery(store=self.session.step_store, run_id=meta.run_id)
             unknown = ', '.join(f'{e.tool_name} ({e.tool_call_id})' for e in recovery.unresolved) or 'none recorded'
             effects = (

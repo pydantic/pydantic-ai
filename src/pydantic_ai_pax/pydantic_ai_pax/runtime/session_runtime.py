@@ -1860,24 +1860,40 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _read_loop(self) -> SessionEndReason:
         while True:
             self._retain_images()
-            try:
-                self.show_model()
-                self.status.workspace = self.session.workspace
-                self._show_status_segments()
-                text = await self._next_input()
-            except PromptRewind:
-                await self._rewind()
-                continue
-            except PromptWakeup:
-                reason = await self._automated_turn()
-            except KeyboardInterrupt:
-                reason = self._input_interrupted()
-            except EOFError:
-                return 'eof'
-            else:
-                reason = await self._handle_submission(text)
+            self.show_model()
+            self.status.workspace = self.session.workspace
+            self._show_status_segments()
+            reason = await self._resume_pending() if self._has_resumable_pending() else await self._read_once()
             if reason is not None:
                 return reason
+
+    async def _read_once(self) -> SessionEndReason | None:
+        try:
+            text = await self._next_input()
+        except PromptRewind:
+            await self._rewind()
+            return None
+        except PromptWakeup:
+            return await self._automated_turn()
+        except KeyboardInterrupt:
+            return self._input_interrupted()
+        except EOFError:
+            return 'eof'
+        return await self._handle_submission(text)
+
+    def _has_resumable_pending(self) -> bool:
+        return self.session.pending_deferred is not None and (
+            self.session.model is not None or self.agent.model is not None
+        )
+
+    async def _resume_pending(self) -> SessionEndReason | None:
+        """Re-ask pending approvals or questions left by a resumed session and continue its turn."""
+        with self._handling_input():
+            async with self.forks.busy():
+                exiting = await self._turn(None)
+        if self.session.pending_deferred is not None:
+            self.session.dismiss_pending_deferred()
+        return 'exit' if exiting else None
 
     async def _automated_turn(self) -> SessionEndReason | None:
         """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""

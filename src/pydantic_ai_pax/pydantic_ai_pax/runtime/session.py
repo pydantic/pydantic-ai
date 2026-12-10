@@ -40,17 +40,25 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
+    DeferredToolRequestsEvent,
+    DeferredToolResultsEvent,
+    FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ToolResultEvent,
+    ToolReturnPart,
     UserContent,
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext, infer_model
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
@@ -83,6 +91,12 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
+from pydantic_ai_pax.runtime.pending_deferred import (
+    PendingDeferred,
+    PendingDeferredStore,
+    pending_notice,
+    resolve_pending_deferred,
+)
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
@@ -1147,6 +1161,12 @@ class Session(Generic[DepsT, OutputT]):
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )
+        self.pending_deferred_store: PendingDeferredStore | None = (
+            PendingDeferredStore(database=conversations.database) if conversations else None
+        )
+        self._pending_deferred: DeferredToolRequests | None = None
+        self._tracking_deferred = False
+        self._awaiting_deferred = False
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self._auxiliary_lock = Lock()
         self.repl_states: ReplStates | None = (
@@ -1239,6 +1259,16 @@ class Session(Generic[DepsT, OutputT]):
     def running(self) -> bool:
         """Whether a run, resume, or history replacement holds the conversation now."""
         return self._running
+
+    @property
+    def pending_deferred(self) -> DeferredToolRequests | None:
+        """Deferred approvals or questions left pending when the resumed session stopped; `None` when none."""
+        return self._pending_deferred
+
+    def dismiss_pending_deferred(self) -> None:
+        """Drop in-memory pending deferred requests and mark history interrupted, leaving saved SQLite state intact."""
+        self._pending_deferred = None
+        self._mark_interrupted()
 
     @property
     def messages(self) -> list[ModelMessage]:
@@ -1342,8 +1372,11 @@ class Session(Generic[DepsT, OutputT]):
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
+                if self.pending_deferred_store is not None:
+                    await self.pending_deferred_store.delete(conversation_id)
             cleared = len(self._messages)
             self._messages = []
+            self._pending_deferred = None
             self._auxiliary_usage.clear()
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
@@ -1386,6 +1419,8 @@ class Session(Generic[DepsT, OutputT]):
             await self._flush_unsaved_turn()
             source = self.summary
             copied = list(self._messages[:count])
+            if self._pending_deferred is not None:
+                copied = interrupted_history(copied)
             truncated = count < len(self._messages)
             title = (
                 source.title
@@ -1404,6 +1439,7 @@ class Session(Generic[DepsT, OutputT]):
             saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
             self.summary = saved
             self._messages = copied
+            self._pending_deferred = None
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1459,6 +1495,9 @@ class Session(Generic[DepsT, OutputT]):
                     summary=await self._with_checkout(summary), messages=messages
                 )
                 self._unsaved_turn = False
+            if self.pending_deferred_store is not None:
+                await self.pending_deferred_store.delete(self.summary.id)
+            self._pending_deferred = None
             self._messages = list(messages)
         finally:
             self._running = False
@@ -1546,16 +1585,7 @@ class Session(Generic[DepsT, OutputT]):
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
-            messages = saved.messages
-            interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
-                snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
-                if snapshot is not None:
-                    messages = snapshot.messages
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
-                messages = interrupted_history(messages)
+            messages, warning, pending = await self._restore_messages(saved.summary, saved.messages, forking=forking)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
@@ -1580,6 +1610,7 @@ class Session(Generic[DepsT, OutputT]):
             assert self.auxiliary_store is not None
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
+            self._pending_deferred = None if pending is None else pending.requests
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
@@ -1597,6 +1628,44 @@ class Session(Generic[DepsT, OutputT]):
             return notice
         finally:
             self._running = False
+
+    async def _restore_messages(
+        self,
+        summary: ConversationSummary,
+        saved_messages: list[ModelMessage],
+        *,
+        forking: SessionConflict | None,
+    ) -> tuple[list[ModelMessage], str, PendingDeferred | None]:
+        """Resolve restored messages, notice suffix, and matching pending deferred state for `summary`."""
+        pending = await self._load_pending_deferred(summary, forking=forking)
+        if pending is not None:
+            return pending.messages, pending_notice(pending.requests), pending
+        messages = saved_messages
+        if summary.outcome == 'running' and summary.run_id and self.step_store:
+            snapshot = await self.step_store.latest_snapshot(run_id=summary.run_id, include_interrupted=True)
+            if snapshot is not None:
+                messages = snapshot.messages
+        if summary.outcome in ('running', 'failed', 'cancelled'):
+            return (
+                interrupted_history(messages),
+                ' Interrupted session: inspect external effects before continuing. No tools were replayed.',
+                None,
+            )
+        return messages, '', None
+
+    async def _load_pending_deferred(
+        self, summary: ConversationSummary, *, forking: SessionConflict | None
+    ) -> PendingDeferred | None:
+        """Return matching pending deferred state for an inactive interrupted run; `None` otherwise."""
+        if (
+            forking is not None
+            or summary.outcome not in ('running', 'cancelled')
+            or not summary.run_id
+            or self.pending_deferred_store is None
+        ):
+            return None
+        pending = await self.pending_deferred_store.get(summary.id)
+        return pending if pending is not None and pending.run_id == summary.run_id else None
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""
@@ -2022,29 +2091,99 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
+    async def _save_running_turn(
+        self, *, run_id: str, text: str | None, previous: Sequence[ModelMessage], submitted: Sequence[ModelMessage]
+    ) -> None:
+        if self.conversations is None:
+            return
+        candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
+        if self.summary.revision == 0:
+            candidate = replace(candidate, title=_first_title(text))
+        accepted: list[ModelMessage] = [*previous, *submitted]
+        self.summary = await self.conversations.save(
+            summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+        )
+        # `accepted` holds every earlier turn, one left unsaved by a locked database included.
+        self._unsaved_turn = False
+        self._messages = accepted
+
+    async def _context_model(self, models: Sequence[str]) -> Model:
+        """Model for resolving pending deferred requests before `agent.run` starts."""
+        if models:
+            resolved = await self._session_model(models[0])
+            return resolved if resolved is not None else infer_model(models[0])
+        if isinstance(self.agent.model, Model):
+            return self.agent.model
+        if isinstance(self.agent.model, str):
+            return infer_model(self.agent.model)
+        return TestModel()
+
+    async def _resolve_pending(
+        self,
+        pending: DeferredToolRequests,
+        *,
+        previous: Sequence[ModelMessage],
+        run_id: str,
+        capabilities: Sequence[AgentCapability[DepsT]],
+        models: Sequence[str],
+    ) -> DeferredToolResults:
+        ctx = RunContext(
+            deps=self.deps,
+            model=await self._context_model(models),
+            usage=RunUsage(),
+            messages=list(previous),
+            run_id=run_id,
+            conversation_id=self.summary.id,
+        )
+        all_capabilities = [*(agent_capabilities(self.agent) or ()), *capabilities]
+        return await resolve_pending_deferred(pending, all_capabilities, ctx, emit=self.on_stream_event)
+
+    async def _prepare_prompt_run(
+        self,
+        pending: DeferredToolRequests | None,
+        *,
+        text: str | None,
+        previous: Sequence[ModelMessage],
+        run_id: str,
+    ) -> tuple[
+        DeferredToolResults | None,
+        tuple[Sequence[str], str | None, list[AgentCapability[DepsT]], Literal['new'] | None] | None,
+    ]:
+        """Resolve pending deferred calls before persisting a new turn, leaving SQLite intact if cancelled."""
+        if pending is None:
+            return None, None
+        try:
+            models = await self._models()
+            run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
+            deferred_results = await self._resolve_pending(
+                pending, previous=previous, run_id=run_id, capabilities=capabilities, models=models
+            )
+        except get_cancelled_exc_class():
+            self._messages = interrupted_history(previous)
+            raise
+        return deferred_results, (models, run_model, capabilities, workspace)
+
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+        pending, self._pending_deferred = self._pending_deferred, None
         self._running = self._in_turn = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
             try:
                 previous = self._messages
                 run_id = str(uuid4())
-                candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-                if self.conversations is not None:
-                    if self.summary.revision == 0:
-                        candidate = replace(candidate, title=_first_title(text))
-                    accepted: list[ModelMessage] = [*previous, *submitted]
-                    self.summary = await self.conversations.save(
-                        summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
-                    )
-                    # `accepted` holds every earlier turn, one left unsaved by a locked database included.
-                    self._unsaved_turn = False
-                    self._messages = accepted
+                deferred_results, prebound = await self._prepare_prompt_run(
+                    pending, text=text, previous=previous, run_id=run_id
+                )
+                if self.pending_deferred_store is not None:
+                    await self.pending_deferred_store.delete(self.summary.id)
+                await self._save_running_turn(
+                    run_id=run_id, text=text, previous=previous, submitted=() if deferred_results else submitted
+                )
                 with (
                     capture_run_messages() as messages,
                     self.delegations.bind() if self.delegations is not None else nullcontext(),
@@ -2053,8 +2192,11 @@ class Session(Generic[DepsT, OutputT]):
                         # The first save titles a new conversation. Inside the handlers below, so a
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
-                        models = await self._models()
-                        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
+                        models, run_model, capabilities, workspace = (
+                            prebound if prebound is not None else await self._bind_models_and_prompt(text, previous)
+                        )
+                        self._tracking_deferred = True
+                        self._awaiting_deferred = False
                         result = await self.agent.run(
                             content,
                             deps=self.deps,
@@ -2071,6 +2213,7 @@ class Session(Generic[DepsT, OutputT]):
                             workspace=workspace,
                             usage_limits=self.usage_limits,
                             event_stream_handler=self._stream,
+                            deferred_tool_results=deferred_results,
                         )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
@@ -2092,12 +2235,14 @@ class Session(Generic[DepsT, OutputT]):
                     except Exception as exc:
                         self._accepting_steering = False
                         self._report_setup_errors(exc)
+                        await self._clear_pending_deferred()
                         if self.conversations is not None:
                             self._messages = messages or self._messages
                             self._mark_interrupted()
                             await self._save_turn(outcome='failed')
                         raise
             finally:
+                self._tracking_deferred = self._awaiting_deferred = False
                 self._accepting_steering = False
                 self.unread_steering = self._unread_steering()
                 self._run_context = self._last_context = None
@@ -2106,6 +2251,17 @@ class Session(Generic[DepsT, OutputT]):
                 await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    async def _bind_models_and_prompt(
+        self, text: str | None, previous: Sequence[ModelMessage]
+    ) -> tuple[Sequence[str], str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
+        models = await self._models()
+        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
+        return models, run_model, capabilities, workspace
+
+    async def _clear_pending_deferred(self) -> None:
+        if self.pending_deferred_store is not None:
+            await self.pending_deferred_store.delete(self.summary.id)
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
@@ -2162,16 +2318,87 @@ class Session(Generic[DepsT, OutputT]):
         `on_usage` hears of each new response, `on_context_usage` of the context size, `on_stream_event` of each event.
         """
         reported: ModelResponse | None = None
+        tracker = _StepDeferredTracker()
         async for event in events:
-            if self.on_usage is not None:
-                latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
-                if latest is not None and latest is not reported:
-                    reported = latest
-                    self.on_usage(ctx.messages)
+            latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            if self.on_usage is not None and latest is not None and latest is not reported:
+                reported = latest
+                self.on_usage(ctx.messages)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
+            if self._tracking_deferred and self.pending_deferred_store is not None:
+                await self._record_deferred(ctx, event, latest, tracker)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
         self._accepting_steering = False
         self._run_context = None
+
+    async def _record_deferred(
+        self,
+        ctx: RunContext[DepsT],
+        event: AgentStreamEvent,
+        latest: ModelResponse | None,
+        tracker: '_StepDeferredTracker',
+    ) -> None:
+        """Checkpoint pending deferred requests (with completed sibling returns) and clear them once answered."""
+        assert self.pending_deferred_store is not None
+        tracker.advance(latest, ctx.messages)
+        if isinstance(event, ToolResultEvent):
+            tracker.record_result(event)
+        elif isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
+            self._awaiting_deferred = True
+            pause_messages = tracker.pause_messages(ctx.messages, run_id=ctx.run_id, conversation_id=self.summary.id)
+            await self.pending_deferred_store.save(
+                self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=pause_messages
+            )
+        elif isinstance(event, DeferredToolResultsEvent):
+            self._awaiting_deferred = False
+            await self.pending_deferred_store.delete(self.summary.id)
+
+
+class _StepDeferredTracker:
+    """Collects completed sibling tool returns for the current model response before a deferred pause."""
+
+    def __init__(self) -> None:
+        self._response: ModelResponse | None = None
+        self._call_ids: set[str] = set()
+        self._seen_ids: set[str] = set()
+        self._parts: list[ModelRequestPart] = []
+
+    def advance(self, latest: ModelResponse | None, messages: Sequence[ModelMessage]) -> None:
+        if latest is self._response:
+            return
+        self._response = latest
+        self._parts.clear()
+        self._call_ids = {call.tool_call_id for call in latest.tool_calls} if latest is not None else set()
+        self._seen_ids = _returned_ids_after(messages, latest) if latest is not None else set()
+
+    def record_result(self, event: ToolResultEvent) -> None:
+        call_id = event.tool_call_id
+        if call_id not in self._call_ids or call_id in self._seen_ids:
+            return
+        self._seen_ids.add(call_id)
+        self._parts.append(event.part)
+        if isinstance(event, FunctionToolResultEvent) and event.content is not None:
+            self._parts.append(UserPromptPart(event.content))
+
+    def pause_messages(
+        self, messages: Sequence[ModelMessage], *, run_id: str, conversation_id: str
+    ) -> list[ModelMessage]:
+        captured = list(messages)
+        if self._parts:
+            captured.append(ModelRequest(parts=list(self._parts), run_id=run_id, conversation_id=conversation_id))
+        return captured
+
+
+def _returned_ids_after(messages: Sequence[ModelMessage], response: ModelResponse) -> set[str]:
+    """Tool call IDs already returned in requests following `response` in `messages`."""
+    index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is response), len(messages))
+    return {
+        part.tool_call_id
+        for message in messages[index + 1 :]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
