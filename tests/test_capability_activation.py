@@ -7,7 +7,7 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 import anyio
 import anyio.lowlevel
@@ -646,7 +646,7 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     assert log.count('billing: toolset exit') == 1
     [error] = raised
     assert isinstance(error, ExceptionGroup)
-    failures: tuple[Exception, ...] = error.exceptions
+    failures = cast('ExceptionGroup[Exception]', error).exceptions
     assert [str(failure) for failure in failures] == ['listing failed', 'billing cannot deactivate']
 
 

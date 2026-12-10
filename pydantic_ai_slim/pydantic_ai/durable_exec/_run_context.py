@@ -393,7 +393,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
         ctx.__dict__['_run_state'] = CapabilityStateGuard(
             engine_spec.durable_unit_noun, engine_spec.durable_container_noun
         )
-        ctx._expose_field('_run_state')  # pyright: ignore[reportPrivateUsage]
+        ctx._expose_field('_run_state')
         return ctx
 
 

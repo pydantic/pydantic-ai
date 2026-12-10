@@ -18,7 +18,15 @@ import pytest
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, WrapperCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -98,7 +106,9 @@ async def test_concurrent_runs_of_one_agent_have_their_own_state() -> None:
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         first = messages[0]
         assert isinstance(first, ModelRequest)
-        times = {'short': 2, 'long': 5}[str(first.parts[-1].content)]
+        prompt = first.parts[-1]
+        assert isinstance(prompt, UserPromptPart)
+        times = {'short': 2, 'long': 5}[str(prompt.content)]
         return _calls('ping', times)(messages, info)
 
     agent = Agent(FunctionModel(model_fn), capabilities=[counter])
@@ -295,7 +305,7 @@ def test_state_must_be_declared_as_a_class_var() -> None:
     with pytest.raises(RuntimeError) as exc_info:
 
         @dataclass
-        class Misdeclared(AbstractCapability[Any]):  # pyright: ignore[reportUnusedClass]
+        class Misdeclared(AbstractCapability[Any]):
             counts: CapabilityState[int] = CapabilityState(int)
 
     # Python 3.11 wraps an error raised in `__set_name__` in a `RuntimeError`.

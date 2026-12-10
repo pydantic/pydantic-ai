@@ -138,7 +138,7 @@ async def test_restore_refuses_capability_state():
     agent = Agent(TestModel(), name='example', capabilities=[counted])
 
     @agent.tool
-    def capture(ctx: RunContext[None]) -> str:
+    def capture(ctx: RunContext[Any]) -> str:
         counted.counts(ctx).calls += 1
         payloads.append(_round_trip(ctx))
         return 'ok'
@@ -161,7 +161,7 @@ async def test_guarded_run_context_refuses_capability_state():
     agent = Agent(TestModel(), name='example', capabilities=[counted])
 
     @agent.tool
-    def capture(ctx: RunContext[None]) -> str:
+    def capture(ctx: RunContext[Any]) -> str:
         counted.counts(ctx).calls += 1
         guarded.append(guard_run_context(ctx, unit_noun='step', container_noun='workflow'))
         return 'ok'
