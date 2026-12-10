@@ -85,10 +85,13 @@ async def parse_prompt_overrides(
         return PromptOverrides(text=text)
     known = known_models() if callable(known_models) else known_models
     masked = _mask_code_spans(text)
+    # Tokens come from the masked text, so code spans never match; a token touching a masked
+    # span is not a standalone word (no whitespace boundary in the original) and stays text.
     tokens: list[_Token] = [
         (match.start(), match.end(), match.group())
         for match in _TOKEN.finditer(masked)
-        if masked[match.start() : match.end()] == match.group()
+        if (match.start() == 0 or text[match.start() - 1].isspace())
+        and (match.end() == len(text) or text[match.end()].isspace())
     ]
     model: str | None = None
     effort_key: str | None = None

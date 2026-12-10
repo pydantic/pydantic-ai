@@ -13,7 +13,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import BinaryImage, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
@@ -49,13 +49,13 @@ class _TrackedFunctionModel(FunctionModel):
 
 
 def _last_prompt_text(messages: Sequence[ModelMessage]) -> str:
-    return next(
-        part.content
-        for message in reversed(messages)
-        if isinstance(message, ModelRequest)
-        for part in reversed(message.parts)
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-    )
+    for message in reversed(messages):
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in reversed(message.parts):
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                return part.content
+    return ''
 
 
 def _recording_shell(
@@ -869,6 +869,7 @@ async def test_lone_override_word_refuses_turn_and_sends_nothing(tmp_path: Path)
         for text in ('$anthropic:claude-opus-4-6', '+high', '$openai:gpt-5 +high'):
             ended = await shell.run_turn(TurnStart(text=text))
             assert ended.outcome == 'failed'
+            assert ended.text == text
             assert isinstance(ended.error, PromptOverrideError)
             assert str(ended.error) == 'Add a prompt after `$MODEL`/`+EFFORT`.'
         assert calls == []
@@ -883,6 +884,30 @@ async def test_lone_override_word_refuses_turn_and_sends_nothing(tmp_path: Path)
         ended = await shell.run_turn(TurnStart(text='hello'))
         assert ended.outcome == 'completed', ended.error
         assert calls[-1][1] == 'hello'
+        # Plugins see the submitted prompt on TurnEnd, override words included.
+        assert ended.text == 'hello'
+    finally:
+        await shell.close('exit')
+
+
+async def test_lone_override_word_with_image_runs_on_override_model(tmp_path: Path, image_content: BinaryImage) -> None:
+    shell, _, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    try:
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6'), images=[image_content])
+        assert ended.outcome == 'completed', ended.error
+        assert ended.text == '$anthropic:claude-opus-4-6'
+        assert calls[-1][0] == 'anthropic:claude-opus-4-6'
+        # The model got the image and no empty text block beside it.
+        request = next(
+            part
+            for message in reversed(shell.session.messages)
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        )
+        content = request.content
+        parts = content if isinstance(content, list) else [content]
+        assert parts == [image_content]
     finally:
         await shell.close('exit')
 
@@ -913,6 +938,18 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
         )
         assert inline.effort is None and inline.text == 'what does `+high` do?'
         await inline.close()
+
+        # Adjacent to a code span with no whitespace boundary: not a standalone word.
+        adjacent = await parse_prompt_overrides(
+            '+high`code` done',
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert adjacent.effort is None and adjacent.text == '+high`code` done'
+        await adjacent.close()
 
         # A real override outside the fence still applies, fence intact.
         mixed = await parse_prompt_overrides(

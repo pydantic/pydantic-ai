@@ -2156,23 +2156,29 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             error = PromptOverrideError('Add a prompt after `$MODEL`/`+EFFORT`.')
             self.console.print(str(error), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
-            return TurnEnd(text=override.text, outcome='failed', error=error)
+            return TurnEnd(text=start.text, outcome='failed', error=error)
         try:
             turn_settings = self.context.live_model_overrides(target_model, extra=override.extra_settings)
             turn_defaults = self.context.model_defaults(target_model)
         except ValidationError as exc:
             await override.close()
             self._report_invalid_model_settings(target_model, exc)
-            return TurnEnd(text=override.text, outcome='failed', error=exc)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
         if not override.active:
             self.session.model_settings = turn_settings
             self.session.model_defaults = turn_defaults
         try:
             if headless:
                 return await self._run_headless_turn(
-                    override, automated=automated, model_settings=turn_settings, model_defaults=turn_defaults
+                    start,
+                    override,
+                    automated=automated,
+                    images=images,
+                    model_settings=turn_settings,
+                    model_defaults=turn_defaults,
                 )
             return await self._run_interactive_turn(
+                start,
                 override,
                 session_model=session_model,
                 images=images,
@@ -2196,26 +2202,30 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _run_headless_turn(
         self,
+        start: TurnStart,
         override: PromptOverrides,
         *,
         automated: bool,
+        images: Sequence[BinaryContent],
         model_settings: AgentModelSettings[DepsT],
         model_defaults: FamilyDefaults,
     ) -> TurnEnd:
         try:
             result = await self.session.prompt(
                 None if automated else override.text,
+                images=images,
                 model=override.model,
                 model_settings=model_settings if override.active else None,
                 model_defaults=model_defaults if override.active else None,
                 resolved_models=override.resolved_models or None,
             )
         except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
-            return TurnEnd(text=override.text, outcome='failed', error=exc)
-        return TurnEnd(text=override.text, outcome='completed', result=result)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        return TurnEnd(text=start.text, outcome='completed', result=result)
 
     async def _run_interactive_turn(
         self,
+        start: TurnStart,
         override: PromptOverrides,
         *,
         session_model: str,
@@ -2233,7 +2243,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # changes they save apply once it ends, as does the teardown of plugins they unload, while
         # this model's saved settings reach its next request. A menu still open when it ends delays
         # the next prompt.
-        ended = TurnEnd(text=override.text, outcome='cancelled')
+        ended = TurnEnd(text=start.text, outcome='cancelled')
         plan_bound = has_plan_mode_guard((*self._existing_capabilities(), *self.session.plugins))
         try:
             with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
@@ -2247,6 +2257,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         ended = await _run_prompt(
                             self.session,
                             None if automated else override.text,
+                            turn_text=start.text,
                             images=images,
                             console=self.console,
                             settings=self.context.settings,
@@ -2456,6 +2467,7 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
+    turn_text: str | None = None,
     model: str | None = None,
     model_settings: AgentModelSettings[DepsT] | None = None,
     model_defaults: FamilyDefaults | None = None,
@@ -2524,7 +2536,9 @@ async def _run_prompt(
             if not renderer.rendered_text or not isinstance(result.output, str):
                 console.print(str(result.output), markup=False)
                 console.print()
-            return TurnEnd(text=text or '', outcome='completed', result=result)
+            return TurnEnd(
+                text=turn_text if turn_text is not None else (text or ''), outcome='completed', result=result
+            )
         except asyncio.CancelledError:
             await renderer.abort()
             raise
@@ -2536,7 +2550,7 @@ async def _run_prompt(
                 style=theme.color(theme.MUTED),
             )
             console.print()
-            return TurnEnd(text=text or '', outcome='failed', error=exc)
+            return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:
             if tasks is not None:
                 tasks.sink = None
