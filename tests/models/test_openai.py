@@ -6477,7 +6477,7 @@ async def test_tool_choice_fallback(allow_model_requests: None) -> None:
     assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
 
 
-@pytest.mark.parametrize('model_name', ['muse-wonder-1.0', 'meta/muse-spark-open'])
+@pytest.mark.parametrize('model_name', ['muse-wonder-1.0', 'meta/muse-spark-open', 'muse-ember-1.0'])
 async def test_muse_tool_choice_falls_back_to_auto_on_openai_provider(allow_model_requests: None, model_name: str):
     """Muse ids on an OpenAI-compatible route, such as the Gateway's, never force a tool.
 
