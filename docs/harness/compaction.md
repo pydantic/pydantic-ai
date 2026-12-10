@@ -874,7 +874,7 @@ So when `SummarizingCompaction`, `SlidingWindowCompaction`, `RelevanceCompaction
 
 Set `preserve_loaded_capabilities=False` on the strategy to let them unload. It then leaves a note in the same place naming the unloaded capabilities, so the model can reload what it needs instead of hitting a refused tool call. The note is marked as harness content, so a later summary treats it as data, not the user's words.
 
-`ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its load records, so loads survive them. Provider-native compaction (`OpenAICompaction`, `AnthropicCompaction`) runs no harness strategy, so it still unloads them.
+`ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its load records, so loads survive them. Provider-native compaction (`OpenAICompaction`, `AnthropicCompaction`) runs no harness strategy: Pydantic AI itself [records the loads again](../capabilities/compaction.md#the-compaction-hook).
 
 ## Tool search discoveries across compaction
 

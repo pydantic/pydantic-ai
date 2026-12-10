@@ -11,7 +11,8 @@ states the capability's instructions again, on the request that offers its tools
 `preserve_loaded_capabilities=False`, it leaves them unloaded and says so instead.
 
 Core's compaction step calls `keep_loaded_state` once per attempt, after whichever `compact_history` hook
-compacted, a provider's included. Harness strategies that compact in their own hooks call it too, which is a no-op
+compacted, a provider's included. A provider compacting inside a model request runs no hook, so preparing the next
+request calls it too. Harness strategies that compact in their own hooks call it too, which is a no-op
 on a history it already recorded the loads in. It's a plain function of messages and capability ids, so it runs
 workflow-side in a durable run.
 """
