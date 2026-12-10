@@ -116,7 +116,8 @@ def render_history_as_data(
         messages: The conversation.
         tag: The tag of each element, one you registered with [`register_tag`][pydantic_ai.framing.register_tag].
         max_chars: The most characters to return, or `None` for all. Elements are cut after they are escaped, so the cap
-            bounds what the reader receives, and a cut never leaves half an element.
+            bounds what the reader receives, and a cut never leaves half an element, nor a prompt without the
+            descriptions of its files.
         keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, `'head'`, the oldest, or `'head_and_tail'`, the oldest up to half
             the budget and the newest. An element in the place of what was left out says so, in the words of where it was:
             earlier, later, or part of the conversation.
@@ -158,7 +159,7 @@ def render_relabeled_history_as_data(
     `UserError` naming the part, since nothing can make a part look more authoritative than it is.
     """
     refuse_framework_tag(tag)
-    elements = _elements(
+    groups = _elements(
         messages,
         tag,
         include_system=include_system,
@@ -167,8 +168,8 @@ def render_relabeled_history_as_data(
         describe=describe,
     )
     if max_chars is None:
-        return '\n'.join(elements)
-    return _clamped(elements, _wrap(tag, '', role='elided', note=_ELISIONS[keep]), max_chars, keep=keep)
+        return '\n'.join(element for group in groups for element in group)
+    return _clamped(groups, _wrap(tag, '', role='elided', note=_ELISIONS[keep]), max_chars, keep=keep)
 
 
 def _elements(
@@ -179,8 +180,9 @@ def _elements(
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
     describe: PartDescriber | None,
-) -> list[str]:
-    elements: list[str] = []
+) -> list[list[str]]:
+    """Each part's element, grouped with those of the file descriptions that follow it, which a cap keeps or drops together."""
+    groups: list[list[str]] = []
     descriptions = _file_descriptions(messages)
     step = 0
     for message in messages:
@@ -189,9 +191,8 @@ def _elements(
         for part in message.parts:
             element = _element(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
             if element is not None:
-                elements.append(element)
-                elements.extend(_file_elements(part, tag, step, part_max_chars, descriptions))
-    return elements
+                groups.append([element, *_file_elements(part, tag, step, part_max_chars, descriptions)])
+    return groups
 
 
 def _element(
@@ -230,9 +231,13 @@ def _finished(
 
 
 def _clamped(
-    elements: list[str], elision: str, max_chars: int, *, keep: Literal['head', 'head_and_tail', 'tail']
+    groups: list[list[str]], elision: str, max_chars: int, *, keep: Literal['head', 'head_and_tail', 'tail']
 ) -> str:
-    """The elements within `max_chars`, whole, with `elision` where some were left out."""
+    """The groups of elements within `max_chars`, whole, with `elision` where some were left out.
+
+    A group is kept or left out whole, so a prompt is never kept without the description of a file attached to it.
+    """
+    elements = ['\n'.join(group) for group in groups]
     if _joined_len(elements) <= max_chars:
         return '\n'.join(elements)
     budget = max_chars - len(elision) - 1
@@ -242,7 +247,7 @@ def _clamped(
         return (
             '\n'.join([*kept, elision])
             if kept
-            else _truncated(elements[0], max_chars, from_end=False) or _marker(elision, max_chars)
+            else _truncated(groups[0][0], max_chars, from_end=False) or _marker(elision, max_chars)
         )
     head: list[str] = []
     if keep == 'head_and_tail':
@@ -250,7 +255,7 @@ def _clamped(
     tail = _suffix(elements[len(head) :], budget - _joined_len(head) - (1 if head else 0))
     if not tail and not head:
         # Not even one element fits whole: keep the newest, cut to the budget, inside its own element.
-        return _truncated(elements[-1], max_chars, from_end=True) or _marker(elision, max_chars)
+        return _truncated(groups[-1][-1], max_chars, from_end=True) or _marker(elision, max_chars)
     return '\n'.join([*head, elision, *tail])
 
 

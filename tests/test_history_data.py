@@ -533,3 +533,22 @@ def test_another_frame_in_a_structured_tool_result_cannot_be_opened_or_closed() 
     rendered = render_history_as_data(messages, tag=ENTRY)
 
     assert not re.search(r'<\s*\\*/?\s*(?:history_call|system)', rendered), rendered
+
+
+def test_a_cap_never_keeps_a_prompt_without_the_file_descriptions_that_follow_it() -> None:
+    audio = BinaryContent(data=b'RIFF....WAVE', media_type='audio/wav')
+    recorded = {file_identity(audio): 'Only if compliance signs off.'}
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart(['I approve under the attached terms', audio])],
+            metadata={'__pydantic_ai__': {'file_understanding': {'default': recorded}}},
+        ),
+        ModelRequest(parts=[UserPromptPart('Go ahead.')]),
+    ]
+    prompt, description, *_ = render_history_as_data(messages, tag=ENTRY).split('\n')
+
+    for keep in ('head', 'head_and_tail', 'tail'):
+        for max_chars in range(len(prompt), len(prompt) + len(description) + 200):
+            rendered = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars, keep=keep)
+            kept = rendered.split('\n')
+            assert (prompt in kept) == (description in kept), (keep, max_chars, rendered)
