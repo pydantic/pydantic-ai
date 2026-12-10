@@ -115,7 +115,7 @@ class Terminal(Generic[DepsT, OutputT]):
             async with previous.screen.releasing():
                 self.attach(runtime)
             await runtime.sessions.show_resumed()
-            if runtime.session.summary.forked_from is None or runtime.session.workspace != previous.session.workspace:
+            if runtime.session.workspace != previous.session.workspace:
                 runtime.console.print(
                     f'Showing session {runtime.session.conversation_id}, which is live in this Pax.', markup=False
                 )
