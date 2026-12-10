@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field, replace
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -128,6 +129,31 @@ def _default_settings() -> InstrumentationSettings:
     return InstrumentationSettings()
 
 
+def _run_otel_messages(
+    settings: InstrumentationSettings,
+    message_history: list[ModelMessage],
+    new_messages: list[ModelMessage],
+    mcp_url_ids: frozenset[str],
+) -> tuple[str, int]:
+    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
+
+    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
+    """
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    convert = settings.messages_to_otel_messages
+    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
+        # The built-in conversion converts each message on its own, so the history can be converted in two
+        # pieces, converting each message once.
+        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
+        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
+    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
+    all_messages = safe_to_json(otel_messages).decode()
+    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
+
+
 @dataclass
 class Instrumentation(AbstractCapability[Any]):
     """Capability that instruments agent runs with OpenTelemetry/Logfire tracing.
@@ -172,7 +198,8 @@ class Instrumentation(AbstractCapability[Any]):
     # a run — if the agent loop ever issues concurrent model requests, accesses to
     # these fields would race.
     _agent_name: str = field(default='agent', repr=False, init=False)
-    _new_message_index: int = field(default=0, repr=False, init=False)
+    _run_start: int = field(default=0, repr=False, init=False)
+    """How many messages the run's history held when it started."""
     _run_usage: RunUsage = field(default_factory=RunUsage, repr=False, init=False)
     """Usage this run recorded while its span was open, credited by `_usage_attribution`.
 
@@ -180,6 +207,8 @@ class Instrumentation(AbstractCapability[Any]):
     what a delegate records is the delegate's; this holds only what this run recorded itself.
     """
     _last_messages: list[ModelMessage] | None = field(default=None, repr=False, init=False)
+    _last_added_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, init=False)
+    """The messages this run had added when it sent `_last_messages`, including any a capability left out of it."""
     _last_model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False, init=False)
     _last_formatted_instructions: str | None | Unset = field(default=UNSET, repr=False, init=False)
     """Last formatted instructions sent to the model, or `UNSET` before the first request."""
@@ -232,6 +261,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ) -> Instrumentation:
@@ -261,6 +291,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_binary_content=include_binary_content,
                 include_content=include_content,
                 include_model_request_parameters=include_model_request_parameters,
+                include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
             ),
@@ -270,7 +301,7 @@ class Instrumentation(AbstractCapability[Any]):
         """Return a fresh copy for per-run state isolation."""
         inst = replace(self)
         inst._agent_name = (ctx.agent.name if ctx.agent else None) or 'agent'
-        inst._new_message_index = len(ctx.messages)
+        inst._run_start = len(ctx.messages)
         # Usage this run's span is accountable for, credited by `_usage_attribution` for as long as
         # the span is open in `wrap_run`; see `_run_span_end_attributes`.
         inst._run_usage = RunUsage()
@@ -420,22 +451,30 @@ class Instrumentation(AbstractCapability[Any]):
             )
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
-        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
-        attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
-        }
 
         if new_messages is None:
-            # A failed run keeps the boundary counted when it started, in `ModelMessage`s rather than
-            # `pydantic_ai.all_messages` entries, so it can be off: https://github.com/pydantic/pydantic-ai/issues/14963
-            new_message_index = self._new_message_index
-        else:
-            # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-            # per role, so a system prompt and a user prompt make two.
-            new_message_index = len(otel_messages) - len(
-                settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+            # A failed run records the last request it sent, which ends with the run's own messages. They start at the
+            # first message carrying this run's `run_id` or a part the run added, like a request that merged the run's
+            # first request into an earlier one, or at the length of the history the run started with if that comes
+            # first, as when a history processor rebuilt the run's first message without either. There are never more
+            # of them than the run added, and that wins: a processor can put messages ahead of the history, and a
+            # request the run resumed without a prompt carries its `run_id` too.
+            added = self._last_added_messages
+            added_parts = {id(part) for message in added for part in message.parts}
+            first = next(
+                (
+                    index
+                    for index, message in enumerate(message_history)
+                    if message.run_id == ctx.run_id or any(id(part) in added_parts for part in message.parts)
+                ),
+                len(message_history),
             )
+            new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
+        all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
+        attrs: dict[str, Any] = {
+            'pydantic_ai.all_messages': all_messages,
+            **settings.system_instructions_attributes(last_instructions),
+        }
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -479,6 +518,8 @@ class Instrumentation(AbstractCapability[Any]):
     ) -> ModelResponse:
         def track_request(context: ModelRequestContext) -> None:
             self._last_messages = context.messages
+            added = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+            self._last_added_messages = (added.messages or [])[added.new_message_index :]
             self._last_model_request_parameters = context.model_request_parameters
             current_instructions = get_instructions(context.messages, context.model_request_parameters)
             if not isinstance(self._last_formatted_instructions, Unset):
@@ -805,6 +846,9 @@ class Instrumentation(AbstractCapability[Any]):
             # backends can recognize the session tree; the tool span is shared with classic runs,
             # which stay unmarked.
             attributes['pydantic_ai.realtime'] = True
+        if (answered_by := ctx._answered_by) is not None:  # pyright: ignore[reportPrivateUsage]
+            # Identity, not content, so it's recorded whatever `include_content` says.
+            attributes['pydantic_ai.approval.answered_by'] = answered_by
 
         async def call_with_bound_span(span: Span) -> Any:
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some

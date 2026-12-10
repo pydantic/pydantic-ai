@@ -55,11 +55,12 @@ If the user is choosing between output modes:
 
 ## Picking One of a Run-Time Set
 
-Use `Choices({key: description})` when the model has to pick one of a set that only exists once the run is under
+Use `Choices({key: description})` (2.46+) when the model has to pick one of a set that only exists once the run is under
 way — the records a search returned, the actions available on a screen. Each option carries its meaning into the
 schema, the output is validated against the keys, and it is a type, so the same value also works as a model field
-or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`. For a set you know when you write the code, use a `Literal` or an `Enum` (with
-`UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking.
+or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`, where `Intent = Choices({...})` is the set bound to a name (`list[Annotated[str, Intent]]` for several). For a set you know when you write the code, use a `Literal` or an `Enum` (with
+`UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking. Keys can be whole
+numbers (all of them) for an `int` output, with `int` in place of `str` in the `Annotated`.
 
 ```python
 from pydantic_ai import Agent, Choices
@@ -162,13 +163,77 @@ async def check_orders_exist(ctx: RunContext[RefundDeps], output: list[Refund]) 
 - The validator may return a modified output; what it returns is `result.output`.
 - When the valid ids are known as the run starts and the model must pick one, `Choices` (above) puts them in the
   schema itself; a validator also covers ids nested in larger outputs and checks that need I/O.
+- For an id the model passes to a tool rather than returns as output, the same check goes in the tool's `args_validator=`
+  (raise `ModelRetry`), or a `Choices` parameter when the set is known as the run starts. See
+  [Validate or Require Approval Before Tool Execution](./TOOLS-ADVANCED.md#validate-or-require-approval-before-tool-execution).
 - To ground facts extracted from text you hold, give each fact a verbatim `quote` field and check in the validator
   that every quote, with whitespace collapsed, is a substring of the source. See
   [Checking quoted evidence against the source](https://pydantic.dev/docs/ai/core-concepts/output/#grounding-validators).
 - Don't gate side effects on a confidence or risk score the model reports: it isn't calibrated. Gate on outputs and
   arguments your code can verify and on policy (`requires_approval=True`, `ApprovalRequired`), and measure any score
-  you keep with evals. See
+  you keep with evals. If you keep a score field, define what it measures in the field description (for example
+  "probability the extracted total matches the invoice"), type it as a bounded `float`
+  (`Field(ge=0, le=1)`), and keep it only if something consumes it, such as routing or a review-queue order with a
+  threshold checked against a labelled [eval dataset](./ORCHESTRATION-AND-INTEGRATIONS.md#systematically-verify-agent-behavior-with-evals).
+  A field nothing reads is noise the model spends tokens on, so drop it. See
   [Don't gate actions on model-reported confidence](https://pydantic.dev/docs/ai/core-concepts/output/#model-reported-confidence).
+
+## Give the Model a Way to Say It Doesn't Know
+
+When the model can't find what it needs (no matching help article, a missing field, an empty search result), it fills
+the gap with a vague, plausible reply unless the output type offers another way out. Put that way out in `output_type`
+so your code can route it, instead of parsing filler text like "the team will get back to you":
+
+```python
+from pydantic import BaseModel
+
+from pydantic_ai import Agent
+
+
+class Article(BaseModel):
+    id: str
+    body: str
+
+
+class Answer(BaseModel):
+    text: str
+    source_ids: list[str]
+
+
+class NeedsHuman(BaseModel):
+    missing_info: str  # what the model needed but didn't find
+
+
+agent = Agent(
+    'openai:gpt-5.2',
+    name='support_agent',
+    output_type=[Answer, NeedsHuman],
+    instructions='Answer only from the articles your tools return. If they do not cover the question, say what is missing.',
+)
+
+
+@agent.tool_plain
+def search_articles(query: str) -> list[Article]:
+    """Search the help center."""
+    return []  # your own search
+
+
+result = agent.run_sync('How do I rotate my API key?')
+if isinstance(result.output, NeedsHuman):
+    ...  # escalate to a person with result.output.missing_info
+```
+
+- A list of output types gives each member its own output tool, so the model picks `NeedsHuman` as deliberately as it
+  picks `Answer`, and `isinstance` narrows the type. For a single output type, an optional `missing_info: str | None`
+  field works too; check it before acting on the other fields.
+- Have the model name what is missing, not report a confidence number (see the confidence bullet above).
+- Say in the instructions when to use it ("answer only from tool results"), so it doesn't invent an answer.
+- Use `TestModel(seed=...)` or `FunctionModel` to test that your code handles a `NeedsHuman` output, such as the
+  escalation branch. Whether the model actually picks it when nothing is found is model behavior, so check that with an
+  eval case against a real model (see [Testing and Debugging](./TESTING-AND-DEBUGGING.md)), where the result should be
+  `NeedsHuman`, not a filler reply.
+
+See [Output data](https://pydantic.dev/docs/ai/core-concepts/output/#structured-output) for unions and output modes.
 
 ## Dependency Injection
 
@@ -260,6 +325,29 @@ Use a model instance instead of a string when the user needs provider-specific c
 
 A request to a model its provider has deprecated or retired emits a `DeprecatedModelWarning` naming the retirement date, the model the provider routes its requests to from then, if any, and the provider's recommended replacement. Move to that replacement rather than silencing the warning.
 
+## Use Bedrock Inference Profiles
+
+On Bedrock, pass a system-defined (cross-region) inference profile ID or ARN, or a foundation model ARN, directly as the model name (`bedrock:us.anthropic.claude-sonnet-4-6`); Pydantic AI detects the capabilities of the model it names. Don't hard-code an ARN to get cross-region routing that the profile ID already gives you.
+
+An application inference profile ARN (for cost tracking) doesn't name its model, so keep the base model name as the model and route through the ARN with `bedrock_inference_profile`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
+
+model = BedrockConverseModel(
+    'us.anthropic.claude-opus-4-5-20251101-v1:0',
+    settings=BedrockModelSettings(
+        bedrock_inference_profile='arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/my-profile',
+    ),
+)
+agent = Agent(model)
+```
+
+An application inference profile ARN passed as the model name isn't recognized as any model, so it loses capability detection (the Claude thinking variant then has to be set through `profile=`) and gets Bedrock's default `max_tokens`. Use `bedrock_inference_profile` instead.
+
+See [Application inference profiles](https://pydantic.dev/docs/ai/models/bedrock/#using-aws-application-inference-profiles).
+
 ## Keep Anthropic Inference in the US
 
 For a data residency requirement on Anthropic, pass `AnthropicModelSettings(anthropic_inference_geo='us')`; don't use `extra_body`. It's sent on the Claude API, Claude Platform on AWS, Claude on Google Cloud (Anthropic managed) and Message Batches, and reported back in `ModelResponse.provider_details['inference_geo']`.
@@ -346,7 +434,7 @@ async def process(ctx: RunContext, count: int) -> str:
 
 ## Handle Provider Failures
 
-Use the `ModelFallback` capability when the user wants automatic provider or model failover. The chain is the model selected for the step (the agent's, `run(model=...)`'s, or `SelectModel`'s), then the capability's models.
+Before building a retry or failover loop around `agent.run()`, check the built-in capabilities: `ModelFallback` and `RetryOnModelErrors` cover provider failures, and [`SelectModel`](./CAPABILITIES-AND-HOOKS.md#select-a-model-dynamically) covers escalating after a rejected output. Use the `ModelFallback` capability when the user wants automatic provider or model failover. The chain is the model selected for the step (the agent's, `run(model=...)`'s, or `SelectModel`'s), then the capability's models.
 
 ```python
 from pydantic_ai import Agent
@@ -359,20 +447,22 @@ agent = Agent(
 )
 ```
 
-`fallback_on` defaults to `(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)`: API errors, refusals (any `finish_reason='content_filter'` response, empty or with partial text) and cut-off responses (any `finish_reason='length'` response, including cut-off text that would otherwise be the output). The backup model applies its own safety policy and may answer within the token limit. Leave `ContentFilterError` or `OutputTokenLimitExceeded` out to opt out of either, e.g. when `max_tokens` is a deliberate cap. `FallbackModel` defaults to `(ModelAPIError,)` and falls back on refusals or cut-off responses only when `ContentFilterError` or `OutputTokenLimitExceeded` is named. Streamed refusals and cut-off responses are never fallen back from. `fallback_on` also takes exception types, exception handlers, and response handlers (`(ModelResponse) -> bool`, which reject a successful response). Each candidate gets its own `prepare_model_request` pass and native tool factory call (with the candidate as `ctx.model`), so provider-specific preparation is redone per model, and outer capabilities only see the accepted response. Use `FallbackModel` instead only outside an agent (direct model requests or a standalone `Model`).
+`fallback_on` defaults to `(ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded)`: API errors, empty responses the provider ended with `finish_reason='error'` (no text, tool call or file; `ModelEmptyResponseError` in `fallback_on` stands for them), refusals (any `finish_reason='content_filter'` response, empty or with partial text) and cut-off responses (any `finish_reason='length'` response, including cut-off text that would otherwise be the output). The backup model applies its own safety policy and may answer within the token limit. A model whose profile can't do what the request asks (Native Output, Tool Output, text or image output, or a forcing `tool_choice`) raises `ModelFeatureUnsupportedError` (a `ModelRequestRejectedError` and a `UserError`, with `.feature`) before sending it, so both fallbacks move past it by default; if no model in the chain can serve it, the run raises a `FallbackExceptionGroup` of them. Leave `ContentFilterError` or `OutputTokenLimitExceeded` out to opt out of either, e.g. when `max_tokens` is a deliberate cap. `FallbackModel` defaults to `(ModelAPIError,)` and falls back on empty error responses, refusals or cut-off responses only when `ModelEmptyResponseError`, `ContentFilterError` or `OutputTokenLimitExceeded` is named. Streamed empty error responses, refusals and cut-off responses are never fallen back from. `fallback_on` also takes exception types, exception handlers, and response handlers (`(ModelResponse) -> bool`, which reject a successful response). Each candidate gets its own `prepare_model_request` pass and native tool factory call (with the candidate as `ctx.model`), so provider-specific preparation is redone per model, and outer capabilities only see the accepted response. Use `FallbackModel` instead only outside an agent (direct model requests or a standalone `Model`).
 
 Each step restarts the chain from the step's model. Pass `sticky=True` to keep a conversation on the candidate it fell back to, which keeps that provider's prompt cache warm and stops retrying a failing primary every step. The agent records the answering model as each response's `model_id` and a fallback as its `failed_attempts`, so stickiness carries over to later runs continuing that history. Only a fallback makes a conversation sticky: a candidate picked with `run(model=...)` that answered without one doesn't. It only replaces the agent's default model, not `run(model=...)`, `override(model=...)` or `SelectModel`, and if the sticky candidate fails, the chain continues after it and wraps around.
 
-In a YAML/JSON agent spec, declare it as `- ModelFallback: [anthropic:claude-opus-5-5]`, or `- ModelFallback: {models: [...], fallback_on: [ModelRateLimitError, ModelUnavailableError], sticky: true}`. A spec's `fallback_on` takes only names of `ModelAPIError` classes from `pydantic_ai.exceptions`, `ContentFilterError` and `OutputTokenLimitExceeded`; handlers need Python. Model names resolve lazily, so `ResolveModelId` aliases work there too.
+When every model in the chain can fail at once (e.g. a broad overload) and the run should wait rather than fail, pass `passes=N` (default `1`): after every model failed, and at least one failed with an error in `TRANSIENT_MODEL_ERRORS` (rate limit, unavailable, server, connection), the agent waits and goes through the whole chain again from its first model, up to `N` times in all. A pass that failed only on errors waiting won't fix (auth, refusals, rejected responses) raises at once. The wait is a jittered exponential backoff from `initial_delay` (1s) up to `max_delay` (30s), the same shape as `RetryOnModelErrors`', or the shortest `retry_after` of the failed pass if that's longer and every transient error in it gave one (a model that gave none may have recovered after the backoff); a `retry_after` above `max_delay` is ignored, and no pass starts when every transient error asked for more than `max_delay`. The wait is a durable timer under Temporal and DBOS. No pass starts when its wait would outlast the run's `timeout=`, and usage limits are checked before every attempt. After the last pass, the `FallbackExceptionGroup` holds every pass's errors and `attempts`. Use `RetryOnModelErrors` instead to retry one briefly unavailable model.
 
-To retry the *same* model on transient failures (rate limits, unavailable/overloaded models, 5xx, connection errors and transport timeouts), add the `RetryOnModelErrors` capability, e.g. `RetryOnModelErrors(max_attempts=4)`. It sends its requests with `max_retries=0` so the provider SDK doesn't retry underneath it (an explicit `max_retries` is kept), so don't set that yourself. It waits the error's `retry_after` or an exponential, jittered backoff from `initial_delay` up to `max_delay`, gives up (raising the error) when the wait would exceed `max_delay` or end after the request's `request_timeout` (which spans all retries of a model) or the run's deadline, and never retries an error with an `x-should-retry: false` header. `retry_on` takes the same forms as `fallback_on`; its default is `TRANSIENT_MODEL_ERRORS` (from `pydantic_ai.capabilities`), which you can extend, e.g. `retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`. Refusals (`finish_reason='content_filter'`) aren't retried by default, since the same model usually refuses again, and `ModelFallback` falls back on them; naming `ContentFilterError` in `retry_on` retries them. With `ModelFallback` too, in either order, each model is retried up to `max_attempts` times before falling back, and `failed_attempts` lists retries (`kind='retry'`) and fallbacks (`kind='fallback'`) in one list. A stream is retried only before its first event reaches the consumer. Spec form: `- RetryOnModelErrors: {retry_on: [ModelRateLimitError], max_attempts: 5}`.
+In a YAML/JSON agent spec, declare it as `- ModelFallback: [anthropic:claude-opus-5-5]`, or `- ModelFallback: {models: [...], fallback_on: [ModelRateLimitError, ModelUnavailableError], sticky: true, passes: 3}`. A spec's `fallback_on` takes only names of `ModelAPIError` classes from `pydantic_ai.exceptions`, `ContentFilterError` and `OutputTokenLimitExceeded`; handlers need Python. Model names resolve lazily, so `ResolveModelId` aliases work there too.
+
+To retry the *same* model on transient failures (rate limits, unavailable/overloaded models, 5xx, connection errors and transport timeouts, and empty responses, including ones ended with `finish_reason='error'`), add the `RetryOnModelErrors` capability, e.g. `RetryOnModelErrors(max_attempts=4)`. It sends its requests with `max_retries=0` so the provider SDK doesn't retry underneath it (an explicit `max_retries` is kept), so don't set that yourself. It waits the error's `retry_after` or an exponential, jittered backoff from `initial_delay` up to `max_delay`, gives up (raising the error) when the wait would exceed `max_delay` or end after the request's `request_timeout` (which spans all retries of a model) or the run's deadline, and never retries an error with an `x-should-retry: false` header. `retry_on` takes the same forms as `fallback_on`; its default is `TRANSIENT_MODEL_ERRORS` (from `pydantic_ai.capabilities`), which you can extend, e.g. `retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`. Refusals (`finish_reason='content_filter'`) aren't retried by default, since the same model usually refuses again, and `ModelFallback` falls back on them; naming `ContentFilterError` in `retry_on` retries them. With `ModelFallback` too, in either order, each model is retried up to `max_attempts` times before falling back, and `failed_attempts` lists retries (`kind='retry'`) and fallbacks (`kind='fallback'`) in one list. A stream is retried only before its first event reaches the consumer. Spec form: `- RetryOnModelErrors: {retry_on: [ModelRateLimitError], max_attempts: 5}`.
 
 Good defaults:
 
 - primary expensive/strong model, cheaper fallback for resilience
 - same prompt/output contract across both models
 - per-model settings only when the user actually needs them
-- `model_settings={'max_retries': 0}` on the agent, or on every candidate but the last, so the provider SDK's own
+- `model_settings={'max_retries': 0}` (2.58+) on the agent, or on every candidate but the last, so the provider SDK's own
   retries (2 by default on OpenAI, Anthropic, Groq and Cohere) don't hold up the fallback; Bedrock and xAI ignore it
   with an `UnsupportedSettingWarning`, so with one of those in the chain set it on the other candidates' `settings`
 - `fallback_on=(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded, UnsupportedSettingWarning)` (the default plus
@@ -383,11 +473,22 @@ Good defaults:
 
 The answering response's `failed_attempts` lists the attempts the fallback moved on from (model, provider,
 `'error'` or `'rejected'` outcome, error, start time, duration, usage); when every model fails they're on
-`FallbackExceptionGroup.attempts`. A rejected response's tokens and cost count in `RunUsage` and towards token and
+`FallbackExceptionGroup.attempts`. The answering response's own `duration` covers only its own request (to the
+provider's last event when streamed; `None` for a polled background job), so the total wait is it plus theirs, and
+its `request_timestamp` says when that request was sent. A rejected response's tokens and cost count in `RunUsage` and towards token and
 cost limits, but not in the answering response's `usage`. Neither they nor failed attempts count towards
 `UsageLimits.request_limit`, which bounds the model responses the agent acts on, not requests sent to the provider.
 
-`UsageLimits` also takes `tool_calls_limit`, token limits (`input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `per_request_input_tokens_limit`) and `cost_limit`. To cap how many runs an agent executes at once, pass `Agent(max_concurrency=...)`; to cap concurrent requests to one model across agents in a process, wrap it in `ConcurrencyLimitedModel`. Both limit concurrency, not requests per minute, so still handle rate-limit errors.
+`UsageLimits` also takes `tool_calls_limit`, token limits (`input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `per_request_input_tokens_limit`) and `cost_limit` (2.23+). To cap how many runs an agent executes at once, pass `Agent(max_concurrency=...)`; to cap concurrent requests to one model across agents in a process, wrap it in `ConcurrencyLimitedModel`. Both limit concurrency, not requests per minute, so still handle rate-limit errors.
+
+### Migrate From a Run-Level Fallback Loop
+
+A loop that catches errors around `agent.run()` and calls it again with another model restarts the run: unless it passes the history along, completed tool calls are discarded and re-executed, and the new run gets a fresh request budget. Replace it with the capability that matches why the loop retried, so one run keeps its history, tool results and usage:
+
+- Transport and provider errors (rate limits, 5xx, timeouts, refusals, cut-off responses): `ModelFallback`, plus `RetryOnModelErrors` to retry the same model first. Reject an unusable but successful response with a response handler in `fallback_on`.
+  On a streamed run (`run_stream()`, `run_stream_events()`, an event stream handler), refusals and response handlers aren't fallen back from, so keep catching `ContentFilterError` there and run again with another model, passing the messages captured with `capture_run_messages` (without the refused response) as `message_history` so completed tool calls aren't re-run. See [Catching a refusal yourself](https://pydantic.dev/docs/ai/capabilities/model-fallback/#catching-a-refusal).
+- A rejected output (an output validator or output validation raising `ModelRetry`): `SelectModel` with a selector that returns a stronger model once `ctx.retry >= 1`. See [Route an output retry to another model](https://pydantic.dev/docs/ai/capabilities/select-model/#route-an-output-retry-to-another-model).
+- Usage limits and run timeouts: nothing falls back. `UsageLimitExceeded` and `RunTimedOut` stop the run whatever `fallback_on` says, as another model wouldn't change that; raise the `UsageLimits` setting or `timeout=` if it was set too low.
 
 To react to a specific kind of failure regardless of provider, catch an error category rather than inspecting status codes or provider exceptions: `ModelRateLimitError` (with `retry_after`), `ModelQuotaExceededError` (exhausted quota or billing, only when the provider says so; waiting won't help), `ModelUnavailableError` and its `ModelOverloadedError` (only when the provider says overloaded, e.g. HTTP 529), `ModelServerError` (other 5xx), `ModelConnectionError` (and its `ModelTimeoutError`, which includes an HTTP 408), or `ModelRequestRejectedError` (a 400/413/422 or other rejection that resending unchanged won't fix) and its `ModelAuthenticationError` (401/403, bad or unauthorized credentials), `ModelNotFoundError` (404, unknown model or resource), `ModelContextWindowExceededError` and `ModelSchemaTooComplexError` (the provider couldn't compile the strict schemas, like Anthropic's "schema is too complex" 400; when it rejects the Native Output a bare structured `output_type` inferred, the run sends the request again in Tool Output on the same model instead of raising it, before `ModelFallback` moves on; a `FallbackModel` handles the error itself instead, so use `ModelFallback` or wrap the type in `ToolOutput`). A specific category wins over the generic rejection: a 400 context overflow is a `ModelContextWindowExceededError`, and Anthropic's out-of-credits 400 is a `ModelQuotaExceededError`, not a rejection. A retry predicate can skip permanent failures with `isinstance(e, ModelRequestRejectedError | ModelQuotaExceededError)`. A successful request whose response the model can't use is a model error too: `ModelEmptyResponseError` (no response, e.g. an empty stream or no `choices`; often transient) or `ModelInvalidResponseError` (a response that doesn't match the API's schema); both are also `UnexpectedModelBehavior` for existing `except` clauses, while a response the agent loop rejects after the model returned it stays a plain `UnexpectedModelBehavior`. Some adapters still raise a plain `ModelAPIError` for the same kind of response (e.g. OpenRouter's `null` `choices`, or a non-JSON body on most providers), so catch `ModelAPIError` to handle all of them. All are `ModelAPIError`s, so `ModelFallback` and `FallbackModel` fall back on them by default; one that came with an HTTP status is also a `ModelHTTPError`, and a custom model can raise such a combined error with `ModelHTTPError.for_category(category, status_code=..., model_name=...)`. An error inside an already open stream gets the status the same error has before the stream opens, with `in_stream=True`, so errors don't depend on whether the request was streamed. Provider details are on `provider_error_code`, `provider_error_type`, and `body`; `retry_after` is on every `ModelAPIError`, `ModelHTTPError.provider_retry_hint` reads `x-should-retry`, and `ModelConnectionError.phase` (`'pool'`, `'connect'`, `'write'`, `'read'`) says whether the request may have reached the provider. Embedding models (`Embedder`) raise the same errors, and so does a realtime model whose connection the provider rejects with an HTTP status.
 
@@ -402,7 +503,7 @@ warnings.filterwarnings('error', category=UsageLimitUnavailableWarning)
 ```
 
 
-To bound how long one model can hold up the fallback, set `model_settings={'request_timeout': seconds}`. Unlike
+To bound how long one model can hold up the fallback, set `model_settings={'request_timeout': seconds}` (2.58+). Unlike
 `timeout`, which the provider SDK applies to each attempt and re-arms on every retry, it is one deadline enforced by
 Pydantic AI over all attempts at a request to one model, and over reading a streamed response through its last chunk
 (consumer time included). Expiry raises `ModelRequestTimeout` (a `ModelAPIError`), which `ModelFallback` and `FallbackModel` fall back on

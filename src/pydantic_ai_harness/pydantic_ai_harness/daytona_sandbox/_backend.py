@@ -316,7 +316,8 @@ class _DaytonaProcess:
             argv = ['env', '--', *(f'{name}={value}' for name, value in env.items()), *argv]
         missing_cwd = f'{{ printf %s {self._marker}-cwd >{self._out}; exit 125; }}'
         prefix = f'cd -- {shlex.quote(cwd)} || {missing_cwd}; ' if cwd is not None else ''
-        script = f'{prefix}"$@" </dev/null >{self._out} 2>{self._error}'
+        # `exec`, so an `argv[0]` named like a builtin (`echo`, `cd`, `exit`) runs the program on `PATH`.
+        script = f'{prefix}exec "$@" </dev/null >{self._out} 2>{self._error}'
         return shlex.join(['sh', '-c', script, 'sh', *argv])
 
     async def start(self, line: str) -> None:
@@ -509,6 +510,8 @@ class DaytonaSandboxBackend(
                 DaytonaDisplayDriver(self._computer_use_api), self._start_display, operation=self._display_operation
             )
         )
+        # Whether this backend has seen the desktop running, so a later start of a stopped one is a restart.
+        self._desktop_seen = False
         self._secrets = dict(secrets) if secrets is not None else None
         self._working_dir = absolute_path('working_dir', working_dir)
         # `working_dir()` must return a canonical absolute path, resolved once with `pwd -P`.
@@ -756,7 +759,9 @@ class DaytonaSandboxBackend(
                 )
             if result.exit_code != 0:
                 raise WorkspaceError(f'Could not resolve {path!r}: {result.result}')
-            return result.result.strip()
+            # Only the line terminator `realpath` prints is dropped: other whitespace belongs to the name.
+            output = result.result
+            return output.removesuffix('\r\n') if output.endswith('\r\n') else output.removesuffix('\n')
 
     async def read_bytes(self, path: str) -> bytes:
         async with self._operation():
@@ -908,12 +913,14 @@ class DaytonaSandboxBackend(
         assert self._sandbox is not None
         return self._sandbox.computer_use
 
-    async def _start_display(self) -> None:
+    async def _start_display(self) -> bool:
+        """Start the desktop unless it runs. Return whether it restarted after this backend saw it running."""
         sandbox = await self.get_sandbox()
         computer_use = sandbox.computer_use
         try:
             status = await computer_use.get_status(request_timeout=_REQUEST_TIMEOUT)
-            if status.status != 'active':
+            stopped = status.status != 'active'
+            if stopped:
                 await computer_use.start(request_timeout=_REQUEST_TIMEOUT)
         except daytona.DaytonaServiceUnavailableError as error:
             if not _is_desktop_broken(error):
@@ -923,6 +930,9 @@ class DaytonaSandboxBackend(
                 f'to bring it back. ({error})'
             ) from error
         await sandbox.process.exec(ADD_CHROMIUM_NO_SANDBOX_FLAG, timeout=_REQUEST_TIMEOUT)
+        # Daytona doesn't say whether the desktop ran before, so only a restart this backend saw is reported.
+        restarted, self._desktop_seen = stopped and self._desktop_seen, True
+        return restarted
 
 
 def _is_desktop_broken(error: daytona.DaytonaServiceUnavailableError) -> bool:

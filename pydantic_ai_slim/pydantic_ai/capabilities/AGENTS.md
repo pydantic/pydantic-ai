@@ -2,6 +2,8 @@
 
 Capabilities are the composable home for cross-cutting agent behavior.
 
+When adding a capability, changing what one contributes (tools, tool hooks, instructions, parts it enqueues, a workspace), or reviewing a PR that does, read [Capability Conformance](../../../agent_docs/capability-conformance.md).
+
 - Prefer a capability over a new `Agent` constructor kwarg when behavior contributes instructions, settings, tools, native tools, wrappers, lifecycle hooks, or event/history processing.
 - Keep capabilities provider-agnostic unless the capability is explicitly modeling a provider-native feature; provider-specific facts belong in providers/profiles or provider-native tool classes.
 - Preserve composition order. If a capability wraps model/tool/output/event behavior, check how it interacts with `CombinedCapability` and adjacent capabilities.
@@ -11,6 +13,7 @@ Capabilities are the composable home for cross-cutting agent behavior.
 - Don't warn when two capabilities that share an `id` disagree. `combine` resolves the disagreement by its documented rule, or raises `UserError` when no rule fits. The default merge unions collections and otherwise takes the later value; a capability whose fields must agree overrides `combine` and raises, as harness `SubAgents` does.
 - For user-facing capabilities, update docs and examples so users discover the capability as the primary API, not an implementation detail.
 - Check durable execution and serialized configuration before adding non-serializable state or hidden runtime dependencies. Anything a capability reads from `RunContext` at tool-call time must survive the durable boundary: inside a Temporal activity an uncarried field raises, reads as `None`, or reads as a stated default — `tool_manager` reads as `None`, so `ctx.tools` empties to `{}` instead of raising — and state keyed by `id(...)` or another process-local address misses entirely, because the object it keyed lives in the workflow process. `_GUARDED_FIELDS`, `_NONE_UNLESS_ATTACHED` and `_DEFAULTED_UNLESS_CARRIED` in `durable_exec/_run_context.py` say which a field is (`validation_context` is the exception: it's rebuilt from the agent on first read); prove the behavior with a test in `tests/durable_exec/`.
+- Keep `get_wrapper_toolset` repeatable, free of side effects and callable on the instance passed to the agent: under Temporal and Prefect the durability capability also calls it once at agent construction, before any `for_run`, around a placeholder toolset, to register the toolsets it adds, and the tools of the toolsets added then are the ones that run. So they can't depend on the wrapped toolset, and a toolset added for a run under a registered `id` must match: a `FunctionToolset` rebuilt with the same functions (or methods of the same object) and the same settings, any other toolset the same instance, or the run raises a `UserError`. A toolset it adds is recorded only when it has an explicit, stable `id`; a tool the wrapper toolset handles itself runs in the workflow or flow.
 
 ## Prompt-cache prefix stability
 

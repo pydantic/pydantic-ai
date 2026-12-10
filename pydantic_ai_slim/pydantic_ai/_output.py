@@ -32,6 +32,7 @@ from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
 from ._run_context import AgentDepsT, RunContext
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
 from .output import (
+    DEFAULT_OUTPUT_TOOL_NAME,
     NativeOutput,
     OutputContext,
     OutputDataT,
@@ -85,7 +86,6 @@ Usage `OutputValidatorFunc[AgentDepsT, T]`.
 """
 
 
-DEFAULT_OUTPUT_TOOL_NAME = 'final_result'
 DEFAULT_OUTPUT_TOOL_DESCRIPTION = 'The final response which ends this conversation'
 
 
@@ -1057,7 +1057,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
     outer_typed_dict_key: str | None = None
     validator: SchemaValidator
     _function_schema: _function_schema.FunctionSchema | None = None
-    _choice_values: Mapping[str, Any] | None = None
+    _choice_values: Mapping[str | int, Any] | None = None
     """What each key of a `Choices` set with callable values stands for, resolved by `call()`."""
 
     def __init__(
@@ -1205,7 +1205,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             )
         elif self._choice_values is not None and not run_context.partial_output:
             # Until the pick is final the key stands in for itself: an action runs once, for the final output.
-            value = self._choice_values[cast(str, output)]
+            value = self._choice_values[cast('str | int', output)]
             output = await execute_choice_action(value) if callable(value) else value
 
         return output

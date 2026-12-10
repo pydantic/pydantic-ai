@@ -6,13 +6,35 @@ of each hit, and full-page retrieval for digging into a specific URL.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/keenable/)
 
-It needs no API key and no extra install: Keenable's endpoints are keyless by
-default, and this capability talks to them over `httpx2`, which
-`pydantic-ai-harness` already depends on. `KeenableSearch()` works in a fresh
-environment with no signup and no configuration. The examples use an Anthropic
-model, so set `ANTHROPIC_API_KEY` for them.
+```mermaid
+flowchart TB
+    accTitle: Keenable Search: survey with excerpts, then read chosen pages
+    accDescr: The model calls web_search for titles, URLs and bounded excerpts, or get_page for one page as markdown, inside KeenableSearch. Both tools call the keyless-by-default Keenable API and pass metadata['sources'] to your app. A 401, 402 or 403 response from the API stops the run.
+    model(["model"])
+    subgraph keenable["KeenableSearch()"]
+        direction LR
+        search["web_search<br/>titles, URLs,<br/>bounded excerpts"]:::capability
+        page["get_page<br/>one page as<br/>markdown"]:::capability
+    end
+    api["Keenable API<br/>keyless by default"]:::external
+    app["your app"]
+    stopped["run stops"]:::blocked
+    model <-->|"tool call, result"| keenable
+    keenable <--> api
+    keenable -.->|"metadata['sources']"| app
+    api -.-x|"401, 402, 403"| stopped
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 ## Usage
+
+`KeenableSearch` adds `web_search` and `get_page`, caps what each returns, and
+adds short research guidance to the system prompt. Keenable's endpoints are
+keyless by default, and the capability uses `httpx2` (already a
+`pydantic-ai-harness` dependency), so nothing extra needs to be installed or
+configured. The examples use an Anthropic model, so set `ANTHROPIC_API_KEY`.
 
 ```python
 from pydantic_ai import Agent
@@ -23,10 +45,10 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[KeenableSearch()])
 
 The capability adds two tools:
 
-- `web_search(query)`: returns the matching pages with title, URL, and a short
-  excerpt of each. Titles are cut at 300 characters, and a result whose URL is
-  longer than 2,048 characters or has whitespace inside is left out.
-- `get_page(url)`: retrieves one page as markdown.
+- `web_search(query)`: the matching pages, each with title, URL, and a short
+  excerpt. Titles are cut at 300 characters, and a result whose URL is longer
+  than 2,048 characters or has whitespace inside is left out.
+- `get_page(url)`: one page as markdown.
 
 Both return a `ToolReturn` whose `metadata['sources']` lists the URLs and
 titles behind the result, so an application can render citations from
@@ -42,7 +64,7 @@ agent = Agent(
     'anthropic:claude-sonnet-4-6',
     capabilities=[
         KeenableSearch(
-            num_results=10,
+            max_results=10,
             max_snippet_chars=800,
             max_page_chars=20_000,
         )
@@ -52,11 +74,13 @@ agent = Agent(
 
 | Field | Default | What it does |
 |---|---|---|
-| `num_results` | `5` | How many results `web_search` returns, from 1 to 50. |
+| `max_results` | `5` | How many results `web_search` returns, from 1 to 50. |
 | `max_snippet_chars` | `500` | Excerpt budget per search result. |
 | `max_page_chars` | `10_000` | Page budget for `get_page`; longer pages are truncated and marked, with the marker counted against the budget. A budget too small to hold the marker ends the page with `…` instead. |
 | `guidance` | `None` | Replaces the default research instructions, including their untrusted-content rule; `''` contributes none. |
 | `client` | `None` | A `KeenableClient` to use instead of the default HTTP client. |
+
+`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 `max_snippet_chars` exists because Keenable's snippets run to thousands of
 characters, far more than the excerpt a typical search API returns. Left
@@ -102,7 +126,7 @@ For a proxy, a self-hosted deployment, or a `KeenableClient` of your own, this
 is what the default client sends. `search` posts a JSON body
 `{"query": ..., "max_results": ...}` to `/v1/search`, or to
 `/v1/search/public` when there is no key, and returns the response's `results`
-list; the toolset passes `num_results` as `max_results`. `fetch` sends
+list. `fetch` sends
 `GET /v1/fetch`, or `/v1/fetch/public` when keyless, with the page address in
 the `url` query parameter, and returns the response object; the toolset reads
 its `content`, `title`, and `url`. Every request carries an `X-Keenable-Title: Pydantic AI
@@ -129,8 +153,8 @@ Two instances register the same tool names and share the default `id`
 one agent, give it a distinct `id` and wrap it in core's `PrefixTools`
 capability, which puts a prefix in front of its tool names.
 
-Core `WebSearch`, `ExaSearch`, and `YouSearch` name their tools the same way --
-`web_search`, plus `get_page` for the two harness ones -- and an agent cannot
+Core `WebSearch`, `ExaSearch`, and `YouSearch` name their tools the same way
+(`web_search`, plus `get_page` for the two harness ones), and an agent cannot
 have two tools with the same name, so adding one of them next to
 `KeenableSearch` fails on the agent's first run. Give an agent one web search
 capability, or wrap the extra one in `PrefixTools` to rename its tools.
@@ -169,7 +193,7 @@ file instead of Python:
 model: anthropic:claude-sonnet-4-6
 capabilities:
   - KeenableSearch:
-      num_results: 10
+      max_results: 10
 ```
 
 ```python
