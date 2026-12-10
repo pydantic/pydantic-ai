@@ -563,7 +563,11 @@ You can customize DBOS step behavior, such as retries, by passing [`StepConfig`]
 - `model_step_config`: The DBOS step config to use for model request steps. No retries if omitted. The model request step carries the [durable-execution retry layer](../retries.md#the-layers) — see [Retry multiplication](../retries.md#retry-multiplication) for how `StepConfig` retries stack with the SDK client's and transport's retries.
 - `event_stream_handler_step_config`: The DBOS step config to use for event stream handler steps (`DBOSDurability` only). No retries if omitted.
 
-Besides the retry policy (`retries_allowed`, `max_attempts`, `interval_seconds` and `backoff_rate`), a `StepConfig` takes DBOS's other [step options](https://docs.dbos.dev/python/reference/decorators#step): `should_retry` to choose which errors are retried (see [Step Retries](#step-retries)), `timeout_seconds` to cancel a step that runs too long with a `DBOSStepTimeoutError`, each retry attempt getting a fresh timeout, and `preemptible=True` to cancel a running step when its workflow is cancelled.
+Besides the retry policy (`retries_allowed`, `max_attempts`, `interval_seconds` and `backoff_rate`), a `StepConfig` takes DBOS's other [step options](https://docs.dbos.dev/python/reference/decorators#step):
+
+- `should_retry`: a function that decides which errors are retried; see [Step Retries](#step-retries).
+- `timeout_seconds`: DBOS cancels a step that runs longer than this and raises a `DBOSStepTimeoutError`. With `retries_allowed`, that error is retried like any other, and each attempt gets a fresh timeout. On a model step, the timeout covers the whole response, including streaming it and the event stream handler that consumes the stream inside the step.
+- `preemptible`: when `True`, DBOS cancels a running step when its workflow is cancelled, instead of letting it finish.
 
 Unlike the [Temporal](temporal.md#per-tool-activity-config) and [Prefect](prefect.md#tool-wrapping) integrations, DBOS takes no per-tool step config: tool metadata other than [`child_workflow`](#child-workflows) is ignored, and there's no way to opt an individual tool out of step wrapping.
 

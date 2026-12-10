@@ -34,8 +34,9 @@ class StepConfig(TypedDict, total=False):
     timeout_seconds: float
     """If set, DBOS cancels the step and raises `DBOSStepTimeoutError` if it runs for longer than this many seconds.
 
-    Each retry attempt gets a fresh timeout. The timeout has no effect outside a workflow, where the step runs as a
-    normal function call.
+    With `retries_allowed`, the `DBOSStepTimeoutError` is retried like any other error, and each retry attempt gets a
+    fresh timeout. On a model step, the timeout covers the whole response, including the event stream handler that
+    consumes it. The timeout has no effect outside a workflow, where the step runs as a normal function call.
     """
 
 

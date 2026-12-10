@@ -92,7 +92,7 @@ the execution attempt goes on growing across the runs a model error's `retry_aft
 def _returning_retry_after(
     step: Callable[..., Awaitable[object]],
     config: StepConfig,
-    should_retry: Callable[[BaseException], bool | Awaitable[bool]],
+    should_retry: _ShouldRetry,
 ) -> Callable[..., Awaitable[object]]:
     """Make a model step return the wait a model error asked for, rather than fail into DBOS's in-step retry.
 
@@ -120,13 +120,13 @@ def _returning_retry_after(
                 or status.current_attempt is None
                 or status.max_attempts is None
                 or status.current_attempt + 1 >= status.max_attempts
-                or not await _allows_retry(should_retry, error)
             ):
                 raise
             attempt = attempts_before + status.current_attempt
             backoff = min(interval * backoff_rate**attempt, _DBOS_MAX_RETRY_INTERVAL_SECONDS)
             delay = model_error_retry_after(error, maximum=max(backoff, _MINIMUM_RETRY_AFTER_CAP))
-            if delay is None:
+            # Without a wait to return, DBOS's own retry loop asks `should_retry`, so it isn't asked here as well.
+            if delay is None or not await should_retry.allows_retry(error):
                 raise
             return _RetryAfterWait(pydantic_ai_retry_after=delay, attempts=status.current_attempt + 1)
         finally:
@@ -136,28 +136,32 @@ def _returning_retry_after(
     return model_step
 
 
-async def _allows_retry(should_retry: Callable[[BaseException], bool | Awaitable[bool]], error: BaseException) -> bool:
-    """Whether `should_retry` allows another attempt after `error`, awaiting it if it's async."""
-    retry = should_retry(error)
-    if inspect.isawaitable(retry):
-        return await retry
-    return retry
-
-
-def _should_retry(
-    user_should_retry: Callable[[BaseException], bool | Awaitable[bool]] | None,
-) -> Callable[[BaseException], bool | Awaitable[bool]]:
+class _ShouldRetry:
     """DBOS's `should_retry` for a step with `retries_allowed`: a retry can't fix a non-retryable error.
 
     Any other error is retried if the `should_retry` from the user's `StepConfig`, if any, allows it.
     """
 
-    def should_retry(error: BaseException) -> bool | Awaitable[bool]:
-        if is_non_retryable(error):
-            return False
-        return True if user_should_retry is None else user_should_retry(error)
+    def __init__(self, user_should_retry: Callable[[BaseException], bool | Awaitable[bool]] | None) -> None:
+        self._user_should_retry = user_should_retry
+        self._declined: dict[int, BaseException] = {}
+        """Errors `allows_retry` declined, which the model step re-raises into DBOS's retry loop, by `id`."""
 
-    return should_retry
+    def __call__(self, error: BaseException) -> bool | Awaitable[bool]:
+        # DBOS asks about every error its retry loop catches, so an error the model step already declined
+        # is answered from that decision rather than by asking the user's `should_retry` again.
+        if self._declined.pop(id(error), None) is error or is_non_retryable(error):
+            return False
+        return True if self._user_should_retry is None else self._user_should_retry(error)
+
+    async def allows_retry(self, error: BaseException) -> bool:
+        """Whether to attempt a model step again after `error`, for the model step to decide before DBOS does."""
+        retry = self(error)
+        if inspect.isawaitable(retry):
+            retry = await retry
+        if not retry:
+            self._declined[id(error)] = error
+        return retry
 
 
 def _retry_after_wait(payload: object) -> tuple[float, int] | None:
@@ -295,7 +299,7 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
         step_options: StepOptions = {'name': name, **config}
         retry_after_max_attempts: int | None = None
         if config.get('retries_allowed'):
-            should_retry = _should_retry(config.get('should_retry'))
+            should_retry = _ShouldRetry(config.get('should_retry'))
             step_options['should_retry'] = should_retry
             if isinstance(operation.operation_id, _MODEL_OPERATION_IDS):
                 step = _returning_retry_after(step, config, should_retry)

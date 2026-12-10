@@ -11,16 +11,7 @@ import time
 import uuid
 import warnings
 from collections import Counter, deque
-from collections.abc import (
-    AsyncGenerator,
-    AsyncIterable,
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Generator,
-    Iterator,
-    Sequence,
-)
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -29,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import httpx2
 import pytest
 from httpx import AsyncClient
@@ -146,7 +138,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
-from ..conftest import IsDatetime, IsNow, IsStr
+from ..conftest import IsDatetime, IsInstance, IsNow, IsStr
 from ..realtime_connections import InferredConnection
 from ..schema_too_complex_utils import CompilingModel
 from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
@@ -182,7 +174,7 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
     _DBOS_DEFAULT_BACKOFF_RATE,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_INTERVAL_SECONDS,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_MAX_ATTEMPTS,  # pyright: ignore[reportPrivateUsage]
-    _should_retry,  # pyright: ignore[reportPrivateUsage]
+    _ShouldRetry,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 
@@ -3745,30 +3737,125 @@ async def test_dbos_durability_model_error_retry_after_counts_every_attempt(dbos
     ]
 
 
-async def _never_retry_async(error: BaseException) -> bool:
-    return False
+@dataclass
+class _ShouldRetryCase:
+    errors: Sequence[Exception]
+    """What the model raises on its first attempts, before it answers."""
+    allow: bool
+    """What the step config's `should_retry` returns."""
+    is_async: bool
+    raises: type[BaseException] | None
+    """What the run fails with, or `None` when it answers."""
+    attempts: int
+    predicate_calls: int
+    waited_retry_after: bool
+    extra_config: StepConfig = field(default_factory=lambda: StepConfig())
 
 
 @pytest.mark.parametrize(
-    ('error', 'should_retry'),
+    'case',
     [
-        pytest.param(RuntimeError('connection lost'), lambda error: False, id='step-retry'),
-        pytest.param(_rate_limited(0.01), _never_retry_async, id='retry-after-wait-async-predicate'),
+        pytest.param(
+            _ShouldRetryCase(
+                [RuntimeError('connection lost')],
+                allow=False,
+                is_async=False,
+                raises=RuntimeError,
+                attempts=1,
+                predicate_calls=1,
+                waited_retry_after=False,
+            ),
+            id='declined-step-retry',
+        ),
+        pytest.param(
+            _ShouldRetryCase(
+                [_rate_limited(0.01)],
+                allow=False,
+                is_async=True,
+                raises=ModelRateLimitError,
+                attempts=1,
+                predicate_calls=1,
+                waited_retry_after=False,
+            ),
+            id='declined-retry-after-async',
+        ),
+        pytest.param(
+            _ShouldRetryCase(
+                [RuntimeError('connection lost')] * 3,
+                allow=True,
+                is_async=False,
+                raises=DBOSMaxStepRetriesExceeded,
+                attempts=3,
+                predicate_calls=3,
+                waited_retry_after=False,
+            ),
+            id='allowed-step-retry',
+        ),
+        pytest.param(
+            _ShouldRetryCase(
+                [_rate_limited(0.01)],
+                allow=True,
+                is_async=True,
+                raises=None,
+                attempts=2,
+                predicate_calls=1,
+                waited_retry_after=True,
+            ),
+            id='allowed-retry-after-async',
+        ),
+        pytest.param(
+            # `timeout_seconds` makes DBOS run the step body in a task of its own, which the `retry_after`
+            # handoff between the step and workflow code has to survive.
+            _ShouldRetryCase(
+                [_rate_limited(0.01)],
+                allow=True,
+                is_async=True,
+                raises=None,
+                attempts=2,
+                predicate_calls=1,
+                waited_retry_after=True,
+                extra_config=StepConfig(timeout_seconds=30),
+            ),
+            id='allowed-retry-after-in-step-task',
+        ),
+        pytest.param(
+            _ShouldRetryCase(
+                [UserError('misconfigured')],
+                allow=True,
+                is_async=False,
+                raises=UserError,
+                attempts=1,
+                predicate_calls=0,
+                waited_retry_after=False,
+            ),
+            id='non-retryable-error',
+        ),
     ],
 )
-async def test_dbos_durability_step_config_should_retry(
-    dbos: DBOS, error: Exception, should_retry: Callable[[BaseException], bool | Awaitable[bool]]
-) -> None:
-    """A `should_retry` in the step config that declines the error fails the model step on its first attempt, with
-    that error, both for DBOS's own retry and for a model error's `retry_after` wait."""
-    model, attempts = _retry_after_model(error)
+async def test_dbos_durability_step_config_should_retry(dbos: DBOS, case: _ShouldRetryCase) -> None:
+    """A `should_retry` in the step config decides whether DBOS retries a model step, and whether a model error's
+    `retry_after` is waited out, once per error; an error a retry can't fix is never retried, whatever it says."""
+    predicate_calls: list[BaseException] = []
+
+    def should_retry(error: BaseException) -> bool:
+        predicate_calls.append(error)
+        return case.allow
+
+    async def should_retry_async(error: BaseException) -> bool:
+        return should_retry(error)
+
+    model, attempts = _retry_after_model(*case.errors)
     agent = Agent(
         model,
         name=f'durability_should_retry_{uuid.uuid4().hex[:8]}',
         capabilities=[
             DBOSDurability(
                 model_step_config=StepConfig(
-                    retries_allowed=True, max_attempts=3, interval_seconds=0.01, should_retry=should_retry
+                    retries_allowed=True,
+                    max_attempts=3,
+                    interval_seconds=0.01,
+                    should_retry=should_retry_async if case.is_async else should_retry,
+                    **case.extra_config,
                 )
             )
         ],
@@ -3779,24 +3866,30 @@ async def test_dbos_durability_step_config_should_retry(
         return (await agent.run('Hello DBOS')).output
 
     wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid), pytest.raises(type(error)):
-        await run_durable_agent()
+    with SetWorkflowID(wfid):
+        if case.raises is None:
+            assert await run_durable_agent() == 'answered'
+        else:
+            with pytest.raises(case.raises):
+                await run_durable_agent()
 
-    assert len(attempts) == 1
-    assert 'DBOS.sleep' not in [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    assert len(attempts) == case.attempts
+    assert len(predicate_calls) == case.predicate_calls
+    step_names = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    assert ('DBOS.sleep' in step_names) == case.waited_retry_after
 
 
 async def test_dbos_durability_step_config_timeout_seconds(dbos: DBOS) -> None:
-    """`timeout_seconds` and `preemptible` in the step config reach DBOS, which cancels a model step that runs too long."""
+    """`timeout_seconds` in the step config reaches DBOS, which cancels a model step that runs too long."""
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        await asyncio.Event().wait()  # Never set: only the step's timeout ends the wait.
+        await anyio.Event().wait()  # Never set: only the step's timeout ends the wait.
         raise AssertionError('the step should have timed out')  # pragma: no cover
 
     agent = Agent(
         FunctionModel(respond),
         name='durability_step_timeout',
-        capabilities=[DBOSDurability(model_step_config=StepConfig(timeout_seconds=0.05, preemptible=True))],
+        capabilities=[DBOSDurability(model_step_config=StepConfig(timeout_seconds=0.05))],
     )
 
     @DBOS.workflow()
@@ -3805,6 +3898,41 @@ async def test_dbos_durability_step_config_timeout_seconds(dbos: DBOS) -> None:
 
     with SetWorkflowID(str(uuid.uuid4())), pytest.raises(DBOSStepTimeoutError):
         await run_durable_agent()
+
+
+async def test_dbos_durability_step_config_preemptible(dbos: DBOS) -> None:
+    """`preemptible` in the step config reaches DBOS, which cancels a running model step when its workflow is."""
+    started = anyio.Event()
+    stopped = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        started.set()
+        try:
+            await anyio.Event().wait()  # Never set: only preempting the step ends the wait.
+        finally:
+            stopped.set()
+        raise AssertionError('the step should have been preempted')  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='durability_step_preemptible',
+        capabilities=[DBOSDurability(model_step_config=StepConfig(preemptible=True))],
+    )
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> str:
+        return (await agent.run('Hello DBOS')).output
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        handle = await DBOS.start_workflow_async(run_durable_agent)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await started.wait()
+    await DBOS.cancel_workflow_async(wfid)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await stopped.wait()
+    with pytest.raises(DBOSAwaitedWorkflowCancelledError):
+        await handle.get_result()
 
 
 async def test_dbos_durability_sticky_fallback_goes_straight_to_the_candidate(dbos: DBOS) -> None:
@@ -6221,7 +6349,10 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
         capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
     )
     # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable error.
-    assert ('event_handler_config__event_stream_handler', {**config, 'should_retry': _should_retry}) in registered_steps
+    assert (
+        'event_handler_config__event_stream_handler',
+        {**config, 'should_retry': IsInstance(_ShouldRetry)},
+    ) in registered_steps
 
 
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:
@@ -6565,6 +6696,62 @@ async def test_dbos_durability_mcp_operations_run_in_steps(dbos: DBOS) -> None:
     # during `__aenter__`, and DBOS's `enter-never` lifecycle means the step itself has to connect
     # the server. Asserting only the step name let a silent `None` through.
     assert any('Be a helpful assistant.' in instructions for instructions in seen_instructions)
+
+
+@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.parametrize(
+    'step_config',
+    [
+        pytest.param(StepConfig(timeout_seconds=30), id='timeout_seconds'),
+        pytest.param(StepConfig(preemptible=True), id='preemptible'),
+    ],
+)
+async def test_dbos_durability_mcp_step_config_in_step_task(
+    dbos: DBOS, step_config: StepConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `timeout_seconds` or `preemptible`, DBOS runs a step's body in a task of its own, so the MCP step that
+    connects the run's toolset enters it in another task than the workflow code that leaves it at the end of the run.
+    The tool call in between still works, and leaving the toolset still closes its session."""
+    mcp = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='mcp',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
+    tasks: dict[str, asyncio.Task[Any] | None] = {}
+    original_enter, original_exit = mcp.__aenter__, mcp.__aexit__
+
+    async def recording_enter() -> Any:
+        tasks['enter'] = asyncio.current_task()
+        return await original_enter()
+
+    async def recording_exit(*args: Any) -> Any:
+        tasks['exit'] = asyncio.current_task()
+        return await original_exit(*args)
+
+    monkeypatch.setattr(mcp, '__aenter__', recording_enter)
+    monkeypatch.setattr(mcp, '__aexit__', recording_exit)
+
+    def call_then_answer(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('celsius_to_fahrenheit', {'celsius': 0}, tool_call_id='call-1')])
+
+    agent = Agent(
+        FunctionModel(call_then_answer),
+        name=f'durability_mcp_supervised_{uuid.uuid4().hex[:8]}',
+        toolsets=[mcp],
+        capabilities=[DBOSDurability(mcp_step_config=step_config)],
+    )
+
+    @DBOS.workflow()
+    async def run_agent() -> str:
+        return (await agent.run('Convert zero Celsius to Fahrenheit.')).output
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await run_agent() == 'done'
+
+    assert tasks['enter'] is not tasks['exit']
+    assert not mcp.is_running
 
 
 async def test_dbos_durability_rejects_idless_mcp_toolset(dbos: DBOS) -> None:
