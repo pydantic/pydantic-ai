@@ -40,7 +40,7 @@ servers from a configuration file, running a custom agent, and reusing message h
 | `clai web -m` | `pax -m provider:model --web` (one model) |
 | `clai web --host` | `/plugins add web pydantic_ai_pax.builtin_plugins.web '{"host": "ADDRESS"}'`: one interface's address, as `0.0.0.0` and `::` are refused. Anyone who reaches it with the token can run commands as you |
 | `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
-| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and will be removed with it in v3; use `pydantic_ai_pax.chat(agent, deps=...)` with the model set in Pax |
+| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and will be removed with it in v3; use `await pydantic_ai_pax.chat(agent, deps=...)` (`asyncio.run(...)` from sync code) with the model set in Pax |
 
 ## Installation
 
