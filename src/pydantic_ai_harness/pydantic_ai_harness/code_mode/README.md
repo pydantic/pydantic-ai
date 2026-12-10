@@ -302,12 +302,6 @@ it removes the time, sleep, and memory caps, but Monty's default suspension budg
 `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
 warning.
 
-Nested calls also count toward the run's
-[`tool_calls_limit`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits), along with the
-`run_code` call making them. Each is checked before it runs, counting pending calls, and one that
-would exceed the limit ends the run with `UsageLimitExceeded`, as a top-level call does, even if the
-snippet catches it.
-
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
 [custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
