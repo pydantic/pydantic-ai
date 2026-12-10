@@ -11,18 +11,18 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace
 from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import AuthorityWorkspace
+from pydantic_ai.workspaces import AuthorityWorkspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
 from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace_path_authority
+from pydantic_ai_pax.runtime.session import agent_workspace, untrusted_paths_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -130,6 +130,33 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
         assert probe.seen['AGENTS.md'] == 'operator'
     finally:
         await shell.close('exit')
+
+
+def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
+    own = LocalWorkspace[None](tmp_path, path_authority={'docs': 'none', str(tmp_path / 'docs'): 'operator'})
+    set_up = agent_workspace([own], tmp_path, [], authority='user', path_authority=None)
+    assert isinstance(set_up, LocalWorkspace)
+    assert set_up.path_authority == {str(tmp_path / 'docs'): 'none'}
+
+
+def test_the_workspace_kept_under_a_shared_id_is_set_up(tmp_path: Path) -> None:
+    """Core keeps the last `LocalWorkspace` per `id`, in its place, so that's the one Pax sets up."""
+    (tmp_path / 'other').mkdir()
+    replaced, kept = LocalWorkspace[None](tmp_path / 'other'), LocalWorkspace[None](tmp_path)
+    set_up = agent_workspace([replaced, kept], tmp_path, [], authority='none', path_authority=None)
+    assert isinstance(set_up, LocalWorkspace)
+    assert (set_up.working_dir, set_up.authority) == (kept.working_dir, 'none')
+
+
+def test_a_group_that_supplies_the_workspace_is_left_whole(tmp_path: Path) -> None:
+    """Replacing the agent's workspace beside a sole group sandbox would flatten the group and drop its workspace."""
+
+    class Sandbox(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return None  # pragma: no cover
+
+    configured = [LocalWorkspace[None](tmp_path), Sandbox([AbstractCapability[None]()])]
+    assert agent_workspace(configured, tmp_path, [], authority='none', path_authority=None) is None
 
 
 async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:

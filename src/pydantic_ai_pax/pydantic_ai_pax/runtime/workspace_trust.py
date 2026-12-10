@@ -61,12 +61,16 @@ def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Pat
 
 
 def registered_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
-    """What a run with `capabilities` registers: the leaves `apply` visits, in order; capability functions add none."""
+    """What a run with `capabilities` keeps: the leaves `apply` visits, in order; capability functions add none.
+
+    A leaf whose `id` a later one shares is dropped, as core keeps the last in its place.
+    """
     registered: list[AbstractCapability[DepsT]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    return registered
+    last = {leaf.id: index for index, leaf in enumerate(registered) if leaf.id is not None}
+    return [leaf for index, leaf in enumerate(registered) if leaf.id is None or last[leaf.id] == index]
 
 
 def registered_local_workspaces(

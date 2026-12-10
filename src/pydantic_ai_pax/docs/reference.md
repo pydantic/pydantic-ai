@@ -4916,7 +4916,8 @@ spec's `capabilities`).
 
 Pax sets up that workspace as it sets up its own, also for an agent a launcher
 passes to `chat()`: when it is the agent's first workspace, works in the launch
-directory and isn't inside a wrapper of the agent's, your
+directory, has an `id` (the default `'local_workspace'`, not `id=None`) and isn't
+inside a wrapper of the agent's, your
 [trust answer](#folder-trust) sets its authority, Pax lowers the same untrusted
 paths (vendored code, submodules, `workspace.untrusted_paths`), and
 [`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) wraps it (under `--agent`, load

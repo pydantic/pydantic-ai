@@ -240,6 +240,14 @@ def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool
     return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
+def _group_supplies(capability: AbstractCapability[DepsT]) -> bool:
+    """Whether `capability` is a `CombinedCapability` subclass that supplies the workspace itself."""
+    return (
+        isinstance(capability, CombinedCapability)
+        and type(capability).get_workspace is not CombinedCapability.get_workspace
+    )
+
+
 def supplies_workspace(
     plugins: Sequence[AgentCapability[DepsT]],
     *,
@@ -257,10 +265,7 @@ def supplies_workspace(
         if isinstance(plugin, AbstractCapability):
             capability = cast('AbstractCapability[DepsT]', plugin)
             # `apply` visits a group's members, not a group subclass that supplies the workspace itself.
-            if (
-                isinstance(capability, CombinedCapability)
-                and type(capability).get_workspace is not CombinedCapability.get_workspace
-            ):
+            if _group_supplies(capability):
                 return True
             capability.apply(leaves.append)
         elif include_dynamic:
@@ -384,7 +389,7 @@ def runs_unwrapped(
     capability function might supply the workspace instead, since what it supplies is known only once the run
     starts. When the agent brings the workspace, true when it takes it first from a bare `LocalWorkspace` that
     `agent_workspace` leaves unwrapped for `folder`, the folder Pax picked, or from a capability function the agent
-    keeps a bare one beside.
+    keeps a bare one beside. Read on every footer paint, so it compares roots as written, resolving no links.
     """
     if not supplies_workspace(configured, include_dynamic=False, messages=messages):
         return attaches and not _local_wrappers(configured)
@@ -395,7 +400,9 @@ def runs_unwrapped(
     if isinstance(first, DynamicCapability):
         return bool(bare)
     return any(first is workspace for workspace in bare) and not (
-        _local_wrappers(configured) and folder is not None and _promotable(configured, folder) is not None
+        _local_wrappers(configured)
+        and folder is not None
+        and _promotable(configured, folder, resolve=False) is not None
     )
 
 
@@ -429,16 +436,23 @@ def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list
     ]
 
 
-def _promotable(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> LocalWorkspace[DepsT] | None:
+def _promotable(
+    configured: Sequence[AgentCapability[DepsT]], folder: Path, *, resolve: bool = True
+) -> LocalWorkspace[DepsT] | None:
     """The agent's bare `LocalWorkspace` in `folder` that a run takes its workspace from first, with an `id` to replace.
 
     Only the first: a run-level workspace is asked before the agent's, so promoting another would change which one
-    the run uses. Resolves links, so call it off the event loop.
+    the run uses. None beside a group subclass that supplies the workspace itself: adding a replacement would
+    make core flatten it (#16708). With `resolve`, it follows links, so call it off the event loop.
     """
+    groups = [cast('AbstractCapability[DepsT]', c) for c in configured if isinstance(c, CombinedCapability)]
+    if any(_group_supplies(group) and not group.defer_loading for group in groups):
+        return None
     first = _first_workspace_provider(configured)
     for workspace in _bare_local_workspaces(configured):
-        if workspace is first and workspace.id is not None and works_in(workspace, folder):
-            return workspace
+        if workspace is first and workspace.id is not None:
+            if works_in(workspace, folder) if resolve else Path(os.path.normpath(workspace.working_dir)) == folder:
+                return workspace
     return None
 
 
@@ -841,8 +855,16 @@ def agent_workspace(
     return None if set_up is own else set_up
 
 
+_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
 def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Authority]:
-    return {os.path.normpath(root / path): level for path, level in (paths or {}).items()}
+    """`paths` made absolute under `root`; two spellings of one path keep the lower level."""
+    merged: dict[str, Authority] = {}
+    for path, level in (paths or {}).items():
+        key = os.path.normpath(root / path)
+        merged[key] = min(level, merged.get(key, level), key=_RANK.__getitem__)
+    return merged
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -1823,32 +1845,27 @@ class Session(Generic[DepsT, OutputT]):
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
-        `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once, for that workspace and for the run's `folder_authority`, inside
-        `_folder_authority`.
+        `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
+        authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.
         """
         configured = self.configured_capabilities
         authority = self._authority()
-        path_authority = await to_thread.run_sync(
-            partial(
-                workspace_path_authority,
-                self.global_instruction_files(),
-                self.untrusted_paths(),
-                working_dir=self.workspace,
-                authority=authority,
-            )
-        )
-        set_folder_authority(self.workspace, authority, path_authority)
-        folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
-        if folder != Path(self.workspace):
-            path_authority = await to_thread.run_sync(
+
+        async def path_authority_in(working_dir: Path | str) -> dict[str, Authority] | None:
+            return await to_thread.run_sync(
                 partial(
                     workspace_path_authority,
                     self.global_instruction_files(),
                     self.untrusted_paths(),
-                    working_dir=folder,
+                    working_dir=working_dir,
                     authority=authority,
                 )
             )
+
+        session_paths = await path_authority_in(self.workspace)
+        set_folder_authority(self.workspace, authority, session_paths)
+        folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
+        path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
         own = await to_thread.run_sync(
             partial(
                 agent_workspace, configured, folder, self._messages, authority=authority, path_authority=path_authority
