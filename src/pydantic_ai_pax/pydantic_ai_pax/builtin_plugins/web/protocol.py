@@ -11,9 +11,9 @@ import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Annotated, Literal, assert_never
+from typing import Literal, assert_never
 
-from pydantic import AfterValidator, JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai import (
@@ -76,13 +76,6 @@ ItemKind = Literal['user', 'assistant', 'thinking', 'tool']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
 
 
-def _item_kind(kind: str) -> str:
-    """Reject `'turn'` on `Item.kind`, keeping `Item` disjoint from `TurnSummary` in `Snapshot.items`."""
-    if kind == 'turn':
-        raise ValueError("Item kind cannot be 'turn'; 'turn' is reserved for TurnSummary.")
-    return kind
-
-
 @dataclass(kw_only=True)
 class Diff:
     """One file change a tool made, as a unified diff."""
@@ -99,8 +92,7 @@ class SubCall:
     id: str
     name: str
     args: str
-    state: ToolState | str = 'running'
-    """Open on the wire so older clients tolerate new states."""
+    state: ToolState = 'running'
     text: str = ''
     """What the tool returned to the script."""
     output: str = ''
@@ -112,16 +104,14 @@ class Item:
     """One transcript entry: a prompt, an answer, a thinking block, or a tool call with what it produced."""
 
     id: str
-    kind: Annotated[ItemKind | str, AfterValidator(_item_kind)]
-    """Open on the wire so older clients tolerate new item kinds (`'turn'` stays reserved for `TurnSummary`)."""
+    kind: ItemKind
     text: str = ''
     """The prompt, answer, or thinking text; a tool's result."""
     name: str = ''
     """The tool's name."""
     args: str = ''
     """The tool's arguments as JSON."""
-    state: ToolState | str = 'done'
-    """Open on the wire so older clients tolerate new states."""
+    state: ToolState = 'done'
     output: str = ''
     """What a shell command printed while it ran."""
     exit_code: int | None = None
@@ -203,8 +193,7 @@ class Dialog:
     """
 
     id: str
-    kind: DialogKind | str
-    """Open on the wire so older clients tolerate new dialog kinds."""
+    kind: DialogKind
     title: str
     description: str = ''
     options: list[Choice] = field(default_factory=list[Choice])
@@ -257,8 +246,7 @@ class TurnSummary:
 
     id: str
     kind: Literal['turn'] = 'turn'
-    outcome: Literal['completed'] | str = 'completed'
-    """Open on the wire so older clients tolerate new turn outcomes."""
+    outcome: Literal['completed'] = 'completed'
     error: None = None
     usage: Usage
     seconds: None = None
@@ -285,8 +273,8 @@ class StatusInfo:
     """The `run.code_mode` setting; `None` without Pax's settings."""
     speculation: bool | None = None
     """The `run.speculative_code_mode` setting, which turns code mode on for its runs too."""
-    permissions: PermissionMode | str | None = None
-    """The `run.permissions` mode; `None` without Pax's settings. Open on the wire for forward compatibility."""
+    permissions: PermissionMode | None = None
+    """The `run.permissions` mode; `None` without Pax's settings."""
 
 
 @dataclass(kw_only=True)
@@ -316,10 +304,8 @@ class TaskEntry:
     agent: str
     model: str | None
     prompt: str
-    status: Literal['running', 'finished'] | str
-    """Open on the wire so older clients tolerate new task statuses."""
-    outcome: DelegationOutcome | str | None
-    """Open on the wire so older clients tolerate new delegation outcomes."""
+    status: Literal['running', 'finished']
+    outcome: DelegationOutcome | None
     started_at: datetime
     finished_at: datetime | None
     background: bool
@@ -338,8 +324,7 @@ class ForkEntry:
     id: int
     model: str
     prompt: str
-    status: ForkStatus | str
-    """Open on the wire so older clients tolerate new fork statuses."""
+    status: ForkStatus
     elapsed: float
     """Seconds it has run so far, or ran in all once it ended."""
     session_id: str | None
@@ -376,9 +361,8 @@ class QueuedItem:
 
     id: str
     text: str
-    kind: InputKind | str
-    """A prompt can steer the running turn; a `/command` or a `!` shell line, queued from the terminal, cannot.
-    Open on the wire so older clients tolerate new input kinds."""
+    kind: InputKind
+    """A prompt can steer the running turn; a `/command` or a `!` shell line, queued from the terminal, cannot."""
 
 
 def queued_item(entry: QueuedInput) -> QueuedItem:
@@ -500,8 +484,7 @@ class SubCallDone:
     id: str
     call_id: str
     text: str
-    state: ToolState | str
-    """Open on the wire so older clients tolerate new states."""
+    state: ToolState
 
 
 @dataclass(kw_only=True)
@@ -520,8 +503,7 @@ class ToolDone:
     type: Literal['tool_done'] = 'tool_done'
     id: str
     text: str
-    state: ToolState | str
-    """Open on the wire so older clients tolerate new states."""
+    state: ToolState
 
 
 @dataclass(kw_only=True)
@@ -555,8 +537,7 @@ class TurnEnded:
     """The turn finished, failed, or was cancelled."""
 
     type: Literal['turn_ended'] = 'turn_ended'
-    outcome: Literal['completed', 'failed', 'cancelled'] | str
-    """Open on the wire so older clients tolerate new turn outcomes."""
+    outcome: Literal['completed', 'failed', 'cancelled']
     error: str | None = None
     usage: Usage | None = None
 
@@ -674,8 +655,7 @@ class Notice:
 
     type: Literal['notice'] = 'notice'
     text: str
-    level: Literal['info', 'error'] | str = 'info'
-    """Open on the wire so older clients tolerate new notice levels."""
+    level: Literal['info', 'error'] = 'info'
     command: str | None = None
     usage: UsageReport | None = None
     """For `/usage` and `/cost`: the figures their text reports, which the page shows as a card."""
@@ -755,8 +735,7 @@ class LiveEntry:
     """A session open in this Pax, which the browser can watch and drive, named by its conversation ID."""
 
     id: str
-    state: LiveState | str
-    """Open on the wire so older clients tolerate new live session states."""
+    state: LiveState
     busy: bool = False
     """Whether it handles input or has some queued, a turn's `TurnEnd` hooks included: Edit and Retry are refused."""
     title: str | None
