@@ -18,7 +18,7 @@ from uuid import UUID, uuid5
 from anyio.to_thread import run_sync
 
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks
 from pydantic_ai_pax.runtime import claude_code_sessions, codex_sessions
 from pydantic_ai_pax.runtime.imported_history import Header
@@ -71,6 +71,17 @@ _SOURCES: dict[ImportSource, _Source] = {
 def import_source(name: str) -> ImportSource | None:
     """The source a `/resume` argument names, if it names one."""
     return next((source for source in IMPORT_SOURCES if source == name), None)
+
+
+def held_with(summary: ConversationSummary, model: str | None) -> bool:
+    """Whether `summary` was held with `model`, so `model` has already seen its text.
+
+    No recorded model means Pax's default, unless the session came from another agent: an import,
+    or a fork of one, which leads its tags with the source and whose model is unknown.
+    """
+    if summary.model != model:
+        return False
+    return summary.model is not None or not (summary.tags and import_source(summary.tags[0]))
 
 
 def source_of(summary: ConversationSummary) -> ImportSource | None:
@@ -182,13 +193,17 @@ class ImportCatalog:
         self._read: dict[Path, ImportedSession | None] = {}
         self._by_id: dict[str, ImportedSession] = {}
 
-    def listing(self, query: str = '', limit: int = 200) -> list[ConversationSummary]:
-        """Up to `limit` sessions whose title or directory contains `query`, newest first."""
+    def listing(
+        self, query: str = '', limit: int = 200, *, sources: Sequence[ImportSource] | None = None
+    ) -> list[ConversationSummary]:
+        """Up to `limit` sessions whose title or directory contains `query`, newest first, from `sources` or all."""
         needle = query.casefold()
         found: list[ConversationSummary] = []
         for modified, source, path in self._files:
             if len(found) >= limit:
                 break
+            if sources is not None and source not in sources:
+                continue
             if path not in self._read:
                 imported = _imported(source, path, modified=modified, titles=self._titles[source])
                 self._read[path] = imported
@@ -206,6 +221,15 @@ class ImportCatalog:
     def get(self, conversation_id: str) -> ImportedSession | None:
         """A session a listing has returned, by its Pax ID."""
         return self._by_id.get(conversation_id)
+
+    def changed_since_import(self, copy: ConversationSummary) -> bool:
+        """Whether a saved copy's original, as a listing has read it, changed after the copy was saved.
+
+        The store sets a copy's `created_at` when importing saves it, and again when a refresh replaces it, both
+        after the original was read. A copy saved before `created_at` existed has none, so never shows as changed.
+        """
+        original = self._by_id.get(copy.id)
+        return original is not None and copy.created_at is not None and original.summary.updated_at > copy.created_at
 
 
 def find_import(source: ImportSource, native_id: str) -> ImportedSession:
@@ -234,7 +258,7 @@ def merge(
 
 
 async def save_import(
-    store: SqliteConversationStore, imported: ImportedSession, *, delegations: DelegationTasks | None = None
+    store: SqliteSessionStore, imported: ImportedSession, *, delegations: DelegationTasks | None = None
 ) -> str:
     """Copy a session into the store, or refresh a copy Pax has not continued, and return its Pax ID.
 

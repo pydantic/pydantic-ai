@@ -13,9 +13,10 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
+from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
@@ -28,6 +29,8 @@ import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
 from coverage import Coverage
+from genai_prices.types import ModelInfo, ModelPrice, PriceContext
+from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
@@ -43,7 +46,7 @@ from pydantic_ai import (
     ImageGenerator,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
-from pydantic_ai.capabilities import instrumentation as instrumentation_capability
+from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -66,12 +69,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, collection_guard, cost_guards, gc_isolation, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -93,6 +97,10 @@ with suppress(ImportError):
 # https://github.com/pydantic/pydantic-ai/issues/7660.
 with suppress(ImportError):
     import openai  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# Every request a test prepares checks that no text below `'operator'` reaches the model as a system message (C2 in
+# `agent_docs/capability-conformance.md`).
+pydantic_ai.models._check_system_voice = True  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -139,6 +147,7 @@ os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.pluginmanager.register(collection_guard, collection_guard.PLUGIN_NAME)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
@@ -289,6 +298,24 @@ def google_user_agents(request: httpx2.Request) -> list[str]:
         )
         for value in request.headers.get_list('user-agent')
     ]
+
+
+def google_genai_merges_user_agent_spellings() -> bool:
+    """Whether google-genai folds a client's `User-Agent`, in any spelling, into its own lowercase `user-agent`.
+
+    From 3.4. Earlier releases keep the caller's spelling as a second key, so the request sends two user-agent lines.
+    """
+    return Version(version('google-genai')) >= Version('3.4.0')
+
+
+def caller_client_api_version() -> str:
+    """The Gemini API version requests reach through a client the caller built without setting one.
+
+    `v1beta`, google-genai 2's default, which Pydantic AI also sends per request from google-genai 3.7, the first
+    release that reports whether the caller set a version. 3.0 to 3.6 leave the client on their default, `v1`.
+    """
+    sdk_version = Version(version('google-genai'))
+    return 'v1' if Version('3') <= sdk_version < Version('3.7') else 'v1beta'
 
 
 SNAPSHOT_BYTES_COLLAPSE_THRESHOLD = 50
@@ -468,12 +495,14 @@ def anyio_backend(pytestconfig: pytest.Config) -> str:
 # Each entry should say why the blocking call is acceptable; anything not listed here should be
 # fixed (e.g. offloaded to a thread with `anyio.to_thread.run_sync`) rather than exempted.
 BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
-    # pytest-examples finds the caller of a captured `print()` with `inspect.stack()`, which resolves
-    # each frame's file with `os.path.abspath`, and matches it to the example with `Path.samefile`,
-    # which calls `os.stat`. An example printing from inside a running event loop trips the detector
-    # on the harness's own calls. Exempting the capture entry point leaves these calls from example
-    # and library code detectable.
-    ('os.stat', 'pytest_examples/run_code.py', '__call__'),
+    # pytest-examples' print capture matches the caller of a captured `print()` to the example with
+    # `Path.samefile`, which calls `os.stat`, in `_include_file` (and the `include_print` callback it
+    # calls) and in `_find_line_number`. Its own entry point, `MockPrintFunction.__call__`, also finds
+    # the caller with `inspect.stack()`, which calls `os.path.abspath` and `os.stat`; `test_docs_examples`
+    # replaces that entry point with `mock_print`, which calls only the first two. An example printing
+    # from inside a running event loop trips the detector on these calls. Exempting the capture's own
+    # functions leaves calls from example and library code outside the capture detectable.
+    ('os.stat', 'pytest_examples/run_code.py', ('__call__', '_include_file', '_find_line_number')),
     ('os.path.abspath', 'pytest_examples/run_code.py', '__call__'),
     # On Windows, `ntpath.relpath` makes each path absolute with `GetFullPathNameW`, which reads no disk for
     # the absolute paths the file tools pass it.
@@ -484,6 +513,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.listdir', 'pydantic_ai/_display.py', '_version_line'),
     ('io.TextIOWrapper.read', 'pydantic_ai/_display.py', '_version_line'),
     ('io.BufferedReader.read', 'pydantic_ai/_display.py', '_version_line'),
+    # The same banner reads the version check's small cache file to say whether an update is out:
+    # once per process, and only where a banner is actually shown.
+    ('io.BufferedReader.read', 'pydantic_ai/_version_check.py', 'read_cache'),
     # `load_mcp_toolsets` is a sync config-file loader; reading the file is its documented job.
     ('os.stat', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
     ('io.BufferedReader.read', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
@@ -564,6 +596,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # `/sandbox local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
     # the user runs `/sandbox local` or `/sandbox local smol`, or a run reopens its VM.
     *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
+    # `/sandbox kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
+    # the provider can start, including from the sync open of a resumed conversation's sandbox.
+    ('os.stat', 'pydantic_ai_pax/runtime/processes.py', 'working_directory_program'),
     # Capabilities resolve their executables, and clients their package versions, once when they're built.
     *(
         (func, f'pydantic_ai_harness/docker_container/{module}', constructor)
@@ -714,6 +749,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
+    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),
@@ -749,6 +786,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
     'tests/harness/daytona_sandbox/fake_daytona.py',
@@ -775,6 +813,9 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
     # on the event loop; the import loads `jsonschema_specifications`' bundled schema files from disk once.
     ('jsonschema_specifications/_core.py', '_schemas'),
+    # `stackone-defender` reads the model's calibration file once per process, in `PromptDefense()`'s
+    # synchronous constructor.
+    ('stackone_defender/classifiers/tier2_classifier.py', '_read_calibration_defaults'),
 )
 
 
@@ -944,6 +985,28 @@ def try_import() -> Generator[Callable[[], bool]]:
         import_success = True
 
 
+with try_import():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
+"""The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""
+
+
+@pytest.fixture
+def instrumented() -> Instrumented:
+    def factory(include_content: bool) -> tuple[Instrumentation, InMemorySpanExporter]:
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        return Instrumentation(
+            settings=InstrumentationSettings(tracer_provider=tracer_provider, include_content=include_content)
+        ), exporter
+
+    return factory
+
+
 @pytest.fixture(scope='session', autouse=True)
 def event_loop() -> Iterator[None]:
     new_loop = asyncio.new_event_loop()
@@ -1068,6 +1131,30 @@ def fresh_cache_mark_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prompt-cache marks are kept process-wide per conversation; tests that reuse a fixed conversation
     id (or pin the clock) must not see each other's."""
     monkeypatch.setattr(instrumentation_capability, '_conversation_cache_marks', ConversationCacheMarkStore())
+
+
+PRICES_AS_OF = datetime(2026, 12, 1, tzinfo=UTC)
+"""The latest date tests price a request at, so a price change genai-prices schedules can't break them."""
+
+
+@pytest.fixture(autouse=True)
+def prices_as_of_a_fixed_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price every request at its own time, or at `PRICES_AS_OF` if that is earlier.
+
+    A response's timestamp is the current time in most tests, so without this a cost they pin changes on
+    the day genai-prices' data schedules a new price, with no code change. A test that prices at an earlier
+    date on purpose keeps that date. Raise `PRICES_AS_OF`, and update the costs it changes, to test newer
+    prices.
+    """
+    get_prices = ModelInfo.get_prices
+
+    def get_prices_as_of(
+        self: ModelInfo, request_timestamp: datetime, price_context: PriceContext | None = None
+    ) -> ModelPrice:
+        aware = request_timestamp if request_timestamp.tzinfo else request_timestamp.replace(tzinfo=UTC)
+        return get_prices(self, min(aware, PRICES_AS_OF), price_context)
+
+    monkeypatch.setattr(ModelInfo, 'get_prices', get_prices_as_of)
 
 
 DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
@@ -2159,8 +2246,18 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
     return view
 
 
+def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
 def server_history_agent(
-    toolsets: Sequence[AbstractToolset[None]] = (),
+    toolsets: Sequence[AbstractToolset[None]] = (), *, system_prompt: str | Sequence[str] = ()
 ) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
     """An agent for the UI adapters' server-held history tests, with the model requests and tool runs it records.
 
@@ -2185,6 +2282,7 @@ def server_history_agent(
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         toolsets=toolsets,
+        system_prompt=system_prompt,
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -2193,6 +2291,26 @@ def server_history_agent(
         return f'Deleted {path}'
 
     return agent, requests, deleted
+
+
+def history_with_server_system_prompts() -> list[ModelMessage]:
+    """A trusted stored history opening with a stale copy of the agent's prompt, and carrying the server's own after it.
+
+    One system prompt an earlier run enqueued, and server context in a later request.
+    """
+    return [
+        ModelRequest(parts=[SystemPromptPart('Stale prompt'), UserPromptPart('where am I?')]),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='loc-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1'),
+                SystemPromptPart('Enqueued in an earlier run'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[SystemPromptPart('Server context'), UserPromptPart('hi')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
 
 
 # endregion

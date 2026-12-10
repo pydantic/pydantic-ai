@@ -35,7 +35,7 @@ async def test_reference_lifecycle(provider: str) -> None:
         transport = httpx.MockTransport(respond)
         if provider == 'vllm':
             connection = vllm.Connection.model_validate_json(raw)
-            assert await vllm.discover(connection, transport=transport) == ['test']
+            assert await vllm.discover(connection, transport=transport) == {'test': None}
             assert vllm.model('vllm:test').client.api_key == secret
         else:
             router_connection = openrouter.Connection.model_validate_json(raw)
