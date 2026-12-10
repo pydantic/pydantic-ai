@@ -576,14 +576,18 @@ async def test_an_oversized_reply_from_a_dead_process_is_visible(
             await listing(directory=private_runtime)
 
 
-def test_unsafe_socket_paths_are_refused(private_runtime: Path, runtime_directory: Path) -> None:
-    socket_path = live_registry._socket_path  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(OSError, match='too long'):
-        socket_path(private_runtime, 10**100)
-    pid = os.getpid()
-    (socket_folder(runtime_directory) / f'{pid}.sock').write_text('')
+async def test_unsafe_socket_paths_are_refused(
+    private_runtime: Path, runtime_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    (socket_folder(runtime_directory) / f'{registry.pid}.sock').write_text('')
     with pytest.raises(PermissionError, match='Unsafe Pax socket'):
-        socket_path(private_runtime, pid)
+        async with registry.serving(subscribe):
+            pass
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime_directory / ('x' * 100)))
+    with pytest.raises(OSError, match='too long'):
+        async with registry.serving(subscribe):
+            pass
 
 
 def test_cleanup_leaves_files_it_did_not_make(private_runtime: Path, runtime_directory: Path) -> None:

@@ -75,7 +75,6 @@ from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import (
     SANDBOX_AUTHORITY,
     SandboxPlugin,
-    _ConversationSandbox,  # pyright: ignore[reportPrivateUsage]
     history_sandbox,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
@@ -120,7 +119,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
-from pydantic_ai_pax.runtime.session import ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
@@ -3607,4 +3606,5 @@ async def test_a_sandbox_never_lowered_keeps_operator_trust_beside_one_that_was(
 
 def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path) -> None:
     plugin = plugin_of(load(tmp_path))
-    assert _ConversationSandbox(plugin=plugin).shell_line_workspace([]) is None
+    [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
+    assert workspace.shell_line_workspace([]) is None
