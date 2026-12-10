@@ -12,22 +12,26 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, Tool
+from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
+from pydantic_ai_harness.planning import InMemoryPlanStore, PlanCreatedEvent, PlanItem, Planning
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
+    ConversationChanged,
     ForkInfo,
     LoadedPlugin,
     PluginHost,
     SessionEnd,
     SessionStart,
+    Transcript,
     TurnEnd,
     TurnOutcome,
     TurnStart,
@@ -37,6 +41,7 @@ from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.ui.terminal_osc import osc_notification, write_terminal_osc
 from tests.pax.dialog_script import Finish, ScriptedDialogs
 from tests.pax.test_speculative_mode import streamed
 
@@ -64,6 +69,21 @@ class _Tty(io.StringIO):
 def _terminal_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-256color')
     monkeypatch.delenv('FORCE_COLOR', raising=False)
+    for name in (
+        'TMUX',
+        'TERM_PROGRAM',
+        'TERM_PROGRAM_VERSION',
+        'LC_TERMINAL',
+        'LC_TERMINAL_VERSION',
+        'TERM_FEATURES',
+        'GHOSTTY_RESOURCES_DIR',
+        'WEZTERM_EXECUTABLE',
+        'WT_SESSION',
+        'ConEmuANSI',
+        'VTE_VERSION',
+        'KONSOLE_VERSION',
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def reports(output: io.StringIO) -> list[dict[str, str]]:
@@ -299,3 +319,286 @@ async def test_cancelled_run_ends_its_questions() -> None:
         await asked.wait()
         tasks.cancel_scope.cancel()
     assert reports(output) == [WORKING, QUESTION, QUESTION, WORKING]
+
+
+_OSC0 = re.compile(r'\x1b\]0;([^\x07\x1b]*)\x07')
+_OSC94 = re.compile(r'\x1b\]9;4;([^\x07\x1b]*)\x07')
+
+
+def titles(output: io.StringIO) -> list[str]:
+    return _OSC0.findall(output.getvalue())
+
+
+def progresses(output: io.StringIO) -> list[str]:
+    return _OSC94.findall(output.getvalue())
+
+
+@pytest.mark.parametrize(
+    ('env', 'supported'),
+    [
+        ({'TERM': 'xterm-ghostty'}, True),
+        ({'GHOSTTY_RESOURCES_DIR': '/usr/share/ghostty'}, True),
+        ({'TERM_PROGRAM': 'ghostty'}, True),
+        ({'TERM_PROGRAM': 'WezTerm'}, True),
+        ({'WEZTERM_EXECUTABLE': '/usr/bin/wezterm'}, True),
+        ({'TERM_PROGRAM': 'vscode'}, True),
+        ({'TERM_PROGRAM': 'mintty'}, True),
+        ({'TERM_PROGRAM': 'WarpTerminal'}, True),
+        ({'WT_SESSION': 'abc'}, True),
+        ({'ConEmuANSI': 'ON'}, True),
+        ({'VTE_VERSION': '7900'}, True),
+        ({'VTE_VERSION': '7800'}, False),
+        ({'KONSOLE_VERSION': '260400'}, True),
+        ({'KONSOLE_VERSION': '260300'}, False),
+        ({'TERM_PROGRAM': 'iTerm.app', 'TERM_PROGRAM_VERSION': '3.6.6'}, True),
+        ({'TERM_PROGRAM': 'iTerm.app', 'TERM_PROGRAM_VERSION': '3.6.5'}, False),
+        ({'TERM_PROGRAM': 'iTerm.app'}, False),
+        ({'TERM_PROGRAM': 'iTerm.app', 'TERM_PROGRAM_VERSION': '3.5.14', 'GHOSTTY_RESOURCES_DIR': '/stale'}, False),
+        ({'LC_TERMINAL': 'iTerm2', 'LC_TERMINAL_VERSION': '3.6.6'}, True),
+        ({'LC_TERMINAL': 'iTerm2', 'LC_TERMINAL_VERSION': '3.6.5', 'WT_SESSION': 'stale'}, False),
+        ({'TERM_FEATURES': 'T3M2P'}, True),
+        ({'TERM_FEATURES': 'T3M2'}, False),
+        ({'TERM_PROGRAM': 'kitty'}, False),
+        ({'TERM_PROGRAM': 'Apple_Terminal'}, False),
+        ({'TERM': 'xterm-256color'}, False),
+        ({'TERM': 'dumb', 'GHOSTTY_RESOURCES_DIR': '/usr/share/ghostty'}, False),
+    ],
+)
+async def test_progress_terminal_detection(
+    env: dict[str, str], supported: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    output = _Tty()
+    plugin = loaded(output)
+    await plugin.dispatch(TurnStart(text='prompt'))
+    assert progresses(output) == (['3'] if supported else [])
+
+
+async def test_progress_lifecycle_and_tmux_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    monkeypatch.setenv('TMUX', '/tmp/tmux-1000/default,123,0')
+    output = _Tty()
+    plugin = loaded(output)
+    await plugin.dispatch(TurnStart(text='prompt'))
+    assert '\x1bPtmux;\x1b\x1b]9;4;3\x07\x1b\\\x1b]9;4;3\x07' in output.getvalue()
+    await plugin.dispatch(TurnEnd(text='prompt', outcome='failed'))
+    assert '\x1bPtmux;\x1b\x1b]9;4;2;100\x07\x1b\\\x1b]9;4;2;100\x07' in output.getvalue()
+    await plugin.dispatch(TurnStart(text='retry'))
+    await plugin.dispatch(TurnEnd(text='retry', outcome='completed'))
+    assert '\x1bPtmux;\x1b\x1b]9;4;0\x07\x1b\\\x1b]9;4;0\x07' in output.getvalue()
+    await plugin.dispatch(SessionEnd(reason='exit'))
+
+
+async def test_progress_pauses_on_question_and_follows_plan_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    conversation = Transcript(title='Auth refactor')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+
+    step = 0
+
+    def plan_steps(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            items = [
+                {'id': 'a', 'content': 'Write tests', 'active_form': 'Writing tests', 'status': 'in_progress'},
+                {'id': 'b', 'content': 'Implement fix', 'status': 'pending'},
+                {'id': 'c', 'content': 'Verify', 'status': 'pending'},
+                {'id': 'd', 'content': 'Drop me', 'status': 'pending'},
+            ]
+            return ModelResponse(parts=[ToolCallPart('write_plan', {'items': items})])
+        if step == 2:
+            items = [
+                {'id': 'a', 'content': 'Write tests', 'status': 'completed'},
+                {'id': 'b', 'content': 'Implement fix', 'active_form': 'Implementing fix', 'status': 'in_progress'},
+                {'id': 'c', 'content': 'Verify', 'status': 'pending'},
+                {'id': 'd', 'content': 'Drop me', 'status': 'cancelled'},
+            ]
+            return ModelResponse(parts=[ToolCallPart('write_plan', {'items': items})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    planning = Planning[None](store=InMemoryPlanStore())
+    agent = Agent(streamed(plan_steps), deps_type=type(None), capabilities=[planning, *plugin.capabilities])
+    await plugin.dispatch(SessionStart(agent=agent))
+    await plugin.dispatch(TurnStart(text='prompt'))
+    await agent.run('prompt', conversation_id=conversation.conversation_id)
+    await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
+
+    # Step 1: 0 completed -> indeterminate ('3'); Step 2: 1 of 3 active completed -> '1;33'; TurnEnd -> '0'.
+    assert '1;33' in progresses(output)
+    assert progresses(output)[-1] == '0'
+    # Title starts on conversation title, shows active plan tasks during the turn, then returns to conversation title.
+    assert titles(output) == ['Auth refactor', 'Writing tests', 'Implementing fix', 'Auth refactor']
+    # Plan updates do not emit redundant OSC 7501 reports.
+    assert reports(output) == [IDLE, WORKING, DONE]
+
+
+async def test_osc0_title_save_restore_and_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TMUX', '/tmp/tmux-1000/default,123,0')
+    output = _Tty()
+    conversation = Transcript()
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+    # Untitled session emits no OSC 0 and saves no title.
+    assert titles(output) == []
+    assert '\x1b[22;0t' not in output.getvalue()
+
+    # Naming saves the shell title once and sends OSC 0 unwrapped even inside tmux.
+    conversation.title = 'Fix\x07\x1b[31m auth\nbug'
+    await plugin.dispatch(ConversationChanged(conversation_id=conversation.conversation_id, title=conversation.title))
+    assert output.getvalue().count('\x1b[22;0t') == 1
+    assert '\x1bPtmux;' not in output.getvalue()
+    assert titles(output) == ['Fix [31m auth bug']
+
+    # Clearing the title (/new) restores the shell title.
+    conversation.title = None
+    await plugin.dispatch(ConversationChanged(conversation_id='new-conv', title=None))
+    assert output.getvalue().count('\x1b[23;0t') == 1
+
+    # Naming again saves once more, duplicate title writes nothing, and SessionEnd restores.
+    conversation.title = 'Second session'
+    await plugin.dispatch(ConversationChanged(conversation_id='new-conv', title=conversation.title))
+    before_dup = output.getvalue()
+    await plugin.dispatch(ConversationChanged(conversation_id='new-conv', title=conversation.title))
+    assert output.getvalue() == before_dup
+    await plugin.dispatch(SessionEnd(reason='exit'))
+    assert output.getvalue().count('\x1b[22;0t') == 2
+    assert output.getvalue().count('\x1b[23;0t') == 2
+
+
+async def test_settings_toggle_status_title_and_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = _Tty()
+    conversation = Transcript(title='Custom tab')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(
+            name='terminal_status',
+            console=Console(file=output),
+            conversation=conversation,
+            settings={'status': False, 'title': False, 'progress': 'on'},
+        ),
+    )
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+    await plugin.dispatch(TurnStart(text='prompt'))
+    await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
+    await plugin.dispatch(SessionEnd(reason='exit'))
+    assert reports(output) == []
+    assert titles(output) == []
+    assert progresses(output) == ['0', '3', '0', '0']
+
+
+async def test_progress_pauses_while_blocked_and_ignores_other_conversation_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    conversation = Transcript(title='Main task')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+
+    seen_progress: list[list[str]] = []
+
+    async def answer(request: AskUserRequest) -> AskUserResponse:
+        seen_progress.append(progresses(output))
+        return AskUserResponse(cancelled=True)
+
+    agent = Agent(
+        FunctionModel(stream_function=_ask_twice),
+        deps_type=type(None),
+        capabilities=[AskUser(answerer=answer), *plugin.capabilities],
+    )
+    await plugin.dispatch(TurnStart(text='prompt'))
+    await agent.run('prompt', conversation_id=conversation.conversation_id)
+    assert seen_progress[0][-1] == '4'
+    assert progresses(output)[-1] == '3'
+
+    # A delegated sub-agent running in another conversation does not clobber this session's plan progress or title.
+    def child_plan(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('child done')])
+        items = [
+            {'id': 'x', 'content': 'Child step', 'status': 'completed'},
+            {'id': 'y', 'content': 'Child active', 'active_form': 'Child running', 'status': 'in_progress'},
+        ]
+        return ModelResponse(parts=[ToolCallPart('write_plan', {'items': items})])
+
+    child = Agent(
+        streamed(child_plan),
+        deps_type=type(None),
+        capabilities=[Planning[None](store=InMemoryPlanStore()), *plugin.capabilities],
+    )
+    await child.run('subtask', conversation_id='other-conversation')
+    assert '1;50' not in progresses(output)
+    assert 'Child running' not in titles(output)
+
+    # All-cancelled plan steps leave progress indeterminate and clear plan state on conversation switch.
+    def cancelled_plan(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('write_plan', {'items': [{'id': 'z', 'content': 'Skipped', 'status': 'cancelled'}]})]
+        )
+
+    main_cancelled = Agent(
+        streamed(cancelled_plan),
+        deps_type=type(None),
+        capabilities=[Planning[None](store=InMemoryPlanStore()), *plugin.capabilities],
+    )
+    await main_cancelled.run('prompt', conversation_id=conversation.conversation_id)
+    assert progresses(output)[-1] == '3'
+    await plugin.dispatch(ConversationChanged(conversation_id='switched-conv', title='Switched'))
+    assert titles(output)[-1] == 'Switched'
+    await plugin.dispatch(TurnEnd(text='prompt', outcome='cancelled'))
+    assert progresses(output)[-1] == '0'
+
+
+async def test_shown_again_reemits_title_and_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    console = Console(file=output)
+    shell = status_shell(tmp_path, console)
+    await shell.loader.load_all()
+    await shell.loader.fire(ConversationChanged(conversation_id=shell.session.conversation_id, title='My session'))
+    assert titles(output) == ['My session']
+    # Hide session, switch title while hidden, then show again.
+    console.file = io.StringIO()
+    shell.loader.live_session.changed()
+    await shell.loader.fire(ConversationChanged(conversation_id=shell.session.conversation_id, title='Updated hidden'))
+    assert titles(output) == ['My session']
+    console.file = output
+    shell.loader.live_session.changed()
+    assert titles(output) == ['My session', 'Updated hidden']
+    await shell.loader.close('exit')
+
+
+async def test_settings_menu_and_osc_helper_guards() -> None:
+    output = _Tty()
+    plugin = loaded(output)
+    menu = plugin.plugin.settings_menu()
+    assert menu is not None
+    assert [row.key for row in menu.source.rows()] == ['status', 'title', 'progress']
+    assert osc_notification('4;3 fake progress', env={}) == '\x1b]9;Pax: 4;3 fake progress\x07'
+
+    class BrokenTty(_Tty):
+        def write(self, s: str) -> int:
+            raise OSError('broken pipe')
+
+    assert not write_terminal_osc(Console(file=BrokenTty()), '\x1b]9;hi\x07')
+
+    # A plan event without a `Planning` owner in `ctx.capabilities` is ignored cleanly.
+    class _OrphanPlanEmitter(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await ctx.emit(PlanCreatedEvent(item=PlanItem(content='Orphan')))
+
+    orphan_agent = Agent(TestModel(), deps_type=type(None), capabilities=[_OrphanPlanEmitter(), *plugin.capabilities])
+    await orphan_agent.run('hi', conversation_id=plugin.host.conversation.conversation_id)

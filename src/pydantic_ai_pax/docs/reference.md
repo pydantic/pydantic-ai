@@ -4564,11 +4564,13 @@ the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 macOS uses the system `osascript` notification service. Allow notifications for
 Script Editor in System Settings > Notifications; Focus modes can suppress them.
 Linux uses `/usr/bin/notify-send` when installed and a desktop notification service is
-available. Windows, redirected output, headless mode, and SSH sessions do not
-send notifications. These are local OS notifications, not terminal escape
-sequences, so local tmux sessions need no passthrough configuration. Pax does
+available. Over SSH, in containers where `notify-send` is unavailable or fails,
+and on Windows, Pax falls back to an OSC 9 terminal notification (wrapped in
+tmux DCS passthrough when `$TMUX` is set) without sending a second notification
+when the local OS service succeeds. Redirected output, headless mode,
+`TERM=dumb`, and legacy Windows consoles receive no OSC 9 escapes. Pax does
 not detect terminal focus; notifications are submitted even while you are
-looking at the terminal. Delivery and presentation depend on OS settings.
+looking at the terminal. Delivery and presentation depend on OS and terminal settings.
 
 Use `/plugins disable notifications` to persistently turn them off and
 `/plugins enable notifications` to restore them. `/plugins remove notifications`
@@ -4579,27 +4581,31 @@ emitted.
 ### Terminal status
 
 The built-in `terminal_status` plugin is enabled by default. It reports the
-session's state to the terminal with
-[OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
-Protocol), which Ghostty-based terminals such as cmux show per pane:
+session's state to the terminal through three OSC channels:
 
-- `idle` at start
-- `working` while a turn (or a `/fork`) runs
-- `blocked` while Pax waits on you: `kind=permission` for a `/permissions`
-  approval, `kind=question` for an `ask_user` question, and `kind=auth` while a
-  sign-in waits for the browser
-- `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
-- `clear` on exit
+- **[OSC 7501](https://control-codes.page/proposals/osc-7501/)** (`status`, on by default):
+  `idle` at start, `working` while a turn or `/fork` runs, `blocked` with
+  `kind=permission`, `question`, or `auth` while waiting on you, `done`/`error`
+  when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
+- **OSC 0 tab title** (`title`, on by default): sets the tab title to the
+  active plan step while a turn runs, else the conversation title, saving the
+  shell's title first and restoring it on `/new` or exit. Sent unwrapped inside
+  tmux so tmux relays it with `set-titles on`.
+- **OSC 9;4 tab progress** (`progress`, `auto` by default): indeterminate while
+  working, percentage progress from completed plan steps when `planning` is
+  active, paused while blocked on user input, error on failure, and cleared on
+  completion, cancellation, or exit. In `auto` mode it is sent only to terminals
+  known to draw it (Ghostty, WezTerm, VS Code, Mintty, Warp, Windows Terminal,
+  ConEmu, iTerm2 3.6.6+, VTE 0.79+, Konsole 26.04+) so older iTerm2 never pops
+  up `"4;3"` alerts; inside tmux it sends both DCS passthrough and raw sequences.
 
-Each report carries `app=pax` and, where it has one, a generic message, not
-prompts, answers, or errors. Reports are escape sequences, so they reach the
-terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
+All reports travel through the PTY, so they work over SSH and in containers.
 Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
-none. tmux and screen drop OSC sequences
-they do not know, so a Pax inside them does not update the outer terminal. With
-several live sessions, only the one the terminal shows reports, and a session
-reports its current state when the terminal switches to it.
-Use `/plugins disable terminal_status` to turn them off. See
+none. With several live sessions, only the one the terminal shows reports, and a
+session reports its current state and title when the terminal switches to it.
+Use `/plugins configure terminal_status` to toggle `status`, `title`, or
+`progress` (`auto`, `on`, or `off`, e.g. `on` for Kitty 0.47+), or
+`/plugins disable terminal_status` to turn them all off. See
 [the plugin guide](../PLUGINS.md#terminal-status) for details.
 
 ### Herdr integration

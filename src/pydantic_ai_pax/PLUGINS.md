@@ -572,8 +572,13 @@ messages contain only generic status text, never conversation content or errors.
 macOS uses `/usr/bin/osascript`; enable Script Editor notifications in System
 Settings > Notifications. Linux uses `/usr/bin/notify-send` when installed and a desktop
 notification service is available. OS permissions and Focus settings determine
-delivery. Windows, SSH, headless mode, and redirected output are skipped. Local
-tmux needs no passthrough because delivery uses the OS, not terminal escapes.
+delivery. Over SSH (`SSH_CONNECTION` or `SSH_TTY`), on Windows, or when the
+local OS notifier is missing, times out, or exits nonzero (such as in a
+container without D-Bus), the plugin falls back to an OSC 9 terminal
+notification written to `host.console.file` (wrapped in tmux DCS passthrough
+when `$TMUX` is set). Redirected output, headless mode, `TERM=dumb`, and legacy
+Windows consoles receive no OSC 9 escapes. Local desktop sessions where the OS
+notifier succeeds do not also emit OSC 9.
 The plugin does not detect focus and submits notifications even in the active
 terminal. Submission is awaited with a two-second timeout; missing services,
 nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emits
@@ -587,48 +592,49 @@ there are no background workers to stop.
 ## Terminal status
 
 The default-enabled `terminal_status` plugin (`pydantic_ai_pax.builtin_plugins.terminal_status`)
-writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status
-reports to the session's console, which Ghostty-based terminals such as cmux show
-per pane. Each one is for the terminal's root record and carries `app=pax`. `msg`
-is base64, as the protocol requires, and holds only generic status text, never
-conversation content or errors. It registers no tools or instructions and has no
-plugin settings.
+writes terminal-emulator status escape sequences to `host.console.file`:
+[OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status reports,
+OSC 0 tab/window titles, and OSC 9;4 tab progress bars. It registers no tools or
+instructions and exposes `TerminalStatusSettings` (`status: bool = True`,
+`title: bool = True`, `progress: Literal['auto', 'on', 'off'] = 'auto'`, tagged
+with `terminal-status-osc` in `SUPPORTED_FEATURES`) through `/plugins configure terminal_status`.
 
-It observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
-contributes one capability that wraps each run and observes
-`AskUserRequestedEvent`, `AskUserAnsweredEvent`, and core's
-`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`. It also follows its
-session's user waits, where `wait_for_sign_in` (`pydantic_ai_pax.plugins.sign_in`)
-reports `SIGNING_IN` while its waiting screen is open. At each change it reports
-the state they add up to, the first that applies:
+It observes `session_start`, `conversation_changed`, `turn_start`, `turn_end`,
+and `session_end`, and contributes one capability that wraps each run and observes
+`AskUserRequestedEvent`, `AskUserAnsweredEvent`, core's
+`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`, and harness
+`PlanCreatedEvent`, `PlanUpdatedEvent`, and `PlanDeletedEvent` for the current
+conversation. It also follows its session's user waits, where `wait_for_sign_in`
+(`pydantic_ai_pax.plugins.sign_in`) reports `SIGNING_IN` while its waiting screen
+is open.
 
-- `blocked` with `kind=permission` while `/permissions` holds a tool call for
-  the user to approve
-- `blocked` with `kind=question` while any `ask_user` question waits
-- `blocked` with `kind=auth` while a sign-in waits for the browser
-- `working` while any turn is open; a `/fork` runs one beside the foreground
-- otherwise how the last turn to end finished: `done` when it completed, `error`
-  when it failed, and `idle` when it was cancelled or before the first turn
-- `clear` on `session_end`
+- **OSC 7501 (`status`)**: reports the root record with `app=pax` and generic
+  base64 `msg` (never conversation content or errors) in precedence order:
+  `blocked` (`permission`, `question`, `auth`), `working`, `done`/`error`/`idle`
+  after the last running turn ends, and `clear` on `session_end`.
+- **OSC 0 (`title`)**: saves the shell's title (`CSI 22;0t`) before setting the
+  tab title to the active plan step (while a turn runs) or the conversation title,
+  and restores it (`CSI 23;0t`) when cleared or on `session_end`. Sent unwrapped
+  inside tmux.
+- **OSC 9;4 (`progress`)**: sends `4;4` (paused) while blocked, `4;1;<pct>` from
+  completed non-cancelled plan steps or `4;3` (indeterminate) while working,
+  `4;2;100` (error) after a failed turn, and `4;0` (clear) when idle, completed,
+  cancelled, or on `session_end`. In `auto` mode it is sent only to terminals
+  known to draw it (explicitly excluding iTerm2 before 3.6.6); inside tmux it
+  sends both DCS passthrough and raw sequences.
 
 A cancelled run's open questions and approvals get no answer event, so they end
 with the run.
 
-Reports need a terminal console but not a local desktop, so SSH sessions send
-them. Headless runs, redirected output, a terminal with `TERM=dumb` (or
-`unknown`), and a legacy Windows console without VT processing get none, since
-the last two would print the sequence as text. They are sent without
-querying support first, since terminals ignore an OSC they do not know. tmux and
-screen drop OSC sequences they do not know, so a session inside them does not
-update the outer terminal.
-
-A live session the terminal does not show writes nothing. It follows its
-session's changes, so when the terminal switches to it, it reports its current
-state at once.
+Reports need a terminal console (`terminal_writable`), not a local desktop, so
+SSH sessions and containers send them. Headless runs, redirected output
+(including under `FORCE_COLOR`), `TERM=dumb`, and legacy Windows consoles get
+none. A live session the terminal does not show writes nothing; when the terminal
+switches to it, it reports its current status, progress, and title.
 
 `/plugins disable terminal_status` persists an off override, and
 `/plugins remove terminal_status` restores the built-in default. Disabling it
-sends `clear`.
+clears status/progress and restores any saved title.
 
 ## Lifecycle hooks: commands from settings
 

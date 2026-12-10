@@ -638,3 +638,9 @@ def test_branding_keeps_its_colours_when_the_theme_changes() -> None:
             (theme.LITHIUM.lower(), None),
             (PALETTES['tokyo_night'].ansi[12], None),
         ]
+
+
+def test_transcript_drops_tmux_passthrough_and_title_stack_controls() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('hello \x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\\x1b[22;0t\x1b]0;Tab\x07\x1b[23;0tworld\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['hello world', '']

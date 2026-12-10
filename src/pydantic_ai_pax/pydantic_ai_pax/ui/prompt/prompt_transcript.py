@@ -18,8 +18,9 @@ from termflow.ansi.utils import ANSI_ESCAPE_RE, visible_length
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.recolor import recolor
 
-# Rich does not recognize palette OSC commands and renders their payload as text.
+# Rich does not recognize palette OSC, tmux DCS passthrough, or title-stack CSI commands and renders their payload as text.
 _OSC = re.compile(r'\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)')
+_TERMINAL_ESCAPE = re.compile(r'\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b\\|\x1b\[2[23];0t')
 PREVIEW, DROP = '\ufdd2', '\ufdd3'
 """Marks in a Markdown part's stream: what follows `PREVIEW` shows until `DROP` removes it.
 
@@ -38,6 +39,11 @@ def replay_osc(match: re.Match[str]) -> str:
         if separator and (not url or url.isprintable()):
             return f'\x1b]8;;{url}\x1b\\'
     return ''
+
+
+def _strip_terminal_controls(text: str) -> str:
+    """Drop terminal-only DCS/CSI/OSC controls while keeping safe OSC 8 hyperlinks."""
+    return _OSC.sub(replay_osc, _TERMINAL_ESCAPE.sub('', text))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -243,7 +249,7 @@ class _Lines:
 
     def _write(self, text: str) -> None:
         started = self.pending_theme if self.pending else theme.painted_in()
-        self.pending = _OSC.sub(replay_osc, self.pending + text)
+        self.pending = _strip_terminal_controls(self.pending + text)
         *done, self.pending = self.pending.split('\n')
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
@@ -563,7 +569,7 @@ class TranscriptBuffer:
             text = '\n' + text
             self._discard_until_newline = False
         started = self._pending_theme if self._pending else theme.painted_in()
-        self._pending = _OSC.sub(replay_osc, self._pending + text)
+        self._pending = _strip_terminal_controls(self._pending + text)
         lines = self._pending.split('\n')
         self._pending = lines.pop()
         for line in lines:

@@ -49,10 +49,14 @@ INLINE_ON = '\x1b[?25l\x1b[?7l'
 INLINE_OFF = '\x1b[0m\x1b[?7h\x1b[?25h'
 FRAME_INTERVAL = 1 / 60
 """Writes repaint at most this often; the editor's refresh loop paints what is left."""
-# Palette and other non-hyperlink OSC commands are meant for the terminal, not the transcript.
-_TERMINAL_OSC = re.compile(r'\x1b\](?!8;)[^\x07\x1b]*(?:\x07|\x1b\\)')
-_UNFINISHED_OSC = re.compile(r'(?:\x1b\][^\x07\x1b]*\x1b?|\x1b)\Z')
-"""An OSC, or a lone ESC that may start one, still waiting for its terminator at the end of a write."""
+# Palette, status/progress/title OSCs, tmux DCS passthrough, and title stack CSI are meant for the terminal, not the transcript.
+_TERMINAL_CONTROL = re.compile(
+    r'\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b\\|\x1b\](?!8;)[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[2[23];0t'
+)
+_UNFINISHED_CONTROL = re.compile(
+    r'(?:\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b?|\x1bP(?:t(?:m(?:u(?:x)?)?)?)?|\x1b\][^\x07\x1b]*\x1b?|\x1b)\Z'
+)
+"""A terminal control, or a lone ESC that may start one, still waiting for its terminator at the end of a write."""
 MAX_HELD_OSC = 4096
 """An unterminated control longer than this is malformed and dropped, as the transcript does."""
 TRANSCRIPT_KEYS = frozenset({'pageup', 'pagedown', 'mouse'})
@@ -175,20 +179,20 @@ class PromptSurface(io.StringIO):
         """
         with self._lock:
             data = self._held + text
-            unfinished = _UNFINISHED_OSC.search(data)
+            unfinished = _UNFINISHED_CONTROL.search(data)
             cut = unfinished.start() if unfinished else len(data)
             data, self._held = data[:cut], data[cut:]
             if len(self._held) > MAX_HELD_OSC:
                 self._held = ''
-            controls = _TERMINAL_OSC.findall(data)
+            controls = _TERMINAL_CONTROL.findall(data)
             for control in controls:
                 self.output.write(control)
             if controls:
                 self.output.flush()
                 # Every cell's colours changed, so the next frame repaints them all.
                 self._previous = None
-            self.transcript.write(text)
-            if content := _TERMINAL_OSC.sub('', data):
+            if content := _TERMINAL_CONTROL.sub('', data):
+                self.transcript.write(content)
                 self._partial = not content.endswith('\n')
                 self.changed()
             elif controls:

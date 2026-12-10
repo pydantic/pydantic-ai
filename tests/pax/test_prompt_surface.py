@@ -638,6 +638,35 @@ def test_split_hyperlinks_stay_in_the_transcript_and_are_not_forwarded() -> None
     assert Text.from_ansi(screen.surface.transcript.frame(width=80, height=5).rows[0]).plain == 'link'
 
 
+def test_tmux_passthrough_and_title_stack_controls_forward_without_entering_transcript() -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    start = len(screen.terminal.getvalue())
+    passthrough = '\x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\'
+    title_stack = '\x1b[22;0t\x1b]0;Auth refactor\x07\x1b[23;0t'
+    screen.write(passthrough + title_stack)
+    forwarded = screen.terminal.getvalue()[start:]
+    assert passthrough in forwarded
+    assert title_stack in forwarded
+    assert not screen.surface._partial  # pyright: ignore[reportPrivateUsage]
+    assert screen.surface.transcript.frame(width=80, height=5).rows == ('',)
+
+
+def test_tmux_passthrough_split_across_writes_forwards_whole() -> None:
+    passthrough = '\x1bPtmux;\x1b\x1b]9;4;3\x07\x1b\\'
+    for split in range(1, len(passthrough)):
+        screen = Screen()
+        screen.surface.paint(ROWS)
+        start = len(screen.terminal.getvalue())
+        screen.write('before ' + passthrough[:split])
+        screen.write(passthrough[split:] + 'after\n')
+        assert screen.terminal.getvalue()[start:].count(passthrough) == 1, split
+        assert [Text.from_ansi(row).plain for row in screen.surface.transcript.frame(width=80, height=5).rows] == [
+            'before after',
+            '',
+        ]
+
+
 def press(column: int, row: int) -> str:
     return f'\x1b[<0;{column};{row}M'
 

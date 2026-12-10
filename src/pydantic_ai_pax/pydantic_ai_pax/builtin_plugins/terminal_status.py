@@ -1,10 +1,11 @@
-"""OSC 7501 Program Status reports, so the terminal can show whether Pax is working, waiting on the user, or done."""
+"""Terminal status via OSC 7501 Program Status, OSC 0 tab titles, and OSC 9;4 tab progress."""
 
 import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
 
 from pydantic_ai import AgentRunResult, RunContext
@@ -12,20 +13,89 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRu
 from pydantic_ai.messages import DeferredToolRequestsEvent, DeferredToolResultsEvent
 from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
 from pydantic_ai_harness.permissions import permission_requests
+from pydantic_ai_harness.planning import (
+    PlanCreatedEvent,
+    PlanDeletedEvent,
+    PlanItem,
+    Planning,
+    PlanUpdatedEvent,
+    TaskStatus,
+)
 from pydantic_ai_pax.plugins import (
-    NoSettings,
+    ConversationChanged,
+    FieldRow,
+    ModelFieldSource,
     Plugin,
     PluginHost,
     SessionEnd,
     SessionStart,
+    SettingsMenu,
     TurnEnd,
     TurnOutcome,
     TurnStart,
 )
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from pydantic_ai_pax.plugins.sign_in import SIGNING_IN
+from pydantic_ai_pax.ui.terminal_osc import (
+    RESTORE_TITLE,
+    SAVE_TITLE,
+    ProgressState,
+    osc_progress,
+    osc_title,
+    sanitize_osc_text,
+    supports_osc_progress,
+    terminal_writable,
+    write_terminal_osc,
+)
 
+OSC_SETTINGS_FEATURE = 'terminal-status-osc'
+"""Tags `terminal_status` settings so older builds using `NoSettings` drop them and keep defaults."""
+
+ProgressMode = Literal['auto', 'on', 'off']
 _ProgramState = Literal['idle', 'working', 'blocked', 'done', 'error', 'clear']
+
+
+class TerminalStatusSettings(BaseModel):
+    """Settings for the built-in `terminal_status` plugin."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    status: bool = Field(
+        default=True,
+        description='Send OSC 7501 Program Status reports for terminals such as cmux.',
+    )
+    title: bool = Field(
+        default=True,
+        description='Update the terminal tab title with OSC 0 from the conversation title or active plan step.',
+    )
+    progress: ProgressMode = Field(
+        default='auto',
+        description='Send OSC 9;4 tab progress: auto (known terminals only), on (always), or off.',
+    )
+
+
+_SETTINGS_ROWS: tuple[FieldRow, ...] = (
+    FieldRow(
+        key='status',
+        label='OSC 7501 status',
+        description='Send OSC 7501 Program Status reports for terminals such as cmux.',
+        default='true',
+        choices=('true', 'false'),
+    ),
+    FieldRow(
+        key='title',
+        label='Tab title',
+        description='Update the terminal tab title with OSC 0 from the conversation title or active plan step.',
+        default='true',
+        choices=('true', 'false'),
+    ),
+    FieldRow(
+        key='progress',
+        label='Tab progress',
+        description='Send OSC 9;4 tab progress: auto (known terminals only), on (always), or off.',
+        default='auto',
+        choices=('auto', 'on', 'off'),
+    ),
+)
 
 
 def _status_report(
@@ -56,65 +126,127 @@ _AT_REST: dict[TurnOutcome, str] = {
 }
 
 
+def _plan_progress_percent(items: Sequence[PlanItem]) -> int | None:
+    """Percentage of non-cancelled plan items completed, or `None` until at least one step finishes."""
+    active = [item for item in items if item.status is not TaskStatus.cancelled]
+    if not active:
+        return None
+    completed = sum(item.status is TaskStatus.completed for item in active)
+    if not completed:
+        return None
+    return max(1, min(100, round(100 * completed / len(active))))
+
+
 @dataclass
 class _Status:
-    """The session's open turns and user waits, and the report they add up to."""
+    """The session's open turns, user waits, plan state, and title, and the OSC reports they add up to."""
 
     console: Console
+    settings: TerminalStatusSettings
+    conversation_id: str
+    conversation_title: str | None = None
     turns: int = 0
     approvals: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
     """The tool calls of each run, by run ID, that `Permissions` holds for the user to approve."""
     questions: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
     """The open questions of each run, by run ID."""
+    plan_items: tuple[PlanItem, ...] = ()
+    """The current conversation's plan steps from the active run, for OSC 9;4 progress and live OSC 0 titles."""
     live: LiveRuntime | None = None
     signing_in: bool = False
     shown: bool = False
     """Whether the console reached the terminal at the last session change."""
     at_rest: str = _IDLE
-    """What to report once no turn is open: `idle`, or how the last turn ended."""
+    """What OSC 7501 reports once no turn is open: `idle`, or how the last turn ended."""
+    last_outcome: TurnOutcome | None = None
+    title_saved: bool = False
+    last_title: str | None = None
 
     def session_changed(self) -> None:
-        """Report when a sign-in wait opens or closes, or the terminal starts showing the session.
-
-        The session's other changes are reported where they happen.
-        """
+        """Report when a sign-in wait opens or closes, or the terminal starts showing the session."""
         signing_in = self.live is not None and self.live.waiting_for == SIGNING_IN
-        shown = self.writable()
+        shown = terminal_writable(self.console)
+        became_shown = shown and not self.shown
         if (signing_in, shown) != (self.signing_in, self.shown):
             self.signing_in, self.shown = signing_in, shown
-            self.report()
+            self.report(force_title=became_shown)
 
-    def report(self) -> None:
+    def _osc7501(self) -> str:
         if any(self.approvals.values()):
-            self.write(_PERMISSION)
-        elif any(self.questions.values()):
-            self.write(_QUESTION)
-        elif self.signing_in:
-            self.write(_AUTH)
-        elif self.turns:
-            self.write(_WORKING)
-        else:
-            self.write(self.at_rest)
+            return _PERMISSION
+        if any(self.questions.values()):
+            return _QUESTION
+        if self.signing_in:
+            return _AUTH
+        if self.turns:
+            return _WORKING
+        return self.at_rest
 
-    def writable(self) -> bool:
-        """Whether reports reach a terminal that reads them.
+    def _progress_enabled(self) -> bool:
+        mode = self.settings.progress
+        return mode == 'on' or (mode == 'auto' and supports_osc_progress())
 
-        Not redirected output, nor a terminal that would print an escape sequence as text. A session the terminal
-        does not show prints to a file that is not a terminal. The file decides, not `Console.is_terminal`, which
-        `FORCE_COLOR` turns on whatever the file is.
-        """
-        console = self.console
-        return console.file.isatty() and not console.is_dumb_terminal and not console.legacy_windows
+    def _progress_state(self) -> tuple[ProgressState, int | None]:
+        if any(self.approvals.values()) or any(self.questions.values()) or self.signing_in:
+            return ProgressState.PAUSED, None
+        if self.turns:
+            if (percent := _plan_progress_percent(self.plan_items)) is not None:
+                return ProgressState.NORMAL, percent
+            return ProgressState.INDETERMINATE, None
+        if self.last_outcome == 'failed':
+            return ProgressState.ERROR, 100
+        return ProgressState.CLEAR, None
 
-    def write(self, report: str) -> None:
-        if self.writable():
-            self.console.file.write(report)
-            self.console.file.flush()
+    def _desired_title(self) -> str | None:
+        if self.turns:
+            for item in self.plan_items:
+                if item.status is TaskStatus.in_progress:
+                    return item.active_form or item.content
+        return self.conversation_title
+
+    def _title_sequence(self, *, force: bool) -> tuple[str, bool, str | None]:
+        desired = self._desired_title()
+        clean = sanitize_osc_text(desired, limit=120) if desired else ''
+        if clean:
+            if force or clean != self.last_title:
+                prefix = '' if self.title_saved else SAVE_TITLE
+                return prefix + osc_title(clean), True, clean
+            return '', self.title_saved, self.last_title
+        if self.title_saved:
+            return RESTORE_TITLE, False, None
+        return '', False, None
+
+    def report(self, *, include_status: bool = True, include_progress: bool = True, force_title: bool = False) -> None:
+        if not terminal_writable(self.console):
+            return
+        parts: list[str] = []
+        if include_status and self.settings.status:
+            parts.append(self._osc7501())
+        if include_progress and self._progress_enabled():
+            parts.append(osc_progress(*self._progress_state()))
+        next_saved, next_title = self.title_saved, self.last_title
+        if self.settings.title:
+            title_seq, next_saved, next_title = self._title_sequence(force=force_title)
+            if title_seq:
+                parts.append(title_seq)
+        if parts and write_terminal_osc(self.console, ''.join(parts)):
+            self.title_saved, self.last_title = next_saved, next_title
+
+    def clear(self) -> None:
+        parts: list[str] = []
+        if self.settings.status:
+            parts.append(_status_report('clear'))
+        if self._progress_enabled():
+            parts.append(osc_progress(ProgressState.CLEAR))
+        if self.settings.title and self.title_saved:
+            parts.append(RESTORE_TITLE)
+        if parts and write_terminal_osc(self.console, ''.join(parts)):
+            self.title_saved, self.last_title = False, None
 
 
 @dataclass
 class _RunWaits(AbstractCapability[None]):
-    """Track each run's open `ask_user` questions and the approvals it waits for."""
+    """Track each run's open `ask_user` questions, approvals, and plan progress."""
 
     status: _Status
 
@@ -149,21 +281,52 @@ class _RunWaits(AbstractCapability[None]):
         self.status.questions.get(ctx.run_id, set()).discard(event.request_id)
         self.status.report()
 
+    @on_event(PlanCreatedEvent, PlanUpdatedEvent, PlanDeletedEvent)
+    async def _plan_changed(
+        self, ctx: RunContext[None], event: PlanCreatedEvent | PlanUpdatedEvent | PlanDeletedEvent
+    ) -> None:
+        if ctx.conversation_id is not None and ctx.conversation_id != self.status.conversation_id:
+            return
+        if isinstance(owner := ctx.capabilities.get(event.capability_id or ''), Planning):
+            self.status.plan_items = tuple(await owner.resolve_store(ctx).get_items())
+            self.status.report(include_status=False)
 
-class TerminalStatusPlugin(Plugin):
-    """Report the session's state to the terminal as OSC 7501, which terminals that do not implement it ignore.
+
+class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
+    """Report session status to the terminal via OSC 7501, OSC 0 tab titles, and OSC 9;4 tab progress.
 
     Turns can overlap, as a `/fork` runs beside the foreground, so the state is derived from every open
-    turn and question rather than from the latest event.
+    turn, question, approval, and plan rather than from the latest event alone.
     """
 
-    def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+    requires = {
+        'status': [OSC_SETTINGS_FEATURE],
+        'title': [OSC_SETTINGS_FEATURE],
+        'progress': [OSC_SETTINGS_FEATURE],
+    }
+
+    def __init__(self, host: PluginHost[None], settings: TerminalStatusSettings) -> None:
         super().__init__(host, settings)
-        self._status = _Status(console=host.console)
+        self._status = _Status(
+            console=host.console,
+            settings=settings,
+            conversation_id=host.conversation.conversation_id,
+            conversation_title=host.conversation.title,
+        )
         self._unlisten: Callable[[], None] = lambda: None
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (_RunWaits(self._status),)
+
+    def settings_menu(self) -> SettingsMenu:
+        return SettingsMenu(
+            source=ModelFieldSource(
+                self.host,
+                TerminalStatusSettings,
+                title='Terminal status settings',
+                rows=_SETTINGS_ROWS,
+            )
+        )
 
     async def on_session_start(self, event: SessionStart) -> None:
         # The session being handled is this one, whose sign-ins open user waits.
@@ -173,8 +336,19 @@ class TerminalStatusPlugin(Plugin):
             # `/plugins enable` can load it during a turn or a `/fork`, whose start it did not see.
             live = self._status.live
             self._status.turns = int(live.running) + sum(fork.status == 'running' for fork in live.forks)
-        self._status.shown = self._status.writable()
+        self._status.conversation_id = self.host.conversation.conversation_id
+        self._status.conversation_title = self.host.conversation.title
+        self._status.shown = terminal_writable(self._status.console)
         self._status.report()
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        plan_cleared = False
+        if event.conversation_id != self._status.conversation_id:
+            self._status.conversation_id = event.conversation_id
+            plan_cleared = bool(self._status.plan_items)
+            self._status.plan_items = ()
+        self._status.conversation_title = event.title
+        self._status.report(include_status=False, include_progress=plan_cleared)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         self._status.turns += 1
@@ -185,8 +359,10 @@ class TerminalStatusPlugin(Plugin):
         status.turns = max(status.turns - 1, 0)
         if not status.turns:
             status.at_rest = _AT_REST[event.outcome]
+            status.last_outcome = event.outcome
+            status.plan_items = ()
         status.report()
 
     async def on_session_end(self, event: SessionEnd) -> None:
         self._unlisten()
-        self._status.write(_status_report('clear'))
+        self._status.clear()
