@@ -2394,13 +2394,24 @@ class _ForRunOverridingWrapper(WrapperCapability[Any]):
         return await super().for_run(ctx)
 
 
+def _wrapper_over_combined(inner: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    return WrapperCapability[Any](CombinedCapability([inner]))
+
+
+def _dynamic_returning(inner: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    def factory(ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        return inner
+
+    return DynamicCapability[Any](factory)
+
+
 @pytest.mark.parametrize(
     'make_wrapper',
     [
         pytest.param(WrapperCapability[Any], id='wrapper'),
-        pytest.param(lambda inner: WrapperCapability[Any](CombinedCapability([inner])), id='wrapper-over-combined'),
+        pytest.param(_wrapper_over_combined, id='wrapper-over-combined'),
         pytest.param(_ForRunOverridingWrapper, id='wrapper-overriding-for-run'),
-        pytest.param(lambda inner: DynamicCapability[Any](lambda ctx: inner), id='dynamic'),
+        pytest.param(_dynamic_returning, id='dynamic'),
     ],
 )
 def test_a_wrapper_lowered_with_authority_holds_what_the_wrapped_for_run_enqueues(
