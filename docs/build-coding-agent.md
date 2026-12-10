@@ -53,7 +53,7 @@ It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions
 
 ```python {title="coding_agent.py"}
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Caching, LocalWorkspace
+from pydantic_ai.capabilities import Caching, CompactionThreshold, LocalWorkspace
 from pydantic_ai_harness import (
     ClearToolResults,
     DetectLoops,
@@ -83,7 +83,8 @@ agent = Agent(
         Shell(denied_commands=[], allow_interactive=True, default_timeout=270, tools=['shell']),  # shell
         RepoContext(walk_up='repo_root'),  # AGENTS.md and CLAUDE.md, from the repo root down
         SubAgents(include_self=True),  # delegate_task to a fresh run of this agent
-        ClearToolResults(max_fraction=0.7),  # clear old tool results as the context fills
+        CompactionThreshold(fraction=0.7),  # compact once the context is 70% full
+        ClearToolResults(),  # by clearing old tool results
         ToolOutputLimits(bands=[Band(over=64_000, action=Truncate(max_chars=64_000))]),  # cap tool output
         RepairToolArguments(),  # fix malformed JSON tool arguments
         DetectLoops(repeated_call_threshold=None),  # steer the model out of repeated calls and text
@@ -241,7 +242,7 @@ The agent is one `Agent` object. The same module serves the terminal, an editor,
 
 ### In the terminal
 
-[Pax](harness/pax.md) above gives the agent sessions, worktrees and model switching. Pax's plugins, such as `/sandbox` and summarizing compaction, load with `--agent` only when you name them with `-x`; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
+[Pax](harness/pax.md) above gives the agent sessions, worktrees and model switching. Pax's plugins, such as `/workspace` and summarizing compaction, load with `--agent` only when you name them with `-x`; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
 
 ### In your editor
 

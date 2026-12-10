@@ -62,6 +62,7 @@ _HARNESS_DOCS = (
     'google_workspace',
     'grain',
     'guardrails',
+    'ipython_code_mode',
     'keenable',
     'kubernetes_sandbox',
     'label_cross_model_history',
