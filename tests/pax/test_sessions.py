@@ -5,7 +5,6 @@ import os
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from typing import Any, Literal
@@ -1298,12 +1297,3 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
         assert await sessions.resume('saved') == ''
     finally:
         sessions.close()
-
-
-def test_the_browser_lists_only_the_newest_beyond_its_limit() -> None:
-    saved = [
-        ConversationSummary(id='older', workspace='/w', updated_at=datetime(2026, 1, 1, tzinfo=UTC)),
-        ConversationSummary(id='newer', workspace='/w', updated_at=datetime(2026, 1, 2, tzinfo=UTC)),
-    ]
-    browser_entries = Sessions._browser_entries  # pyright: ignore[reportPrivateUsage]
-    assert [entry.id for entry in browser_entries(saved, [], limit=1, archived=True)] == ['newer']

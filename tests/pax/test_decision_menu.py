@@ -13,7 +13,6 @@ import pytest
 from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai_pax.ui.menus import decision_menu
 from pydantic_ai_pax.ui.menus.decision_menu import CLEAR, CUSTOM, build_decision_menu, open_decision_menu
 from pydantic_ai_pax.ui.menus.model_picker import ModelPickerAction, build_model_picker, model_command
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
@@ -144,6 +143,10 @@ async def test_model_picker_opens_the_decision_menu(tmp_path: Path, monkeypatch:
     assert context.settings.decision_model == 'system-one:nimble'
 
 
-def test_a_valid_custom_name_has_no_problem(tmp_path: Path) -> None:
+async def test_a_valid_typed_name_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    assert decision_menu._problem(context, 'system-one:openai:gpt-5') is None  # pyright: ignore[reportPrivateUsage]
+    feed(monkeypatch, 'decision_menu', *[Key.DOWN] * 4, Key.ENTER, *'openai:gpt-5', Key.ENTER)
+    for module in ('dialogs', 'field_menu', 'model_menu'):
+        monkeypatch.setattr(f'pydantic_ai_pax.ui.menus.{module}.menu_key', lambda: Key.ESCAPE)
+    await open_decision_menu(context)
+    assert context.store.load().decision_model == 'system-one:openai:gpt-5'

@@ -1367,6 +1367,24 @@ async def test_resume_command_imports_by_id_and_continues(tmp_path: Path) -> Non
     assert [entry.tags for entry in await store.listing()] == [('claude',)]
 
 
+async def test_the_resume_browser_refresh_keeps_only_the_newest_within_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = sessions_service(tmp_path)
+    await service.session.prompt('A Pax session')
+    await service.session.clear()
+    os.utime(claude_session(tmp_path), (2_000, 2_000))
+    listed: list[list[str]] = []
+
+    def refresh(browser: SessionBrowser) -> str:
+        listed.append([entry.title for entry in browser.refresh('', 1, False)])
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', refresh)
+    assert await service.command([]) == ''
+    assert listed == [['A Pax session']]
+
+
 async def test_resume_browser_lists_imports_beside_saved_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
