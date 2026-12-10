@@ -393,7 +393,7 @@ async def test_progress_lifecycle_and_tmux_passthrough(monkeypatch: pytest.Monke
     await plugin.dispatch(SessionEnd(reason='exit'))
 
 
-async def test_progress_pauses_on_question_and_follows_plan_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
     output = _Tty()
     conversation = Transcript(title='Auth refactor')
