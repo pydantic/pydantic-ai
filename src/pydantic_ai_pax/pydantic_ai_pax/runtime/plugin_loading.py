@@ -22,7 +22,7 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic
+from typing import Any, Generic, TypeAlias
 
 from anyio import CancelScope, to_thread
 
@@ -44,24 +44,44 @@ from pydantic_ai_pax.runtime.permissions import require_tool_approval
 LOAD_TOOL = 'load_plugin'
 
 
+_StepRequest: TypeAlias = tuple[RunContext[DepsT], asyncio.Future[AbstractToolset[DepsT]]]
+
+
 @dataclass
 class _Owned(Generic[DepsT]):
-    """A toolset entered and exited in a task of its own, so one owning a task group closes from any later step."""
+    """A toolset entered, stepped, and exited in a task of its own, so one owning a task group closes from any step."""
 
-    entered: AbstractToolset[DepsT]
-    _stop: asyncio.Event
+    step: AbstractToolset[DepsT]
+    _requests: asyncio.Queue[_StepRequest[DepsT] | None]
     _task: asyncio.Task[None]
+    _is_active: Callable[[asyncio.Future[AbstractToolset[DepsT]]], bool]
 
     @classmethod
     async def enter(cls, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT]) -> '_Owned[DepsT]':
-        stop = asyncio.Event()
+        requests: asyncio.Queue[_StepRequest[DepsT] | None] = asyncio.Queue()
         ready: asyncio.Future[AbstractToolset[DepsT]] = asyncio.get_running_loop().create_future()
+        active: asyncio.Future[AbstractToolset[DepsT]] | None = None
 
         async def hold() -> None:
+            nonlocal active
             entered = await toolset.for_run(ctx)
             async with entered:
+                step = entered
                 ready.set_result(entered)
-                await stop.wait()
+                while (pending := await requests.get()) is not None:
+                    step_ctx, reply = pending
+                    if reply.cancelled():
+                        continue
+                    active = reply
+                    try:
+                        step = await step.for_run_step(step_ctx)
+                    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 -- forward any step error to the caller.
+                        reply.set_exception(exc)
+                    else:
+                        reply.set_result(step)
+                    finally:
+                        active = None
+                        task.uncancel()
 
         task = asyncio.create_task(hold(), name='pax-plugin-toolset')
         error: asyncio.CancelledError | None = None
@@ -72,7 +92,7 @@ class _Owned(Generic[DepsT]):
         if error is not None:
             # Cancelled: close what started, or stop the start, before giving up.
             try:
-                stop.set()
+                requests.put_nowait(None)
                 if not ready.done():
                     task.cancel()
                 await cls._settled(task)
@@ -81,25 +101,60 @@ class _Owned(Generic[DepsT]):
                 del error
         if not ready.done():
             task.result()  # Raises what failed the start.
-        return cls(ready.result(), stop, task)
+        return cls(ready.result(), requests, task, lambda reply: active is reply)
+
+    async def for_run_step(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
+        reply: asyncio.Future[AbstractToolset[DepsT]] = asyncio.get_running_loop().create_future()
+        self._requests.put_nowait((ctx, reply))
+        error: asyncio.CancelledError | None = None
+        try:
+            await asyncio.wait([reply, self._task], return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError as exc:
+            error = exc
+        if error is not None:
+            try:
+                if not reply.done() and not self._is_active(reply):
+                    reply.cancel()
+                elif not reply.done():
+                    self._task.cancel()
+                    await self._wait_shielded(reply, self._task)
+                with suppress(asyncio.InvalidStateError, asyncio.CancelledError):
+                    reply.exception()
+                raise error
+            finally:
+                del error
+        if not reply.done():
+            self._task.result()
+        self.step = reply.result()
+        return self.step
 
     async def close(self) -> None:
-        self._stop.set()
+        if self._task.done():
+            with suppress(asyncio.CancelledError):
+                self._task.exception()
+            return
+        self._requests.put_nowait(None)
         await self._settled(self._task)
         self._task.result()
 
     @staticmethod
-    async def _settled(task: asyncio.Task[None]) -> None:
-        """Wait for `task` to finish without cancelling it, then re-raise a cancellation that arrived meanwhile."""
+    async def _wait_shielded(*futures: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+        """Wait until one of `futures` finishes without cancelling them; return any cancellation that arrived."""
         cancelled: asyncio.CancelledError | None = None
+        while not any(future.done() for future in futures):
+            try:
+                # Shielded so a cancelled `anyio` scope doesn't re-cancel each wait; a task cancel still lands here.
+                with CancelScope(shield=True):
+                    await asyncio.wait(futures, return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        return cancelled
+
+    @classmethod
+    async def _settled(cls, task: asyncio.Task[None]) -> None:
+        """Wait for `task` to finish without cancelling it, then re-raise a cancellation that arrived meanwhile."""
+        cancelled = await cls._wait_shielded(task)
         try:
-            while not task.done():
-                try:
-                    # Shielded so a cancelled `anyio` scope doesn't re-cancel each wait; a task cancel still lands here.
-                    with CancelScope(shield=True):
-                        await asyncio.wait([task])
-                except asyncio.CancelledError as exc:
-                    cancelled = exc
             # Read the outcome so asyncio logs nothing and the task drops its traceback; `close` re-raises it.
             with suppress(asyncio.CancelledError):
                 task.exception()
@@ -114,9 +169,9 @@ class _Served(AbstractToolset[DepsT]):
     """A run's served toolsets: each prepared and entered as its plugin loads, and exited once withdrawn."""
 
     serving: Callable[[], list[AbstractToolset[DepsT]]]
-    # Each served toolset, the instance entered for it, and the one prepared for this step.
-    _active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]] = field(
-        default_factory=list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]],
+    # Each served toolset and the owner task managing its run/step lifecycle.
+    _active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT]]] = field(
+        default_factory=list[tuple[AbstractToolset[DepsT], _Owned[DepsT]]],
         init=False,
         repr=False,
     )
@@ -130,14 +185,15 @@ class _Served(AbstractToolset[DepsT]):
 
     async def enter(self, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT]) -> None:
         owned = await _Owned[DepsT].enter(toolset, ctx)
-        self._active.append((toolset, owned, owned.entered))
+        self._active.append((toolset, owned))
 
     async def for_run_step(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
         serving = self.serving()
         withdrawn = [kept for kept in self._active if not any(kept[0] is toolset for toolset in serving)]
         self._active = [kept for kept in self._active if kept not in withdrawn]
         await self._exit_all(withdrawn)
-        self._active = [(toolset, entered, await step.for_run_step(ctx)) for toolset, entered, step in self._active]
+        for _, owned in self._active:
+            await owned.for_run_step(ctx)
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
@@ -147,15 +203,15 @@ class _Served(AbstractToolset[DepsT]):
 
     @staticmethod
     async def _exit_all(
-        active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT], AbstractToolset[DepsT]]],
+        active: list[tuple[AbstractToolset[DepsT], _Owned[DepsT]]],
     ) -> None:
         """Exit each entered toolset, latest first, even if an earlier exit raises."""
         async with AsyncExitStack() as stack:
-            for _, owned, _ in active:
+            for _, owned in active:
                 stack.push_async_callback(owned.close)
 
     def _combined(self) -> CombinedToolset[DepsT]:
-        return CombinedToolset[DepsT]([step for _, _, step in self._active])
+        return CombinedToolset[DepsT]([owned.step for _, owned in self._active])
 
     async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
         return await self._combined().get_tools(ctx)
