@@ -116,7 +116,7 @@ Compose your own when `Coder`'s own settings cannot give you the agent you want.
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai_harness import FileSystem, RepoContext
 from pydantic_ai_harness.compaction import ClearToolResults
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -127,7 +127,8 @@ agent = Agent(
         LocalWorkspace('.'),
         FileSystem(tools=['read_file', 'list_files', 'grep']),  # no write or edit tool
         RepoContext(),  # your AGENTS.md and CLAUDE.md
-        ClearToolResults(max_fraction=0.8, keep_pairs=3),  # keeps long runs inside the window
+        CompactionThreshold(fraction=0.8),  # compacts long runs to stay inside the window
+        ClearToolResults(keep_pairs=3),
         ToolOutputLimits(),  # one large file cannot flood the context
     ],
     instructions='Answer from the code. Quote the file and line you got each claim from.',

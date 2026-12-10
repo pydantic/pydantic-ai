@@ -17,6 +17,7 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunCon
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    CompactionThreshold,
     HandleDeferredToolCalls,
     Instrumentation,
     LocalWorkspace,
@@ -966,7 +967,8 @@ async def test_static_plan_mode_approval_survives_compaction_per_conversation(tm
         capabilities=[
             LocalWorkspace(tmp_path),
             FileSystem(),
-            SlidingWindowCompaction(max_messages=2, keep_messages=1),
+            CompactionThreshold(tokens=1),
+            SlidingWindowCompaction(keep_messages=1),
             plan_mode,
             HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
         ],

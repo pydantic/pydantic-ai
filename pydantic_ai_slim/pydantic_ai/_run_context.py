@@ -1406,7 +1406,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 stacklevel=stacklevel,
             )
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the next attempt at a model request.
 
         The next attempt runs the capabilities' [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
@@ -1428,13 +1435,29 @@ class RunContext(Generic[RunContextAgentDepsT]):
         the earlier one on a tie. It keeps every focus: when both have a different one, the earlier first, separated
         by a blank line.
 
+        With `capability`, only that capability compacts, like a trigger that comes with its own way of compacting
+        and shouldn't make a summarizer next to it compact sooner than it was configured to. A capability that
+        wraps it, like a plugin's guard, compacts for it; a capability that only a compaction capability like
+        `FallbackCompaction` holds isn't one of the run's, so scope the request to the one the agent was given.
+        With `fallback=True` as well, the other capabilities may compact once it declined. A request for one
+        capability merged into one for any capability can be served by any; two requests for different
+        capabilities merge into one for both, with a fallback when either had one.
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, the same object the agent was given, or `None` for any
+                of them, in capability order. See
+                [`CompactionRequest.capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
 
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent, or it's inside a durable unit
-                such as a Temporal activity, whose result is replayed without running it again.
+                such as a Temporal activity, whose result is replayed without running it again, or if `fallback`
+                is set without `capability`.
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.
@@ -1444,7 +1467,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 '`request_compaction` is only available during an agent run (from tools or capability hooks) '
                 'in the same process as the run itself. This `RunContext` has no run to compact.'
             )
-        requests.request(RequestedCompaction(reason=reason, focus=focus))
+        requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.tools.RunContext.enqueue] before it's delivered.
