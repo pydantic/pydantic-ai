@@ -10,6 +10,8 @@ If you're building Pydantic AI applications with a coding agent, you can install
 
 When your coding agent creates a new Pydantic AI application, the skill has it run `uvx logfire-cli wizard --task pydantic-ai` to set up [Pydantic Logfire](logfire.md#using-logfire), so you can see every agent run, model request, and tool call from the first version. If your company sends production telemetry to another OpenTelemetry backend, production stays there, and the skill still offers you a personal Logfire project for [local development](logfire.md#local-development). It also knows the [Pydantic AI Gateway](gateway.md), one key for models from several providers, and the `gateway/` model strings that use it.
 
+The skill also has your coding agent choose models with the [Pydantic AI Model Registry](https://pydantic.dev/models/)'s API rather than from memory, which is months out of date and leans towards its own developer's models (see [Choosing a model](models/overview.md#choosing-a-model)). It tells you which model it chose, why, and what it costs per million tokens.
+
 For the rest of Logfire, such as instrumenting the rest of your application, querying traces, or running evals, the [`pydantic/skills`](https://github.com/pydantic/skills) repository has Logfire skills too: install the `logfire` plugin, or run `uvx logfire-cli wizard --task pydantic-ai` for the guided setup.
 
 !!! note
@@ -55,7 +57,26 @@ The `--all` flag is required because the skills are bundled in `pydantic-ai-slim
 
 Add `--claude` to also install into `.claude/skills/` alongside the default `.agents/skills/` directory, since Claude Code doesn't read from `.agents/`.
 
-This installation also includes [migration skills](framework-migration.md) for moving applications from other agent frameworks to Pydantic AI.
+This installation also includes [migration skills](framework-migration.md) for moving applications from other agent frameworks to Pydantic AI, and the repository advisor skill described below.
+
+## Review your repository
+
+The `advising-pydantic-ai-repos` skill has your coding agent review an application that already uses Pydantic AI. It's bundled with the package, so install it with [Library Skills](#library-skills) (`uvx library-skills --all`); the Claude Code plugin and `npx skills add pydantic/skills` don't include it. It reports:
+
+- risks it sweeps the whole repository for: models the provider has retired or deprecated, untrusted text placed in instructions, personal data reaching telemetry unmasked, and writes that a retry or durable replay would repeat;
+- code the application writes by hand that your installed Pydantic AI already provides, such as a model fallback loop instead of the [`ModelFallback`](capabilities/model-fallback.md) capability, or approval flags instead of [deferred tools](deferred-tools.md), and what [Pydantic AI Harness](harness/index.md) could replace, as an optional addition if you don't use it yet;
+- what upgrading to the latest release would add that replaces code you have;
+- which notes in the [upgrade guide](changelog.md#catching-up-across-v2-minor-releases) affect your code;
+- bugs it finds in your own code along the way;
+- feedback for Pydantic AI: what your code works around that Pydantic AI should handle itself, as one block you can paste into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/) or file as an issue. We'd love to get it, and nothing is sent unless you send it.
+
+It works from the current documentation, release notes, and upgrade guide, read when it runs, so its advice follows the latest release. Each finding cites the file and line, the built-in that replaces it, the version that has it, and when to keep your own code instead. The skill only reports: ask your coding agent to apply the findings you choose. For example:
+
+```text
+Use the advising-pydantic-ai-repos skill to review this repository.
+```
+
+Run it on a repository you trust: like any task, your coding agent also loads the repository's own instructions (`AGENTS.md`, `CLAUDE.md`) before the skill.
 
 ## Next steps
 

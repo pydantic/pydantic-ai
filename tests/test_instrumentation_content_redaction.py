@@ -31,6 +31,7 @@ from typing import Any, Literal, cast
 import httpx
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.context import Context
 from pydantic import BaseModel, TypeAdapter, ValidationInfo, field_validator
 
@@ -50,6 +51,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolCallPart,
     ToolDenied,
+    ToolReturn,
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import (
@@ -70,9 +72,6 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
-    open_span,
-    record_decision,
-    tool_call_span,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -86,6 +85,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolResultSource,
+    ToolReturnPart,
     UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -156,6 +156,9 @@ SECRETS = {
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
+    'tool_return_metadata': 'SENTINEL-metadata-note',
+    'nested_tool_return': 'SENTINEL-nested-tool-return',
+    'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
 }
 
 
@@ -1068,6 +1071,8 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
+            answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
     assert result.output == 'done'
@@ -1124,6 +1129,40 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
 
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
+    """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
+    settings, exporter = redacted_setup(include_content)
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_nested', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def run_nested() -> ToolReturn:
+        nested = ToolReturnPart(
+            'draw',
+            SECRETS['nested_tool_return'],
+            tool_call_id='nested',
+            metadata={'note': SECRETS['nested_tool_return_metadata']},
+        )
+        return ToolReturn(
+            return_value=SECRETS['tool_return'],
+            metadata={'tool_returns': {'nested': nested}, 'note': SECRETS['tool_return_metadata']},
+        )
+
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'tool_return', 'tool_return_metadata', 'nested_tool_return', 'nested_tool_return_metadata'},
+    )
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -1206,6 +1245,34 @@ async def test_no_content_reaches_telemetry_when_the_provider_errors(include_con
         await agent.run(SECRETS['user_prompt'])
 
     check(exporter, include_content, {'user_prompt', 'provider_error_body'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('header', ['x-request-id', 'request-id'])
+async def test_a_failed_requests_provider_request_id_is_its_only_header_on_the_span(
+    include_content: bool, header: str
+) -> None:
+    """The provider's request ID is recorded whatever the content setting; no other response header is."""
+    settings, exporter = redacted_setup(include_content)
+
+    def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(
+            status_code=400,
+            model_name='fn',
+            body='bad request',
+            headers={header: 'req-123', 'x-other-header': 'SENTINEL-other-response-header'},
+        )
+
+    agent = Agent(FunctionModel(fail), capabilities=[Instrumentation(settings=settings)])
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run('go')
+
+    spans = exporter.get_finished_spans()
+    assert [
+        span.name for span in spans if (span.attributes or {}).get('pydantic_ai.provider.request_id') == 'req-123'
+    ] == snapshot(['chat function:fail:'])
+    assert not any('SENTINEL-other-response-header' in _span_text(span) for span in spans)
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -1390,11 +1457,10 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
 
 def _record_with_a_context(ctx: RunContext[None]) -> str:
     """What a tool records with the `ctx` helpers, including on its tool call's span."""
-    with open_span(ctx, 'example span', content={'example.first': SECRETS['helper_content']}):
+    with ctx.instrumentation.open_span('example span', content={'example.first': SECRETS['helper_content']}):
         pass
-    if ctx.trace_include_content:
-        tool_call_span(ctx).set_attribute('example.later', SECRETS['helper_content'])
-    record_decision(ctx, 'example decision', content={'example.reason': SECRETS['decision_content']})
+    ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
     return 'done'
 
 
@@ -1406,21 +1472,27 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     """The run's content setting reaches the `ctx` helpers, in a run and in a realtime session."""
     settings, exporter = redacted_setup(include_content)
 
+    @dataclass
+    class Lookup(AbstractCapability[None]):
+        """A capability's tool: the helpers are for capabilities."""
+
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset([lookup])
+
     def lookup(ctx: RunContext[None]) -> str:
         return _record_with_a_context(ctx)
 
+    capabilities: list[AbstractCapability[None]] = [Lookup(), Instrumentation(settings=settings)]
     if mode == 'run':
-        agent = Agent(
-            TestModel(call_tools=['lookup']), tools=[lookup], capabilities=[Instrumentation(settings=settings)]
-        )
+        agent = Agent(TestModel(call_tools=['lookup']), deps_type=type(None), capabilities=capabilities)
         await agent.run('go')
     else:
         connection = FakeRealtimeConnection(
             [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
         )
-        realtime = Agent(capabilities=[Instrumentation(settings=settings)]).realtime(
-            FakeRealtimeModel(connection), toolsets=[FunctionToolset([lookup])]
-        )
+        realtime = Agent(deps_type=type(None), capabilities=capabilities).realtime(FakeRealtimeModel(connection))
         async with realtime.session() as session:
             _ = [event async for event in session]
 
@@ -1646,6 +1718,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
+    ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
         channels=('capability_instruction', 'capability_data', 'capability_description'),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
@@ -1662,7 +1735,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'deferred_tool_results'): Swept(
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
-        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`.',
+        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
+        "design as the approved call's `pydantic_ai.approval.answered_by`, per "
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."

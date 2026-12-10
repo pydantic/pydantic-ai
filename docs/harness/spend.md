@@ -32,7 +32,7 @@ flowchart TB
 
 ## The problem
 
-A loop that calls a model until a condition it never reaches keeps calling until something stops it. Pydantic AI's [`UsageLimits`][pydantic_ai.usage.UsageLimits] caps tokens, requests and cost for a single `run()`. It does not cover a period longer than one run, a per-tenant share of an allowance, or a counter shared by several workers: with a daily ceiling spread across a queue, each worker sees only its own spend.
+A loop that calls a model until a condition it never reaches keeps calling until something stops it. Pydantic AI's [`UsageLimits`][pydantic_ai.usage.UsageLimits] caps tokens, requests and cost for a `run()`, counting on from the usage the run carries in with `conversation=` or `usage=`. It does not cover a time period such as a day, a per-tenant share of an allowance, or a counter shared by several workers: with a daily ceiling spread across a queue, each worker sees only its own spend.
 
 Provider usage APIs are polled and report requests only after they are made. That is enough to reconcile a bill, not to refuse a runaway loop's next request.
 
@@ -122,7 +122,13 @@ SpendLimits[Account](
 )
 ```
 
-The callable is typed against the agent's `deps` like `scope` (the `Ceiling` type alias names the accepted forms) and is called with it whenever the budget is read, more than once per request, so keep it to reading what the application loaded before the run. `None` means no ceiling on that partition. Unlike a plain ceiling, a resolved zero or less is accepted: nothing is allowed, so the partition reads as exhausted and its requests raise `SpendLimitExceeded`. The refusal and `warn_at` use the resolved ceiling, as do `BudgetStatus.usd_limit`, `token_limit` and `SpendRecordedEvent`; `BudgetStatus.budget` stays as configured. If the callable raises, the response is still accrued, but neither `SpendRecordedEvent` nor `on_spend` reports it, and the run fails with that error. The counter key does not include the ceiling, so a partition's spend carries over when its allowance changes.
+The callable takes the run context, like `scope` (the `Ceiling` type alias names the accepted forms). It is called whenever the budget is read, more than once per request, so have it read values the application loaded before the run.
+
+- `None` means no ceiling on that partition.
+- Unlike a plain ceiling, a resolved zero or less is accepted: the partition reads as exhausted and its requests raise `SpendLimitExceeded`.
+- The refusal, `warn_at`, `BudgetStatus.usd_limit`, `token_limit` and `SpendRecordedEvent` use the resolved ceiling. `BudgetStatus.budget` stays as configured.
+- If the callable raises, the run fails with that error. The response is still accrued, but neither `SpendRecordedEvent` nor `on_spend` reports it.
+- Counters are not keyed on the ceiling, so a partition's spend carries over when its allowance changes.
 
 A budget with no ceiling counts and reports but never refuses, for per-tenant accounting with no cap:
 
@@ -260,21 +266,13 @@ store = RedisSpendStore(Redis.from_url('redis://localhost'))
 limits = SpendLimits(budgets=[Budget(usd=Decimal('100'), window='day')], store=store)
 ```
 
-`RedisClient` is a protocol of the two coroutines the store uses, so any compatible client works and the harness adds no dependency. Amounts are integer billionths of a dollar: `INCRBYFLOAT` accumulates rounding error over a busy day's tens of thousands of requests, and millionths would drift too, because an agent's near-identical requests round the same fraction the same way every time.
+`RedisClient` is a protocol of the two coroutines the store uses, so any compatible client works and the harness adds no dependency.
 
-One Lua script applies every window of a response, so no client sees it part-applied, within one window's four counters or across windows. The exception is overflow, which aborts the script where it happens and keeps the windows already applied; it needs a counter near $9.22 billion. A write that errors has an unknown outcome, not an untried one: the connection can drop after `EVAL` has landed. Nothing retries it.
+Amounts are integer billionths of a dollar, so counters don't drift with rounding error over many requests, and a key holds up to about $9.22 billion. One script applies every window of a response, so no client sees it half-applied, unless a counter overflows, which keeps the windows already applied. A write that errors has an unknown outcome, since the connection can drop after the write landed, and nothing retries it.
 
-Counters do not round: `HINCRBY` is 64-bit integer arithmetic on an increment passed as a string, and totals come back from `HMGET` as bulk strings, because Lua would turn `HINCRBY`'s integer replies into doubles that round past `2**53` billionths. Redis refuses a write past the signed 64-bit range, about $9.22 billion per key.
+Keys are `{prefix}:budget-key`. The braces are a Redis Cluster hash tag, which puts all of a store's keys in one slot so one script can update several, and a cluster keeps them all on one node. An empty `prefix`, or one containing a brace, is refused. `BudgetStatus.key` omits the prefix.
 
-Keys are `{prefix}:budget-key` with literal braces, a Redis Cluster hash tag: all of a store's keys share one slot, so one script can update several, and a cluster cannot spread them across nodes. An empty `prefix` or one containing a brace breaks the tag and is refused at construction. `BudgetStatus.key` omits the prefix. Dedup markers share the namespace under a `|dedup` prefix, which no budget key can start with; only a caller driving the store directly with such a key would collide with a marker and fail with `WRONGTYPE`.
-
-Counters an earlier release wrote under the untagged name are read and added to the tagged total, so upgrading needs no migration. They are added, not moved, because an old-release worker can still write the old name during a rolling deploy. This costs one extra read per key, on reads and writes. The compatibility runs one way only:
-
-- A rolling deploy under-counts while it lasts: old-release workers read only the untagged name, missing what upgraded workers wrote. Keep the deploy short.
-- A downgrade loses the tagged counter, which old releases never read. Treat it as a reset.
-- Nothing refreshes the old key's expiry, so when it expires the total drops by what it held.
-
-The fallback goes away in 0.28.0, and counters still under the old name stop counting then. Before that, move by hand any window with `retain='forever'` or a horizon longer than the gap between the two releases.
+Counters an earlier release wrote without the hash tag are still read and added to the total, so upgrading needs no migration. During a rolling deploy, old-release workers miss what upgraded workers wrote, so keep the deploy short, and treat a downgrade as a reset. Nothing refreshes the old key's expiry, so when it expires the total drops by what it held. The fallback goes away in 0.28.0. Before that, move by hand any window with `retain='forever'` or a horizon longer than the gap between the two releases.
 
 `add_many` carries a token identifying the response, and every bundled store applies a token once per key within `dedup_retain` (see below), recording a marker atomically with the increments (in Redis's script, in Postgres's transaction, or under the in-memory store's lock while its process lives). The token combines the run id and step with a digest of replay-stable response content, usage, and provider identity, excluding clock-derived values and arbitrary provider bookkeeping. It catches recovery that presents an entry without consulting the journal only if the original run and its recovery pass the same `run_id` to `Agent.run`; otherwise Pydantic AI creates a fresh id and the store cannot recognise the entry. Ordinary durable replay is covered by the journaled `_accrue` operation regardless.
 
@@ -303,13 +301,13 @@ Call `build_limits` at startup and close the pool at shutdown; the store does no
 pip/uv-add asyncpg
 ```
 
-The store creates two tables on first use: `{table}_counters`, one row per window, and `{table}_dedup`, one row per remembered token and window. Both are keyed by a SHA-256 digest of the budget key (and token), so a caller-supplied id of any length fits the index; the counters table also keeps the key as UTF-8 `BYTEA`, since `TEXT` cannot hold a NUL. `table` defaults to `'spend'` and must be lowercase letters, digits and underscores, start with a letter or underscore, and be at most 47 characters, so derived names fit PostgreSQL's 63-byte identifier limit.
+The store creates two tables on first use: `{table}_counters` and `{table}_dedup`. `table` defaults to `'spend'` and must be lowercase letters, digits and underscores, start with a letter or underscore, and be at most 47 characters.
 
-On its first call, each store instance checks for both tables and, if either is missing, creates them with `CREATE TABLE IF NOT EXISTS` under `pg_advisory_xact_lock`, so workers starting together do not collide. Only creation needs `CREATE` on the schema; afterwards `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the tables are enough. There are no migrations: an existing table of either name with a different layout is left alone and the first call fails on a missing column, so pass `table=` if the name is taken. Amounts are integer billionths in a `BIGINT`, with the same range as Redis, and the server refuses a counter passing it.
+Creating the tables needs `CREATE` on the schema, and workers starting together don't collide. Afterwards, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the tables are enough. There are no migrations: an existing table of either name with a different layout makes the first call fail, so pass `table=` if the name is taken.
 
-One transaction applies every window of a response with its dedup markers, so any failure, overflow included, rolls back the whole response and its markers. A concurrent replay of the same token waits on the first transaction's marker and skips once that commits. That wait is `READ COMMITTED` behavior, so the write sets that level itself; under a stricter pool default, the second writer would fail with a serialization error. All markers are claimed before any counter, each in a fixed order, so transactions taking the same rows wait instead of deadlocking. As with Redis, a connection dropped after the commit was sent leaves the outcome unknown, and nothing retries it.
+As with Redis, amounts are integer billionths with the same range. One transaction applies every window of a response with its dedup markers, so any failure rolls back the whole response. The store sets the `READ COMMITTED` isolation level for its writes itself. A connection dropped after the commit was sent leaves the outcome unknown, and nothing retries it.
 
-Horizons use the server's clock, as Redis expiry does, so every worker agrees on when a window rolls over. A horizon runs from when its row is written (`clock_timestamp()`), so a write that waited on a lock still gets its full `ttl`. A rolled-over window reads as zero and restarts on its next write. Every `sweep_every` entries it writes (256 by default), a store instance deletes expired counters and markers, after the write commits and skipping rows another transaction holds; a failed sweep is logged as a warning, not raised. The count is in memory per instance, so a process writing fewer than `sweep_every` entries never sweeps; lower `sweep_every`, or delete rows past `expires_at` on your own schedule. `dedup_retain`, and an entry's `ttl` when you drive the store yourself, must be positive or `None`: a zero horizon would write already-expired rows.
+Windows roll over on the server's clock, so every worker agrees on when a window ends. Every `sweep_every` entries it writes (256 by default), a store instance deletes expired counters and markers; a sweep that fails is logged as a warning, not raised. A process that writes fewer entries never sweeps, so lower `sweep_every`, or delete rows past `expires_at` on your own schedule. `dedup_retain`, and an entry's `ttl` when you drive the store yourself, must be positive or `None`.
 
 The default store is built per capability, so two `SpendLimits` share a counter only if given the same store object. `InMemorySpendStore` loses its counters and deduplication markers with its worker, so durable workflows that can recover on another worker need a shared store.
 
@@ -391,7 +389,7 @@ async def start_if_funded(
 
 Prefer it to `any(s.exhausted for s in await limits.status(...))`: `status` omits budgets it cannot resolve, so with every budget scoped and no `scope` given, `any()` returns `False` having checked nothing, while `exhausted` raises `UserError` naming the budgets that need a `scope` or a run context. It reserves nothing; the durable operations then account for the workflow's model responses.
 
-For a ceiling on one run only, Pydantic AI's own [`UsageLimits`](../agent.md#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
+For a ceiling on one run, or on a whole conversation carried with `conversation=`, Pydantic AI's own [`UsageLimits`](../agent.md#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. `Budget(window='run')` instead counts only what each run adds, even when the run continues a conversation. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
 
 ## Tracing
 

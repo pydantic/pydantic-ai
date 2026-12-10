@@ -27,6 +27,8 @@ pip/uv-add "pydantic-ai-slim[openai]"
 
 ## Alibaba Cloud Model Studio (DashScope)
 
+To choose between Alibaba's Qwen models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=qwen).
+
 To use Qwen models via [Alibaba Cloud Model Studio (DashScope)](https://www.alibabacloud.com/en/product/modelstudio), you can set the `ALIBABA_API_KEY` (or `DASHSCOPE_API_KEY`) environment variable and use [`AlibabaProvider`][pydantic_ai.providers.alibaba.AlibabaProvider] by name:
 
 ```python
@@ -303,6 +305,8 @@ print(result.output)
 #> The capital of France is Paris.
 ```
 
+[`NativeOutput`][pydantic_ai.output.NativeOutput] is supported on a best-effort basis: Pydantic AI sends the output schema as a `json_schema` response format without `strict`, as SambaNova's `strict` option currently has no behavioral effect, so the model is guided by the schema but not guaranteed to follow it. The output is still validated, and the model is asked to retry if it doesn't match. [`PromptedOutput`][pydantic_ai.output.PromptedOutput] uses SambaNova's `json_object` response format.
+
 For a complete list of available models, see the [SambaNova supported models documentation](https://docs.sambanova.ai/docs/en/models/sambacloud-models).
 
 ## Stav
@@ -347,7 +351,7 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.stav import StavProvider
 
 model = OpenAIResponsesModel(
-    'openai/gpt-5-mini',
+    'openai/gpt-6.1-terra',
     provider=StavProvider(api_key='your-stav-api-key', region='eea'),
 )
 agent = Agent(model)
@@ -477,7 +481,42 @@ The name is recorded as the [`provider_name`][pydantic_ai.messages.ModelResponse
 
 Compatibility with one API does not imply support for the other or for every OpenAI feature. The provider picks a profile from the model name: a `vendor/model` name, as many gateways and Hugging Face repo ids use, gets the profile of the model family that vendor or organization makes, whatever its case, so `Qwen/Qwen3.8-27B` and `qwen/qwen3.8-27b` get the same profile and `openai/gpt-oss-120b` gets the gpt-oss one. Any other name gets the profile OpenAI-compatible APIs share, without the features only OpenAI's own API supports. If features such as `thinking` or structured output are ignored or rejected, configure the [model profile](#model-profile). A family profile can also leave out a feature the shared profile has: MiniMax documents no `response_format` on its [OpenAI-compatible API](https://platform.minimax.io/docs/api-reference/text-openai-api), so [`NativeOutput`](../output.md#native-output) raises a `UserError` for the MiniMax models the family profile describes, under `minimax/` and `MiniMaxAI/` names, here and on [LiteLLM](#litellm). Use [tool output](../output.md#tool-output) or [prompted output](../output.md#prompted-output) instead.
 
+In an [agent spec](../agent-spec.md), the same model is a `model` with a configured provider, with the API key read from an environment variable. See [Models with a configured provider](../agent-spec.md#models-with-a-configured-provider):
+
+```yaml {test="skip"}
+model:
+  name: openai-chat:model_name
+  provider:
+    OpenAICompatible:
+      name: my-service
+      base_url: https://<openai-compatible-api-endpoint>
+      api_key: {env: MY_SERVICE_API_KEY}
+```
+
+If the service returns responses that don't match the OpenAI API, such as tool call arguments as a JSON object instead of a string, subclass the model to [repair them](openai.md#repairing-responses) before Pydantic AI reads them.
+
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
+
+### GMI Cloud {#gmi-cloud}
+
+[GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'gmi',
+    base_url='https://api.gmi-serving.com/v1',
+    api_key='your-gmi-api-key',
+)
+model = OpenAIChatModel('Qwen/Qwen3.8-27B', provider=provider)
+agent = Agent(model)
+...
+```
+
+GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://api.gmi-serving.com/v1/models` lists the current model IDs and needs your API key; GMI Cloud also publishes a [list of its language models](https://docs.gmicloud.ai/model-quickstarts/text/overview).
 
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
@@ -545,7 +584,7 @@ OpenAI-compatible APIs often return more than the Chat Completions API defines: 
 
 To keep that data, set [`openai_include_unmapped_response_data`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_include_unmapped_response_data]. It's stored, exactly as received, in [`provider_details['unmapped']`][pydantic_ai.messages.ModelResponse.provider_details], keyed by where it came from:
 
-```python {test="skip"}
+```python
 {
     'response': {...},  # vendor fields on the completion
     'choice': {...},  # vendor fields on the choice
@@ -642,9 +681,11 @@ Some OpenAI-compatible APIs can close a Chat Completions stream cleanly without 
 reason, it gets a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `'stop'`. If your provider guarantees that complete
 streams include a finish reason, set
 [`openai_chat_streaming_requires_finish_reason=True`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_streaming_requires_finish_reason]
-in the model profile. Pydantic AI will then raise [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError]
-when the stream reaches EOF without one. The option defaults to `False` because some compatible APIs
-do not guarantee the field.
+in the model profile. Pydantic AI will then treat a stream that reaches EOF without one as cut off, and raise
+[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] with `phase='read'`, the error a dropped
+stream raises. Like any transient error, [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] retries
+it and [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falls back on it when the stream ended before any of
+its output reached you. The option defaults to `False` because some compatible APIs do not guarantee the field.
 
 ### Tool call IDs that repeat across responses
 

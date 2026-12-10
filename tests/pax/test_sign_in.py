@@ -7,13 +7,15 @@ import threading
 import webbrowser
 from collections.abc import AsyncIterator, Callable
 from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import httpx
 import pytest
 import uvicorn
 from fastmcp import FastMCP
-from fastmcp.client.auth.oauth import TokenStorageAdapter
+from fastmcp.client.auth.oauth import OAuth, TokenStorageAdapter
 from fastmcp.client.transports import SSETransport
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 from mcp.server.auth.settings import ClientRegistrationOptions
@@ -24,8 +26,9 @@ from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore
+from pydantic_ai_pax.mcp.client import Shown
 from pydantic_ai_pax.plugins import sign_in
 from pydantic_ai_pax.plugins.sign_in import (
     SignInRequiredError,
@@ -40,6 +43,7 @@ from pydantic_ai_pax.plugins.sign_in import (
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Asked, Back, Finish, ScriptedDialogs
 from tests.pax.menu_script import UNTIL_CLOSED, Script
 
@@ -176,6 +180,9 @@ async def test_sign_out_and_the_session_start_notice() -> None:
     service.state = None
     assert not await warn_if_signed_out(service, console)
     assert output.getvalue().endswith('Could not tell whether Example is signed in: the keyring could not be read.\n')
+    assert await sign_in.is_signed_in(service) is False
+    service.state = True
+    assert await sign_in.is_signed_in(service) is True
 
 
 async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -192,9 +199,28 @@ async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await commands.execute_async('/example logout') == (
         'Signed out of Example. Run /example login to sign in again.'
     )
+    assert await run_subcommand(service, []) == 'Not signed in to Example. Run /example login to sign in.'
+    assert await run_subcommand(service, ['login'], dialogs=ScriptedDialogs([Finish()])) == 'Signed in to Example.'
+    assert await run_subcommand(service, ['status']) == 'Signed in to Example.'
+    assert await run_subcommand(service, ['logout']) == 'Signed out of Example. Run /example login to sign in again.'
     assert await run_subcommand(service, ['key']) is None
+    assert await run_subcommand(service, ['login', 'extra']) is None
     with pytest.raises(ValueError, match=r'Usage: /example \[login \| logout \| status\]'):
         await commands.execute_async('/example key')
+
+    # `sign_in_subcommands` accepts a dynamic callable and merges with custom subcommands.
+    current = [Service(state=False)]
+    merged = Command.subcommands(
+        'dyn',
+        'Dynamic sign-in',
+        {'extra': lambda: 'extra-ok', **sign_in.sign_in_subcommands(lambda: current[0])},
+        default='status',
+    )
+    assert await merged.run(['extra']) == 'extra-ok'
+    assert await merged.run(['status']) == 'Not signed in to Example. Run /example login to sign in.'
+    current[0] = Service(state=True)
+    assert await merged.run(['status']) == 'Signed in to Example.'
+    assert await merged.run(['logout']) == 'Signed out of Example. Run /example login to sign in again.'
 
 
 @pytest.fixture
@@ -273,6 +299,77 @@ async def test_oauth_runs_never_open_a_browser_and_sign_in_is_only_on_request(
     assert not await anyio.to_thread.run_sync(method.signed_in)
 
 
+@pytest.mark.parametrize(
+    ('platform', 'controller', 'filename', 'refused'),
+    [
+        ('win32', webbrowser.BackgroundBrowser('firefox'), 'firefox.exe', 'firefox.exe'),
+        # Not a `GenericBrowser`, as Windows' Edge entry is not, and a name with an extension is started as written.
+        ('win32', webbrowser.Chrome('MicrosoftEdge.exe'), 'MicrosoftEdge.exe', 'MicrosoftEdge.exe'),
+        ('win32', webbrowser.GenericBrowser(['opener.cmd', '%s']), 'opener.cmd', 'opener.cmd'),
+        ('win32', webbrowser.BackgroundBrowser('firefox'), 'firefox', None),
+        # A program given with its folder is not looked up.
+        ('win32', webbrowser.BackgroundBrowser('./firefox'), 'firefox.exe', None),
+        # Windows' default browser has no program name.
+        ('win32', webbrowser.GenericBrowser(''), '.exe', None),
+        ('linux', webbrowser.BackgroundBrowser('firefox'), 'firefox.exe', None),
+    ],
+)
+async def test_a_browser_in_the_working_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    platform: str,
+    controller: webbrowser.BaseBrowser,
+    filename: str,
+    refused: str | None,
+) -> None:
+    """Windows would start it instead of the browser `BROWSER` names, and FastMCP's handler takes no path to one."""
+    handled: list[str] = []
+
+    async def redirect_handler(self: OAuth, authorization_url: str) -> None:
+        handled.append(authorization_url)
+
+    monkeypatch.setattr(OAuth, 'redirect_handler', redirect_handler)
+    monkeypatch.setattr(webbrowser, 'get', lambda: controller)
+    monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform=platform))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / filename).write_text('')
+    shown: list[str] = []
+    auth = Shown('plugin_example', callback_host='127.0.0.1', show=shown.append)
+    url = 'https://auth.example/authorize'
+    if refused is None:
+        await auth.redirect_handler(url)
+        assert handled == [url]
+        assert shown == [f'If no browser opened, open this link:\n{url}']
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            await auth.redirect_handler(url)
+        assert str(raised.value) == (
+            f'The folder Pax runs in holds {refused}, which Windows would run as your browser. '
+            'Move it out, or start Pax from another folder.'
+        )
+        assert handled == shown == []
+
+
+# The in-process MCP server, not Pax's client, leaves a session stream for the collector (`mcp.server.streamable_http`).
+@pytest.mark.filterwarnings(
+    r'ignore:Exception ignored .*MemoryObjectReceiveStream\.__del__:pytest.PytestUnraisableExceptionWarning'
+)
+async def test_a_refused_browser_reaches_the_sign_in_error(
+    oauth_server: str, browser: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(webbrowser, 'get', lambda: webbrowser.BackgroundBrowser('firefox'))
+    monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform='win32'))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'firefox.exe').write_text('')
+    method = OAuthSignIn(name='plugin_example', service='Example', setup='/example login', url=oauth_server)
+    with (
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        pytest.raises(RuntimeError, match=r'The folder Pax runs in holds firefox\.exe'),
+    ):
+        await method.sign_in(show=list[str]().append)
+    assert browser == []
+
+
 async def test_a_sign_in_belongs_to_the_url_it_was_made_for() -> None:
     """A plugin whose URL follows its settings is signed out after the URL changes, so its menu offers to sign in."""
     read_only = 'https://mcp.example/mcp?read_only=true'
@@ -304,11 +401,6 @@ async def test_oauth_over_sse_and_with_headers() -> None:
     assert transport.url == 'https://mcp.example/sse'
 
 
-def test_sign_in_required_error_keeps_its_deprecated_name() -> None:
-    from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
+def test_sign_in_required_error_is_a_user_error() -> None:
     assert issubclass(SignInRequiredError, UserError)
-    with pytest.warns(PydanticAIDeprecationWarning, match='`SignInRequired` has been renamed to `SignInRequiredError`'):
-        from pydantic_ai_pax.plugins.sign_in import SignInRequired
-    assert SignInRequired is SignInRequiredError
-    assert not hasattr(sign_in, 'SignInMissing')
+    assert not hasattr(sign_in, 'SignInRequired')
