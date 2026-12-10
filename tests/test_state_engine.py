@@ -4,6 +4,9 @@ The fold's key order and restate/withdraw/forget behaviour are pinned directly. 
 appended in is pinned through an `Agent` run in `test_loaded_capability_instructions.py`; recording a statement or
 skipping an unchanged one is covered through `Agent` runs there, in `test_lowered_instructions.py` and in
 `test_instruction_updates.py`.
+
+These are unit tests, not VCR tests: what `apply` returns, where `forget` moves a key, and that a withdrawal is kept
+are the fold's own contract, which callers rely on, while a recorded request only shows the text they render to.
 """
 
 from __future__ import annotations as _annotations
