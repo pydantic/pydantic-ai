@@ -92,7 +92,8 @@ class SubCall:
     id: str
     name: str
     args: str
-    state: ToolState = 'running'
+    state: ToolState | str = 'running'
+    """Open on the wire so older clients tolerate new states."""
     text: str = ''
     """What the tool returned to the script."""
     output: str = ''
@@ -104,14 +105,16 @@ class Item:
     """One transcript entry: a prompt, an answer, a thinking block, or a tool call with what it produced."""
 
     id: str
-    kind: ItemKind
+    kind: ItemKind | str
+    """Open on the wire so older clients tolerate new item kinds."""
     text: str = ''
     """The prompt, answer, or thinking text; a tool's result."""
     name: str = ''
     """The tool's name."""
     args: str = ''
     """The tool's arguments as JSON."""
-    state: ToolState = 'done'
+    state: ToolState | str = 'done'
+    """Open on the wire so older clients tolerate new states."""
     output: str = ''
     """What a shell command printed while it ran."""
     exit_code: int | None = None
@@ -149,7 +152,8 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction | Literal['tool']
+    action: PermissionAction | Literal['tool'] | str
+    """Known actions are `'command'`, `'write'`, and `'tool'`; open on the wire so older clients degrade cleanly."""
     subject: str
     """The command, the path the call writes, or the tool call and its arguments."""
     reason: str
@@ -192,7 +196,8 @@ class Dialog:
     """
 
     id: str
-    kind: DialogKind
+    kind: DialogKind | str
+    """Open on the wire so older clients tolerate new dialog kinds."""
     title: str
     description: str = ''
     options: list[Choice] = field(default_factory=list[Choice])
@@ -245,7 +250,8 @@ class TurnSummary:
 
     id: str
     kind: Literal['turn'] = 'turn'
-    outcome: Literal['completed'] = 'completed'
+    outcome: Literal['completed'] | str = 'completed'
+    """Open on the wire so older clients tolerate new turn outcomes."""
     error: None = None
     usage: Usage
     seconds: None = None
@@ -272,8 +278,8 @@ class StatusInfo:
     """The `run.code_mode` setting; `None` without Pax's settings."""
     speculation: bool | None = None
     """The `run.speculative_code_mode` setting, which turns code mode on for its runs too."""
-    permissions: PermissionMode | None = None
-    """The `run.permissions` mode; `None` without Pax's settings."""
+    permissions: PermissionMode | str | None = None
+    """The `run.permissions` mode; `None` without Pax's settings. Open on the wire for forward compatibility."""
 
 
 @dataclass(kw_only=True)
@@ -303,8 +309,10 @@ class TaskEntry:
     agent: str
     model: str | None
     prompt: str
-    status: Literal['running', 'finished']
-    outcome: DelegationOutcome | None
+    status: Literal['running', 'finished'] | str
+    """Open on the wire so older clients tolerate new task statuses."""
+    outcome: DelegationOutcome | str | None
+    """Open on the wire so older clients tolerate new delegation outcomes."""
     started_at: datetime
     finished_at: datetime | None
     background: bool
@@ -323,7 +331,8 @@ class ForkEntry:
     id: int
     model: str
     prompt: str
-    status: ForkStatus
+    status: ForkStatus | str
+    """Open on the wire so older clients tolerate new fork statuses."""
     elapsed: float
     """Seconds it has run so far, or ran in all once it ended."""
     session_id: str | None
@@ -360,8 +369,9 @@ class QueuedItem:
 
     id: str
     text: str
-    kind: InputKind
-    """A prompt can steer the running turn; a `/command` or a `!` shell line, queued from the terminal, cannot."""
+    kind: InputKind | str
+    """A prompt can steer the running turn; a `/command` or a `!` shell line, queued from the terminal, cannot.
+    Open on the wire so older clients tolerate new input kinds."""
 
 
 def queued_item(entry: QueuedInput) -> QueuedItem:
@@ -483,7 +493,8 @@ class SubCallDone:
     id: str
     call_id: str
     text: str
-    state: ToolState
+    state: ToolState | str
+    """Open on the wire so older clients tolerate new states."""
 
 
 @dataclass(kw_only=True)
@@ -502,7 +513,8 @@ class ToolDone:
     type: Literal['tool_done'] = 'tool_done'
     id: str
     text: str
-    state: ToolState
+    state: ToolState | str
+    """Open on the wire so older clients tolerate new states."""
 
 
 @dataclass(kw_only=True)
@@ -536,7 +548,8 @@ class TurnEnded:
     """The turn finished, failed, or was cancelled."""
 
     type: Literal['turn_ended'] = 'turn_ended'
-    outcome: Literal['completed', 'failed', 'cancelled']
+    outcome: Literal['completed', 'failed', 'cancelled'] | str
+    """Open on the wire so older clients tolerate new turn outcomes."""
     error: str | None = None
     usage: Usage | None = None
 
@@ -654,7 +667,8 @@ class Notice:
 
     type: Literal['notice'] = 'notice'
     text: str
-    level: Literal['info', 'error'] = 'info'
+    level: Literal['info', 'error'] | str = 'info'
+    """Open on the wire so older clients tolerate new notice levels."""
     command: str | None = None
     usage: UsageReport | None = None
     """For `/usage` and `/cost`: the figures their text reports, which the page shows as a card."""
@@ -734,7 +748,8 @@ class LiveEntry:
     """A session open in this Pax, which the browser can watch and drive, named by its conversation ID."""
 
     id: str
-    state: LiveState
+    state: LiveState | str
+    """Open on the wire so older clients tolerate new live session states."""
     busy: bool = False
     """Whether it handles input or has some queued, a turn's `TurnEnd` hooks included: Edit and Retry are refused."""
     title: str | None

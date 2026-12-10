@@ -1,6 +1,7 @@
 """`web.client` against the real web app: a headless shell served on loopback, in this process, driven as a page would."""
 
 import io
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from pathlib import Path
 import anyio
 import httpx
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -20,17 +21,34 @@ from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    DialogOpened,
     Item,
+    ItemAdded,
+    LiveChanged,
     MenuEdited,
+    Notice,
     PluginsChanged,
+    QuestionAsked,
+    QuestionClosed,
+    QueueChanged,
+    ServerMessage,
+    Snapshot,
+    StatusChanged,
+    SubCallAdded,
+    SubCallDone,
+    TaskChanged,
     TitleChanged,
+    ToolDone,
+    Transcript,
     TurnEnded,
     TurnStarted,
+    TurnSummary,
 )
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_web import QuestionModel
 
 pytestmark = pytest.mark.anyio
@@ -290,3 +308,296 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     assert view.session is None
     view.apply(TurnStarted(item=None))  # A turn a finished delegated task woke.
     assert view.running and view.items == []
+
+
+class _WatchingView(SessionView):
+    """A `SessionView` that signals when a matching message has been applied, avoiding polling sleeps."""
+
+    def __init__(self, client: WebClient) -> None:
+        super().__init__(client)
+        self._watched: list[tuple[type[object], anyio.Event]] = []
+
+    def watch(self, kind: type[object]) -> anyio.Event:
+        event = anyio.Event()
+        self._watched.append((kind, event))
+        return event
+
+    def apply(self, message: ServerMessage) -> None:
+        super().apply(message)
+        for kind, event in self._watched:
+            if isinstance(message, kind):
+                event.set()
+
+
+async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
+    """An approval with an unknown `action` degrades cleanly instead of ending `messages()` / `SessionView.follow`."""
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        view = _WatchingView(served.client)
+        asked_seen = view.watch(QuestionAsked)
+        closed_seen = view.watch(QuestionClosed)
+        async with anyio.create_task_group() as group:
+            group.start_soon(view.follow)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await view.ready()
+            async with served.client.messages() as messages:
+                await anext(messages)  # Initial snapshot confirms the WebSocket is subscribed.
+                payload = json.dumps(
+                    {
+                        'type': 'question',
+                        'questions': {
+                            'id': 'req-future',
+                            'questions': [
+                                {
+                                    'header': 'Approval',
+                                    'question': 'Allow?',
+                                    'options': [{'label': 'Approve', 'description': None}],
+                                    'multi_select': False,
+                                }
+                            ],
+                            'asker': None,
+                            'approval': {
+                                'tool': 'future_tool',
+                                'action': 'future_action',
+                                'subject': 'something',
+                                'reason': 'new permission check',
+                                'diff': None,
+                            },
+                            'needs_user_approval': True,
+                        },
+                    }
+                )
+                hub = served.web.service.hub
+                hub.send(hub.connected(), payload)
+                received: QuestionAsked | None = None
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    async for message in messages:
+                        if isinstance(message, QuestionAsked):
+                            received = message
+                            break
+                    await asked_seen.wait()
+            assert received is not None
+            approval = received.questions.approval
+            assert approval is not None and approval.action == 'future_action'
+            assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'asking'
+            view_approval = view.questions['req-future'].approval
+            assert view_approval is not None and view_approval.action == 'future_action'
+            # The stream stays alive after the unknown value: closing the question returns the view to idle.
+            hub.send(hub.connected(), json.dumps({'type': 'question_closed', 'id': 'req-future'}))
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await closed_seen.wait()
+            assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'idle'
+            assert not view.closed
+            group.cancel_scope.cancel()
+
+
+async def test_unknown_wire_enum_values_do_not_crash_stream(tmp_path: Path) -> None:
+    """Unknown string values in sibling open wire enums survive `WebClient.messages()` and `SessionView.follow()`."""
+    frames: list[dict[str, object]] = [
+        {'type': 'item', 'item': {'id': 'i-future', 'kind': 'future_kind', 'state': 'future_state'}},
+        {
+            'type': 'sub_call',
+            'id': 'i-future',
+            'call': {'id': 'c-1', 'name': 'sub', 'args': '{}', 'state': 'future_sub_state'},
+        },
+        {'type': 'sub_call_done', 'id': 'i-future', 'call_id': 'c-1', 'text': 'ok', 'state': 'future_sub_done'},
+        {'type': 'tool_done', 'id': 'i-future', 'text': 'done', 'state': 'future_done'},
+        {'type': 'dialog', 'dialog': {'id': 'd-future', 'kind': 'future_dialog', 'title': 'Future'}},
+        {'type': 'dialog_closed', 'id': 'd-future'},
+        {
+            'type': 'live',
+            'sessions': [{'id': 's-1', 'state': 'future_live', 'title': None, 'workspace': '/w'}],
+        },
+        {'type': 'status', 'status': {'model': 'test', 'activity': '', 'permissions': 'future_mode'}},
+        {
+            'type': 'task',
+            'task': {
+                'id': 't-1',
+                'parent_id': None,
+                'agent': 'helper',
+                'model': None,
+                'prompt': 'do work',
+                'status': 'future_task_status',
+                'outcome': 'future_task_outcome',
+                'started_at': '2026-01-01T00:00:00Z',
+                'finished_at': None,
+                'background': False,
+                'resumable': False,
+                'activity': '',
+                'usage': {},
+            },
+        },
+        {
+            'type': 'notice',
+            'text': 'fork note',
+            'level': 'future_level',
+            'fork': {
+                'id': 1,
+                'model': 'test',
+                'prompt': 'p',
+                'status': 'future_fork_status',
+                'elapsed': 1.0,
+                'session_id': None,
+            },
+        },
+        {'type': 'queue', 'queue': [{'id': 'q-1', 'text': 'hi', 'kind': 'future_input'}]},
+        {'type': 'turn_ended', 'outcome': 'future_outcome'},
+    ]
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        view = _WatchingView(served.client)
+        ended_seen = view.watch(TurnEnded)
+        async with anyio.create_task_group() as group:
+            group.start_soon(view.follow)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await view.ready()
+            async with served.client.messages() as messages:
+                await anext(messages)
+                hub = served.web.service.hub
+                for frame in frames:
+                    hub.send(hub.connected(), json.dumps(frame))
+                seen: dict[type[object], object] = {}
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    async for message in messages:
+                        seen[type(message)] = message
+                        if isinstance(message, TurnEnded):
+                            break
+                    await ended_seen.wait()
+
+            item_added = seen[ItemAdded]
+            assert isinstance(item_added, ItemAdded)
+            assert (item_added.item.kind, item_added.item.state) == ('future_kind', 'future_state')
+            sub_added = seen[SubCallAdded]
+            assert isinstance(sub_added, SubCallAdded)
+            assert sub_added.call.state == 'future_sub_state'
+            sub_done = seen[SubCallDone]
+            assert isinstance(sub_done, SubCallDone)
+            assert sub_done.state == 'future_sub_done'
+            tool_done = seen[ToolDone]
+            assert isinstance(tool_done, ToolDone)
+            assert tool_done.state == 'future_done'
+            dialog_opened = seen[DialogOpened]
+            assert isinstance(dialog_opened, DialogOpened)
+            assert dialog_opened.dialog.kind == 'future_dialog'
+            live_changed = seen[LiveChanged]
+            assert isinstance(live_changed, LiveChanged)
+            assert live_changed.sessions[0].state == 'future_live'
+            status_changed = seen[StatusChanged]
+            assert isinstance(status_changed, StatusChanged)
+            assert status_changed.status.permissions == 'future_mode'
+            task_changed = seen[TaskChanged]
+            assert isinstance(task_changed, TaskChanged)
+            assert (task_changed.task.status, task_changed.task.outcome) == (
+                'future_task_status',
+                'future_task_outcome',
+            )
+            notice = seen[Notice]
+            assert isinstance(notice, Notice)
+            assert notice.level == 'future_level'
+            assert notice.fork is not None
+            assert notice.fork.status == 'future_fork_status'
+            queue_changed = seen[QueueChanged]
+            assert isinstance(queue_changed, QueueChanged)
+            assert queue_changed.queue[0].kind == 'future_input'
+            turn_ended = seen[TurnEnded]
+            assert isinstance(turn_ended, TurnEnded)
+            assert turn_ended.outcome == 'future_outcome'
+
+            assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'idle'
+            assert not view.closed
+            assert view.last_turn is not None
+            assert view.last_turn.outcome == 'future_outcome'
+            assert view.items[-1].kind == 'future_kind'
+            assert view.items[-1].state == 'future_done'
+            assert view.items[-1].calls[0].state == 'future_sub_done'
+            group.cancel_scope.cancel()
+
+
+def test_snapshot_and_transcript_tolerate_unknown_wire_enums() -> None:
+    """`Snapshot` and `Transcript` accept unknown open-enum strings while preserving `Item | TurnSummary` discrimination."""
+    snapshot_payload: dict[str, object] = {
+        'type': 'snapshot',
+        'session': {'id': 's-1', 'title': 'Test', 'workspace': '/w'},
+        'items': [
+            {
+                'id': 'i-1',
+                'kind': 'future_kind',
+                'state': 'future_state',
+                'calls': [{'id': 'c-1', 'name': 'sub', 'args': '{}', 'state': 'future_sub'}],
+            },
+            {
+                'id': 't-1',
+                'kind': 'turn',
+                'outcome': 'future_turn_outcome',
+                'error': None,
+                'usage': {'input_tokens': 3, 'output_tokens': 2, 'requests': 1},
+                'seconds': None,
+            },
+        ],
+        'running': False,
+        'status': {'model': 'test', 'activity': '', 'permissions': 'future_mode'},
+        'questions': [
+            {
+                'id': 'q-1',
+                'questions': [],
+                'approval': {
+                    'tool': 'future_tool',
+                    'action': 'future_action',
+                    'subject': 'x',
+                    'reason': 'r',
+                },
+                'needs_user_approval': True,
+            }
+        ],
+        'dialogs': [{'id': 'd-1', 'kind': 'future_dialog', 'title': 'D'}],
+        'theme': {'name': 'default', 'names': ['default']},
+        'tasks': [
+            {
+                'id': 'task-1',
+                'parent_id': None,
+                'agent': 'a',
+                'model': None,
+                'prompt': 'p',
+                'status': 'future_status',
+                'outcome': 'future_outcome',
+                'started_at': '2026-01-01T00:00:00Z',
+                'finished_at': None,
+                'background': False,
+                'resumable': False,
+                'activity': '',
+                'usage': {},
+            }
+        ],
+        'task_items': {},
+        'queue': [{'id': 'qu-1', 'text': 'hi', 'kind': 'future_input'}],
+    }
+    snap = TypeAdapter(Snapshot).validate_json(json.dumps(snapshot_payload))
+    assert isinstance(snap.items[0], Item)
+    assert (snap.items[0].kind, snap.items[0].state, snap.items[0].calls[0].state) == (
+        'future_kind',
+        'future_state',
+        'future_sub',
+    )
+    assert isinstance(snap.items[1], TurnSummary) and snap.items[1].outcome == 'future_turn_outcome'
+    assert snap.status.permissions == 'future_mode'
+    assert snap.questions[0].approval is not None and snap.questions[0].approval.action == 'future_action'
+    assert snap.dialogs[0].kind == 'future_dialog'
+    assert (snap.tasks[0].status, snap.tasks[0].outcome) == ('future_status', 'future_outcome')
+    assert snap.queue[0].kind == 'future_input'
+
+    transcript = TypeAdapter(Transcript).validate_json(
+        json.dumps(
+            {
+                'id': 's-1',
+                'title': 'Saved',
+                'workspace': '/w',
+                'openable': True,
+                'items': [{'id': 'i-1', 'kind': 'future_kind', 'state': 'future_state'}],
+            }
+        )
+    )
+    assert (transcript.items[0].kind, transcript.items[0].state) == ('future_kind', 'future_state')
+
+    # Non-string values for open wire enums are still rejected.
+    bad_payload = json.loads(json.dumps(snapshot_payload))
+    bad_payload['questions'][0]['approval']['action'] = 123
+    with pytest.raises(ValidationError):
+        TypeAdapter(Snapshot).validate_json(json.dumps(bad_payload))
