@@ -641,8 +641,23 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         with anyio.CancelScope(shield=True):
             await asyncio.wait(tasks)
         for task in tasks:
-            if not task.cancelled():
+            with contextlib.suppress(asyncio.CancelledError):
                 task.exception()
+
+    async def _send_cancelled_idle(self, session_id: str, *, usage: RunUsage | None = None) -> None:
+        assert self._conn is not None
+        update = v2_schema.IdleSessionStateUpdate(
+            stop_reason='cancelled', usage=None if usage is None else _to_v2_usage(usage)
+        )
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            await self._conn.session_update(session_id=session_id, update=update)
+
+    async def _abort_cancelled_turn(self, state: V2SessionState[AgentDepsT], turn: _V2TurnState) -> None:
+        state.active_turn_updates = []
+        state.current_state = v2_schema.IdleSessionStateUpdate()
+        with anyio.CancelScope(shield=True):
+            await self._fail_outstanding_tool_calls(turn, cancelled=True)
+        await self._send_cancelled_idle(state.session_id)
 
     async def _execute_prompt(
         self,
@@ -652,19 +667,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         user_content: list[UserContent],
     ) -> None:
         """Serialize foreground turns for a session and guarantee an `idle` state transition."""
-        try:
-            async with state.lock:
-                if self._sessions.get(state.session_id) is not state:
-                    assert self._conn is not None
-                    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                        await self._conn.session_update(
-                            session_id=state.session_id,
-                            update=v2_schema.IdleSessionStateUpdate(stop_reason='cancelled'),
-                        )
-                    return
-                await self._run_turn(state, message_id, prompt, user_content)
-        except asyncio.CancelledError:
-            return
+        async with state.lock:
+            if self._sessions.get(state.session_id) is not state:
+                await self._send_cancelled_idle(state.session_id)
+                return
+            await self._run_turn(state, message_id, prompt, user_content)
 
     async def _run_turn(
         self,
@@ -729,22 +736,18 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                     break
                 deferred_results = await self._resolve_approvals(turn, state, output)
                 run_input = None
-        except (asyncio.CancelledError, TurnCancelled):
-            state.active_turn_updates = []
-            state.current_state = v2_schema.IdleSessionStateUpdate()
-            with anyio.CancelScope(shield=True):
-                await self._fail_outstanding_tool_calls(turn, cancelled=True)
-                with contextlib.suppress(Exception):
-                    await conn.session_update(
-                        session_id=state.session_id,
-                        update=v2_schema.IdleSessionStateUpdate(stop_reason='cancelled'),
-                    )
+        except TurnCancelled:
+            await self._abort_cancelled_turn(state, turn)
             return
+        except asyncio.CancelledError:
+            await self._abort_cancelled_turn(state, turn)
+            raise
         except UsageLimitExceeded as exc:
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, record=True)
             history, stop_reason = apply_usage_limit(exc, usage, captured, history, turn.started)
         except Exception as exc:
+            _logger.exception('ACP v2 turn failed for session %s', state.session_id)
             state.active_turn_updates = []
             state.current_state = v2_schema.IdleSessionStateUpdate()
             with anyio.CancelScope(shield=True):
@@ -768,7 +771,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 _logger.warning(
                     'persisting ACP v2 session %s was cancelled; durable state is now behind', state.session_id
                 )
-                stop_reason = 'cancelled'
+                state.current_state = v2_schema.IdleSessionStateUpdate()
+                await self._send_cancelled_idle(state.session_id, usage=usage)
+                raise
 
         state.current_state = v2_schema.IdleSessionStateUpdate()
         with anyio.CancelScope(shield=True), contextlib.suppress(Exception):

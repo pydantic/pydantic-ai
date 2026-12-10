@@ -368,7 +368,7 @@ class TestV2LifecycleAndStreaming:
         assert idle.usage is not None
         assert adapter.session_history(session_id)
 
-    async def test_unhandled_error_and_request_error_emit_idle_error(self) -> None:
+    async def test_unhandled_error_and_request_error_emit_idle_error(self, caplog: pytest.LogCaptureFixture) -> None:
         async def boom(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             raise RuntimeError('model exploded')
             yield ''  # pragma: no cover
@@ -376,12 +376,15 @@ class TestV2LifecycleAndStreaming:
         adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=boom)))
         client = V2WireClient()
         session_id = await _start_v2(adapter, client)
-        await adapter.prompt(session_id=session_id, prompt=[_v2_text('go')])
-        idle = await client.wait_for_idle()
+        with caplog.at_level(logging.ERROR):
+            await adapter.prompt(session_id=session_id, prompt=[_v2_text('go')])
+            idle = await client.wait_for_idle()
         assert idle.stop_reason == 'error'
         assert idle.error is not None
         assert idle.error.code == -32603
         assert 'model exploded' in idle.error.message
+        assert f'ACP v2 turn failed for session {session_id}' in caplog.text
+        assert 'RuntimeError: model exploded' in caplog.text
 
         # Also cover RequestError conversion via unsupported external tool call (`DeferredToolRequests.calls`).
         agent2 = Agent(TestModel(), output_type=[str, DeferredToolRequests])
@@ -1033,12 +1036,16 @@ class TestV2ApprovalsAndCancellation:
             await adapter.cancel_session(session_id='unknown')
             await adapter.close_session(session_id='unknown')
 
+            tasks_before = asyncio.all_tasks()
             await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             await adapter.prompt(session_id=sid, prompt=[_v2_text('queued')])
+            turn_tasks = [t for t in asyncio.all_tasks() - tasks_before if t.get_name().startswith('acp-v2-turn-')]
             await adapter.cancel_session(session_id=sid)
             idle = await client.wait_for_idle()
             assert idle.stop_reason == 'cancelled'
+            await asyncio.wait(turn_tasks)
+            assert len(turn_tasks) == 2 and all(task.cancelled() for task in turn_tasks)
 
             # Cancelled execute tool call gets terminal exit_code=None and status='cancelled'.
             term_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate)]
