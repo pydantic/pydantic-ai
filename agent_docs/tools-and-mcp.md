@@ -39,7 +39,7 @@ Check a claim about any of these against the installed SDK types, the spec page 
 - **MCP tool results.** `structuredContent` is a JSON object; a server should also send it as serialized JSON in a text block; a client should validate it against `outputSchema`; a tool execution error is a result with `isError: true` and a protocol error is a JSON-RPC error (<https://modelcontextprotocol.io/specification/2025-11-25/server/tools>).
 - **MCP tool names.** The spec says names SHOULD be 1 to 128 characters from `A-Z a-z 0-9 _ - .` (same page). OpenAI function names allow `a-z A-Z 0-9 _ -` up to 64 characters (`openai/types/shared_params/function_definition.py`). No adapter rewrites a tool definition's name; Bedrock sanitizes only the tool-call names it replays from history (`BedrockConverseModel._map_tool_call`, `_utils.sanitize_tool_name`, #4713).
 - **Tasks.** FastMCP 3 runs a client-requested task with `call_tool(task=True)` (SEP-1686). FastMCP 4 uses the `fastmcp-tasks` extension (SEP-2663), which the `mcp-tasks` extra installs (#6738).
-- **Provider-run MCP.** `MCPServerTool` maps to the OpenAI Responses `mcp` tool with `require_approval='never'` (#3101), to Anthropic's `mcp_servers` with the `mcp-client-2025-04-04` beta, to xAI and to Google Interactions. Anthropic's mapping takes no `headers` and no `description`.
+- **Provider-run MCP.** `MCPServerTool` maps to the OpenAI Responses `mcp` tool with `require_approval='never'` (#3101), to Anthropic's `mcp_servers` with the `mcp-client-2025-04-04` beta, to xAI and to Google Interactions. Anthropic's mapping takes no `headers` and no `description` (#17153).
 
 ## Invariants and decided rules
 
@@ -121,7 +121,7 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - **Deferred calls, approval and resume**: cut-off deferred calls (#14120), calls deferred while running (#14322, #14940), an approval-gated tool run after deny then approve (#15850), validated arguments missing on some paths (#13690, #13700).
 - **Tool search**: non-Latin queries (#15835), unpaired replay (#13489), a native hit that defers a tool on the next run (#16780).
 - **A permission filter that does not run**: a tool resolved while its capability was inactive (#7305).
-- **Docs that disagree with an adapter**: a `docs/native-tools.md` row that claims more than the adapter applies (#6156).
+- **Docs that disagree with an adapter**: a `docs/native-tools.md` row that claims more than the adapter applies (#6156, #17153).
 
 ## Guardrail tests
 
