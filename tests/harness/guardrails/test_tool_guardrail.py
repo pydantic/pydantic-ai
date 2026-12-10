@@ -91,7 +91,7 @@ async def _guard_args(
     ctx: RunContext[object] | None = None,
 ) -> dict[str, Any]:
     return await guard.before_tool_execute(
-        ctx if ctx is not None else _run_ctx(),
+        (ctx if ctx is not None else _run_ctx())._attributed_to(guard),  # pyright: ignore[reportPrivateUsage]
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args=args,
@@ -106,7 +106,7 @@ async def _guard_result(
     ctx: RunContext[object] | None = None,
 ) -> Any:
     return await guard.after_tool_execute(
-        ctx if ctx is not None else _run_ctx(),
+        (ctx if ctx is not None else _run_ctx())._attributed_to(guard),  # pyright: ignore[reportPrivateUsage]
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args={},
@@ -612,7 +612,7 @@ class TestResultGuardOnAFailedTool:
             return GuardrailResult.allow()
 
         guard = ToolGuardrail[object](result_guard=result_guard)
-        ctx, call = _run_ctx(), _call()
+        ctx, call = _run_ctx(capability=guard), _call()
 
         async def handler(args: dict[str, Any]) -> NoReturn:
             args = await guard.before_tool_execute(ctx, call=call, tool_def=_tool_def(), args=args)
@@ -639,7 +639,9 @@ class TestResultGuardOnAFailedTool:
             raise error
 
         with pytest.raises(type(error)) as raised:
-            await guard.wrap_tool_execute(_run_ctx(), call=_call(), tool_def=_tool_def(), args={}, handler=handler)
+            await guard.wrap_tool_execute(
+                _run_ctx(capability=guard), call=_call(), tool_def=_tool_def(), args={}, handler=handler
+            )
 
         assert raised.value is error
         assert seen == []

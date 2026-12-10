@@ -13,7 +13,7 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic import BaseModel
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CapabilityOrdering, Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -38,8 +38,9 @@ def _run_ctx(
     partial_output: bool = False,
     trace_include_content: bool = False,
     tracer: Tracer | None = None,
+    capability: AbstractCapability[object] | None = None,
 ) -> RunContext[object]:
-    return RunContext(
+    ctx = RunContext[object](
         deps=None,
         model=TestModel(),
         usage=RunUsage(),
@@ -47,6 +48,8 @@ def _run_ctx(
         trace_include_content=trace_include_content,
         tracer=tracer if tracer is not None else NoOpTracer(),
     )
+    # A guardrail records its decisions as the capability whose hook is running.
+    return ctx if capability is None else ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 
 
 _TEXT_OUTPUT_CONTEXT = OutputContext(mode='text', output_type=str, object_def=None, has_function=False)
@@ -199,7 +202,7 @@ class TestOutputGuardrailDirect:
 
         og = OutputGuardrail(guard=guard)
         out = await og.after_output_process(
-            _run_ctx(partial_output=True), output_context=_TEXT_OUTPUT_CONTEXT, output='partial'
+            _run_ctx(capability=og, partial_output=True), output_context=_TEXT_OUTPUT_CONTEXT, output='partial'
         )
         assert out == 'partial'
         assert called == []
@@ -267,7 +270,7 @@ class TestOutputGuardrailTracing:
 
         with pytest.raises(OutputBlocked):
             await og.after_output_process(
-                _run_ctx(tracer=tracer, trace_include_content=True),
+                _run_ctx(capability=og, tracer=tracer, trace_include_content=True),
                 output_context=_TEXT_OUTPUT_CONTEXT,
                 output='leaks SSN',
             )
@@ -275,6 +278,7 @@ class TestOutputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked output'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'output',
             'pydantic_ai.guardrail.action': 'block',
             'pydantic_ai.guardrail.guard': '_refuse_ssn',
@@ -289,12 +293,13 @@ class TestOutputGuardrailTracing:
 
         with pytest.raises(OutputBlocked):
             await og.after_output_process(
-                _run_ctx(tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='leaks SSN'
+                _run_ctx(capability=og, tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='leaks SSN'
             )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked output'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'output',
             'pydantic_ai.guardrail.action': 'block',
             'pydantic_ai.guardrail.guard': '_refuse_ssn',
@@ -307,7 +312,7 @@ class TestOutputGuardrailTracing:
 
         with pytest.raises(OutputBlocked):
             await og.after_output_process(
-                _run_ctx(tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='leaks SSN'
+                _run_ctx(capability=og, tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='leaks SSN'
             )
 
         attributes = dict(_only_span(exporter).attributes or {})
@@ -326,10 +331,11 @@ class TestOutputGuardrailTracing:
 
         guards.append(clear_and_block)
         tracer, exporter = _recording_tracer()
+        og = OutputGuardrail(guard=guards)
 
         with pytest.raises(OutputBlocked):
-            await OutputGuardrail(guard=guards).after_output_process(
-                _run_ctx(tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='x'
+            await og.after_output_process(
+                _run_ctx(capability=og, tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='x'
             )
 
         assert 'pydantic_ai.guardrail.guard' not in dict(_only_span(exporter).attributes or {})
@@ -339,7 +345,8 @@ class TestOutputGuardrailTracing:
         """Without it a retry shows only as a second model request."""
         tracing, exporter = instrumented(include_content)
         agent = Agent(
-            TestModel(custom_output_text='answer'), capabilities=[OutputGuardrail(guard=_retry_once()), tracing]
+            TestModel(custom_output_text='answer'),
+            capabilities=[OutputGuardrail(guard=_retry_once(), id='output'), tracing],
         )
 
         assert (await agent.run('hello')).output == 'answer'
@@ -347,6 +354,8 @@ class TestOutputGuardrailTracing:
         [span] = [span for span in exporter.get_finished_spans() if span.name.startswith('guardrail')]
         assert span.name == 'guardrail retried output'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.id': 'output',
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'output',
             'pydantic_ai.guardrail.action': 'retry',
             'pydantic_ai.guardrail.guard': '_retry_once.<locals>.guard',
@@ -367,7 +376,7 @@ class TestOutputGuardrailOrdering:
         og = OutputGuardrail(guard=_replace_clean)
 
         out = await og.after_output_process(
-            _run_ctx(tracer=tracer, trace_include_content=True),
+            _run_ctx(capability=og, tracer=tracer, trace_include_content=True),
             output_context=_TEXT_OUTPUT_CONTEXT,
             output='dirty',
         )
@@ -376,6 +385,7 @@ class TestOutputGuardrailOrdering:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted output'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'output',
             'pydantic_ai.guardrail.action': 'replace',
             'pydantic_ai.guardrail.replacement': 'clean',
@@ -385,11 +395,14 @@ class TestOutputGuardrailOrdering:
         tracer, exporter = _recording_tracer()
         og = OutputGuardrail(guard=_replace_clean)
 
-        await og.after_output_process(_run_ctx(tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='dirty')
+        await og.after_output_process(
+            _run_ctx(capability=og, tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='dirty'
+        )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted output'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'output',
             'pydantic_ai.guardrail.action': 'replace',
         }
