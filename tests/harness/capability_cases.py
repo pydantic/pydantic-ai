@@ -85,6 +85,7 @@ from pydantic_ai_harness import (
     Pylon,
     RelevanceCompaction,
     RepoContext,
+    ReportRemainingBudget,
     ReportToolErrors,
     RequireVerification,
     Researcher,
@@ -132,6 +133,7 @@ from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
+from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
@@ -436,6 +438,12 @@ def _check_prune_tool_results(merged: PruneToolResults[None]) -> None:
 
 def _check_reset(merged: ResetCompaction[None]) -> None:
     assert merged.keep_messages == 7
+
+
+def _report_remaining_budget(_: Path) -> list[AbstractCapability[None]]:
+    # A daily budget gives it a figure to report, as it reports nothing while there is no limit to count down.
+    spend = SpendLimits[None](budgets=[Budget(tokens=100_000, window='day')])
+    return [spend, ReportRemainingBudget[None](spend_limits=spend)]
 
 
 def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
@@ -1137,6 +1145,7 @@ CASES: dict[str, CapabilityCase] = {
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`'),
+        build=_report_remaining_budget,
         streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
