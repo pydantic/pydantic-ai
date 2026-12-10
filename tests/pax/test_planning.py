@@ -657,7 +657,8 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
 
 class UnreadPlans(InMemoryPlanStore):
     async def get_items(self) -> list[PlanItem]:
-        raise AssertionError('A plan change without a tool call has no panel to draw.')
+        # A plan change without a tool call reads no plan, so this is never reached.
+        raise AssertionError('A plan change without a tool call has no panel to draw.')  # pragma: no cover
 
 
 async def test_a_plan_change_without_a_tool_call_reads_no_plan() -> None:

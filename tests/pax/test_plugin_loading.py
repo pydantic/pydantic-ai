@@ -854,8 +854,9 @@ async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> 
 async def test_a_served_toolset_stamps_no_toolset_id_on_its_tools() -> None:
     """`_Served.id` is `None`, so core stamps no id-derived `toolset_id` when it merges the served tools."""
 
+    # Only the definition is inspected; the tool is never called.
     def greet() -> str:
-        return 'hi'
+        return 'hi'  # pragma: no cover
 
     served = _Served[None](lambda: [])
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())

@@ -157,7 +157,8 @@ def test_keys_typed_past_the_wait_end_it(monkeypatch: pytest.MonkeyPatch) -> Non
     def read(fd: int, count: int) -> bytes:
         nonlocal read_done
         data = real_read(fd, count)
-        if data:
+        # The query read can also come back empty.
+        if data:  # pragma: lax no cover
             read_done = True
         return data
 
