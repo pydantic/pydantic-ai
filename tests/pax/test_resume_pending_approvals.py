@@ -71,7 +71,7 @@ def _snapshot_database(source: Path, dest: Path, *, keep_owner: bool = False) ->
     with closing(sqlite3.connect(dest)) as conn:
         for conversation_id, raw in conn.execute('SELECT id, metadata FROM conversations').fetchall():
             meta = json.loads(raw)
-            if meta.get('owner_pid') is not None:  # pragma: no cover
+            if meta.get('owner_pid') is not None:
                 meta['owner_pid'] = None
                 conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
         conn.commit()
@@ -100,7 +100,7 @@ def _shell(
         process=process,
         signals=False,
     )
-    if shell.session.step_store is not None:  # pragma: no cover
+    if shell.session.step_store is not None:
         shell.plugins = (*shell.plugins, StepPersistence(store=shell.session.step_store, capture_frontier=True))
     return shell, output
 
