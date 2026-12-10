@@ -11,10 +11,11 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
-from pydantic_ai.models.function import AgentInfo, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.app import create_stock_agent
@@ -23,6 +24,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.model_options import effort_control
+from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.prompt_overrides import parse_prompt_overrides
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -205,8 +207,7 @@ async def test_parse_prompt_overrides(
 def test_effort_control_matches_supported_models() -> None:
     assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
     assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
-    control = effort_control(model='vllm:glm-5.3')
-    assert control is not None and control[0] == 'glm_reasoning_effort' and 'high' in control[1]
+    assert effort_control(model='vllm:glm-5.3') == ('glm_reasoning_effort', GLM_REASONING_EFFORTS)
     assert effort_control(model='google-gla:gemini-3-pro-preview') is None
     assert effort_control(model='test') is None
 
@@ -609,6 +610,79 @@ async def test_stock_agent_unchosen_default_model_and_no_model_obey_override(tmp
         assert calls2[-1][0] == 'anthropic:claude-opus-4-6'
     finally:
         await shell2.close('exit')
+
+
+async def test_stock_agent_chosen_model_multi_step_tool_turn_stays_on_override(tmp_path: Path) -> None:
+    """With a chosen session model on a StockAgent, every step of an override turn runs on the override model."""
+    steps: list[tuple[str, ModelSettings | None]] = []
+    tool_calls: list[str] = []
+
+    def ping(value: str) -> str:
+        tool_calls.append(value)
+        return f'pong:{value}'
+
+    async def override_stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        steps.append(('anthropic:claude-opus-4-6', info.model_settings))
+        has_return = any(
+            isinstance(part, ToolReturnPart)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
+        if not has_return:
+            yield {0: DeltaToolCall(name='ping', json_args='{"value": "step1"}', tool_call_id='call-1')}
+            return
+        yield 'override-done'
+
+    async def session_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        steps.append(('openai:gpt-5', info.model_settings))
+        yield 'session-done'
+
+    handlers: dict[str, StreamFunctionDef] = {
+        'anthropic:claude-opus-4-6': override_stream,
+        'openai:gpt-5': session_stream,
+    }
+    shell = create_shell(
+        create_stock_agent(TestModel()),
+        deps=None,
+        plugins=(Capability(tools=[ping]),),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = lambda name: FunctionModel(stream_function=handlers[name], model_name=name)
+    try:
+        await shell.commands.execute_async('/model openai:gpt-5')
+        assert shell.session.model == 'openai:gpt-5' and shell.session.model_chosen
+
+        # Run a first plain turn so the stock agent is bound to the chosen session model.
+        first = await shell.run_turn(TurnStart(text='initial'))
+        assert first.outcome == 'completed', first.error
+        assert [model for model, _ in steps] == ['openai:gpt-5']
+
+        # Override turn performs a tool call (2 model steps); both steps must run on the override model + effort.
+        steps.clear()
+        overridden = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6+high call ping'))
+        assert overridden.outcome == 'completed', overridden.error
+        assert tool_calls == ['step1']
+        assert [model for model, _ in steps] == ['anthropic:claude-opus-4-6', 'anthropic:claude-opus-4-6']
+        assert all((settings or {}).get('anthropic_effort') == 'high' for _, settings in steps)
+        assert shell.session.model == 'openai:gpt-5'
+
+        # Subsequent plain turn returns to the chosen session model without the override effort.
+        steps.clear()
+        later = await shell.run_turn(TurnStart(text='after'))
+        assert later.outcome == 'completed', later.error
+        assert [model for model, _ in steps] == ['openai:gpt-5']
+        assert (steps[0][1] or {}).get('anthropic_effort') is None
+    finally:
+        await shell.close('exit')
 
 
 async def test_plugin_model_provider_override(tmp_path: Path) -> None:

@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
@@ -30,6 +30,12 @@ ULTRAFAST_CODEX_MODELS = frozenset(
 
 CodexSpeed = Literal['standard', 'fast', 'ultrafast']
 """A Codex speed, as the Codex CLI's `/fast` and `/ultrafast` select it."""
+
+GlmReasoningEffort = Literal['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none']
+"""GLM chain-of-thought effort levels (GLM-5.2 and newer)."""
+
+GLM_REASONING_EFFORTS: tuple[GlmReasoningEffort, ...] = get_args(GlmReasoningEffort)
+"""Supported GLM reasoning effort choices, derived from `GlmReasoningEffort`."""
 
 _CODEX_SERVICE_TIERS: dict[CodexSpeed, Literal['default', 'priority', 'ultrafast']] = {
     'standard': 'default',
@@ -146,7 +152,7 @@ class ModelSettingsForm(BaseModel):
     glm_clear_thinking: bool | None = Field(
         default=None, description='GLM: true clears earlier reasoning; false preserves it (GLM-4.5 and newer).'
     )
-    glm_reasoning_effort: Literal['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'] | None = Field(
+    glm_reasoning_effort: GlmReasoningEffort | None = Field(
         default=None, description='GLM chain-of-thought effort (GLM-5.2 and newer).'
     )
 

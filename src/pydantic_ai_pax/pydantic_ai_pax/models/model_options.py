@@ -5,7 +5,7 @@ import re
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
-from pydantic_ai_pax.models.model_settings import ModelSettingsForm, gpt_defaults
+from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS, ModelSettingsForm, gpt_defaults
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 
 
@@ -48,7 +48,7 @@ def _glm_options(*, name: str) -> dict[str, tuple[str, ...]]:
         return {}
     options: dict[str, tuple[str, ...]] = {'glm_thinking': (), 'glm_clear_thinking': ()}
     if glm >= (5, 2):
-        options['glm_reasoning_effort'] = _GLM_EFFORTS
+        options['glm_reasoning_effort'] = GLM_REASONING_EFFORTS
     return options
 
 
@@ -177,9 +177,6 @@ _FABLE_5_1_TAGS: tuple[str, ...] = ('fable-5-1', '5-1-fable', 'fable-5.1', '5.1-
 # Opus 5.5 and Sonnet 5.5 return the notes they write between tool calls as thinking blocks, empty
 # at Anthropic's default `display: 'omitted'`; `summarized` shows them.
 _NOTES_BETWEEN_TOOLS_TAGS: tuple[str, ...] = ('opus-5-5', 'sonnet-5-5')
-
-
-_GLM_EFFORTS: tuple[str, ...] = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 
 
 def _glm_version(*, name: str) -> tuple[int, int] | None:
