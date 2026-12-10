@@ -779,6 +779,10 @@ ignore_no_config = true
 
 [tool.inline-snapshot]
 format-command = "ruff format --stdin-filename {filename}"
+# The session report searches these directories for `external()` calls while no
+# `.inline-snapshot/files_using_external.txt` lists them. Nothing here uses `external()`, so the list is never written
+# and every local run would parse the tests again.
+test-dir = []
 
 [tool.inline-snapshot.shortcuts]
 snap-fix = ["create", "fix"]
