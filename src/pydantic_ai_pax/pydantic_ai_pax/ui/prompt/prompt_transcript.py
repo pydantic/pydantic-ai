@@ -552,13 +552,12 @@ class TranscriptBuffer:
 
     def _cache_rows(self, block: MarkdownBlock, count: int) -> None:
         self._cached_rows -= self._row_cache.pop(block, 0)
-        if count > self.max_lines:
-            block.drop_rows()
-            return
         if count > 0:
             self._row_cache[block] = count
             self._cached_rows += count
-        while self._cached_rows > self.max_lines:
+        # Keep the block just read even if it alone exceeds the budget (its source already
+        # bounds its rows), so repeated paints don't re-render it; evict everything older.
+        while self._cached_rows > self.max_lines and len(self._row_cache) > 1:
             evicted, evicted_count = self._row_cache.popitem(last=False)
             self._cached_rows -= evicted_count
             evicted.drop_rows()
