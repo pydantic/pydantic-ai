@@ -706,6 +706,7 @@ include = [
     "pydantic_evals/**/*.py",
     "pydantic_graph/**/*.py",
     "src/pydantic_ai_harness/pydantic_ai_harness/**/*.py",
+    "src/pydantic_ai_pax/pydantic_ai_pax/**/*.py",
     "tests/**/*.py",
     "scripts/durable_exec_contract.py",
 ]
