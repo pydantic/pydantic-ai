@@ -134,11 +134,9 @@ class WorkspaceOverflowStore:
         """
         workspace = self._target(workspace)
         path = posixpath.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
-        local = await restrict_metadata_dir(workspace)
-        target = await _confine(workspace, path, key)
-        await workspace.write_bytes(target, data)
-        if local:
-            await anyio.to_thread.run_sync(os.chmod, target, 0o600)
+        await restrict_metadata_dir(workspace)
+        await workspace.write_bytes(await _confine(workspace, path, key), data)
+        await restrict_metadata_dir(workspace, file=(SPILL_DIR, *_segments(key)))
         return path
 
     async def read(self, workspace: Workspace, handle: str) -> bytes:

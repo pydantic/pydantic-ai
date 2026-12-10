@@ -370,6 +370,7 @@ class WorkspaceWorkLogStore:
                     raise WorkspaceError(
                         f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.'
                     )
+                # Entry files keep the ambient mode: the owner-only `.pydantic-ai-harness` already covers them.
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
             return seq

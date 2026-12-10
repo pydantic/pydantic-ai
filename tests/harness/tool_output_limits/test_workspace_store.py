@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 import pytest
 
 from pydantic_ai import Agent, RunContext
@@ -326,13 +327,24 @@ class TestOwnerOnlySpills:
             await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
         assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
 
-    async def test_without_posix_ids_the_directory_check_is_skipped(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.delattr(os, 'geteuid')
-        handle = await WorkspaceOverflowStore().write(Workspace(LocalWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
-        assert Path(handle).read_bytes() == b'data'
-        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o755'
+    async def test_a_symlink_swapped_in_after_the_write_is_not_followed(self, tmp_path: Path):
+        outside = tmp_path / 'outside'
+        outside.write_bytes(b'unrelated')
+        (tmp_path / 'work').mkdir()
+
+        def _replace_with_link(path: Path) -> None:
+            path.unlink()
+            path.symlink_to(outside)
+
+        class _Swapping(LocalWorkspaceBackend):
+            async def write_bytes(self, path: str, data: bytes) -> None:
+                await super().write_bytes(path, data)
+                if not path.endswith('.gitignore'):
+                    await anyio.to_thread.run_sync(_replace_with_link, Path(path))
+
+        with pytest.raises(OSError):
+            await WorkspaceOverflowStore().write(Workspace(_Swapping(tmp_path / 'work')), 'run/call.0', b'data')
+        assert oct(outside.stat().st_mode & 0o777) == '0o644'
 
     async def test_refused_directory_takes_the_spill_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         other_uid = tmp_path.stat().st_uid + 1

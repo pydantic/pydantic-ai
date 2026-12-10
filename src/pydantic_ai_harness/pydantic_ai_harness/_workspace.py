@@ -37,7 +37,7 @@ from pydantic_ai.workspaces import (
     WrapperWorkspace,
 )
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
-from pydantic_ai_harness._private_dir import check_private_dir
+from pydantic_ai_harness._private_dir import restrict_private_dir
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'
 """What the model sees when a tool's mutation reaches a read-only workspace."""
@@ -338,24 +338,25 @@ async def metadata_dir(workspace: Workspace, name: str, *, temp_fallback: bool =
     return directory
 
 
-async def restrict_metadata_dir(workspace: Workspace) -> bool:
+async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) -> None:
     """On a `LocalWorkspaceBackend`, make the `.pydantic-ai-harness` directory owner-only (`0700`).
 
-    Refuses one that another user owns, with `PermissionError`. Returns whether the backend is local, so that a
-    caller can restrict its files too. This is host I/O the workspace's filesystem operations cannot express, so
-    call it only from code a durable engine runs as a unit, such as a `durable_operation`, never from workflow code.
+    With `file`, the parts of a path below it, also make that file `0600`. Refuses a directory that another user
+    owns, with `PermissionError`. Other backends are left alone. This is host I/O the workspace's filesystem
+    operations cannot express, so call it only from code a durable engine runs as a unit, such as a
+    `durable_operation`, never from workflow code. A wrapper such as a sandbox does not confine it, which is why
+    it follows no symlink.
     """
     if not isinstance(workspace.backend, LocalWorkspaceBackend):
-        return False
+        return
     directory = Path(await workspace.working_dir()) / METADATA_DIR
 
     def restrict() -> None:
         # Deleted while a store still has it cached: create it again, owner-only from the start.
         directory.mkdir(mode=0o700, exist_ok=True)
-        check_private_dir(directory, 'Harness metadata directory', 'use it')
+        restrict_private_dir(directory, 'Harness metadata directory', 'use it', file)
 
     await anyio.to_thread.run_sync(restrict)
-    return True
 
 
 _TEMP_METADATA_DIR_SCRIPT = """umask 077
