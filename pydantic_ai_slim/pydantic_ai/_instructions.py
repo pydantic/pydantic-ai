@@ -757,6 +757,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     compaction left it. Only those decide it: a legacy load result's `instructions` in `compacted` is ignored here.
     """
     before = LoadedInstructionValues.of(original)
+    before_values = before.values
     trusted = set(before.stated_in_history)
     after = LoadedInstructionValues()
     holders: dict[str, int] = {}
@@ -771,7 +772,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
         if (
             capability_id not in stated
             and capability_id in trusted
-            and (text := before.values[capability_id]) is not None
+            and (text := before_values[capability_id]) is not None
         ):
             statements.setdefault(holders[capability_id], []).append(
                 _instruction_change(
