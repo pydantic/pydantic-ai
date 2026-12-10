@@ -69,7 +69,7 @@ they agree in the same PR.
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
   To change how commands run in the session's own folder while keeping each
-  conversation there, as `/sandbox bubblewrap` does, return a wrapper from
+  conversation there, as `/workspace bubblewrap` does, return a wrapper from
   `local_wrapper` instead of supplying the workspace. It wraps the agent's own
   `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
   `env` and root (the agent's folder under `--agent`); the footer's
