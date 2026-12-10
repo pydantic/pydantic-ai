@@ -33,6 +33,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.runtime.permissions import (
     approval_action,
     approval_question,
+    approval_reason,
     call_approval_question,
     decision,
     proposed_diff,
@@ -200,7 +201,7 @@ class BrowserAnswerer:
             tool=request.call.tool_name,
             action=approval_action(request),
             subject=request.subject,
-            reason=request.reason,
+            reason=approval_reason(request),
             diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)

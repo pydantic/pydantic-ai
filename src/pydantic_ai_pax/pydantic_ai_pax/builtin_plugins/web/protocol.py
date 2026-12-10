@@ -7,6 +7,7 @@ Pure translation, with no server or plugin in it. Wire payloads are kw-only data
 import difflib
 import hashlib
 import json
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -1135,28 +1136,20 @@ def image_id(image: BinaryContent) -> str:
 
 
 class ImageIds:
-    """The transcript IDs of a live session's images, each hashed once while the session holds the image."""
+    """The transcript IDs of a live session's images, each hashed once and forgotten once nothing holds the image."""
 
     def __init__(self) -> None:
         """Start knowing no image."""
-        self._known: dict[int, tuple[BinaryContent, str]] = {}
-        """By `id()`, which stays unique as the image is kept here with its ID."""
+        self._known: dict[int, tuple[weakref.ref[BinaryContent], str]] = {}
+        """By `id()`, which stays unique while the image lives."""
 
     def __call__(self, image: BinaryContent) -> str:
         """The ID of `image`."""
-        known = self._known.get(id(image))
+        key = id(image)
+        known = self._known.get(key)
         if known is None:
-            known = self._known[id(image)] = (image, image_id(image))
+            known = self._known[key] = (weakref.ref(image, lambda _: self._known.pop(key, None)), image_id(image))
         return known[1]
-
-    def find(self, wanted: str) -> BinaryContent | None:
-        """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        return next((image for image, known in self._known.values() if known == wanted), None)
-
-    def keep(self, images: Sequence[BinaryContent]) -> None:
-        """Forget every image but `images`, those the session holds now."""
-        held = {id(image) for image in images}
-        self._known = {key: known for key, known in self._known.items() if key in held}
 
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
@@ -1198,13 +1191,13 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
 
 
 def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """Every image the prompts of a history carry."""
+    """Every image the typed prompts of a history carry, as its transcript lists them."""
     return [
         image
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if is_typed_prompt(part)
         for image in user_images(part)
     ]
 

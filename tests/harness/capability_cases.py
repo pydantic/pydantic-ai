@@ -63,6 +63,7 @@ from pydantic_ai_harness import (
     DynamicOutput,
     FallbackCompaction,
     FileSystem,
+    FirecrawlSearch,
     Goal,
     Grain,
     InContextCompaction,
@@ -156,6 +157,7 @@ from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
+    FirecrawlClient,
     KeenableClient,
     YouClient,
     counting_aws_cli,
@@ -769,7 +771,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('compact_context', {}),),
             lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
-            # Temporal refuses its per-run toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+            # Temporal refuses its per-run toolset (a `broken` cell in `ENGINE_SUPPORT`, #14403), so it records nothing there.
             durable_steps=DurableSteps(dbos=('capability__compact_on_request.compact',)),
             moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         ),
@@ -925,6 +927,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per skill, with the skill name as its id; `Skills` rejects two with one name')
     ),
     'RequireWorkspace': CapabilityCase(Anonymous('the same run-start check; two check the same thing twice')),
+    'WorkingDirWorkspace': CapabilityCase(
+        Anonymous('one per capability given `working_dir`; the same directory is shared, another fails the run')
+    ),
     '_BoundToolOutputs': CapabilityCase(Anonymous('Coder-local truncation composes with standalone output policies')),
     '_CoderGuidance': CapabilityCase(
         Rejected(
@@ -966,6 +971,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -996,6 +1002,9 @@ CASES: dict[str, CapabilityCase] = {
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
+    ),
+    '_CompleteSummary': CapabilityCase(
+        Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
@@ -1496,9 +1505,9 @@ CASES: dict[str, CapabilityCase] = {
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
         # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
-        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again
-        # (`DURABLE_DBOS` exempts it, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
-        # repeat). Temporal refuses it without `llm` (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its
+        # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
+        # repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records nothing there.
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
@@ -1673,6 +1682,21 @@ CASES: dict[str, CapabilityCase] = {
                 dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
                 temporal=('toolset__you_search__call_tool',) * 2,
                 requests=('you.search', 'you.contents'),
+            ),
+        ),
+    ),
+    'FirecrawlSearch': CapabilityCase(
+        Narrows(
+            'one Firecrawl search configuration per id, and its domain lists are an access boundary',
+            lambda cls: (cls(include_domains=['a.dev']), cls(include_domains=['b.dev'])),
+        ),
+        calls=Calls(
+            (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
+            lambda _: FirecrawlSearch(client=FirecrawlClient()),
+            durable_steps=DurableSteps(
+                dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
+                temporal=('toolset__firecrawl_search__call_tool',) * 2,
+                requests=('firecrawl.search', 'firecrawl.scrape'),
             ),
         ),
     ),

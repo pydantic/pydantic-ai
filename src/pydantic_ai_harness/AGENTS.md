@@ -35,6 +35,9 @@ Before implementing or reviewing a capability change:
 
 1. Read `src/pydantic_ai_harness/agent_docs/index.md`.
 2. Read the linked `src/pydantic_ai_harness/agent_docs/` guide for the task.
+   For changes to a conversation store or to what reads stored history (`conversation_store/`,
+   `conversation_search/`, `memory/` or `step_persistence/` under `pydantic_ai_harness/`), also
+   read core's `agent_docs/conversation-storage.md`.
 3. Read the public Pydantic AI docs for every integration point you touch:
    - capabilities: <https://pydantic.dev/docs/ai/capabilities/overview/>
    - hooks: <https://pydantic.dev/docs/ai/core-concepts/hooks/>
@@ -87,9 +90,9 @@ changed course, and what it cost.
 Emitting nothing is a valid answer when core's own spans already cover the work.
 It is an answer to state in the docs, not a step to skip.
 
-The house pattern (spans on `ctx.tracer`, attribute naming, content behind
-`trace_include_content`) is in `src/pydantic_ai_harness/agent_docs/capability-authoring.md`
-"Telemetry".
+The house pattern (`ctx.instrumentation.open_span`, `ctx.instrumentation.record_decision` and
+`ctx.instrumentation.annotate_tool_call`, what to record, content, naming) is in
+`src/pydantic_ai_harness/agent_docs/capability-authoring.md` "Telemetry".
 
 ## Framing tags
 

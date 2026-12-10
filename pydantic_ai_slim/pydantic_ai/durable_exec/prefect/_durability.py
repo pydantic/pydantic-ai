@@ -64,6 +64,8 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         journal_discovery=True,
         sequential_tools_in_durable_context=False,
         tool_config_key='prefect',
+        # A flow run's task results are cached by input, so a retried flow doesn't replay its code by position.
+        replays_orchestrator_code=False,
     )
 
     # Tasks are keyed by their inputs, so a flow run an earlier release left in flight takes the new task as it
@@ -196,6 +198,24 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         """Wait for external events in the flow, durably, instead of refusing them."""
         with external_event_scope(PrefectExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext():
             return await super().wrap_run(ctx, handler=handler)
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # Only a `DurableWorkspace` asks, and it exists only inside a flow.
+        context = FlowRunContext.get()
+        assert context is not None
+        # A cached task keyed by the run's ID and the flow run, like the run start time, so a flow retry hands
+        # its `ensure` the token the first attempt drew, and another flow run with the same `run_id` draws its own.
+        # The counter assumes runs in one flow that reuse an ID reach `ensure` in the same order on retry.
+        key = f'pydantic_ai:workspace_create_token:{ctx.run_id}'
+        sequence = next_flow_sequence(context, key)
+
+        @task
+        async def workspace_create_token(sequence_key: str, sequence: int) -> str:
+            return uuid4().hex
+
+        return await workspace_create_token.with_options(
+            name=f'{self.name}__workspace_create_token', **default_task_config
+        )(key, sequence)
 
     def get_durable_operation_backend(self) -> DurableOperationBackend[TaskConfig]:
         def tool_config(
