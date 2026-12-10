@@ -22,10 +22,10 @@ ENDPOINTS = {
 }
 
 MODELS = (
-    'orcarouter:openai/gpt-4o-mini',
+    'orcarouter:deepseek/deepseek-v4.1-flash',
     'refuseless:glm-5.3-abliterated',
     'synthetic:syn:small:text',
-    'deepinfra:Qwen/Qwen3-14B',
+    'deepinfra:Qwen/Qwen4-Max',
 )
 """Starter catalog entries; any model ID can also be added explicitly."""
 

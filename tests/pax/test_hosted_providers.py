@@ -23,7 +23,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 
 
 @pytest.mark.vcr
-@pytest.mark.parametrize('name', ['deepinfra:Qwen/Qwen3-14B', 'refuseless:glm-5.3-abliterated'])
+@pytest.mark.parametrize('name', ['deepinfra:Qwen/Qwen4-Max', 'refuseless:glm-5.3-abliterated'])
 @pytest.mark.parametrize('stream', [False, True])
 async def test_hosted_chat_completion(name: str, stream: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Recorded inference checks that the resolved models actually speak the hosted Chat Completions APIs."""
