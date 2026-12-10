@@ -1,0 +1,68 @@
+"""Where the `compaction` plugin's `reset` strategy keeps the work log of each conversation a live session runs."""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+
+from pydantic import TypeAdapter
+
+from pydantic_ai import ModelMessage
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry, WorkLogRecord, WorkLogStore
+
+_RECORD = TypeAdapter(WorkLogRecord)
+"""Reads an entry back as a record, without the `seq` its new log assigns again."""
+
+
+@dataclass
+class SessionWorkLogStore:
+    """The work logs of a live session: the shown conversation's in `files`, every other conversation's in memory.
+
+    A delegated task runs under its own conversation ID, which no `ConversationDeleted` names, so a file of its own
+    would outlive the conversation that started it; its log lasts until Pax exits. A fork's log starts as a copy of
+    the log it was forked from.
+    """
+
+    files: WorkLogStore
+    """The shown conversation's logs: a `FileWorkLogStore` beside the settings database, or in memory without one."""
+
+    shown: Callable[[], str]
+    """The ID of the conversation the session shows."""
+
+    _others: InMemoryWorkLogStore = field(default_factory=InMemoryWorkLogStore, init=False, repr=False)
+    _checked: set[str] = field(default_factory=set[str], init=False, repr=False)
+    """Conversations whose log `inherit` has already started, or found needs no start."""
+
+    def _store(self, log_id: str) -> WorkLogStore:
+        return self.files if log_id == self.shown() else self._others
+
+    async def append(self, log_id: str, record: WorkLogRecord) -> int:
+        return await self._store(log_id).append(log_id, record)
+
+    async def read(self, log_id: str, start: int = 1, stop: int | None = None) -> list[WorkLogEntry]:
+        return await self._store(log_id).read(log_id, start, stop)
+
+    def locate(self, log_id: str) -> str | None:
+        return self._store(log_id).locate(log_id)
+
+    async def inherit(self, conversation_id: str, messages: Sequence[ModelMessage]) -> None:
+        """Start a fork's empty log with the entries its source logged in the runs the fork's history kept.
+
+        A fork keeps its source's messages, the reset notices that point the model at the log among them, under a
+        new conversation ID, so the newest message another conversation wrote names the source. Runs the source made
+        after the fork are not the fork's, so their entries are left out.
+        """
+        if conversation_id in self._checked:
+            return
+        self._checked.add(conversation_id)
+        sources = [message.conversation_id for message in messages if message.conversation_id != conversation_id]
+        source = next((source for source in reversed(sources) if source is not None), None)
+        if source is None or await self.read(conversation_id, stop=2):
+            return
+        runs = {message.run_id for message in messages}
+        for entry in await self.files.read(source) or await self._others.read(source):
+            if entry['run_id'] in runs:
+                await self.append(conversation_id, _RECORD.validate_python(entry))
+
+    def discard(self, log_id: str) -> None:
+        """Forget what this session keeps of `log_id`'s log, such as when its conversation was deleted."""
+        self._others.discard(log_id)
+        self._checked.discard(log_id)

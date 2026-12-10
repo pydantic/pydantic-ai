@@ -29,7 +29,7 @@ from pydantic import (
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, on_event
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -53,6 +53,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
+from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import (
@@ -469,10 +470,13 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         database = host.settings_database
         # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log.
         self._work_logs = None if database is None else FileWorkLogStore(database.with_name(WORK_LOGS))
+        self._logs: SessionWorkLogStore | None = None
         self.work_log: WorkLog[None] | None = None
         """The `reset` strategy's log of the model's tool calls, in memory on a host without a settings database."""
         if settings.strategy == 'reset':
-            self.work_log = WorkLog(self._work_logs or InMemoryWorkLogStore())
+            files = self._work_logs or InMemoryWorkLogStore()
+            self._logs = SessionWorkLogStore(files, shown=lambda: host.conversation.conversation_id)
+            self.work_log = WorkLog(self._logs)
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
 
     async def prepare(self) -> None:
@@ -502,7 +506,24 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold_tokens=self.settings.threshold_tokens,
             ),
             *self._history_search(),
+            *self._fork_work_logs(),
         )
+
+    def _fork_work_logs(self) -> tuple[Hooks[None], ...]:
+        """With `reset`, start a fork's work log from the log it was forked from, at the fork's first run.
+
+        Pax tells no plugin about a fork, but a fork's history keeps the conversation ID of every message it copied.
+        """
+        if (logs := self._logs) is None:
+            return ()
+        hooks = Hooks[None]()
+
+        @hooks.on.before_run
+        async def inherit(ctx: RunContext[None]) -> None:
+            assert ctx.conversation_id is not None, 'every run resolves a conversation id at its start'
+            await logs.inherit(ctx.conversation_id, ctx.messages)
+
+        return (hooks,)
 
     def _history_search(self) -> tuple[ConversationSearch[None], ...]:
         """With `search_history` on, a search over the steps this conversation saved, where compaction keeps the originals.
@@ -587,6 +608,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             log = Path(self._work_logs.locate(event.conversation_id))
             await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
             self._work_logs.forget(event.conversation_id)
+        if self._logs is not None:
+            self._logs.discard(event.conversation_id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         await self._discard_left_behind()

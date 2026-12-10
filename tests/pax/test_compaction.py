@@ -60,6 +60,7 @@ from pydantic_ai_pax.builtin_plugins.compaction import (
     CompactionSource,
     build_chain,
 )
+from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -363,7 +364,8 @@ async def test_reset_strategy_clears_the_conversation_and_points_at_its_work_log
     await session.prompt('first')
     plugin = make_plugin(session, database, strategy='reset', threshold_tokens=1)
     [work_log, chain, *_] = plugin.capabilities
-    assert isinstance(work_log, WorkLog) and isinstance(work_log.store, FileWorkLogStore)
+    assert isinstance(work_log, WorkLog) and isinstance(work_log.store, SessionWorkLogStore)
+    assert isinstance(work_log.store.files, FileWorkLogStore)
     assert isinstance(chain, FallbackCompaction)
     session.plugins = plugin.capabilities
     await session.prompt('second')
@@ -371,6 +373,7 @@ async def test_reset_strategy_clears_the_conversation_and_points_at_its_work_log
     assert len(requests) == 3, 'the turns only: no summary was asked for'
     [notice] = [part for message in session.messages for part in message.parts if isinstance(part, ResetNoticePart)]
     log = work_log.store.locate(session.conversation_id)
+    assert log is not None
     assert (notice.number, notice.work_log, notice.work_log_incomplete) == (1, log, False)
     assert Path(log).parent == tmp_path / 'work-logs'
     assert 'search_work_log' in str(notice.content) and 'read_work_log' in str(notice.content)
@@ -385,7 +388,8 @@ async def test_compact_resets_without_a_model_call() -> None:
     transcript = Transcript(messages=tool_rounds(3, 4000), model=TestModel())
     plugin = make_plugin(transcript, strategy='reset')
     assert isinstance(plugin.plugin, CompactionPlugin) and plugin.plugin.work_log is not None
-    assert isinstance(plugin.plugin.work_log.store, InMemoryWorkLogStore)
+    store = plugin.plugin.work_log.store
+    assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, InMemoryWorkLogStore)
     with capture_run_messages() as model_run:
         notice = await plugin.commands.execute_async('/compact')
     assert notice.startswith('Compacted 8 messages down to ') and not model_run
@@ -445,8 +449,8 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     for loaded in (here, there):
         assert isinstance(loaded.plugin, CompactionPlugin) and loaded.plugin.work_log is not None
         store = loaded.plugin.work_log.store
-        assert isinstance(store, FileWorkLogStore)
-        logs.append(store)
+        assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, FileWorkLogStore)
+        logs.append(store.files)
     mine, theirs = logs
     assert await mine.append('c', work_log_record('1')) == 1
     assert await theirs.append('c', work_log_record('2')) == 2
@@ -458,6 +462,105 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     assert not Path(mine.locate('c')).exists()
     await here.dispatch(ConversationDeleted(conversation_id='c'))
     assert await mine.append('c', work_log_record('4')) == 1
+
+
+def reads_then_recalls(reads: list[str]) -> FunctionModel:
+    """A streaming model that calls `read` on the prompts `first` and `after`, and `read_work_log` on `recall`.
+
+    It records what each `read_work_log` returned in `reads`.
+    """
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content in ('first', 'after'):
+            yield {0: DeltaToolCall(name='read', json_args='{}', tool_call_id=f'read-{last.content}')}
+        elif isinstance(last, UserPromptPart) and last.content == 'recall':
+            yield {0: DeltaToolCall(name='read_work_log', json_args='{"seq": 1}', tool_call_id='recall')}
+        else:
+            if isinstance(last, ToolReturnPart) and last.tool_name == 'read_work_log':
+                reads.append(last.model_response_str())
+            yield 'done'
+
+    return FunctionModel(stream_function=respond)
+
+
+def reset_session(agent: Agent[None, str], store: SqliteSessionStore, tmp_path: Path) -> Session[None, str]:
+    return Session(agent, deps=None, conversations=store, workspace=tmp_path)
+
+
+def session_work_logs(loaded: LoadedPlugin[None]) -> SessionWorkLogStore:
+    assert isinstance(loaded.plugin, CompactionPlugin) and loaded.plugin.work_log is not None
+    store = loaded.plugin.work_log.store
+    assert isinstance(store, SessionWorkLogStore)
+    return store
+
+
+async def tool_calls_logged(store: SessionWorkLogStore, conversation_id: str) -> list[str | None]:
+    return [entry['tool_call_id'] for entry in await store.read(conversation_id) if entry['kind'] == 'tool']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(tmp_path: Path) -> None:
+    """A fork keeps the reset notice that points the model at the log, so its own log starts with its source's.
+
+    The source runs again after the fork; that run is not in the fork's history, so its entries stay out of the
+    fork's log. Loading the plugin again doesn't copy the log a second time.
+    """
+    reads: list[str] = []
+    agent = Agent(reads_then_recalls(reads))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    database = tmp_path / 'config.db'
+    source = reset_session(agent, store, tmp_path)
+    source.plugins = make_plugin(source, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await source.prompt('first')
+    source.plugins = make_plugin(source, database, strategy='reset', threshold_tokens=1).capabilities
+    await source.prompt('second')
+    assert any(isinstance(part, ResetNoticePart) for message in source.messages for part in message.parts)
+
+    fork = reset_session(agent, store, tmp_path)
+    await fork.resume(source.summary.id)
+    await fork.fork()
+    source.plugins = make_plugin(source, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await source.prompt('after')
+    loaded = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000)
+    logs = session_work_logs(loaded)
+    fork.plugins = loaded.capabilities
+    await fork.prompt('recall')
+    await fork.prompt('thanks')
+
+    [recalled] = reads
+    assert result in recalled
+    assert await tool_calls_logged(logs, fork.conversation_id) == ['read-first']
+    fork.plugins = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await fork.prompt('thanks')
+    assert await tool_calls_logged(logs, fork.conversation_id) == ['read-first']
+
+
+async def test_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path) -> None:
+    """A task runs under its own conversation ID, which no `ConversationDeleted` names, so its log gets no file."""
+    agent = Agent(reads_then_recalls([]), deps_type=type(None))
+
+    @agent.tool_plain
+    def read() -> str:
+        return 'contents'
+
+    session = Session(agent, deps=None)
+    loaded = make_plugin(session, tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    session.plugins = loaded.capabilities
+    await session.prompt('first')
+    await agent.run('first', conversation_id='task', capabilities=loaded.capabilities)
+
+    shown = logs.locate(session.conversation_id)
+    assert shown is not None and [*(tmp_path / 'work-logs').iterdir()] == [Path(shown)]
+    assert await tool_calls_logged(logs, 'task') == ['read-first']
+    assert logs.locate('task') is None
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
