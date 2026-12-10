@@ -575,8 +575,8 @@ def _find_bytes_modes(
     Not `ser_json_bytes`: the dump is only read back by `revalidate`, and the two may differ.
     As in pydantic-core, a model, dataclass or `TypedDict` is read with its schema's own `config`, and anything else
     with the mode around it. A dataclass or `TypedDict` that sets none has the inherited mode written into that
-    `config`; a model inherits nothing. `value` is walked as validated, so aliases and serializers don't matter. A secret that isn't found, or whose places disagree,
-    is written as UTF-8.
+    `config`; a model inherits nothing. `value` is walked as validated, so aliases and serializers don't matter. A
+    secret that isn't found, or whose places disagree, is written as UTF-8.
     """
     value_id = id(value)  # Before `isinstance`, which leaves `Secret`'s type parameter unknown.
     if isinstance(value, Secret | SecretBytes):
