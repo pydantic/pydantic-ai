@@ -26,6 +26,7 @@ from pydantic_ai import (
     ToolDefinition,
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, Hooks, ValidatedToolArgs, on_event
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax import Session, StreamRenderer, plugins as plugins_module
@@ -244,11 +245,11 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     loaded = load_plugin(Progress, host())
     assert plugin_handles(loaded, TaskProgress)
     assert plugin_handles(loaded, InstallProgress)
-    with pytest.warns(DeprecationWarning, match='menu internal'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'LoadedPlugin\.handles\(\)'):
         assert loaded.handles(TaskProgress)  # pyright: ignore[reportDeprecated]
-    with pytest.warns(DeprecationWarning, match='menu internal'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'LoadedPlugin\.summary\(\)'):
         assert loaded.summary() == '2 hooks'  # pyright: ignore[reportDeprecated]
-    with pytest.warns(DeprecationWarning, match='menu internal'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'LoadedPlugin\.tool_names\(\)'):
         assert loaded.tool_names() == []  # pyright: ignore[reportDeprecated]
     for event in progress_events():
         await loaded.dispatch(event)

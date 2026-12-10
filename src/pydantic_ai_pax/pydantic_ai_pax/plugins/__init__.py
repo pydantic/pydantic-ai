@@ -20,6 +20,7 @@ from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_origina
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
@@ -1770,21 +1771,33 @@ class LoadedPlugin(Generic[DepsT]):
         """Hand a host event to the plugin's matching `on_*` method."""
         await getattr(self.plugin, _HANDLERS[type(event)])(event)
 
-    @deprecated('A `/plugins` menu internal; removed in 1.0.')
+    # TODO(1.0): remove.
+    @deprecated(
+        '`LoadedPlugin.handles()` is a `/plugins` menu internal and will be removed in 1.0.',
+        category=PydanticAIDeprecationWarning,
+    )
     def handles(self, event: type[HostEvent]) -> bool:
         """Deprecated `/plugins` menu internal."""
         from pydantic_ai_pax.plugins.loader import plugin_handles
 
         return plugin_handles(self, event)
 
-    @deprecated('A `/plugins` menu internal; removed in 1.0.')
+    # TODO(1.0): remove.
+    @deprecated(
+        '`LoadedPlugin.summary()` is a `/plugins` menu internal and will be removed in 1.0.',
+        category=PydanticAIDeprecationWarning,
+    )
     def summary(self) -> str:
         """Deprecated `/plugins` menu internal."""
         from pydantic_ai_pax.plugins.loader import plugin_summary
 
         return plugin_summary(self)
 
-    @deprecated('A `/plugins` menu internal; removed in 1.0.')
+    # TODO(1.0): remove.
+    @deprecated(
+        '`LoadedPlugin.tool_names()` is a `/plugins` menu internal and will be removed in 1.0.',
+        category=PydanticAIDeprecationWarning,
+    )
     def tool_names(self) -> list[str] | None:
         """Deprecated `/plugins` menu internal."""
         from pydantic_ai_pax.plugins.loader import plugin_tool_names
