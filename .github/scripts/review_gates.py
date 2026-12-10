@@ -1251,21 +1251,20 @@ def main() -> int:
             env['MERGE_GROUP_SHA'],
             lambda number, head, before, merge_base: merge_protected_files(remote, number, head, before, merge_base),
         )
-        merges = _VERIFIED_MERGES.dump_json(verified).decode()
-        # A job output holds at most 1 MB.
-        max_verification_bytes = 900_000
-        if len(merges) > max_verification_bytes:
-            print('The merged files of the group do not fit in a job output.')
-            return 1
-        with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-            output.write(f'merges={merges}\n')
+        Path(env['MERGE_VERIFICATION']).write_bytes(_VERIFIED_MERGES.dump_json(verified))
         return 0
     verified = None
-    if env.get('MERGE_GROUP_SHA') and env.get('VERIFY_RESULT') == 'success':
+    if (
+        env.get('MERGE_GROUP_SHA')
+        and env.get('VERIFY_RESULT') == 'success'
+        and env.get('DOWNLOAD_OUTCOME') == 'success'
+    ):
         try:
-            verified = _VERIFIED_MERGES.validate_json(env['MERGE_VERIFICATION'])
+            verified = _VERIFIED_MERGES.validate_json(Path(env['MERGE_VERIFICATION']).read_bytes())
+        except OSError as error:
+            print(f'Unreadable merge verification: {type(error).__name__}.')
         except ValidationError as error:
-            print(f'Unreadable merge verification: {error.error_count()} errors.')
+            print(f'Invalid merge verification: {error.error_count()} errors.')
     github = ReviewGhCli(repo, int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'], verified)
     return reconcile_reviews(github, env)
 

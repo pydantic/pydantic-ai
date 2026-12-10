@@ -464,6 +464,7 @@ async def process_tool_calls(
     tool_calls: list[_messages.ToolCallPart],
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None,
     tool_call_metadata: dict[str, dict[str, Any]] | None,
+    tool_call_answered_by: dict[str, str] | None,
     final_result: result.FinalResult[NodeRunEndT] | None,
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
@@ -518,6 +519,7 @@ async def process_tool_calls(
         tool_calls=tool_calls,
         tool_call_results=tool_call_results,
         tool_call_metadata=tool_call_metadata,
+        tool_call_answered_by=tool_call_answered_by,
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
@@ -549,6 +551,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     output_parts: list[_messages.ModelRequestPart]
     final_result: result.FinalResult[NodeRunEndT] | None
+    tool_call_answered_by: dict[str, str] | None
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -799,7 +802,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             for event in self._record_output_part(call, part, args_valid=None):
                 yield event
         else:
-            r = await self._run_output_tool_call(call)
+            async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+                r = await self._run_output_tool_call(call)
             if r.raise_exc is not None:
                 self.ctx.state.output_retries_used += self.output_retries_increment
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
@@ -926,7 +930,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             try:
                 if isinstance(deferred_result, ToolApproved):
                     metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
-                    validated = await self._validate_approved_call(call, approved=deferred_result, metadata=metadata)
+                    validated = await self._validate_approved_call(
+                        call,
+                        approved=deferred_result,
+                        metadata=metadata,
+                        answered_by=(self.tool_call_answered_by or {}).get(call.tool_call_id),
+                    )
                 else:
                     validated = await self.tool_manager.validate_tool_call(call)
             except exceptions.UnexpectedModelBehavior:
@@ -943,6 +952,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         approved: ToolApproved,
         metadata: dict[str, Any] | None,
+        answered_by: str | None,
     ) -> ValidatedToolCall[DepsT]:
         """Validate an approved tool call, applying any handler-supplied `override_args`.
 
@@ -951,7 +961,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         validate_call = call
         if approved.override_args is not None:
             validate_call = dataclasses.replace(call, args=approved.override_args)
-        return await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        validated = await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        if answered_by is None:
+            return validated
+        # Carried on the call's context for the `execute_tool` span, which a denied call never opens.
+        return dataclasses.replace(validated, ctx=dataclasses.replace(validated.ctx, _answered_by=answered_by))
 
     async def _run_function_calls(
         self, calls: list[_messages.ToolCallPart]
@@ -1224,13 +1238,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         for index in segment:
             call = tool_calls[index]
             tasks_by_index[index] = asyncio.create_task(
-                self._call_tool(
+                self._call_tool_with_capacity(
+                    call.tool_name,
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=tool_call_results.get(call.tool_call_id),
                 ),
                 name=call.tool_name,
             )
         return tasks_by_index
+
+    async def _call_tool_with_capacity(
+        self,
+        tool_name: str,
+        call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Call a tool once the run's tool-concurrency limit has room for it."""
+        async with self.tool_manager.acquire_tool_call_capacity(tool_name):
+            return await self._call_tool(call, tool_call_result=tool_call_result)
 
     def _settle_call(
         self,
@@ -1571,7 +1597,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             call_metadata = handler_results.metadata.get(call.tool_call_id)
             try:
                 handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
-                    call, approved=handler_result, metadata=call_metadata
+                    call,
+                    approved=handler_result,
+                    metadata=call_metadata,
+                    answered_by=handler_results.answered_by.get(call.tool_call_id),
                 )
             except exceptions.UnexpectedModelBehavior:  # pragma: no cover
                 # Defensive: only reached if the handler's override_args fail validation after
@@ -1781,15 +1810,16 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
     ) -> tuple[int, _ToolCallPayload[NodeRunEndT]]:
         """Run one output or function call, returning its deferral instead of raising it."""
         call = self.tool_calls[index]
-        if self.call_kinds[index] == 'output':
-            return index, await self._run_output_tool_call(call)
-        try:
-            return index, await self._call_tool(
-                validated_calls.get(call.tool_call_id, call),
-                tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
-            )
-        except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
-            return index, e
+        async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+            if self.call_kinds[index] == 'output':
+                return index, await self._run_output_tool_call(call)
+            try:
+                return index, await self._call_tool(
+                    validated_calls.get(call.tool_call_id, call),
+                    tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
+                )
+            except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
+                return index, e
 
     def _settle_payload(
         self,

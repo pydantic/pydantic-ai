@@ -11,7 +11,7 @@ maintainer-voice standards review, driven by the repo's `AGENTS.md` and
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them, unless a maintainer dismissed that review and it left no inline findings; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them, unless a maintainer dismissed that review and it left no inline findings; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
@@ -339,12 +339,17 @@ merge.
 
 Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
 secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
-merge driver or attributes from fetched content, and passes git no token. It outputs, for each carried pull request
-that changes a protected path, the revisions it merged and the merged protected files. `review-statuses` runs no git
-on those objects. It decides which carried pull requests need a merge from its own read of their files, recomputes the
-base, head and merge base through the API, and uses the job's output only when all three match. A missing entry, a
-mismatch, a merge that conflicts or fails, or a verification job that failed or was skipped fails the gate for a pull
-request that needs a merge, and only for it.
+merge driver or attributes from fetched content, and passes git no token. It writes, for each carried pull request
+that changes a protected path, the revisions it merged and the merged protected files to a JSON file. The file goes to
+`review-statuses` as an artifact, because it outgrows the 128 KB Linux allows one environment variable. The job's only
+output is the artifact's id, and `review-statuses` downloads that artifact of its own run and no other. The artifact
+service can list a finished upload late, so after a failed download of a successful verification, the job waits 30 s
+and downloads once more; the last download's outcome counts.
+`review-statuses` runs no git on those objects. It decides which carried pull requests need a merge from its own read
+of their files, recomputes the base, head and merge base through the API, and uses the file's entry only when all three
+match. A missing entry, a mismatch, a merge that conflicts or fails, a verification job that failed or was skipped, a
+download that did not succeed, even one that left a file, or a file that is missing, unreadable or invalid fails the
+gate for a pull request that needs a merge, and only for it.
 
 The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
 of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
@@ -398,7 +403,9 @@ reflects them only from the next wake-up.
 
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
-review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
+review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. A wake-up waits
+15 seconds before it completes, and a newer event on the PR cancels it, so a burst of reviews and replies wakes the gates once.
+Each evaluation spends the repository's `GITHUB_TOKEN` API budget. Its completion wakes
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
@@ -459,7 +466,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   also reviews `THREAT_MODEL.md`, every `AGENTS.md` and `CLAUDE.md`, every file under an
   `agent_docs/`, `.agents/`, `.claude/` or `.opencode/` directory, and a file renamed from one, even
   when another check owns them. These are the instruction layer the review job strips from the
-  head. A change only to the documentation `is_content` lists selects nothing and passes. Files
+  head. A change only to the documentation `is_content` lists selects no security check and passes, but still gets the `area-labeler`. Files
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
 - Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
@@ -516,6 +523,22 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   an `INCOMPLETE` check, or a check without a result fails the status. `medium` findings do not.
   The artifact service can list a finalized upload seconds late, so when every review job
   succeeded and a result is still missing, `publish` waits 30 s and downloads the results once more.
+- The `area-labeler` check runs on every head with a changed file, content-only changes included, and
+  claims the review areas the pull request touches. `review_areas.py` is the one table of the 14 areas, with
+  their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
+  `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
+  report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
+  `area-review:<id>` for each, and adds each area the changed paths, or a renamed file's previous path, put in
+  the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
+  alone, and a label that a `User` with write access removed is not added again, because that removal is a
+  maintainer's decision. Each new label and its evidence line go in the review comment, which the new label
+  alone is enough to post. A labeler run that failed (no result) leaves only the floor labels. An INCOMPLETE
+  run's claims still count, since over-claiming is preferred and a maintainer's removal is the waiver. The
+  labeler never fails the status or the publish: a label API error is logged, and a review that only adds labels
+  is posted on a best-effort basis. Model text is untrusted data, so evidence is length-limited, flattened to
+  one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
+  label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
+  creates the 14 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
@@ -708,9 +731,11 @@ outside this table makes the whole value invalid:
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
+| `opencode-go`, a second OpenCode Go subscription | `OPENCODE_API_KEY_2` | `OpenCode Go 2` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |
+| `mistral`, a second Mistral subscription | `MISTRAL_API_KEY_2` | `Mistral Vibe 2` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -735,8 +760,8 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
-- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key the `MISTRAL_API_KEY` secret holds, the
-  Mistral Pro subscription's. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
+- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
+  entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
   other client, a raw API call or OpenCode included, to its API allowance; see
   [Mistral's billing](https://docs.mistral.ai/admin/billing-usage/subscriptions). A spent API allowance answers 402

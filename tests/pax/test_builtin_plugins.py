@@ -43,9 +43,11 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'label_cross_model_history',
     'refinement',
     'system_one',
     'detect_loops',
+    'plugin_loading',
     'planning',
     'persistence',
     'timers',
@@ -68,12 +70,16 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'browser',
     'web',
+    'web_search',
     'sandbox',
     'workspaces',
 }
 OPT_IN = {
     'aoe',
+    'browser',
+    'cdp_browser',
     'day_ai',
     'github',
     'google_workspace',
@@ -87,6 +93,7 @@ OPT_IN = {
     'pylon',
     'slack',
     'web',
+    'web_search',
     'workspaces',
 }
 
