@@ -242,7 +242,7 @@ async def parent(
             process=shell.process,
             signals=False,
         )
-        # As `pax --web` does: `/workspace DIRECTORY` and `/resume` move it.
+        # As `pax --web` does: `/cd DIRECTORY` and `/resume` move it.
         SessionWorkspace(
             session=runtime.session,
             context=runtime.context,
@@ -392,7 +392,7 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         )
         [old_session] = made.sessions_in((await tools.workspaces().get(first)).path)
         channel = made.service.channel(old_session)
-        channel.send(f'/workspace {elsewhere}')
+        channel.send(f'/cd {elsewhere}')
         channel.send('block')
         assert await tools.session_interrupt(first) == 'Interrupted.'
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1075,7 +1075,7 @@ async def test_the_workspace_session_is_the_users_too(
     """The user can type in the workspace's session too.
 
     A destroy there is refused. A `/new` there is the workspace's from then on, even after it closed (or a fork
-    of it, when the close beat its turn's last save). Moved to another folder with `/workspace`, it is not, even
+    of it, when the close beat its turn's last save). Moved to another folder with `/cd`, it is not, even
     before the orchestrator's view hears of the move, and the workspace gets a session in its checkout again.
     The page follows a switch even when recording it for the workspace fails.
     """
@@ -1135,7 +1135,7 @@ async def test_the_workspace_session_is_the_users_too(
                 apply(message)
 
         monkeypatch.setattr(view, 'apply', unaware)
-        service.channel(session).send(f'/workspace {elsewhere}')
+        service.channel(session).send(f'/cd {elsewhere}')
         with anyio.fail_after(10):
             await moved.wait()
         assert view.session is not None and view.session.workspace == str(path)

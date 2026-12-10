@@ -189,7 +189,7 @@ class WorkspaceTools:
             return view
 
     async def _in_checkout(self, workspace_id: str, live_id: str) -> bool:
-        """Whether the live session still works in the checkout, which `/workspace` or a `/resume` there may change.
+        """Whether the live session still works in the checkout, which `/cd` or a `/resume` there may change.
 
         The session itself, not the view: it moves before its snapshot reaches the view.
         """
