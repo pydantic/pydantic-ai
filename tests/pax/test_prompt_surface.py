@@ -667,6 +667,21 @@ def test_tmux_passthrough_split_across_writes_forwards_whole() -> None:
         ]
 
 
+@pytest.mark.parametrize('control', ['\x1b[22;0t', '\x1b[23;0t'])
+def test_title_stack_csi_split_across_writes_forwards_whole(control: str) -> None:
+    for split in range(1, len(control)):
+        screen = Screen()
+        screen.surface.paint(ROWS)
+        start = len(screen.terminal.getvalue())
+        screen.write('before ' + control[:split])
+        screen.write(control[split:] + 'after\n')
+        assert screen.terminal.getvalue()[start:].count(control) == 1, split
+        assert [Text.from_ansi(row).plain for row in screen.surface.transcript.frame(width=80, height=5).rows] == [
+            'before after',
+            '',
+        ]
+
+
 def press(column: int, row: int) -> str:
     return f'\x1b[<0;{column};{row}M'
 

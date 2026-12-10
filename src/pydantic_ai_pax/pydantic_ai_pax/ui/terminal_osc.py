@@ -113,7 +113,7 @@ def _is_old_iterm(name: str, version: str) -> bool:
 
 def _has_progress_feature(features: str) -> bool:
     """Whether iTerm2's `TERM_FEATURES` advertises `P` (progress bar)."""
-    first = features.split()[0] if features else ''
+    first = next(iter(features.split()), '')
     return 'P' in _TERM_FEATURE.findall(first)
 
 

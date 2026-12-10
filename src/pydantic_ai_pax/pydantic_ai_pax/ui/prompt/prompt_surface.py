@@ -54,7 +54,7 @@ _TERMINAL_CONTROL = re.compile(
     r'\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b\\|\x1b\](?!8;)[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[2[23];0t'
 )
 _UNFINISHED_CONTROL = re.compile(
-    r'(?:\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b?|\x1bP(?:t(?:m(?:u(?:x)?)?)?)?|\x1b\][^\x07\x1b]*\x1b?|\x1b)\Z'
+    r'(?:\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b?|\x1bP(?:t(?:m(?:u(?:x)?)?)?)?|\x1b\][^\x07\x1b]*\x1b?|\x1b\[(?:2(?:[23](?:;0?)?)?)?|\x1b)\Z'
 )
 """A terminal control, or a lone ESC that may start one, still waiting for its terminator at the end of a write."""
 MAX_HELD_OSC = 4096

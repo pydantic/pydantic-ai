@@ -41,7 +41,8 @@ from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.ui.terminal_osc import osc_notification, write_terminal_osc
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
+from pydantic_ai_pax.ui.terminal_osc import osc_notification, supports_osc_progress, write_terminal_osc
 from tests.pax.dialog_script import Finish, ScriptedDialogs
 from tests.pax.test_speculative_mode import streamed
 
@@ -358,6 +359,7 @@ def progresses(output: io.StringIO) -> list[str]:
         ({'LC_TERMINAL': 'iTerm2', 'LC_TERMINAL_VERSION': '3.6.5', 'WT_SESSION': 'stale'}, False),
         ({'TERM_FEATURES': 'T3M2P'}, True),
         ({'TERM_FEATURES': 'T3M2'}, False),
+        ({'TERM_FEATURES': ' '}, False),
         ({'TERM_PROGRAM': 'kitty'}, False),
         ({'TERM_PROGRAM': 'Apple_Terminal'}, False),
         ({'TERM': 'xterm-256color'}, False),
@@ -369,6 +371,7 @@ async def test_progress_terminal_detection(
 ) -> None:
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    assert supports_osc_progress() is supported
     output = _Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='prompt'))
@@ -474,7 +477,14 @@ async def test_osc0_title_save_restore_and_sanitization(monkeypatch: pytest.Monk
     assert output.getvalue().count('\x1b[23;0t') == 2
 
 
-async def test_settings_toggle_status_title_and_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ('term', 'progress', 'expected_progress'),
+    [('xterm-256color', 'on', ['0', '3', '0', '0']), ('xterm-ghostty', 'off', [])],
+)
+async def test_settings_toggle_status_title_and_progress(
+    term: str, progress: str, expected_progress: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('TERM', term)
     output = _Tty()
     conversation = Transcript(title='Custom tab')
     plugin = load_plugin(
@@ -483,7 +493,7 @@ async def test_settings_toggle_status_title_and_progress(monkeypatch: pytest.Mon
             name='terminal_status',
             console=Console(file=output),
             conversation=conversation,
-            settings={'status': False, 'title': False, 'progress': 'on'},
+            settings={'status': False, 'title': False, 'progress': progress},
         ),
     )
     await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
@@ -492,7 +502,7 @@ async def test_settings_toggle_status_title_and_progress(monkeypatch: pytest.Mon
     await plugin.dispatch(SessionEnd(reason='exit'))
     assert reports(output) == []
     assert titles(output) == []
-    assert progresses(output) == ['0', '3', '0', '0']
+    assert progresses(output) == expected_progress
 
 
 async def test_progress_pauses_while_blocked_and_ignores_other_conversation_plans(
@@ -575,9 +585,91 @@ async def test_shown_again_reemits_title_and_progress(tmp_path: Path, monkeypatc
     shell.loader.live_session.changed()
     await shell.loader.fire(ConversationChanged(conversation_id=shell.session.conversation_id, title='Updated hidden'))
     assert titles(output) == ['My session']
+    before_progress = len(progresses(output))
     console.file = output
     shell.loader.live_session.changed()
     assert titles(output) == ['My session', 'Updated hidden']
+    assert len(progresses(output)) == before_progress + 1
+    assert progresses(output)[-1] == '0'
+    await shell.loader.close('exit')
+
+
+async def test_switching_from_titled_to_untitled_session_restores_title(tmp_path: Path) -> None:
+    """Shared terminal title state restores the shell title when switching from a titled session to an untitled one."""
+    output = _Tty()
+    surface = PromptSurface(output=output, size=lambda: (80, 24))
+    console_a = Console(file=surface)
+    console_b = Console(file=io.StringIO())
+    shell_a = status_shell(tmp_path / 'a', console_a)
+    shell_b = status_shell(tmp_path / 'b', console_b)
+    await shell_a.loader.load_all()
+    await shell_b.loader.load_all()
+
+    await shell_a.loader.fire(ConversationChanged(conversation_id=shell_a.session.conversation_id, title='Alpha'))
+    assert output.getvalue().count('\x1b[22;0t') == 1
+    assert titles(output) == ['Alpha']
+
+    # Terminal switches from titled session A to untitled session B: restore the shell's title.
+    console_b.file, console_a.file = console_a.file, io.StringIO()
+    shell_a.loader.live_session.changed()
+    shell_b.loader.live_session.changed()
+    assert output.getvalue().count('\x1b[23;0t') == 1
+
+    # Naming session B saves once; switching back to titled session A replaces it without a duplicate save.
+    await shell_b.loader.fire(ConversationChanged(conversation_id=shell_b.session.conversation_id, title='Beta'))
+    assert output.getvalue().count('\x1b[22;0t') == 2
+    console_a.file, console_b.file = console_b.file, io.StringIO()
+    shell_b.loader.live_session.changed()
+    shell_a.loader.live_session.changed()
+    assert output.getvalue().count('\x1b[22;0t') == 2
+    assert titles(output) == ['Alpha', 'Beta', 'Alpha']
+
+    # Closing hidden session B does not restore session A's shown title; closing session A does.
+    await shell_b.loader.close('exit')
+    assert output.getvalue().count('\x1b[23;0t') == 1
+    # Unwrapping back to raw `output` shares the same terminal title state.
+    console_a.file = output
+    await shell_a.loader.close('exit')
+    assert output.getvalue().count('\x1b[23;0t') == 2
+
+
+async def test_progress_pauses_on_approval_and_sign_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    plugin = loaded(output)
+    seen_approval: list[list[str]] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        seen_approval.append(progresses(output))
+        return PermissionDecision(approved=True)
+
+    tool = Tool(
+        lambda command: f'ran {command}',
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(streamed(_run_command), deps_type=type(None), tools=[tool])
+    await plugin.dispatch(TurnStart(text='private prompt'))
+    capabilities = [*session_permissions(lambda: 'auto'), approval_handler(approve), *plugin.capabilities]
+    await agent.run('private prompt', capabilities=capabilities)
+    assert seen_approval[0][-1] == '4'
+    assert progresses(output)[-1] == '3'
+
+    sign_in_output = _Tty()
+    shell = status_shell(tmp_path, Console(file=sign_in_output))
+    await shell.loader.load_all()
+    seen_sign_in: list[list[str]] = []
+
+    class Example:
+        service = 'Example'
+
+        async def sign_in(self, *, show: object) -> None:
+            seen_sign_in.append(progresses(sign_in_output))
+
+    with handling(shell.loader.live_session):
+        assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+    assert seen_sign_in[0][-1] == '4'
+    assert progresses(sign_in_output)[-1] == '0'
     await shell.loader.close('exit')
 
 
