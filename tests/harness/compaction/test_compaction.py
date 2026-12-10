@@ -261,7 +261,11 @@ def _make_request_context(messages: list[ModelMessage], model: Model | None = No
 
 
 async def _handle(
-    strategy: AbstractCapability[Any], ctx: Any, request_context: ModelRequestContext, *, focus: str | None = None
+    strategy: AbstractCapability[None],
+    ctx: RunContext[None],
+    request_context: ModelRequestContext,
+    *,
+    focus: str | None = None,
 ) -> ModelRequestContext:
     """*request_context* with its messages as *strategy*'s `compact_history` hook compacts them for a threshold.
 
@@ -397,13 +401,13 @@ def _kept(result: Sequence[ModelMessage]) -> list[ModelMessage]:
 
 
 @dataclass
-class _ChainMember(AbstractCapability[Any]):
+class _ChainMember(AbstractCapability[None]):
     """A `FallbackCompaction` chain member that raises `error`; it counts its calls."""
 
     error: BaseException = dataclasses.field(default_factory=lambda: AssertionError('the chain went on'))
     calls: int = 0
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls += 1
         raise self.error
 
@@ -3400,14 +3404,14 @@ class TestDeduplicateFileReads:
 
 
 @dataclass
-class _RecordingTier(AbstractCapability[Any]):
+class _RecordingTier(AbstractCapability[None]):
     """A tier that records its calls and drops `drop` messages from the head, or declines without `drop`."""
 
     label: str
     calls: list[str]
     drop: int = 0
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls.append(self.label)
         if not self.drop:
             return None
@@ -3417,10 +3421,10 @@ class _RecordingTier(AbstractCapability[Any]):
 
 
 @dataclass
-class _FailingTier(AbstractCapability[Any]):
+class _FailingTier(AbstractCapability[None]):
     error: Exception
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         raise self.error
 
 
