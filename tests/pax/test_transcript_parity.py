@@ -219,9 +219,13 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
-    for name, live in KNOWN_LIVE_ONLY.items():
-        if live.tools is None or entry.name in live.tools:
-            shown[name] = getattr(unset, name)
+    shown.update(
+        {
+            name: getattr(unset, name)
+            for name, live in KNOWN_LIVE_ONLY.items()
+            if live.tools is None or entry.name in live.tools
+        }
+    )
     return replace(entry, **shown)
 
 
