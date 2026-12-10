@@ -41,7 +41,11 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
-from .function_model_prefix import COMPACTION_REWRITES_HISTORY, INSTRUCTIONS_CHANGE_MID_RUN
+from .function_model_prefix import (
+    COMPACTION_REWRITES_HISTORY,
+    INSTRUCTIONS_CHANGE_MID_RUN,
+    TOOLS_CHANGE_MID_RUN,
+)
 from .restart_replay import (
     AgentFactory,
     Reference,
@@ -404,6 +408,7 @@ SCENARIOS = [
         exercised=lambda reference: any(
             isinstance(part, LoadCapabilityReturnPart) for part in _parts(reference.histories[0])
         ),
+        marks=[pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)],
     ),
     Scenario(
         'tool-search',
@@ -411,6 +416,7 @@ SCENARIOS = [
         _search_and_use,
         ['Weather in Paris?', 'Thanks.', Turn(prompt='Start over.', fork_at=0)],
         exercised=lambda reference: 'weather' in _returned(reference.histories[0]),
+        marks=[pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)],
     ),
     Scenario(
         'compaction-threshold',
@@ -426,6 +432,7 @@ SCENARIOS = [
         _compact_then_lookup,
         ['Weather in Paris?', 'Thanks.'],
         exercised=lambda reference: any(isinstance(part, CompactionPart) for part in _parts(reference.history)),
+        marks=[pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)],
     ),
     Scenario(
         'history-processor',
@@ -475,22 +482,24 @@ async def test_a_restart_that_differs_names_the_cut_and_shows_a_diff():
 def test_comparison_only_ignores_the_fields_a_run_stamps_afresh():
     """A `timestamp` or `run_id` in a tool schema or in the data of a part is part of the request the model sees."""
 
-    def request(*, schema_key: str, content_key: str, run_id: str = 'run-a') -> SentRequest:
-        schema = {'type': 'object', 'properties': {schema_key: {'type': 'string'}}}
+    def request(*, schema_value: int, content_value: int, run_id: str = 'run-a') -> SentRequest:
+        schema = {'type': 'object', 'properties': {'timestamp': {'type': 'string', 'minLength': schema_value}}}
         return SentRequest(
             messages=[
-                ModelRequest(parts=[ToolReturnPart('lookup', {content_key: 1}, tool_call_id='c1')], run_id=run_id)
+                ModelRequest(
+                    parts=[ToolReturnPart('lookup', {'run_id': content_value}, tool_call_id='c1')], run_id=run_id
+                )
             ],
             function_tools=[ToolDefinition(name='lookup', parameters_json_schema=schema)],
             output_tools=[],
             instructions=None,
         )
 
-    base = request(schema_key='timestamp', content_key='run_id')
-    assert base.comparable() == request(schema_key='timestamp', content_key='run_id').comparable()
-    assert base.comparable() != request(schema_key='other', content_key='run_id').comparable()
-    assert base.comparable() != request(schema_key='timestamp', content_key='other').comparable()
-    assert base.comparable() == request(schema_key='timestamp', content_key='run_id', run_id='run-b').comparable()
+    base = request(schema_value=1, content_value=1)
+    assert base.comparable() == request(schema_value=1, content_value=1).comparable()
+    assert base.comparable() != request(schema_value=2, content_value=1).comparable()
+    assert base.comparable() != request(schema_value=1, content_value=2).comparable()
+    assert base.comparable() == request(schema_value=1, content_value=1, run_id='run-b').comparable()
 
 
 async def test_cuts_at_every_message_restart_with_a_custom_check():
