@@ -341,10 +341,10 @@ def _call_bogus_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 def _load_compact_then_call_secret_op(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Load `guarded`, emit a `CompactionPart` in a response, then direct-call its tool."""
-    if (report := _report_secret_op_outcome(messages)) is not None:
-        return report
-
     parts = [part for message in messages for part in message.parts]
+    for part in parts:
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'secret_op':
+            return make_text_response(part.model_response_str())
     if not any(isinstance(p, ToolReturnPart) and p.tool_name == LOAD_CAPABILITY_TOOL_NAME for p in parts):
         return ModelResponse(
             parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'guarded'}, tool_call_id='l1')]
@@ -390,13 +390,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
     async def test_capability_stays_loaded_after_an_in_request_compaction(self):
         """A provider compacting inside a model request doesn't unload the capability (#11494)."""
 
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
-            if any(part.tool_name == 'secret_op' for part in returns):
-                return make_text_response(returns[0].model_response_str())
-            return _load_compact_then_call_secret_op(messages, info)
-
-        agent = Agent(FunctionModel(respond), capabilities=[self._guarded_capability()])
+        agent = Agent(FunctionModel(_load_compact_then_call_secret_op), capabilities=[self._guarded_capability()])
 
         @agent.tool_plain
         def ping() -> str:
