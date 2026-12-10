@@ -729,6 +729,10 @@ Errors the model can act on are returned as model retries:
 After a reset, the model must re-run imports and recreate state. The retry lists nested calls
 already started, so the model can avoid repeating side effects; Code Mode doesn't replay them.
 
+Only remote host-side error details are withheld. Sandbox diagnostics and nested tool results reach
+the model as they are, so a secret in what a snippet prints or raises, or in what a nested tool
+returns, reaches the model and its provider too.
+
 ## Temporal durability
 
 Install both integrations:
