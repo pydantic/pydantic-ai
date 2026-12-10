@@ -12,6 +12,7 @@ from typing import NoReturn
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import LocalWorkspace, local_workspace
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -29,7 +30,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
-from pydantic_ai_harness import coder
+from pydantic_ai_harness import HarnessDeprecationWarning, coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
@@ -332,7 +333,61 @@ async def test_coder_tools_reach_each_provider_non_strict(
 
 
 def test_coder_loads_from_agent_spec() -> None:
-    Agent.from_spec({'model': 'test', 'capabilities': ['Coder']}, custom_capability_types=[Coder])
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'Coder': {'sub_agents': False, 'detect_loops': False}}]},
+        custom_capability_types=[Coder],
+    )
+    names = {type(capability).__name__ for capability in agent.root_capability.capabilities}
+    assert 'FileSystem' in names and not names & {'SubAgents', 'DetectLoops'}
+
+
+def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match='workspace'):
+        assert isinstance(Coder[None].from_spec('./project'), Coder)
+    control = TaskControl()
+    coder = Coder[None].from_spec(task_control=control)
+    assert next(c for c in coder.capabilities if isinstance(c, SubAgents)).task_control is control
+
+
+@pytest.mark.parametrize('flag', ['unrestricted_filesystem', 'caching', 'strict'])
+def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
+    with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
+        Coder[None].from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
+
+
+def test_python_spec_takes_configured_parts() -> None:
+    repo_context = RepoContext[None](walk_up=None)
+    sub_agents = SubAgents[None]()
+    coder = Coder[None].from_spec(repo_context=repo_context, sub_agents=sub_agents)  # pyright: ignore[reportArgumentType]
+    assert repo_context in coder.capabilities and sub_agents in coder.capabilities
+
+
+def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
+    class Quiet(Coder[object]):
+        def __init__(self, *, sub_agents: bool = False, label: str = 'quiet') -> None:
+            super().__init__(sub_agents=sub_agents)
+            self.label = label
+
+    loaded = Quiet.from_spec(label='set')
+    assert isinstance(loaded, Quiet) and loaded.label == 'set'
+    assert 'SubAgents' not in _coder_members(loaded)
+
+
+def test_coder_publishes_its_spec_schema() -> None:
+    schema = AgentSpec.model_json_schema_with_capabilities([Coder])
+    assert set(schema['$defs']['spec_params_Coder']['properties']) == {
+        'instructions',
+        'autonomy',
+        'unrestricted_filesystem',
+        'repo_context',
+        'sub_agents',
+        'agent_folders',
+        'caching',
+        'strict',
+        'max_image_side',
+        'detect_loops',
+        'wrap_up_at_limits',
+    }
 
 
 def _coder_members(coder: Coder[object]) -> list[str]:

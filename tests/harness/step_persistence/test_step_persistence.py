@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, ParamSpec, cast
@@ -1361,6 +1361,34 @@ class TestStepPersistenceCapability:
         cap = StepPersistence.from_spec(backend='file', directory=tmp_path)
         assert isinstance(cap.store, FileStepStore)
 
+    def test_a_subclass_loads_from_a_spec_with_its_own_fields_and_defaults(self, tmp_path: Path) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+            capture_frontier: bool = True
+
+        loaded = Mine.from_spec(backend='file', directory=tmp_path, **{'extra': 3})  # pyright: ignore[reportArgumentType]
+        assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
+        assert (loaded.extra, loaded.capture_frontier) == (3, True)
+
+    def test_a_subclass_with_a_keyword_only_store_gets_the_spec_backend(self, tmp_path: Path) -> None:
+        @dataclass
+        class KwStore(StepPersistence[None]):
+            label: str = 'x'
+            store: StepStore = field(default_factory=lambda: FileStepStore(tmp_path), kw_only=True)
+
+        loaded = KwStore.from_spec(backend='memory')
+        assert isinstance(loaded, KwStore) and isinstance(loaded.store, InMemoryStepStore)
+        assert loaded.label == 'x'
+
+    def test_a_subclass_keeps_its_own_from_spec(self) -> None:
+        class Own(StepPersistence[None]):
+            @classmethod
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
+                return cls(InMemoryStepStore(), agent_name='own')
+
+        assert Own.from_spec().agent_name == 'own'
+
     async def test_from_spec_file_backend_default_directory(self) -> None:
         cap = StepPersistence.from_spec(backend='file')
         assert isinstance(cap.store, FileStepStore)
@@ -2199,7 +2227,7 @@ class TestFromSpecBackendValidation:
     def test_unknown_backend_raises(self) -> None:
         """A typo like `backend='disk'` raises instead of silently using memory."""
         with pytest.raises(ValueError, match='unknown backend'):
-            StepPersistence.from_spec(backend='disk')
+            StepPersistence.from_spec(backend='disk')  # pyright: ignore[reportArgumentType]
 
     def test_memory_backend_still_works(self) -> None:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='memory')
@@ -2208,6 +2236,27 @@ class TestFromSpecBackendValidation:
     def test_sqlite_backend(self, tmp_path: Path) -> None:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='sqlite', database=str(tmp_path / 'runs.db'))
         assert isinstance(cap.store, SqliteStepStore)
+
+    @pytest.mark.parametrize('flag', ['capture_frontier', 'defer_loading'])
+    def test_spec_refuses_a_non_bool_flag(self, flag: str) -> None:
+        with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
+            StepPersistence.from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
+
+    @pytest.mark.parametrize(
+        ('spec', 'message'),
+        [
+            ({'backend': 'file', 'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'backend': 'sqlite', 'directory': 'runs'}, '`directory` is only used by `backend: file`'),
+        ],
+    )
+    def test_from_spec_refuses_a_path_for_another_backend(self, spec: dict[str, str], message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            StepPersistence.from_spec(**spec)  # pyright: ignore[reportArgumentType]
+
+    def test_from_spec_keeps_an_empty_directory(self) -> None:
+        store = StepPersistence.from_spec(backend='file', directory='').store
+        assert isinstance(store, FileStepStore) and store._root == Path('')  # pyright: ignore[reportPrivateUsage]
 
 
 # ---------------------------------------------------------------------------

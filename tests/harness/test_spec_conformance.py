@@ -17,7 +17,7 @@ doesn't inherit it: see `pydantic_ai_harness._from_spec`.
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, fields
 from functools import cache
 from pathlib import Path
 
@@ -30,7 +30,11 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai_harness.ask_user import AskUser
 
 from ..capability_cases import shipped_capability_types
-from ..spec_conformance import JsonSchema, check_capability_forms_load, check_capability_parameters
+from ..spec_conformance import (
+    JsonSchema,
+    check_capability_forms_load,
+    check_capability_parameters,
+)
 from .capability_cases import HARNESS_CAPABILITY_PACKAGES
 
 SHIPPED, SKIPPED_MODULES = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
@@ -50,6 +54,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
         'prose output.',
     ),
+    'Coder': {'workspace': "Deprecated and ignored: the working directory is the workspace capability's."},
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
     'E2BSandbox': {'client': _RUNTIME_ONLY},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},
@@ -74,19 +79,6 @@ KNOWN: dict[str, dict[str, str]] = {
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
     'Planning': {'descriptions': _DISAGREEMENT},
     'PlaywrightBrowser': {'policy': _DISAGREEMENT},
-    'StepPersistence': dict.fromkeys(
-        (
-            'id',
-            'description',
-            'defer_loading',
-            'agent_name',
-            'run_id',
-            'parent_run_id',
-            'metadata',
-            'capture_frontier',
-        ),
-        _DISAGREEMENT,
-    ),
 }
 
 KNOWN_UNLOADABLE: dict[str, dict[str, str]] = {'ReportToolErrors': {'exceptions': _DISAGREEMENT}}
@@ -102,7 +94,6 @@ _SCHEMA_ERRORS: dict[str, tuple[type[Exception], str]] = {
     _HOSTED_MCP: (SchemaError, "'cls' must be valid as the first argument to 'isinstance'"),
 }
 KNOWN_SCHEMA_FAILURES: dict[str, str] = {
-    'Coder': _SCHEMA_FAILURE,
     'ToolOutputLimits': _SCHEMA_FAILURE,
     **dict.fromkeys(
         ('DayAI', 'GitHub', 'Grain', 'Linear', 'LogfireMCP', 'Notion', 'Ordinal', 'PostHog', 'Pylon', 'Slack'),
@@ -173,6 +164,20 @@ def test_narrowed_from_spec_keeps_init_parameters(name: str):
         return {p.name: (p.kind, p.default) for p in signature.parameters.values() if p.name != 'self'}
 
     assert parameters(inspect.signature(cls.from_spec)) == parameters(inspect.signature(cls.__init__))
+
+
+@pytest.mark.parametrize('name', ['Coder', 'StepPersistence'])
+def test_wider_from_spec_keeps_init_defaults(name: str):
+    """A `from_spec` that takes more than `__init__` keeps the defaults of the parameters both take."""
+    cls = _shipped_class(name)
+    spec = inspect.signature(cls.from_spec).parameters
+    init = inspect.signature(cls.__init__).parameters
+    shared = spec.keys() & init.keys() - {'self'}
+    made = {f.name: f.default_factory() for f in fields(cls) if f.name in shared and f.default_factory is not MISSING}
+    loaded = cls.from_spec()
+    assert {p: getattr(loaded, p) if p in made else spec[p].default for p in shared} == {
+        p: made.get(p, init[p].default) for p in shared
+    }
 
 
 @pytest.mark.parametrize('name', NARROWED_FROM_SPEC)

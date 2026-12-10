@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -22,6 +23,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._from_spec import check_spec_bools, use_default_from_spec
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
@@ -208,33 +210,87 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
 
     @classmethod
-    def from_spec(cls, *args: Any, **kwargs: Any) -> StepPersistence[Any]:
+    def from_spec(
+        cls,
+        *,
+        backend: Literal['memory', 'file', 'sqlite'] = 'memory',
+        directory: str | Path | None = None,
+        database: str | None = None,
+        max_snapshots_per_run: int | None = None,
+        agent_name: str | None = None,
+        run_id: str | None = None,
+        parent_run_id: str | None = None,
+        metadata: dict[str, str] | None = None,
+        capture_frontier: bool = False,
+        id: str | None = 'step_persistence',
+        description: str | None = None,
+        defer_loading: bool = False,
+    ) -> StepPersistence[Any]:
         """Construct from a serialised spec.
 
         Supports `backend='memory'` (default), `backend='file'` (with
-        `directory`), or `backend='sqlite'` (with `database`). Raises
-        `ValueError` for any other `backend` value -- silently falling
-        back to in-memory storage would turn a typo into accidental
-        non-durability.
+        `directory`, default `.step-persistence`), or `backend='sqlite'` (with
+        `database`, default `.step-persistence.db`). Raises `ValueError` for any
+        other `backend` value, or a `directory`/`database` the backend doesn't
+        use -- silently falling back would turn a typo into accidental
+        non-durability or data written somewhere unexpected.
 
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
         """
-        backend = kwargs.pop('backend', 'memory')
-        max_snapshots_per_run = kwargs.pop('max_snapshots_per_run', None)
+        return cls._from_store_spec(
+            backend=backend,
+            directory=directory,
+            database=database,
+            max_snapshots_per_run=max_snapshots_per_run,
+            agent_name=agent_name,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=dict(metadata or {}),
+            capture_frontier=capture_frontier,
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+        )
+
+    @classmethod
+    def _from_store_spec(
+        cls,
+        *,
+        backend: str = 'memory',
+        directory: str | Path | None = None,
+        database: str | None = None,
+        max_snapshots_per_run: int | None = None,
+        **kwargs: Any,
+    ) -> StepPersistence[Any]:
+        """Build the store a spec names, and pass the other arguments on, so a subclass keeps its fields and defaults."""
+        check_spec_bools(**{name: kwargs[name] for name in ('capture_frontier', 'defer_loading') if name in kwargs})
+        for option, value, owner in (('directory', directory, 'file'), ('database', database, 'sqlite')):
+            if value is not None and backend != owner:
+                raise ValueError(f'`{option}` is only used by `backend: {owner}`, not `backend: {backend!r}`.')
+        store: StepStore
         if backend == 'memory':
-            return cls(store=InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run), **kwargs)
-        if backend == 'file':
+            store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
+        elif backend == 'file':
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
-            directory = kwargs.pop('directory', '.step-persistence')
-            return cls(store=FileStepStore(directory, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
-        if backend == 'sqlite':
+            store = FileStepStore(
+                '.step-persistence' if directory is None else directory, max_snapshots_per_run=max_snapshots_per_run
+            )
+        elif backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
-            database = kwargs.pop('database', '.step-persistence.db')
-            return cls(store=SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
-        raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
+            store = SqliteStepStore(
+                database='.step-persistence.db' if database is None else database,
+                max_snapshots_per_run=max_snapshots_per_run,
+            )
+        else:
+            raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
+        return cls(store=store, **kwargs)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, StepPersistence, fallback='_from_store_spec')
 
     def compaction_transcript_handle(self) -> str | None:
         """Retrieval handle to this run's transcript, for compaction receipts.
