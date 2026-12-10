@@ -102,6 +102,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     snapshot,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import SandboxTrustStore
+from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
 from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -1023,6 +1024,16 @@ def saved_prompts(shell: SessionRuntime[None, str]) -> list[str]:
     ]
 
 
+def saved_shell_outputs(shell: SessionRuntime[None, str]) -> list[ShellOutputPart]:
+    return [
+        part
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ShellOutputPart)
+    ]
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
 async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProvider, tmp_path: Path) -> None:
     """A `!` line in a sandboxed conversation runs in the sandbox, where the agent's commands run, and says so."""
@@ -1041,12 +1052,17 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'
     assert '\x1b' not in text and '\\x1b]52;c;aGk=\\x07' in text
-    assert '\x1b]52;c;aGk=\x07' in saved_prompts(shell)[-1]
-    assert saved_prompts(shell)[-3:-1] == [
-        f'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-        f'$ pwd -P\nExit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
-        f'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-        f"$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3\nExit code 3\n\nstdout:\n\n\nstderr:\n{cut}",
+    assert saved_prompts(shell)[-3:] == [
+        'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd -P',
+        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3",
+        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ printf '\\033]52;c;aGk=\\007'",
+    ]
+    outputs = saved_shell_outputs(shell)
+    assert all(part.source.authority == 'none' for part in outputs)
+    assert '\x1b]52;c;aGk=\x07' in outputs[-1].content
+    assert [part.content for part in outputs[-3:-1]] == [
+        f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
+        f'Exit code 3\n\nstdout:\n\n\nstderr:\n{cut}',
     ]
 
 
@@ -1095,9 +1111,11 @@ async def test_a_shell_line_reports_a_sandbox_it_cannot_use(
         assert 'Shell error: The Fake sandbox stopped.' in text
         assert saved_prompts(shell) == [
             *saved,
-            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-            '$ pwd\nShell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n',
+            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd',
         ]
+        [output_part] = saved_shell_outputs(shell)
+        assert output_part.source.authority == 'none'
+        assert output_part.content == 'Shell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n'
     assert str(checkout.resolve()) not in text
 
 

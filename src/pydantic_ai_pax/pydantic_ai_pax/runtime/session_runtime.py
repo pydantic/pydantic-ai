@@ -37,7 +37,7 @@ from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelRequestPart, ModelResponse
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
@@ -1918,11 +1918,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _dispatch_input(self, text: str) -> bool:
         if (command := shell_command(text)) is not None:
             async with self.forks.busy(), self._released():
-                context = await self._shell_line(command)
-                if context is not None:
-                    await self.session.commit_messages(
-                        [*self.session.messages, ModelRequest(parts=[UserPromptPart(context)])]
-                    )
+                parts = await self._shell_line(command)
+                if parts is not None:
+                    await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
             return self.interrupts.exit_requested
         if is_command_input(text):
             return await self._command(text)
@@ -1946,7 +1944,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             linked=self.session.linked_root(folder),
         )
 
-    async def _shell_line(self, command: str) -> str | None:
+    async def _shell_line(self, command: str) -> list[ModelRequestPart] | None:
         """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
         session = self.session
         # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.

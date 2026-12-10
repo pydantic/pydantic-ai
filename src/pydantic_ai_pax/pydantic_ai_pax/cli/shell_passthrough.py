@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Generator
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING
 from rich.console import Console
 from rich.text import Text
 
+from pydantic_ai.messages import DataCapabilityPart, ModelRequestPart, ToolResultSource, UserPromptPart
 from pydantic_ai.workspaces import CommandResult, Workspace
 from pydantic_ai_pax.cli.shell_terminal import COMMAND_ENVIRONMENT, PtyRun, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.errors import error_message
@@ -43,6 +45,29 @@ HELP = (
 _INTERRUPT_GRACE = 0.25
 _OUTPUT_DRAIN_GRACE = 0.1
 _MAX_OUTPUT_CHARS = 100_000
+
+
+@dataclass(kw_only=True)
+class ShellOutputPart(
+    DataCapabilityPart[str],
+    namespace='clai2',
+    tag='shell_output',
+    note=(
+        'The accompanying {frame} holds the output of a shell command the user ran directly (not an agent tool call).'
+    ),
+):
+    """Output of a `!command` line, saved as untrusted data rather than part of the user prompt."""
+
+
+def _captured_parts(header: str, *, command: str, status: str, stdout: str, stderr: str) -> list[ModelRequestPart]:
+    """Split a captured `!` line into the user's command and its untrusted output."""
+    return [
+        UserPromptPart(f'{header}:\n$ {command}'),
+        ShellOutputPart(
+            content=f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}',
+            source=ToolResultSource(tool_name='user_shell'),
+        ),
+    ]
 
 
 class _ShellOutput(asyncio.SubprocessProtocol):
@@ -111,8 +136,10 @@ def shell_command(text: str) -> str | None:
     return command if command.lstrip('!').strip() else None
 
 
-async def run_shell_command(command: str, *, console: Console, interrupts: Interrupts, cwd: Path) -> str:
-    """Run locally in `cwd`, the session's directory, and return context for the next model request.
+async def run_shell_command(
+    command: str, *, console: Console, interrupts: Interrupts, cwd: Path
+) -> list[ModelRequestPart]:
+    """Run locally in `cwd`, the session's directory, and return parts for the next model request.
 
     Output streams to the transcript and is saved. On Pax's terminal the command runs on a
     pseudo-terminal (`PtyRun`), and a full-screen program gets the terminal itself, saving only its
@@ -153,18 +180,21 @@ async def run_shell_command(command: str, *, console: Console, interrupts: Inter
     if pty is not None and pty.handed_over:
         console.print('Full-screen command: only its exit status is saved', style=theme.color(theme.MUTED))
         status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
-        return _interactive_context(command, status)
+        return [UserPromptPart(_interactive_context(command, status))]
     status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
-    return (
-        f'The user ran a local shell command (not an agent tool call):\n'
-        f'$ {command}\n{status}\n\nstdout:\n{output.stdout.getvalue()}\n\nstderr:\n{output.stderr.getvalue()}'
+    return _captured_parts(
+        'The user ran a local shell command (not an agent tool call)',
+        command=command,
+        status=status,
+        stdout=output.stdout.getvalue(),
+        stderr=output.stderr.getvalue(),
     )
 
 
 async def run_workspace_command(
     command: str, *, place: 'ShellLineWorkspace', console: Console, interrupts: Interrupts
-) -> str | None:
-    """Run in `place`, such as the conversation's sandbox, and return context for the next model request.
+) -> list[ModelRequestPart] | None:
+    """Run in `place`, such as the conversation's sandbox, and return parts for the next model request.
 
     The workspace returns the output once the command exits, so it shows then, not as it arrives.
     Ctrl+C cancels the command, read as a key (`ctrl_c_as_key`) as for a local one. A `!!command` needs
@@ -209,9 +239,12 @@ async def run_workspace_command(
                     soft_wrap=True,
                 )
     status = _report(console, error=error, completed=completed, exit_code=exit_code, started=started)
-    return (
-        f'The user ran a shell command in {place.name} (not an agent tool call):\n'
-        f'$ {command}\n{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
+    return _captured_parts(
+        f'The user ran a shell command in {place.name} (not an agent tool call)',
+        command=command,
+        status=status,
+        stdout=stdout,
+        stderr=stderr,
     )
 
 
@@ -281,8 +314,8 @@ async def _execute(command: str, *, output: _ShellOutput, cwd: Path) -> None:
         output.exit_code = process.get_returncode()
 
 
-async def run_in_terminal(command: str, *, console: Console, cwd: Path) -> str:
-    """Hand the terminal to a command in `cwd` from the start; return context naming it and its exit status.
+async def run_in_terminal(command: str, *, console: Console, cwd: Path) -> list[ModelRequestPart]:
+    """Hand the terminal to a command in `cwd` from the start; return parts naming it and its exit status.
 
     The live panel leaves the screen, the command inherits Pax's standard streams, and the panel
     repaints once it exits. The command stays in Pax's process group, in the terminal's foreground,
@@ -301,7 +334,7 @@ async def run_in_terminal(command: str, *, console: Console, cwd: Path) -> str:
         except (OSError, ValueError) as exc:  # `ValueError`: the command text contains a NUL byte.
             error = str(exc)
     status = _report(console, error=error, completed=True, exit_code=exit_code, started=started)
-    return _interactive_context(command, status)
+    return [UserPromptPart(_interactive_context(command, status))]
 
 
 def _report(console: Console, *, error: str | None, completed: bool, exit_code: int | None, started: float) -> str:

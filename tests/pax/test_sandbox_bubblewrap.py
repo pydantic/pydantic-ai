@@ -27,6 +27,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import BUBBLEWRAP_INSTRUCTIONS, SandboxPlugin, bubblewrap
+from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings, features
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
@@ -320,6 +321,16 @@ def saved_prompts(shell: SessionRuntime[None, str]) -> list[str]:
     ]
 
 
+def saved_shell_outputs(shell: SessionRuntime[None, str]) -> list[ShellOutputPart]:
+    return [
+        part
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ShellOutputPart)
+    ]
+
+
 async def test_shell_lines_run_in_bubblewrap(
     folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -337,12 +348,17 @@ async def test_shell_lines_run_in_bubblewrap(
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
     assert saved_prompts(shell) == [
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ pwd -P',
         'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        f'$ pwd -P\nExit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3\nExit code 3\n\nstdout:\n\n\nstderr:\nseen:\n',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ touch made\nExit code 0\n\nstdout:\n\n\nstderr:\n',
+        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ touch made',
+    ]
+    outputs = saved_shell_outputs(shell)
+    assert all(part.source.authority == 'none' for part in outputs)
+    assert [part.content for part in outputs] == [
+        f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
+        'Exit code 3\n\nstdout:\n\n\nstderr:\nseen:\n',
+        'Exit code 0\n\nstdout:\n\n\nstderr:\n',
     ]
     args = bwrap_log.read_text(encoding='utf-8').splitlines()
     # Probed once with `true`, then one launch per command that ran: none for the refused `!!`.
