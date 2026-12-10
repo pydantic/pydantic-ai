@@ -175,6 +175,24 @@ async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
     assert '--unshare-net' in bwrap_log.read_text(encoding='utf-8').splitlines()
 
 
+async def test_a_bare_fallback_beside_the_agents_sandbox_stays_behind_it(folder: Path, bwrap_log: Path) -> None:
+    """A bare workspace after the agent's sandboxed one isn't promoted, so the sandboxed one stays the default."""
+    probe = Probe()
+    restricted = BubblewrappedWorkspace[None](LocalWorkspace(folder, id='restricted'), network=False)
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        capabilities=[restricted, LocalWorkspace(folder, id='fallback')],
+    )
+    loaded = load(folder, {'bubblewrap': True})
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    session.agent_folder = folder
+    loaded.host.conversation = session
+    await session.prompt('go')
+    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert '--unshare-net' in bwrap_log.read_text(encoding='utf-8').splitlines()
+
+
 @pytest.mark.parametrize(
     ('on', 'at_folder', 'unwrapped'), [(True, True, False), (False, True, True), (True, False, True)]
 )

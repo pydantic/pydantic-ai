@@ -767,22 +767,33 @@ def agent_workspaces(configured: Sequence[AgentCapability[DepsT]], folder: Path)
 
 
 def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[LocalWorkspace[DepsT]]:
-    """The agent's bare `LocalWorkspace`s rooted at `folder`, with an `id` a run-level one replaces."""
-    return [
+    """The agent's bare `LocalWorkspace`s rooted at `folder`, with an `id` a run-level one replaces.
+
+    Empty unless the agent's first workspace provider is one of them: a run-level workspace is asked first, so
+    promoting any other would replace the workspace the agent selects by default.
+    """
+    at_folder = [
         workspace
         for workspace in _bare_local_workspaces(configured)
         if workspace.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
     ]
+    providers = (c for c in _registered(configured) if type(c).get_workspace is not AbstractCapability.get_workspace)
+    first = next(providers, None)
+    return at_folder if any(first is workspace for workspace in at_folder) else []
 
 
-def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
-    """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
+def _registered(configured: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
     registered: list[AbstractCapability[DepsT]] = []
     for capability in configured:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    return registered
+
+
+def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
     enclosed: set[int] = set()
-    for capability in registered:
+    for capability in _registered(configured):
         if isinstance(capability, WrapperCapability):
             capability.wrapped.apply(lambda inner: enclosed.add(id(inner)))
     return [

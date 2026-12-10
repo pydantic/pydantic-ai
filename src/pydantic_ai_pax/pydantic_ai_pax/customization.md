@@ -709,8 +709,8 @@ agent = Agent(model, capabilities=[Coder(), PaxDocs()])
 asyncio.run(chat(agent, deps=None))
 ```
 
-A chat() launcher gets the launch directory as its workspace, so Coder() needs
-none of its own. Here it restricts file tools to that directory, unlike the stock CLI's
+A launcher gets the launch directory as its workspace, so Coder() needs none of
+its own. Here it restricts file tools to that directory, unlike the stock CLI's
 unrestricted Coder. A launcher gets no built-in plugins unless it passes them.
 Choose one source of coding tools, never both: either keep Coder() in
 capabilities as above, or drop it from capabilities and call chat(agent,
@@ -726,16 +726,15 @@ agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
 an Agent instance, or a zero-argument function that returns an agent or an
 (agent, deps) tuple; Pax appends the launch directory to sys.path after
 installed packages only when nothing installed shares the module's top-level
-name (otherwise the installed package wins). An agent with a required deps_type
-or deps_schema and no deps is refused at launch. For that session only (without
-changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
-user, or project plugins) and /plugins reports them off. The agent keeps its
-model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p, --resume, and
---worktree work as usual; --agent cannot combine with the config or plugins
-subcommands. Use a launcher to pass plugins or builtin_plugins. An --agent
-agent gets only the workspace it brings: add LocalWorkspace('.')
-(LocalWorkspace: '.' in a spec) to work in the launch folder.
+name. An agent with a required deps_type or deps_schema and no deps is refused
+at launch. For that session only, Pax loads no plugins (no built-in
+Coder/ask_user, user, or project plugins) and /plugins reports them off. The
+agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL overrides it
+(saved/project models do not). Code mode starts off until /set run.code_mode
+true. -p, --resume, and --worktree work as usual; --agent cannot combine with
+the config or plugins subcommands. Use a launcher to pass plugins or
+builtin_plugins. The agent works in its own workspace only, such as
+LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
