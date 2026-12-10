@@ -863,7 +863,7 @@ def test_eval_mark_failure_leaves_the_report_to_the_terminal_summary(pytester: p
         )
     )
 
-    result = _run(pytester)
+    result = _run(pytester, '-rN')
 
     result.assert_outcomes(failed=1)
     # The report table is shown once, in the summary, rather than in the failure message as well.
@@ -881,7 +881,8 @@ def test_eval_mark_failure_shows_the_report_when_the_summary_is_off(pytester: py
         )
     )
 
-    result = _run(pytester, '--pydantic-evals-report=none')
+    # `-rN` leaves out the short test summary, which repeats the whole failure message on CI.
+    result = _run(pytester, '--pydantic-evals-report=none', '-rN')
 
     result.assert_outcomes(failed=1)
     assert 'Pydantic Evals' not in result.stdout.str()
