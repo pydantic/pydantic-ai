@@ -947,6 +947,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 resumable=sub_agent.resumable,
                 working_directory=directory,
                 in_flight=in_flight,
+                task_authority=sub_agent.task_authority,
             )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is None:
@@ -1205,6 +1206,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     resumable=resumable,
                     working_directory=directory,
                     in_flight=in_flight,
+                    task_authority=task_authority,
                 )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
@@ -1407,16 +1409,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'Task {task_id} runs in a durable unit of its own, which messages cannot reach.')
         if record.status != 'running':
             return await self._resume_by_message(ctx, record, message)
-        remote = self._remote.get(record.agent_name)
-        # The delegate's own setting, never the start event's: a listener may have raised that for its prompt alone.
-        authority = (remote or self._resolve_agent(ctx, record.agent_name)).task_authority
+        # The delegate's own setting when the task started, never the start event's: a listener may have raised
+        # that for its prompt alone. Read from the record, as a later run may not know a created delegate.
         steered = TaskSteeredEvent(
-            task_id=task_id, agent_name=record.agent_name, message=message, task_authority=authority
+            task_id=task_id, agent_name=record.agent_name, message=message, task_authority=record.task_authority
         )
         event = await self._announce(ctx, owner, record, steered)
         if event.vetoed:
             return _vetoed_reply('The message was not sent', event)
-        if remote is not None:
+        if record.agent_name in self._remote:
             assert self._transport is not None
             await self._transport.send(event)
         elif not owner.steer(task_id, task_message(event.message, event.task_authority)):

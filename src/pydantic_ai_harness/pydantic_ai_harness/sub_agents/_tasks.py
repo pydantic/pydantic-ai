@@ -48,6 +48,7 @@ from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, m
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
+from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
 if TYPE_CHECKING:
     from pydantic_ai_harness.sub_agents._toolset import SubAgent
@@ -140,6 +141,11 @@ class DelegationTask:
     background: bool = False
     backgroundable: bool = True
     resumable: bool = True
+    task_authority: TaskAuthority = 'none'
+    """The delegate's `task_authority` when this generation started, which messages steering the task carry.
+
+    Read from the record so a later run that doesn't know the delegate, such as one after the run that created it,
+    can still steer the task. `'none'` in a task saved by an older version."""
     user_stopped: bool = False
     status: TaskStatus = 'running'
     outcome: DelegationOutcome | None = None
@@ -851,6 +857,7 @@ class DelegationTasks:
         resumable: bool = True,
         working_directory: str | None = None,
         in_flight: InFlightRegistry | None = None,
+        task_authority: TaskAuthority = 'none',
     ) -> str:
         """Start or resume a child; foreground waiting can be released by `background`.
 
@@ -858,7 +865,8 @@ class DelegationTasks:
         is off or its agent is one of `one_shot`. `in_flight`, the delegating run's registry, tracks the
         child while it works: the run waits for it before ending, unless it's a top-level run of the
         application that bound this owner, which only lists it. While the child waits for an answer, the
-        run only lists it too, so it doesn't wait for a question it may not answer.
+        run only lists it too, so it doesn't wait for a question it may not answer. `task_authority`, the
+        delegate's, is recorded on the child as what messages steering it carry.
         """
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
@@ -875,6 +883,7 @@ class DelegationTasks:
             task_id=task_id,
             resumable=resumable,
             working_directory=working_directory,
+            task_authority=task_authority,
         )
         # Persist acceptance before scheduling: cancellation here cannot leave an orphan worker.
         try:
@@ -1046,6 +1055,7 @@ class DelegationTasks:
         task_id: str | None,
         resumable: bool,
         working_directory: str | None,
+        task_authority: TaskAuthority,
     ) -> DelegationTask:
         """The record a delegation runs as: the resumed child reset for its next generation, or a new child."""
         parent_id = _CHILD.get()
@@ -1066,6 +1076,7 @@ class DelegationTasks:
             record.run_id = uuid4().hex
             record.parent_id = parent_id
             record.backgroundable = backgroundable
+            record.task_authority = task_authority
             return record
         record = DelegationTask(
             id=task_id or uuid4().hex,
@@ -1078,6 +1089,7 @@ class DelegationTasks:
             background=background,
             resumable=resumable and agent_name not in self.one_shot,
             backgroundable=backgroundable,
+            task_authority=task_authority,
         )
         self.records[record.id] = record
         return record

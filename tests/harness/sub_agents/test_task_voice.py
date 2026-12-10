@@ -500,6 +500,56 @@ class TestSubAgentsTaskAuthorityUser:
             'operator': ([('user', TASK)], f'{CREATED_INSTRUCTIONS}\n\n{AGENT_TASK_INSTRUCTIONS}'),
         }
 
+    async def test_a_task_outliving_the_run_that_created_its_agent_is_steered_with_its_authority(self) -> None:
+        """A later run in the conversation, which doesn't know the created agent, steers its task as it started."""
+        gate = Gate()
+        seen: list[list[ModelMessage]] = []
+
+        def after_pause(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('steered result')
+
+        def factory(spec: DynamicAgentSpec) -> Agent[object, str]:
+            return Agent(scripted(call('pause'), after_pause), deps_type=object, tools=[gate.pause])
+
+        owner = DelegationTasks()
+
+        def steer(messages: list[ModelMessage]) -> ModelResponse:
+            (record,) = owner.records.values()
+            return call('message_task', task_id=record.id, message='Hurry.')
+
+        replies: list[str] = []
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            replies.append(tool_returns(messages)[-1])
+            gate.opened.set()
+            return text('done')
+
+        parent = Agent(
+            scripted(
+                call('create_agent', name='cleaner', description='Cleans up CRM records.', instructions='Clean.'),
+                call('delegate_task', agent_name='cleaner', task=TASK, background=True),
+                text('Started.'),
+            ),
+            capabilities=[
+                SubAgents[object](
+                    dynamic_agents=DynamicAgents[object](factory=factory, task_authority='user'),
+                    agent_folders=None,
+                    task_control=TaskControl(),
+                )
+            ],
+        )
+        with anyio.fail_after(WAIT):
+            async with owner.opened():
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                    (record,) = owner.records.values()
+                    assert record.status == 'running'
+                    await parent.run('Next.', conversation_id='session', model=scripted(steer, release))
+                    await owner.wait_children(None)
+        assert replies == [f'Message sent to task {record.id}.']
+        assert ('user', 'Hurry.') in rendered(seen[-1])
+
     def test_an_invalid_task_authority_is_rejected_where_it_is_set(self) -> None:
         """A typo fails closed, naming the levels, instead of reading as the user's voice."""
         child = Agent(TestModel(), name='child')
