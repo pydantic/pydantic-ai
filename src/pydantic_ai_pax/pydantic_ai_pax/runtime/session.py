@@ -86,7 +86,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, trust_scope
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -285,7 +285,7 @@ def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool
     return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
-def _supplies_workspace(
+def supplies_workspace(
     plugins: Sequence[AgentCapability[DepsT]],
     *,
     include_dynamic: bool = True,
@@ -426,7 +426,7 @@ def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Seque
     True when Pax attaches the directory and nothing wraps it, and when only a capability function might
     supply the workspace instead, since what it supplies is known only once the run starts.
     """
-    return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
+    return not supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
         configured
     )
 
@@ -781,7 +781,7 @@ def local_workspace(
     the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
     the local one defers to it.
     """
-    if _supplies_workspace(configured, include_dynamic=False, messages=messages):
+    if supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
     local, fallback_type = (
         (LocalWorkspace[DepsT], _LocalFallback[DepsT])
@@ -795,7 +795,7 @@ def local_workspace(
             capability = wrapper(capability)
         return capability
 
-    if _supplies_workspace(configured):
+    if supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
         fallback = wrapped(
             fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
@@ -891,15 +891,15 @@ def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | Non
     return response.workspace_ref if response is not None else None
 
 
-def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
-    """Whether the history's latest response names a local directory other than `workspace`.
+def _stale_local_workspace(messages: Sequence[ModelMessage], roots: set[str]) -> bool:
+    """Whether the history's latest response names a local directory that isn't one of `roots`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
     ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
-    return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
+    return ref is not None and ref.provider == local and ref.id not in roots
 
 
 def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[int], None]) -> None:
@@ -985,7 +985,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.agent_folder: Path | None = None
-        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to."""
+        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
+
+        Set, Pax adds no workspace of its own: the agent's runs use only the one it supplies.
+        """
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -1784,7 +1787,9 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
+        With `agent_folder` set (`--agent`), it adds none and returns `False`, but still sets the run's
+        `folder_authority`. It reads `trust` once, for that workspace and for the run's `folder_authority`, inside
+        `_folder_authority`.
         """
         configured = self.configured_capabilities
         authority = self._authority()
@@ -1804,6 +1809,8 @@ class Session(Generic[DepsT, OutputT]):
             trust=self.trust or self.folder_trust,
             resolve_trust=self.resolve_trust,
         )
+        if self.agent_folder is not None:
+            return False
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
@@ -1832,10 +1839,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
-        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
-        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
-        would make core flatten its overrides (#16708).
+        The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
+        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
+        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
+        appending the fallback would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -1847,7 +1854,12 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
-        if await self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
+        roots: set[str] | None = None
+        if await self._add_local_workspace(capabilities):
+            roots = {self.workspace}
+        elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
+            roots = local_workspace_roots(self.configured_capabilities)
+        if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
