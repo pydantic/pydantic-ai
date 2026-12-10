@@ -555,14 +555,16 @@ if the head changes, capture the new SHA and restart the loop.
      Its verdict is a commit status on the PR head, not a check run: the `CI` run and
      `commits/<sha>/check-runs` both miss it. Read it with
      `gh api repos/pydantic/pydantic-ai/commits/<sha>/status --jq '.statuses[] | select(.context == "PR Review Checks")'`.
-     No status yet, or `pending`, means the review has not finished; wait for `success` or `failure`.
+     No status yet, or `pending`, means the review has not finished. Any findings it posts later still need
+     answers, but don't hold the merge for it: it can be down for days.
      When the status reads "Awaiting maintainer", the author lacks write access.
      Ask a maintainer to apply `trusted:ci-run`; the label also covers later pushes and starts the PR Bots labels.
      It does nothing on a PR whose author has write access.
      A fork PR gets no `PR Review Checks` status: recreate it as a same-repository PR.
      A Dependabot push gets none either: a maintainer removes and reapplies `trusted:ci-run`.
      A `failure` blocks nothing by itself: what blocks is a finding you have not answered.
-     A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once, then escalate.
+     A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once; if it fails the same way, report it as
+     reviewer infrastructure and don't hold the merge for it.
      A rerun keeps the original run's `pr-review-checks.yml`, including the secrets its steps receive, but checks out its scripts from current `main`. When a fix to that workflow file has merged since, push a new head instead.
      When the run posted findings, its `target_url` links that review. Triage the findings in step 4.
    - **`Gate: review findings dispositioned`:** required for every PR. Read it like `PR Review Checks`: it is a commit status on the PR head.

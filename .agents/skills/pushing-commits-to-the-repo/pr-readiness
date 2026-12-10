@@ -23,7 +23,9 @@ The verdict follows the merge bar in `SKILL.md`, and this is the one list of wha
 - no reviewer whose latest decision is CHANGES_REQUESTED: a human's blocks until their later approval, a bot's
   until it is dismissed with `dismiss-addressed-bot-review` or the same reviewer approves later. douwebot,
   `CI Review` and `PR Review Checks` all post as `github-actions`, so each counts as its own reviewer;
-- every review body and top-level comment with content has been read and acknowledged with `ack`.
+- every review body and top-level comment with content has been read and acknowledged with `ack`, except those
+  by the account running it: an agent that posts as a maintainer never sees that maintainer's own comments
+  listed, so read the PR's conversation for instructions they wrote by hand.
 
 Acknowledgements are local, in `$XDG_STATE_HOME/pr-readiness/` (default `~/.local/state`), keyed by
 repository, PR and review or comment id. They record that the owner read and handled a finding;
@@ -467,7 +469,8 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
         else:
             block('human_changes', f'{author} requests changes', review['url'])
 
-    # Your own replies are not findings for you to read.
+    # The running account's own bodies are skipped: its replies aren't findings. When an agent posts as a
+    # maintainer, that also hides the maintainer's handwritten comments (see the docstring).
     own = {snap['viewer']}
     readable = [('review_body', review) for review in snap['reviews']] + [
         ('top_level', comment) for comment in snap['comments']
