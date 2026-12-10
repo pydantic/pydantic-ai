@@ -34,7 +34,12 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, Transcript, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, runs_unwrapped, shell_line_workspace
+from pydantic_ai_pax.runtime.session import (
+    ConversationWorkspace,
+    agent_workspaces,
+    runs_unwrapped,
+    shell_line_workspace,
+)
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.rendering.status import Status
 
@@ -47,6 +52,12 @@ shift
 exec "$@"
 """
 """Records its arguments, one per line, then runs the command after `--` as the wrapper would."""
+
+IN_SANDBOX = [
+    ModelRequest(parts=[UserPromptPart('go')]),
+    ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='e2b', id='sbx-1')),
+]
+"""A conversation `/sandbox` moved into a hosted sandbox."""
 
 
 @pytest.fixture
@@ -210,6 +221,9 @@ def test_the_footer_of_an_agent_from_pax_agent(
     own = LocalWorkspace[None](folder if at_folder else tmp_path)
     plugins = load(folder, {'bubblewrap': on}).capabilities
     assert runs_unwrapped([own, *plugins], [], agent_folder=folder) is unwrapped
+    # Commands run in the hosted sandbox, whatever the agent's own workspace.
+    assert not runs_unwrapped([own, *plugins], IN_SANDBOX, agent_folder=folder)
+    assert agent_workspaces([own, *plugins], folder, IN_SANDBOX) == []
     # An agent with no workspace runs no commands, and one that sandboxes its own, grouped or not, runs sandboxed.
     assert not runs_unwrapped(plugins, [], agent_folder=folder)
     for sandboxed in (BubblewrappedWorkspace[None](own), BubblewrappedWorkspace[None](CombinedCapability([own]))):
@@ -460,11 +474,7 @@ def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path
 
     assert footer(load(folder)) == 'auto mode (no sandbox)'
     assert footer(load(folder, {'bubblewrap': True})) == 'auto mode'
-    in_sandbox = [
-        ModelRequest(parts=[UserPromptPart('go')]),
-        ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='e2b', id='sbx-1')),
-    ]
-    assert footer(load(folder), in_sandbox) == 'auto mode'
+    assert footer(load(folder), IN_SANDBOX) == 'auto mode'
 
 
 def test_the_footer_label() -> None:

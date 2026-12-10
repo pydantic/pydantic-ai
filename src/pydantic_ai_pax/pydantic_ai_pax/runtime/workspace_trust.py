@@ -60,6 +60,15 @@ def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Pat
     return session_folder if agent_folder is None else agent_folder
 
 
+def registered_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
+    """What a run with `capabilities` registers: the leaves `apply` visits, in order; capability functions add none."""
+    registered: list[AbstractCapability[DepsT]] = []
+    for capability in capabilities:
+        if isinstance(capability, AbstractCapability):
+            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    return registered
+
+
 def registered_local_workspaces(
     capabilities: Sequence[AgentCapability[DepsT]],
 ) -> list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]]:
@@ -67,12 +76,8 @@ def registered_local_workspaces(
 
     Read through plain wrappers: the last one per `id`, as in core.
     """
-    registered: list[AbstractCapability[DepsT]] = []
-    for capability in capabilities:
-        if isinstance(capability, AbstractCapability):
-            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
     found: dict[object, tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]] = {}
-    for outer in registered:
+    for outer in registered_capabilities(capabilities):
         inner = outer
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped

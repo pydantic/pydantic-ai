@@ -86,7 +86,12 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, registered_local_workspaces
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    local_workspace_roots,
+    registered_capabilities,
+    registered_local_workspaces,
+)
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -352,15 +357,16 @@ def shell_line_workspace(
 
 def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
     """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
-    leaves: list[AbstractCapability[DepsT]] = []
-    for plugin in plugins:
-        if isinstance(plugin, AbstractCapability):
-            cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
     return [
         supplier
-        for leaf in leaves
+        for leaf in registered_capabilities(plugins)
         if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
     ]
+
+
+def _conversation_supplies(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a `ConversationWorkspace` supplies the workspace of a run continuing `messages`."""
+    return any(supplier.supplies(messages) for supplier in _conversation_workspaces(configured))
 
 
 def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['LocalWrapper[DepsT]']:
@@ -379,6 +385,8 @@ def runs_unwrapped(
     leaves bare too.
     """
     if agent_folder is not None:
+        if _conversation_supplies(configured, messages):
+            return False
         at_folder = _workspaces_at(configured, agent_folder) if _local_wrappers(configured) else []
         wrapped = {id(workspace) for workspace in at_folder}
         return any(id(workspace) not in wrapped for workspace in _bare_local_workspaces(configured))
@@ -755,12 +763,17 @@ def local_workspace(
     return _wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority), wrappers)
 
 
-def agent_workspaces(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[AbstractCapability[DepsT]]:
+def agent_workspaces(
+    configured: Sequence[AgentCapability[DepsT]], folder: Path, messages: Sequence[ModelMessage] = ()
+) -> list[AbstractCapability[DepsT]]:
     """The agent's `LocalWorkspace`s rooted at `folder`, in what each `ConversationWorkspace.local_wrapper` wraps them in.
 
     Added to an `--agent` run, each replaces the agent's own under its `id`, so `/sandbox bubblewrap` wraps the
-    workspace at the folder Pax imported the agent from, as Pax's own was. Empty when nothing wraps it.
+    workspace at the folder Pax imported the agent from, as Pax's own was. Empty when nothing wraps it, or when a
+    `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
     """
+    if _conversation_supplies(configured, messages):
+        return []
     if not (wrappers := _local_wrappers(configured)):
         return []
     return [_wrapped(capability, wrappers) for capability in _workspaces_at(configured, folder)]
@@ -777,23 +790,17 @@ def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -
         for workspace in _bare_local_workspaces(configured)
         if workspace.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
     ]
-    providers = (c for c in _registered(configured) if type(c).get_workspace is not AbstractCapability.get_workspace)
+    providers = (
+        c for c in registered_capabilities(configured) if type(c).get_workspace is not AbstractCapability.get_workspace
+    )
     first = next(providers, None)
     return at_folder if any(first is workspace for workspace in at_folder) else []
-
-
-def _registered(configured: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
-    registered: list[AbstractCapability[DepsT]] = []
-    for capability in configured:
-        if isinstance(capability, AbstractCapability):
-            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    return registered
 
 
 def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
     """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
     enclosed: set[int] = set()
-    for capability in _registered(configured):
+    for capability in registered_capabilities(configured):
         if isinstance(capability, WrapperCapability):
             capability.wrapped.apply(lambda inner: enclosed.add(id(inner)))
     return [
@@ -1805,7 +1812,7 @@ class Session(Generic[DepsT, OutputT]):
         )
         set_folder_authority(self.workspace, authority, path_authority)
         if self.agent_folder is not None:
-            capabilities.extend(agent_workspaces(configured, self.agent_folder))
+            capabilities.extend(agent_workspaces(configured, self.agent_folder, self._messages))
             return False
         local = local_workspace(
             configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
