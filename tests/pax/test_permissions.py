@@ -31,6 +31,7 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
 from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
@@ -848,3 +849,80 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+@pytest.mark.parametrize(
+    ('command', 'expects_ask', 'expects_run'),
+    [
+        pytest.param('echo safe-marker', False, True, id='allowed-command'),
+        pytest.param('echo forbidden-marker', False, False, id='blocked-by-guardrail'),
+        pytest.param(
+            'git push --force origin main # forbidden-marker',
+            True,
+            False,
+            id='blocked-after-permissions-approval',
+        ),
+    ],
+)
+async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
+    tmp_path: Path, command: str, expects_ask: bool, expects_run: bool
+) -> None:
+    """A `ToolGuardrail(tools=['shell'])` plugin binds to the stock `Coder` agent and still runs after `/permissions auto` approval."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'shell_gate.py').write_text(
+        'from collections.abc import Sequence\n'
+        'from pydantic_ai.capabilities import AgentCapability\n'
+        'from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'def gate(call: ToolCallInfo) -> GuardrailResult:\n'
+        "    if 'forbidden-marker' in str(call.args.get('command', '')):\n"
+        "        return GuardrailResult.block('Blocked by shell_gate.')\n"
+        '    return GuardrailResult.allow()\n'
+        'class ShellGate(Plugin):\n'
+        '    def get_capabilities(self) -> Sequence[AgentCapability[None]]:\n'
+        "        return (ToolGuardrail(guard=gate, tools=['shell']),)\n"
+    )
+    asked: list[PermissionRequest] = []
+    returns: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            returns.append(str(returned[0].content))
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': command})])
+
+    coder_only = tuple(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
+    shell = create_shell(
+        create_stock_agent(streamed(respond)),
+        deps=None,
+        plugins=(approval_handler(recording_approver(asked)),),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=200),
+        settings=Settings(model=None, code_mode=False),
+        store=None,
+        builtin_plugins=coder_only,
+        project=ProjectSettings(),
+        headless=True,
+        workspace=workspace,
+        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        signals=False,
+    )
+    try:
+        await shell.loader.load_all()
+        shell.send_input('run command')
+        shell.send_input('/exit')
+        assert await shell.run() == 'exit'
+    finally:
+        await shell.close('exit')
+
+    assert [req.subject for req in asked] == ([command] if expects_ask else [])
+    assert len(returns) == 1
+    if expects_run:
+        assert 'safe-marker' in returns[0]
+    else:
+        assert returns[0] == 'Blocked by shell_gate.'

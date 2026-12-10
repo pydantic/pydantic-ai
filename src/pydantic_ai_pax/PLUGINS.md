@@ -1412,6 +1412,48 @@ the capability in `get_capabilities`. Pax does not install the capability's
 optional dependencies. Avoid enabling overlapping tool providers together, such
 as `filesystem` or `shell` alongside `coder`.
 
+#### Custom tool guardrails
+
+To apply a custom Python policy to Pax's stock `Coder` agent alongside
+[`/permissions`](docs/reference.md#permissions), return a harness
+`ToolGuardrail` from a small plugin module and target the stock shell tool name
+`shell` (not `run_command` or `run_shell`):
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
+
+from pydantic_ai_pax.plugins import Plugin
+
+
+def block_force_push(call: ToolCallInfo) -> GuardrailResult:
+    command = str(call.args.get('command', ''))
+    if 'git push' in command and '--force' in command:
+        return GuardrailResult.block('Force push blocked by shell_gate.')
+    return GuardrailResult.allow()
+
+
+class ShellGate(Plugin):
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return (ToolGuardrail(guard=block_force_push, tools=['shell']),)
+```
+
+Register an importable module with `/plugins add` (or drop the file into
+`~/.config/pydantic-ai-pax/plugins/`):
+
+```text
+/plugins add shell_gate my_package.shell_gate:ShellGate
+```
+
+Loaded plugin capabilities bind onto the stock agent on the next prompt,
+including `self` delegations, and `ToolGuardrail` still runs even after a
+`/permissions` prompt is approved. When your policy is already an external CLI
+program, use a [`before_tool` hook](#lifecycle-hooks-commands-from-settings) in
+settings instead of wrapping a subprocess in Python: exit code `2` blocks the
+call and sends stderr back to the model.
+
 Earlier releases listed every harness capability here, disabled. If you enabled
 one of those, it was saved as your own declaration, so it keeps loading and now
 shows as a saved plugin; `/plugins remove NAME` forgets it. The exception is a
@@ -2337,7 +2379,7 @@ and the products checklist open as dialogs in the page.
 | Read-only tools | `read_only` | `true` | keep only the tools Google marks as read-only |
 | Server instructions | `include_instructions` | `true` | pass the Google servers' own instructions to the agent |
 
-Pax runs tools without asking first, so `read_only` defaults to `true`. Set it to
+Pax runs MCP tools without asking first, so `read_only` defaults to `true`. Set it to
 `false` to also get the tools that send, change, and delete.
 
 **The token.** It lives in the [saved API keys](#saved-api-keys) store, never in
