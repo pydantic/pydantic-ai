@@ -1740,10 +1740,22 @@ class TestCDPBrowserProfile:
                 release.set()
         assert len(chrome.launches) == 2
 
-    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """Its peers cannot use a Chrome that has exited, so its close returns without them."""
         profile = tmp_path / 'shared'
-        peer_attached, release, closed = anyio.Event(), anyio.Event(), anyio.Event()
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        waiting, closed = anyio.Event(), anyio.Event()
+        wait_for_peers = client_module._wait_for_peers  # pyright: ignore[reportPrivateUsage]
+
+        async def wait_for_peers_seen(
+            lock: anyio.Condition, launch: client_module.ProfileLaunch, client: client_module.CDPClient
+        ) -> None:
+            waiting.set()  # the test resumes only once the real wait blocks
+            await wait_for_peers(lock, launch, client)
+
+        monkeypatch.setattr(client_module, '_wait_for_peers', wait_for_peers_seen)
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1752,15 +1764,16 @@ class TestCDPBrowserProfile:
 
         async def launch() -> None:
             async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
                 await peer_attached.wait()
             closed.set()
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await waiting.wait()
                 assert not closed.is_set()
                 await chrome.connections[0].close()
                 try:
