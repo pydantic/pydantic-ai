@@ -589,6 +589,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _answered_by: str | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
+    approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -848,6 +855,26 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `capabilities` registry this reads does not cross that boundary.
         """
         return {id for id, cap in self.capabilities.items() if cap.defer_loading is True}
+
+    @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call being run, or `{}` when the message history doesn't identify that call."""
+        try:
+            history = self.messages
+        except UserError:  # A durable unit's context may carry no history.
+            history = []
+        # The call is in the latest response with its ID, as an ID may repeat across responses. If that response
+        # repeats it too, the call can't be told apart.
+        calls = next(
+            (
+                matches
+                for message in reversed(history)
+                if isinstance(message, _messages.ModelResponse)
+                and (matches := [part for part in message.tool_calls if part.tool_call_id == self.tool_call_id])
+            ),
+            list[_messages.ToolCallPart](),
+        )
+        return calls[0].args_as_dict() if len(calls) == 1 else {}
 
     @property
     def available_tool_names(self) -> set[str]:
