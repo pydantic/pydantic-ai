@@ -17,6 +17,10 @@ class TextPart(TypedDict):
     # Not (currently?) part of the spec: `False` on a request-scoped system prompt an earlier request was
     # sent with, which the model doesn't see on this one
     visible: NotRequired[bool]
+    # Not (currently?) part of the spec: set on text that records a state change the model doesn't see as written.
+    # Its value is the recording part's `part_kind` (e.g. `'model-settings-delta'`), so a viewer can show it as an
+    # event rather than a message.
+    kind: NotRequired[Literal['model-settings-delta', 'capability-load-delta', 'tool-availability-delta']]
 
 
 def text_part(content: str, *, include_content: bool) -> TextPart:
