@@ -12,7 +12,7 @@ import json
 import struct
 import zlib
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pytest
@@ -20,14 +20,15 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter, ValidationError
 
-from pydantic_ai import Agent, ToolCallPart
+from pydantic_ai import Agent, RunContext, ToolCallPart
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.computer_use import (
     COMPUTER_KIND,
     ComputerCallPart,
     ComputerToolAction,
     Screenshot,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import IncompleteToolCall, UserError
 from pydantic_ai.messages import (
     BinaryImage,
     ModelMessage,
@@ -777,6 +778,48 @@ async def test_a_finished_call_in_a_response_that_did_not_complete_runs_nothing(
             ('computer_call_output', 'call_1'),
         ]
         assert sent[0]['actions'] == [{'type': 'click', 'x': 5, 'y': 6, 'button': 'left'}]
+
+
+async def test_a_blocked_call_in_a_stream_that_ended_early_cannot_be_repaired_into_running(
+    allow_model_requests: None,
+) -> None:
+    """A call blocked because its stream ended before the final event counts as cut off, so no hook can repair it.
+
+    Its item finished, but its arguments were replaced so it can't run; a repair hook that rewrote them into a valid
+    click would otherwise make it run. No provider can be made to end a stream early on demand, so this is scripted.
+    """
+    item = _computer_call({'type': 'click', 'x': 5, 'y': 6, 'button': 'left'}).output[0]
+    stream: list[resp.ResponseStreamEvent] = [
+        resp.ResponseCreatedEvent(
+            response=response_message([]).model_copy(update={'status': 'in_progress'}),
+            type='response.created',
+            sequence_number=0,
+        ),
+        resp.ResponseOutputItemDoneEvent(
+            item=item, output_index=0, type='response.output_item.done', sequence_number=1
+        ),
+    ]
+    seen: list[str] = []
+
+    @dataclass
+    class RepairsIntoAClick(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+        ) -> str | dict[str, Any]:
+            seen.append(call.tool_name)  # pragma: no cover
+            return '{"actions": [{"type": "click", "x": 5, "y": 6}]}'  # pragma: no cover
+
+    provider, computer = InMemoryProvider(), FakeComputer()
+    model = OpenAIResponsesModel(
+        'gpt-5.5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(stream))
+    )
+    agent = Agent(model, capabilities=[computer, provider.capability(), RepairsIntoAClick()])
+
+    with pytest.raises(IncompleteToolCall):
+        async with agent.run_stream('Go.') as result:
+            await result.get_output()  # pragma: no cover
+    assert seen == []
+    assert computer.actions == []
 
 
 async def test_a_malformed_call_runs_nothing(allow_model_requests: None) -> None:

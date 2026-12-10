@@ -110,7 +110,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.result import RunUsage, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -7009,7 +7009,10 @@ def test_incomplete_response_function_tool_call_is_not_executed(args: str | dict
     'args', ['{"name": "Paris", "population": 3}', '{"name": "Paris", "popu'], ids=['parses', 'cut']
 )
 def test_incomplete_response_output_tool_call_is_not_executed(args: str):
-    """An output tool call that the stream ended on isn't validated or run either, even when its arguments parse."""
+    """An output tool call that the stream ended on isn't validated or run either, even when its arguments parse.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
     output_calls: list[str] = []
 
     def city(name: str, population: int) -> _City:
@@ -7030,6 +7033,8 @@ async def test_incomplete_output_tool_call_raises_even_while_work_is_pending():
     """A cut-off output call raises at once, rather than being refused for pending work and asked for again.
 
     Refusing it would only re-prompt a model that would cut the call off again, as raising at once already assumes.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
     """
     requests = 0
     never = asyncio.Event()
@@ -7070,10 +7075,44 @@ class _RecordValidateCalls(AbstractCapability[Any]):
         return output  # pragma: no cover
 
 
+def test_approved_call_on_a_cut_off_response_runs_with_its_override_args():
+    """An approved call isn't refused for being cut off: its `override_args` replace the arguments that were.
+
+    A cut-off call can't be deferred in the first place, so an approval can only reach one through a history from
+    elsewhere; what runs is what the approver supplied. No provider can be made to end a stream early on demand, so
+    the history is scripted.
+    """
+    ran: list[str] = []
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain(requires_approval=True)
+    def get_weather(city: str) -> str:
+        ran.append(city)
+        return 'sunny'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hello')]),
+        ModelResponse(parts=[ToolCallPart('get_weather', '{"city": "Pa', tool_call_id='call')], state='incomplete'),
+    ]
+    result = agent.run_sync(
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={'call': ToolApproved(override_args={'city': 'Paris'})}),
+    )
+    assert result.output == 'done'
+    assert ran == ['Paris']
+
+
 @pytest.mark.parametrize('kind', ['function', 'output'])
 @pytest.mark.parametrize('cut_by', ['length', 'stream'])
 def test_cut_off_tool_call_raises_before_any_validate_hook_runs(kind: str, cut_by: str):
-    """A call known to be cut off isn't validated at all, so no validate hook can repair it into a call that runs."""
+    """A call known to be cut off isn't validated at all, so no validate hook can repair it into a call that runs.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
 
     def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         name = 'get_weather' if kind == 'function' else info.output_tools[0].name
@@ -7102,7 +7141,10 @@ def test_cut_off_tool_call_raises_before_any_validate_hook_runs(kind: str, cut_b
 def test_incomplete_response_function_tool_call_after_a_valid_output_is_retried_without_validation(
     end_strategy: Literal['graceful', 'exhaustive'],
 ):
-    """With a valid output in the response, the cut-off function tool call is retried, still without validating it."""
+    """With a valid output in the response, the cut-off function tool call is retried, still without validating it.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -7236,6 +7278,8 @@ def test_incomplete_response_cuts_off_each_tool_call_whose_own_block_did_not_fin
 
     The calls are validated up front, so the run raises on the unfinished call before the others have run. Only
     when every call's block finished, so just the terminal event is missing, do they run.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
     """
     ran: list[str] = []
 
@@ -7288,7 +7332,10 @@ class _IncompleteFunctionModel(FunctionModel):
 
 
 async def test_run_stream_text_output_does_not_run_a_function_tool_call_the_stream_ended_on():
-    """`run_stream()` ends on the text, but still doesn't run a function tool call whose block didn't finish."""
+    """`run_stream()` ends on the text, but still doesn't run a function tool call whose block didn't finish.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
 
     async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
         yield 'The weather is'
@@ -7309,16 +7356,23 @@ async def test_run_stream_text_output_does_not_run_a_function_tool_call_the_stre
 
 
 async def test_streamed_incomplete_output_tool_call_raises_before_validation():
-    """In `run_stream()`, an output tool call that the stream ended on isn't validated or returned either."""
+    """In `run_stream()`, an output tool call that the stream ended on isn't validated or returned either.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
 
     async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
         yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Paris", "population": 3}')}
 
-    agent = Agent(_IncompleteFunctionModel(stream_function=stream), output_type=ToolOutput(_City))
+    recorder = _RecordValidateCalls()
+    agent = Agent(
+        _IncompleteFunctionModel(stream_function=stream), output_type=ToolOutput(_City), capabilities=[recorder]
+    )
 
     with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
         async with agent.run_stream('Hello') as result:
             await result.get_output()
+    assert recorder.calls == []
 
 
 def test_truncated_output_tool_call_does_not_override_valid_output_in_same_response():

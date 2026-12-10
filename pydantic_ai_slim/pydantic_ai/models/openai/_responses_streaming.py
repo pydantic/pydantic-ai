@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from pydantic_core import to_json
 
 from ... import _utils, usage
+from ..._output import mark_tool_calls_finished
 from ..._utils import now_utc as _now_utc, number_to_datetime
 from ...exceptions import ModelConnectionError
 from ...messages import (
@@ -138,7 +139,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         if self._status not in (None, 'completed'):
             # OpenAI says not to run the actions of a response that didn't complete. A stream learns its status only
             # after sending its calls. Some compatible APIs send no status.
-            response.parts = block_computer_calls(response.parts, self.model_request_parameters)
+            parts = block_computer_calls(response.parts, self.model_request_parameters)
+            blocked = {new.tool_call_id for old, new in zip(response.parts, parts) if new is not old}
+            response.parts = parts
+            if blocked and response.state == 'incomplete':
+                # A blocked call's item may have finished, but it mustn't count as finished: its arguments aren't the
+                # call's, and a finished call's arguments can be repaired into ones that run.
+                finished = [i for i in self._parts_manager.finished_tool_call_ids() if i not in blocked]
+                response.metadata = mark_tool_calls_finished(response.metadata, finished)
         if self._is_websocket:
             response.provider_details = {**(response.provider_details or {}), 'transport': 'websocket'}
         return with_history_digest(response, self._history)
@@ -559,6 +567,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 tool_call_id=client_call_part.tool_call_id,
                 id=client_call_part.id,
                 provider_name=self.provider_name,
+                # Its arguments only come with `output_item.done`, which marks it finished.
+                finished=False,
             )
         call_part = map_tool_search_call(item, self.provider_name)
         if item.call_id is None:
@@ -923,6 +933,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 args=client_args_json,
                 tool_call_id=client_call_part.tool_call_id,
             )
+            self._parts_manager.mark_part_finished(item.id)
         else:
             call_part = map_tool_search_call(item, self.provider_name)
             yield from self._parts_manager.handle_tool_call_delta_events(

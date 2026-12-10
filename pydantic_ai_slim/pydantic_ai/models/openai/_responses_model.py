@@ -95,6 +95,7 @@ from ...messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
+    ModelResponseState,
     ModelSettingsDeltaPart,
     MultiModalContent,
     NativeToolCallPart,
@@ -354,6 +355,23 @@ def batch_module():
     from . import _batch
 
     return _batch
+
+
+def _blocked_parts_and_finished_record(
+    response: responses.Response,
+    items: list[ModelResponsePart],
+    model_request_parameters: ModelRequestParameters,
+    state: ModelResponseState,
+) -> tuple[list[ModelResponsePart], dict[str, Any] | None]:
+    """The parts with their computer calls blocked if the response didn't complete, and the record of finished calls."""
+    # OpenAI says not to run the actions of a response that didn't complete. Some compatible APIs send no status.
+    parts = items if response.status in (None, 'completed') else block_computer_calls(items, model_request_parameters)
+    if state != 'incomplete':
+        return parts, None
+    # A blocked call doesn't count as finished: its arguments aren't the call's, and a finished call's can be
+    # repaired into ones that run.
+    finished_ids = _finished_tool_call_ids(response, [part for part, item in zip(parts, items) if part is item])
+    return parts, mark_tool_calls_finished(None, finished_ids) if finished_ids else None
 
 
 def _finished_tool_call_ids(response: responses.Response, parts: list[ModelResponsePart]) -> list[str]:
@@ -1290,15 +1308,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_details.pop('finish_reason', None)
             provider_details['refusal'] = refusal_text
 
-        metadata: dict[str, Any] | None = None
-        if state == 'incomplete' and (finished_ids := _finished_tool_call_ids(response, items)):
-            metadata = mark_tool_calls_finished(None, finished_ids)
+        parts, metadata = _blocked_parts_and_finished_record(response, items, model_request_parameters, state)
 
         return ModelResponse(
-            # OpenAI says not to run the actions of a response that didn't complete. Some compatible APIs send no status.
-            parts=items
-            if response.status in (None, 'completed')
-            else block_computer_calls(items, model_request_parameters),
+            parts=parts,
             usage=self._map_usage(response),
             model_name=response.model,
             provider_response_id=response.id,

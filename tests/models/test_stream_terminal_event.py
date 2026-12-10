@@ -500,8 +500,54 @@ async def test_openai_responses_stream_ended_after_function_call_item_done(
             ),
         )
     ).encode()
+    message: dict[str, Any] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'status': 'completed',
+        'content': [{'type': 'output_text', 'text': 'sunny', 'annotations': []}],
+    }
+    answer = ''.join(
+        (
+            _sse(
+                'response.output_item.added',
+                {
+                    'type': 'response.output_item.added',
+                    'sequence_number': 0,
+                    'output_index': 0,
+                    'item': {**message, 'status': 'in_progress', 'content': []},
+                },
+            ),
+            _sse(
+                'response.output_text.delta',
+                {
+                    'type': 'response.output_text.delta',
+                    'sequence_number': 1,
+                    'item_id': 'msg_1',
+                    'output_index': 0,
+                    'content_index': 0,
+                    'delta': 'sunny',
+                    'logprobs': [],
+                },
+            ),
+            _sse(
+                'response.output_item.done',
+                {'type': 'response.output_item.done', 'sequence_number': 2, 'output_index': 0, 'item': message},
+            ),
+            _sse(
+                'response.completed',
+                {
+                    'type': 'response.completed',
+                    'sequence_number': 3,
+                    'response': _openai_response('completed', [message]),
+                },
+            ),
+        )
+    ).encode()
+    # The first request gets the stream that ends early; a request after the call ran gets a finished answer.
+    bodies = [body, answer]
     transport = httpx2.MockTransport(
-        lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+        lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=bodies.pop(0))
     )
     async with httpx2.AsyncClient(transport=transport) as http_client:
         model = _openai_responses(http_client)
@@ -516,16 +562,82 @@ async def test_openai_responses_stream_ended_after_function_call_item_done(
         assert response.state == 'incomplete'
         assert is_tool_call_cut_off(response) == (status == 'incomplete')
 
+        bodies.insert(0, body)
+        ran: list[str] = []
+        agent = Agent(model)
+
+        @agent.tool_plain
+        def lookup(city: str) -> str:
+            ran.append(city)
+            return 'sunny'
+
         if status == 'incomplete':
-            agent = Agent(model)
-
-            @agent.tool_plain
-            def lookup(city: str) -> str:
-                raise AssertionError('The cut-off call must not run')  # pragma: no cover
-
             with pytest.raises(IncompleteToolCall):
                 async with agent.run_stream('call a tool'):
                     pass  # pragma: no cover
+            assert ran == []
+        else:
+            async with agent.run_stream('call a tool') as result:
+                assert await result.get_output() == 'sunny'
+            assert ran == ['Paris']
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.parametrize('done', [False, True], ids=['added-only', 'done'])
+async def test_openai_responses_client_tool_search_call_finishes_only_at_its_done_event(
+    allow_model_requests: None, done: bool
+):
+    """A client-run tool search call gets its arguments from `output_item.done`, so until then it isn't finished.
+
+    A stream that ends in between leaves it cut off, rather than handing its missing arguments to validation.
+    No provider can be made to end a stream early on demand, so the stream is scripted.
+    """
+    item: dict[str, Any] = {
+        'id': 'ts_1',
+        'type': 'tool_search_call',
+        'execution': 'client',
+        'call_id': 'call_ts_1',
+        'arguments': {'queries': ['weather']},
+        'status': 'completed',
+    }
+    events = [
+        _sse(
+            'response.created',
+            {'type': 'response.created', 'sequence_number': 0, 'response': _openai_response('in_progress', [])},
+        ),
+        _sse(
+            'response.output_item.added',
+            {
+                'type': 'response.output_item.added',
+                'sequence_number': 1,
+                'output_index': 0,
+                'item': {**item, 'arguments': {}, 'status': 'in_progress'},
+            },
+        ),
+    ]
+    if done:
+        events.append(
+            _sse(
+                'response.output_item.done',
+                {'type': 'response.output_item.done', 'sequence_number': 2, 'output_index': 0, 'item': item},
+            )
+        )
+    transport = httpx2.MockTransport(
+        lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=''.join(events).encode())
+    )
+    async with httpx2.AsyncClient(transport=transport) as http_client:
+        async with _openai_responses(http_client).request_stream(
+            [ModelRequest(parts=[UserPromptPart(content='find a tool')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        ) as streamed:
+            _ = [event async for event in streamed]
+
+        response = streamed.get()
+
+    assert response.state == 'incomplete'
+    assert len(response.tool_calls) == 1
+    assert is_tool_call_cut_off(response) == (not done)
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')

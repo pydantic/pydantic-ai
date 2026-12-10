@@ -1406,7 +1406,11 @@ def test_apply_event_preserves_stream_part_indexes():
 
 
 def test_finished_tool_call_ids():
-    """A call is finished when it arrives whole or its block is marked as ended, and a later delta reopens it."""
+    """A call is finished when it arrives whole or its block is marked as ended, and a later delta reopens it.
+
+    A recorded stream can't isolate these edges: a call that has no name yet, a text part marked ended, and a delta
+    that reopens a block the provider already ended, which no provider does on demand.
+    """
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     assert manager.finished_tool_call_ids() == []
 
