@@ -196,7 +196,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   live, and the session Pax started with is closed for idleness like any other while
   hidden. Prompts queued for a session stay its own when the terminal shows another.
   `pax --web` keeps its terminal on the session it started with. With one live
-  session nothing changes, and the toolbar adds `N live` only for more.
+  session nothing changes, and the toolbar adds `N live` only for more (with `M waiting` when other live sessions wait on the user).
 - **Load runs `on_session_start` for that plugin; unload runs `on_session_end`.** A
   plugin cannot tell whether it was loaded at startup or later, and must not
   need to.
