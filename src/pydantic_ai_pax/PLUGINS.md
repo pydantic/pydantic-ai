@@ -2956,7 +2956,8 @@ confirmed issues.
 
 It starts disabled; `/plugins enable macroscope` turns it on for the next prompt.
 It needs the `macroscope` CLI installed and signed in in the workspace (`macroscope`
-once to complete setup); loading never installs the CLI or opens a sign-in flow,
+once to complete setup; the harness runs it through a POSIX `sh`, so the workspace needs
+one); loading never installs the CLI or opens a sign-in flow,
 and a missing or unsigned-in CLI surfaces harness `UserError` when the tool runs.
 Running a review uploads the current branch's diff to Macroscope's service.
 
