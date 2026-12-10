@@ -76,6 +76,9 @@ async def test_named_provider_resolves_with_its_own_environment(
     assert any(item.provider == provider for item in catalog())
     assert key_profiles.supports(provider, profile=None)
     assert {'base_url', 'api_key'} <= model_options(model=f'{provider}:vendor/model').keys()
+    assert {'openai_reasoning_effort', 'openai_text_verbosity', 'service_tier'} <= model_options(
+        model=f'{provider}:openai/gpt-6'
+    ).keys()
     check_installed(f'{provider}:vendor/model')
 
 
@@ -136,10 +139,14 @@ async def test_default_login_is_listed_and_can_sign_out(
 
 
 @pytest.mark.parametrize('provider', PROVIDERS)
-async def test_model_key_and_endpoint_overrides(provider: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize('profile', ['', '@work'])
+async def test_model_key_and_endpoint_overrides(
+    provider: str, profile: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(f'{provider.upper()}_API_KEY', 'environment-key')
     save_key(name='OVERRIDE', value='override-key')
     store = SettingsStore(tmp_path / 'settings.db')
-    name = f'{provider}@work:model'
+    name = f'{provider}{profile}:model'
     store.save_model_settings(name, {'api_key': 'OVERRIDE', 'base_url': 'https://private.example/v1'})
     model = await ModelResolver(console=Console(file=io.StringIO()), store=store).resolve(name)
     assert isinstance(model, OpenAIChatModel)
