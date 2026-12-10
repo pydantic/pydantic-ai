@@ -864,7 +864,8 @@ def agent_workspace(
         return None
     set_up: AbstractCapability[DepsT] = own
     if own.authority == 'operator':
-        paths = {**_absolute(path_authority, folder), **_absolute(own.path_authority, Path(own.working_dir))}
+        own_paths = _absolute(own.path_authority, Path(own.working_dir))
+        paths = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
         set_up = replace(own, authority=authority, path_authority=paths or None)
     for wrapper in _local_wrappers(configured):
         set_up = wrapper(set_up)
@@ -881,6 +882,16 @@ def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Au
         key = os.path.normpath(root / path)
         merged[key] = min(level, merged.get(key, level), key=_RANK.__getitem__)
     return merged
+
+
+def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -> dict[str, Authority]:
+    """`granted` with each level kept at most that of the longest entry of `limits` containing it."""
+    capped: dict[str, Authority] = {}
+    for path, level in granted.items():
+        if within := [limit for limit in limits if Path(path).is_relative_to(limit)]:
+            level = min(level, limits[max(within, key=len)], key=_RANK.__getitem__)
+        capped[path] = level
+    return capped
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:

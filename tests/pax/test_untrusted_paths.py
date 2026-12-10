@@ -23,7 +23,7 @@ from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace_path_authority
+from pydantic_ai_pax.runtime.session import agent_workspace, untrusted_paths_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -141,6 +141,21 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
         assert probe.seen['AGENTS.md'] == 'operator'
     finally:
         await shell.close('exit')
+
+
+def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> None:
+    """A file Pax grants inside a directory the agent lowered keeps the agent's level, not the longer match."""
+    own = LocalWorkspace[None](tmp_path, path_authority={'x': 'none', 'y': 'user'})
+    grants: dict[str, Authority] = {'x/AGENTS.md': 'operator', 'y/AGENTS.md': 'none', 'z/AGENTS.md': 'operator'}
+    set_up = agent_workspace([own], tmp_path, path_authority=grants)
+    assert isinstance(set_up, LocalWorkspace)
+    assert set_up.path_authority == {
+        str(tmp_path / 'x'): 'none',
+        str(tmp_path / 'y'): 'user',
+        str(tmp_path / 'x/AGENTS.md'): 'none',
+        str(tmp_path / 'y/AGENTS.md'): 'none',
+        str(tmp_path / 'z/AGENTS.md'): 'operator',
+    }
 
 
 async def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
