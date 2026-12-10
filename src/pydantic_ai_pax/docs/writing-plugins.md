@@ -822,7 +822,7 @@ def tags(options: Options) -> dict[str, list[str]]:
 
 class Fancy(Plugin[Options]):
     @classmethod
-    def from_host(cls, host):
+    def from_host(cls, host: PluginHost[None]) -> Self:
         return cls(host, host.settings(Options, requires=tags))
 ```
 
