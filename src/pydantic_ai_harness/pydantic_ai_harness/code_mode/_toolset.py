@@ -13,6 +13,7 @@ from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 
+import anyio
 from pydantic import TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
@@ -104,7 +105,7 @@ from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
 
-    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator
+    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator, SpeculativeCall
 
 # Deprecated: a positional `(name, args, kwargs)` OS callback. Pass Monty's keyword-only `OsHandler`
 # instead; this form is still accepted and will be removed in the next breaking release.
@@ -233,6 +234,14 @@ def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability
 def in_durable_execution(ctx: RunContext[object]) -> bool:
     """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
     return bool(_active_durability(ctx))
+
+
+def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
+    """Whether this code runs in a durable container the engine replays, where an elapsed-time limit could diverge.
+
+    Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
+    """
+    return any(capability.engine_spec.replays_orchestrator_code for capability in _active_durability(ctx))
 
 
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
@@ -882,6 +891,22 @@ class RunCodeExecution:
     # The digests of the typed file items tool results handed the sandbox: the session's record, which each
     # feed points this at, so a file kept in a variable can be returned by a later call.
     file_digests: set[str] = field(default_factory=set[str])
+    # Speculative launches dispatches took over, which the feed stops if it ends before they do.
+    claimed_launches: list[SpeculativeCall] = field(default_factory=list['SpeculativeCall'])
+
+    async def stop_claimed_launches(self) -> None:
+        """Cancel each claimed launch still running, for a dispatch that could not stop its own.
+
+        A cancelled dispatch stops its launch, but a task cancelled before its first step never runs its coroutine,
+        and the claim took the launch off every queue, so nothing else would before the run ends. The wait is
+        bounded: a launch gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
+        """
+        for launch in self.claimed_launches:
+            launch.work.cancel()
+        with anyio.CancelScope(shield=True):
+            for launch in self.claimed_launches:
+                await launch.work.wait()
+        self.claimed_launches.clear()
 
     @property
     def output_accepted(self) -> bool:
@@ -1678,6 +1703,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             if retry is None:
                 raise
             raise retry from exc
+        finally:
+            await execution.stop_claimed_launches()
         run_state.has_executed_feed = True
         return completed
 
@@ -1774,7 +1801,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # runs as an activity (see `_refuse_unbounded_snippets`), so only Temporal calls Monty through a portal.
         replays = in_temporal_workflow() or in_durable_task_orchestration()
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
+        limits = replay_safe_limits(configured, replayed=replays or _in_replayed_durable_code(ctx))
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=in_temporal_workflow()):
             # The type checker would reject the names the restored state defines.
@@ -1788,7 +1815,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             sequential_names=sequential_tools,
             global_sequential=global_sequential,
             # The configured limit, kept under durable execution too: Monty's elapsed-time
-            # check is dropped there for replay, but sleeps are charged what they request.
+            # check is dropped where the engine replays, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
             # Already converted in `__post_init__`; this narrows the field's type.
             os_handler=as_os_handler(self.os_access),
@@ -1928,6 +1955,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if speculation is not None:
             claimed = speculation.claim(execution.parent_tool_call_id, sandbox_name, kwargs)
             if claimed is not None:
+                execution.claimed_launches.append(claimed)
                 return speculation.adopt(ctx, execution, claimed, call_part)
         return self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
 

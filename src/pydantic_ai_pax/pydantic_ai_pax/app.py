@@ -27,7 +27,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings, load_projec
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
-from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
@@ -160,8 +160,9 @@ async def chat(
     `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
     session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
     `agent_folder` is where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root to; the
-    trust question is about that folder rather than the one `--worktree` or `--resume` moved to. `None` for the
-    stock agent and an agent you pass yourself.
+    trust question is about that folder rather than the one `--resume` moved to. Set, Pax adds no
+    workspace of its own, so an agent without one runs with none and gets no trust question. `None` for the stock
+    agent and an agent you pass yourself.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -623,8 +624,8 @@ def _report_own_plugins(loader: SessionPlugins[DepsT], console: Console) -> None
     for entry in loader.entries():
         if entry.loaded is None or entry.declaration.factory in shipped:
             continue
-        tools = entry.loaded.tool_names()
-        offers = f'tools {", ".join(tools)}' if tools else entry.loaded.summary()
+        tools = plugin_tool_names(entry.loaded)
+        offers = f'tools {", ".join(tools)}' if tools else plugin_summary(entry.loaded)
         console.print(f'Plugin {entry.name}: {offers}', style=theme.color(theme.INFO), markup=False, highlight=False)
 
 

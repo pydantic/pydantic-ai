@@ -5120,6 +5120,139 @@ async def test_chained_client_tool_search_result_needs_active_tool_search(allow_
     assert [item['type'] for item in request_kwargs['input']] == ['function_call_output']
 
 
+def _withheld_capability_agent(model: OpenAIResponsesModel) -> Agent[None, str]:
+    """An agent whose `get_weather` belongs to a `defer_loading` capability that is not loaded, so its schema is withheld."""
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        """Get the weather."""
+        return city
+
+    def get_time() -> str:  # pragma: no cover
+        """Get the time."""
+        return 'now'
+
+    # A second deferred tool, outside the capability, keeps tool search active on the request.
+    return Agent(
+        model,
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='weather', description='Weather tools.', toolsets=[toolset], defer_loading=True),
+            ToolSearch(strategy='keywords'),
+        ],
+        tools=[Tool[None](get_time, defer_loading=True)],
+    )
+
+
+async def test_openai_client_tool_search_output_omits_withheld_tool(allow_model_requests: None) -> None:
+    """A replayed client `tool_search_output` leaves out a tool whose schema this request withholds.
+
+    A unit test because the exact outgoing `tool_search_output` item pins that the definition stays out
+    more tightly than a recording, which would only add provider acceptance of `tools: []`.
+    """
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_done',
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    agent = _withheld_capability_agent(
+        OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    )
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a')]),
+        ModelRequest(
+            parts=[
+                ToolSearchReturnPart(content={'discovered_tools': [{'name': 'get_weather'}]}, tool_call_id='search-a')
+            ]
+        ),
+    ]
+
+    await agent.run('go', message_history=history)
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item for item in request_kwargs['input'] if item.get('type') == 'tool_search_output'] == snapshot(
+        [
+            {
+                'type': 'tool_search_output',
+                'execution': 'client',
+                'tools': [],
+                'call_id': 'search-a',
+                'status': 'completed',
+            }
+        ]
+    )
+
+
+async def test_openai_server_tool_search_output_omits_withheld_tool(allow_model_requests: None) -> None:
+    """A replayed server `tool_search_output` leaves out a tool whose schema this request withholds.
+
+    A unit test for the same reason as `test_openai_client_tool_search_output_omits_withheld_tool`.
+    """
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_done',
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    agent = _withheld_capability_agent(
+        OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    )
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    provider_name='openai',
+                    args={'queries': ['weather']},
+                    tool_call_id='search-a',
+                    id='tsc_1',
+                    provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                ),
+                NativeToolSearchReturnPart(
+                    provider_name='openai',
+                    content={'discovered_tools': [{'name': 'get_weather'}]},
+                    tool_call_id='search-a',
+                    provider_details={'id': 'tso_1', 'call_id': None, 'execution': 'server', 'status': 'completed'},
+                ),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    await agent.run('go', message_history=history)
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item for item in request_kwargs['input'] if item.get('type') == 'tool_search_output'] == snapshot(
+        [
+            {
+                'type': 'tool_search_output',
+                'execution': 'server',
+                'tools': [],
+                'call_id': None,
+                'status': 'completed',
+                'id': 'tso_1',
+            }
+        ]
+    )
+
+
 @pytest.mark.vcr
 async def test_anthropic_native_tool_search_streaming(allow_model_requests: None, anthropic_api_key: str) -> None:
     """End-to-end streaming against live Anthropic: native BM25 server-side tool search
