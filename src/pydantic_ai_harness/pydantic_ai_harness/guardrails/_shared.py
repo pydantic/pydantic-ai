@@ -19,7 +19,6 @@ from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
 from pydantic_core import core_schema
 from typing_extensions import TypeIs
 
-from pydantic_ai.capabilities import record_decision
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._callable import takes_context
@@ -440,17 +439,20 @@ def decision_attributes(
 ) -> dict[str, str | int]:
     """Attributes every guardrail span carries, regardless of content settings.
 
-    `guardrail.guard` is the deciding guard's qualified name, defined by code, never by its `repr`,
+    `pydantic_ai.guardrail.guard` is the deciding guard's qualified name, defined by code, never by its `repr`,
     which can show bound arguments such as keys. It is left out when `guard` is `None` (see `guard_at`).
-    `guardrail.position` is its index in the chain, left out when `position` is `None`.
+    `pydantic_ai.guardrail.position` is its index in the chain, left out when `position` is `None`.
     """
-    attributes: dict[str, str | int] = {'guardrail.direction': direction, 'guardrail.action': action}
+    attributes: dict[str, str | int] = {
+        'pydantic_ai.guardrail.direction': direction,
+        'pydantic_ai.guardrail.action': action,
+    }
     if guard is not None:
-        attributes['guardrail.guard'] = _guard_name(guard)
+        attributes['pydantic_ai.guardrail.guard'] = _guard_name(guard)
     if position is not None:
-        attributes['guardrail.position'] = position
+        attributes['pydantic_ai.guardrail.position'] = position
     if tool_name is not None:
-        attributes['guardrail.tool'] = tool_name
+        attributes['pydantic_ai.guardrail.tool'] = tool_name
     return attributes
 
 
@@ -471,11 +473,10 @@ def trace_block(
     set -- it can quote sensitive content from the guarded value, and ops
     audiences are broader than the user who sees the refusal text.
     """
-    record_decision(
-        ctx,
+    ctx.instrumentation.record_decision(
         f'guardrail blocked {direction}',
         attributes=decision_attributes(direction, 'block', guard=guard, position=position, tool_name=tool_name),
-        content={'guardrail.message': message},
+        content={'pydantic_ai.guardrail.message': message},
     )
 
 
@@ -492,11 +493,10 @@ def trace_retry(
     Without it a retry leaves no trace of the guard: the run's only sign is a second model request.
     The retry message, which can quote the value, is content.
     """
-    record_decision(
-        ctx,
+    ctx.instrumentation.record_decision(
         f'guardrail retried {direction}',
         attributes=decision_attributes(direction, 'retry', guard=guard, position=position, tool_name=None),
-        content={'guardrail.message': message},
+        content={'pydantic_ai.guardrail.message': message},
     )
 
 
@@ -517,11 +517,10 @@ def trace_redaction(
     guard removed. This covers this span only: core spans opened before the
     guard ran, such as a tool call's `execute_tool` span, can record the original.
     """
-    record_decision(
-        ctx,
+    ctx.instrumentation.record_decision(
         f'guardrail redacted {direction}',
         attributes=decision_attributes(direction, 'replace', guard=None, position=None, tool_name=tool_name),
-        content={'guardrail.replacement': str(replacement)} if ctx.trace_include_content else None,
+        content={'pydantic_ai.guardrail.replacement': str(replacement)} if ctx.trace_include_content else None,
     )
 
 
@@ -541,12 +540,11 @@ def trace_approval(
     `trace_include_content` allows it. In an instrumented run the call's `execute_tool`
     span records the deferral too.
     """
-    record_decision(
-        ctx,
+    ctx.instrumentation.record_decision(
         f'guardrail deferred {direction}',
         attributes={
             **decision_attributes(direction, 'approve', guard=guard, position=None, tool_name=tool_name),
-            'guardrail.tool_call_id': tool_call_id,
+            'pydantic_ai.guardrail.tool_call_id': tool_call_id,
         },
-        content={'guardrail.arguments': str(args)} if ctx.trace_include_content else None,
+        content={'pydantic_ai.guardrail.arguments': str(args)} if ctx.trace_include_content else None,
     )

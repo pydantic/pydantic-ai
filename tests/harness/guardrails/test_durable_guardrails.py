@@ -340,7 +340,7 @@ async def _chain_workflow() -> str:
     ('changed_chain', 'named'),
     [
         pytest.param([_allow_output], {}, id='shortened'),
-        pytest.param([_block_output, _allow_output], {'guardrail.guard': '_allow_output'}, id='reordered'),
+        pytest.param([_block_output, _allow_output], {'pydantic_ai.guardrail.guard': '_allow_output'}, id='reordered'),
     ],
 )
 async def test_dbos_replays_a_verdict_after_the_chain_changes(
@@ -368,8 +368,8 @@ async def test_dbos_replays_a_verdict_after_the_chain_changes(
 
     [span] = [span for span in exporter.get_finished_spans() if span.name == 'guardrail blocked output']
     assert dict(span.attributes or {}) == {
-        'guardrail.direction': 'output',
-        'guardrail.action': 'block',
-        'guardrail.position': 1,
+        'pydantic_ai.guardrail.direction': 'output',
+        'pydantic_ai.guardrail.action': 'block',
+        'pydantic_ai.guardrail.position': 1,
         **named,
     }

@@ -1180,11 +1180,11 @@ class TestTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked tool args'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'block',
-            'guardrail.guard': '_deny',
-            'guardrail.tool': 'lookup',
-            'guardrail.message': 'denied',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_deny',
+            'pydantic_ai.guardrail.tool': 'lookup',
+            'pydantic_ai.guardrail.message': 'denied',
         }
 
     async def test_block_span_omits_the_message_by_default(self):
@@ -1196,10 +1196,10 @@ class TestTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked tool result'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool result',
-            'guardrail.action': 'block',
-            'guardrail.guard': '_deny',
-            'guardrail.tool': 'lookup',
+            'pydantic_ai.guardrail.direction': 'tool result',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_deny',
+            'pydantic_ai.guardrail.tool': 'lookup',
         }
 
     async def test_redaction_span_carries_only_the_replacement_when_content_is_included(self):
@@ -1211,10 +1211,10 @@ class TestTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted tool result'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool result',
-            'guardrail.action': 'replace',
-            'guardrail.tool': 'lookup',
-            'guardrail.replacement': 'clean',
+            'pydantic_ai.guardrail.direction': 'tool result',
+            'pydantic_ai.guardrail.action': 'replace',
+            'pydantic_ai.guardrail.tool': 'lookup',
+            'pydantic_ai.guardrail.replacement': 'clean',
         }
 
     async def test_redaction_span_omits_values_by_default(self):
@@ -1226,9 +1226,9 @@ class TestTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted tool args'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'replace',
-            'guardrail.tool': 'lookup',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'replace',
+            'pydantic_ai.guardrail.tool': 'lookup',
         }
 
     async def test_the_approval_span_names_the_guard_and_carries_the_arguments(self):
@@ -1241,12 +1241,12 @@ class TestTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail deferred tool args'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'approve',
-            'guardrail.guard': '_ask_approval',
-            'guardrail.tool': 'lookup',
-            'guardrail.tool_call_id': 'call-1',
-            'guardrail.arguments': "{'q': 'x'}",
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'approve',
+            'pydantic_ai.guardrail.guard': '_ask_approval',
+            'pydantic_ai.guardrail.tool': 'lookup',
+            'pydantic_ai.guardrail.tool_call_id': 'call-1',
+            'pydantic_ai.guardrail.arguments': "{'q': 'x'}",
         }
 
     async def test_the_approval_span_omits_the_arguments_by_default(self):
@@ -1257,11 +1257,11 @@ class TestTracing:
             await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(tracer=tracer))
 
         assert dict(_only_span(exporter).attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'approve',
-            'guardrail.guard': '_ask_approval',
-            'guardrail.tool': 'lookup',
-            'guardrail.tool_call_id': 'call-1',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'approve',
+            'pydantic_ai.guardrail.guard': '_ask_approval',
+            'pydantic_ai.guardrail.tool': 'lookup',
+            'pydantic_ai.guardrail.tool_call_id': 'call-1',
         }
 
 

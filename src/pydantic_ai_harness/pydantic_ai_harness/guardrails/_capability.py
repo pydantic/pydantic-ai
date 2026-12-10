@@ -313,6 +313,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     reminder, is neither screened nor rewritten.
     """
 
+    telemetry_namespace = 'guardrail'
+
     guard: InputGuardrailFunc[AgentDepsT] | Sequence[InputGuardrailFunc[AgentDepsT]]
     """One callable, or several run in order, deciding what happens to the prompt.
 
@@ -581,6 +583,8 @@ class OutputGuardrail(AbstractCapability[AgentDepsT]):
     `block` or `replace` verdict is reached -- use `run()` when the output must
     be screened before any of it is exposed.
     """
+
+    telemetry_namespace = 'guardrail'
 
     guard: OutputGuardrailFunc[AgentDepsT] | Sequence[OutputGuardrailFunc[AgentDepsT]]
     """One callable, or several run in order, deciding what happens to the output.

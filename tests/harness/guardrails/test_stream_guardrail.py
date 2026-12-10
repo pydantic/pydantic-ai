@@ -338,17 +338,22 @@ class TestStreamGuardrail:
             async for _ in StreamGuardrail(guard=guard).wrap_run_event_stream(ctx, stream=events()):
                 pass
 
-        content = {'guardrail.replacement': str(TextPart(content='[redacted]'))} if include_content else {}
-        message = {'guardrail.message': 'no SSNs'} if include_content else {}
-        named = {'guardrail.guard': guard.__qualname__, 'guardrail.position': 0}
+        content = {'pydantic_ai.guardrail.replacement': str(TextPart(content='[redacted]'))} if include_content else {}
+        message = {'pydantic_ai.guardrail.message': 'no SSNs'} if include_content else {}
+        named = {'pydantic_ai.guardrail.guard': guard.__qualname__, 'pydantic_ai.guardrail.position': 0}
         assert [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()] == [
             (
                 'guardrail redacted stream',
-                {'guardrail.direction': 'stream', 'guardrail.action': 'replace', **content},
+                {'pydantic_ai.guardrail.direction': 'stream', 'pydantic_ai.guardrail.action': 'replace', **content},
             ),
             (
                 'guardrail blocked stream',
-                {'guardrail.direction': 'stream', 'guardrail.action': 'block', **named, **message},
+                {
+                    'pydantic_ai.guardrail.direction': 'stream',
+                    'pydantic_ai.guardrail.action': 'block',
+                    **named,
+                    **message,
+                },
             ),
         ]
 
@@ -478,11 +483,11 @@ class TestStreamGuardrail:
 
         assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == [
             {
-                'guardrail.direction': 'stream',
-                'guardrail.action': 'block',
-                'guardrail.guard': refuse.__qualname__,
-                'guardrail.position': 0,
-                'guardrail.tool': 'weather',
+                'pydantic_ai.guardrail.direction': 'stream',
+                'pydantic_ai.guardrail.action': 'block',
+                'pydantic_ai.guardrail.guard': refuse.__qualname__,
+                'pydantic_ai.guardrail.position': 0,
+                'pydantic_ai.guardrail.tool': 'weather',
             }
         ]
 

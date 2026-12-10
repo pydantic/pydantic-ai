@@ -897,7 +897,7 @@ class TestInputGuardrailRedaction:
 
         assert screened == [f'my key is {_SECRET}\nctx', f'my key is {_SECRET}']
         replacements = [
-            (span.attributes or {}).get('guardrail.replacement')
+            (span.attributes or {}).get('pydantic_ai.guardrail.replacement')
             for span in exporter.get_finished_spans()
             if span.name == 'guardrail redacted input'
         ]
@@ -1432,11 +1432,11 @@ class TestInputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked input'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'input',
-            'guardrail.action': 'block',
-            'guardrail.guard': '_refuse_nope',
-            'guardrail.position': 0,
-            'guardrail.message': 'nope',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_refuse_nope',
+            'pydantic_ai.guardrail.position': 0,
+            'pydantic_ai.guardrail.message': 'nope',
         }
 
     async def test_block_span_omits_message_by_default(self):
@@ -1451,10 +1451,10 @@ class TestInputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked input'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'input',
-            'guardrail.action': 'block',
-            'guardrail.guard': '_refuse_nope',
-            'guardrail.position': 0,
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_refuse_nope',
+            'pydantic_ai.guardrail.position': 0,
         }
 
     async def test_redaction_span_records_only_the_replacement_when_enabled(self):
@@ -1467,9 +1467,9 @@ class TestInputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted input'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'input',
-            'guardrail.action': 'replace',
-            'guardrail.replacement': '[redacted]',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'replace',
+            'pydantic_ai.guardrail.replacement': '[redacted]',
         }
 
     async def test_redacted_prompt_reaches_no_span_when_content_is_traced(self, instrumented: Instrumented):
@@ -1495,8 +1495,8 @@ class TestInputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted input'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'input',
-            'guardrail.action': 'replace',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'replace',
         }
 
 

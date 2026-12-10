@@ -233,6 +233,8 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     stay held from the first tool call until the session closes.
     """
 
+    telemetry_namespace = 'guardrail'
+
     guard: StreamGuardrailFunc[AgentDepsT] | Sequence[StreamGuardrailFunc[AgentDepsT]]
     """One callable, or several run in order, deciding what happens to each streamed part.
 

@@ -229,6 +229,8 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
     truncates or offloads it.
     """
 
+    telemetry_namespace = 'guardrail'
+
     guard: ToolGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool call before it executes."""
 

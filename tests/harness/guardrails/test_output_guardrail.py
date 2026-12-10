@@ -275,11 +275,11 @@ class TestOutputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked output'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'output',
-            'guardrail.action': 'block',
-            'guardrail.guard': '_refuse_ssn',
-            'guardrail.position': 0,
-            'guardrail.message': 'contains SSN',
+            'pydantic_ai.guardrail.direction': 'output',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_refuse_ssn',
+            'pydantic_ai.guardrail.position': 0,
+            'pydantic_ai.guardrail.message': 'contains SSN',
         }
 
     async def test_block_span_omits_message_by_default(self):
@@ -295,10 +295,10 @@ class TestOutputGuardrailTracing:
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked output'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'output',
-            'guardrail.action': 'block',
-            'guardrail.guard': '_refuse_ssn',
-            'guardrail.position': 0,
+            'pydantic_ai.guardrail.direction': 'output',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_refuse_ssn',
+            'pydantic_ai.guardrail.position': 0,
         }
 
     async def test_a_chain_span_names_the_guard_that_decided(self):
@@ -311,7 +311,10 @@ class TestOutputGuardrailTracing:
             )
 
         attributes = dict(_only_span(exporter).attributes or {})
-        assert (attributes['guardrail.guard'], attributes['guardrail.position']) == ('_refuse_ssn', 1)
+        assert (attributes['pydantic_ai.guardrail.guard'], attributes['pydantic_ai.guardrail.position']) == (
+            '_refuse_ssn',
+            1,
+        )
 
     async def test_a_guard_that_empties_its_chain_still_blocks(self):
         """Naming the guard on the span must not validate the chain again and turn the verdict into an error."""
@@ -329,7 +332,7 @@ class TestOutputGuardrailTracing:
                 _run_ctx(tracer=tracer), output_context=_TEXT_OUTPUT_CONTEXT, output='x'
             )
 
-        assert 'guardrail.guard' not in dict(_only_span(exporter).attributes or {})
+        assert 'pydantic_ai.guardrail.guard' not in dict(_only_span(exporter).attributes or {})
 
     @pytest.mark.parametrize('include_content', [False, True])
     async def test_a_retry_records_a_span(self, include_content: bool, instrumented: Instrumented):
@@ -344,11 +347,11 @@ class TestOutputGuardrailTracing:
         [span] = [span for span in exporter.get_finished_spans() if span.name.startswith('guardrail')]
         assert span.name == 'guardrail retried output'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'output',
-            'guardrail.action': 'retry',
-            'guardrail.guard': '_retry_once.<locals>.guard',
-            'guardrail.position': 0,
-            **({'guardrail.message': 'try again'} if include_content else {}),
+            'pydantic_ai.guardrail.direction': 'output',
+            'pydantic_ai.guardrail.action': 'retry',
+            'pydantic_ai.guardrail.guard': '_retry_once.<locals>.guard',
+            'pydantic_ai.guardrail.position': 0,
+            **({'pydantic_ai.guardrail.message': 'try again'} if include_content else {}),
         }
 
 
@@ -373,9 +376,9 @@ class TestOutputGuardrailOrdering:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted output'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'output',
-            'guardrail.action': 'replace',
-            'guardrail.replacement': 'clean',
+            'pydantic_ai.guardrail.direction': 'output',
+            'pydantic_ai.guardrail.action': 'replace',
+            'pydantic_ai.guardrail.replacement': 'clean',
         }
 
     async def test_redaction_span_omits_content_by_default(self):
@@ -387,6 +390,6 @@ class TestOutputGuardrailOrdering:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted output'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'output',
-            'guardrail.action': 'replace',
+            'pydantic_ai.guardrail.direction': 'output',
+            'pydantic_ai.guardrail.action': 'replace',
         }
