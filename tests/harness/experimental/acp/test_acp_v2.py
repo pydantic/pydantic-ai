@@ -1283,14 +1283,17 @@ class TestV2ModelsAndPersistence:
         assert no_store.session_history(created.session_id) == history_before
         assert no_store_cwds == ['/ws1', '/ws2']
 
-        # With replay_from=start on a resident session without a store, send replay_complete then idle snapshot.
+        # With replay_from=start on a resident session without a store, replay the committed transcript
+        # matching `state.history`, followed by replay_complete and the idle state snapshot.
         no_store_client.updates.clear()
         await no_store.resume_session(
             session_id=created.session_id,
             cwd='/ws3',
             replay_from=v2_schema.ReplayFromStartVariant(),
         )
-        assert no_store_client.updates == [
+        assert any(isinstance(u, v2_schema.UserMessageChunk) for u in no_store_client.updates)
+        assert any(isinstance(u, v2_schema.AgentMessageChunk) for u in no_store_client.updates)
+        assert no_store_client.updates[-2:] == [
             v2_schema.SessionReplayComplete(),
             v2_schema.IdleSessionStateUpdate(),
         ]

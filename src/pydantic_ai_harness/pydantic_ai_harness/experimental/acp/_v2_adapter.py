@@ -329,9 +329,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 diffs, rendered as git patches in ACP v2). Defaults to
                 [`default_coding_presenter`][pydantic_ai_harness.experimental.acp.default_coding_presenter].
             session_store: Optional [`SessionStore`][pydantic_ai_harness.experimental.acp.SessionStore]
-                enabling durable `session/resume` and transcript replay (`v2_updates`). Without a
-                store, resident sessions on the current connection can still resume (including
-                replaying an in-flight turn's updates), while unknown ids fail with resource-not-found.
+                enabling durable `session/resume` and transcript replay (`v2_updates`) across
+                restarts or connections. Without a store, resident sessions on the current
+                connection can still resume with transcript replay (including an in-flight turn's
+                updates), while unknown ids fail with resource-not-found.
             models: Optional models the client may switch between with the `model` session config
                 option (`config_id='model'`). The first is each session's default. Pass `'all'` to
                 offer every model `KnownModelName` lists. Defaults to `None`.
@@ -748,8 +749,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         state.history = history
         state.updated_at = datetime.now(UTC)
         state.active_turn_updates = []
+        state.transcript.extend(turn.updates)
         if self._session_store is not None:
-            state.transcript.extend(turn.updates)
             try:
                 await self._persist(state)
             except asyncio.CancelledError:
