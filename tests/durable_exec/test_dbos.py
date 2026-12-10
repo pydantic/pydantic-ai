@@ -3876,7 +3876,10 @@ async def test_dbos_durability_step_config_should_retry(dbos: DBOS, case: _Shoul
                 await run_durable_agent()
 
     assert len(attempts) == case.attempts
-    if case.predicate_calls is not None:
+    if case.predicate_calls is None:
+        assert predicate_calls
+        assert all(error is predicate_calls[0] for error in predicate_calls)
+    else:
         assert len(predicate_calls) == case.predicate_calls
     step_names = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
     assert ('DBOS.sleep' in step_names) == case.waited_retry_after
@@ -3892,6 +3895,7 @@ async def test_dbos_durability_step_config_timeout_seconds(dbos: DBOS) -> None:
     agent = Agent(
         FunctionModel(respond),
         name='durability_step_timeout',
+        # A real timeout on DBOS's own clock, as only DBOS raising `DBOSStepTimeoutError` shows the option reached it.
         capabilities=[DBOSDurability(model_step_config=StepConfig(timeout_seconds=0.05))],
     )
 
@@ -3903,8 +3907,10 @@ async def test_dbos_durability_step_config_timeout_seconds(dbos: DBOS) -> None:
         await run_durable_agent()
 
 
-async def test_dbos_durability_step_config_preemptible(dbos: DBOS) -> None:
+async def test_dbos_durability_step_config_preemptible(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
     """`preemptible` in the step config reaches DBOS, which cancels a running model step when its workflow is."""
+    # DBOS polls for the cancellation of a preemptible step's workflow every second; don't wait that out.
+    monkeypatch.setattr('dbos._core._PREEMPTIBLE_POLL_INTERVAL_SEC', 0.01)
     started = anyio.Event()
     stopped = anyio.Event()
 
@@ -6720,14 +6726,16 @@ async def test_dbos_durability_mcp_step_config_in_step_task(
         id='mcp',
         init_timeout=READINESS_WAIT_TIMEOUT,
     )
+    # DBOS polls for the cancellation of a preemptible step's workflow every second; don't wait that out.
+    monkeypatch.setattr('dbos._core._PREEMPTIBLE_POLL_INTERVAL_SEC', 0.01)
     tasks: dict[str, asyncio.Task[Any] | None] = {}
     original_enter, original_exit = mcp.__aenter__, mcp.__aexit__
 
-    async def recording_enter() -> Any:
+    async def recording_enter() -> MCPToolset[Any]:
         tasks['enter'] = asyncio.current_task()
         return await original_enter()
 
-    async def recording_exit(*args: Any) -> Any:
+    async def recording_exit(*args: Any) -> bool | None:
         tasks['exit'] = asyncio.current_task()
         return await original_exit(*args)
 
