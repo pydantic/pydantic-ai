@@ -50,8 +50,10 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
+    PermissionRule,
     Permissions,
     ask_permissions,
+    command_matches,
     permission_requests,
 )
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
@@ -270,31 +272,45 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
                 DeferredToolRequests(approvals=[call], metadata={call.tool_call_id: metadata})
             )
             others = [path for path in self.protected_paths if path not in self.rule_files]
-            note = await _note(ctx, request, self.rule_files, others)
+            protected = [PermissionRule('ask', command=command) for command in self.protected_commands]
+            note = await _note(ctx, request, self.rule_files, others, protected)
             if note is None:
                 raise
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
 
 
 async def _note(
-    ctx: RunContext[Any], request: PermissionRequest, globs: Sequence[str], others: Sequence[str]
+    ctx: RunContext[Any],
+    request: PermissionRequest,
+    globs: Sequence[str],
+    others: Sequence[str],
+    protected: Sequence[PermissionRule[Any]],
 ) -> _RuleFileNote | None:
     """What the question about a held call shows, when it changes a rule file; the diff only when small enough."""
+    posix = ctx.workspace.platform != 'windows'
     if request.action == 'command':
-        return _command_note(request.subject, globs, others, posix=ctx.workspace.platform != 'windows')
+        return _command_note(request.subject, globs, others, protected, posix=posix)
     path = request.subject
-    real, current = await _current(ctx, path)
+    real = await _realpath(ctx, path)
     kind = _kind(path, globs) or (_kind(real, globs) if real else None)
     if kind is None:
         return None
+    current = await _current(ctx, real or path)
     if current is None or len(current) + len(request.call.args_as_json_str()) > _PREVIEW_LIMIT:
         return _RuleFileNote(kind=kind, paths=[path])
     return _RuleFileNote(kind=kind, paths=[path], diff=_diff(request, current))
 
 
-def _command_note(command: str, globs: Sequence[str], others: Sequence[str], *, posix: bool) -> _RuleFileNote | None:
-    """The rule files `command` names; none when it also names another of `protected_paths` (`others`)."""
-    if len(command) > _COMMAND_LIMIT:
+def _command_note(
+    command: str,
+    globs: Sequence[str],
+    others: Sequence[str],
+    protected: Sequence[PermissionRule[Any]],
+    *,
+    posix: bool,
+) -> _RuleFileNote | None:
+    """The rule files `command` names; none when it also names another protected path or a protected command."""
+    if len(command) > _COMMAND_LIMIT or command_matches(protected, command, posix=posix):
         return None
     words = dict.fromkeys(_words(command, posix=posix))
     if any(_matched(word, others) for word in words):
@@ -339,22 +355,31 @@ def _words(command: str, *, posix: bool) -> list[str]:
         return command.split()
 
 
-async def _current(ctx: RunContext[Any], path: str) -> tuple[str | None, str | None]:
-    """Where `path` leads, and its text to diff against: `''` for a new file or one outside the working directory.
+async def _realpath(ctx: RunContext[Any], path: str) -> str | None:
+    """Where `path` leads, with its links resolved against the working directory."""
+    workspace = ctx.workspace
+    try:
+        root = await workspace.realpath(await workspace.working_dir())
+        return await workspace.realpath(await workspace.resolve(path, base=root))
+    except (OSError, WorkspaceError):
+        return None
 
-    The text is `None` when it can't be read, or is too large to show, which is checked before reading it.
+
+async def _current(ctx: RunContext[Any], real: str) -> str | None:
+    """The text at `real` to diff against: `''` for a new file or one outside the working directory.
+
+    `None` when it exists but can't be read, or is too large to show, which is checked before reading it.
     """
     workspace = ctx.workspace
     try:
         root = await workspace.realpath(await workspace.working_dir())
-        real = await workspace.realpath(await workspace.resolve(path, base=root))
         inside = real == root or real.startswith(workspace.paths.join(root, ''))
         if not (inside and await workspace.exists(real)):
-            return real, ''
+            return ''
         size = (await workspace.stat(real)).size
-        return real, None if size is None or size > _PREVIEW_LIMIT else await workspace.read_text(real)
+        return None if size is None or size > _PREVIEW_LIMIT else await workspace.read_text(real)
     except (OSError, UnicodeDecodeError, WorkspaceError):
-        return None, None
+        return None
 
 
 def _rule_file_note(requests: DeferredToolRequests, request: PermissionRequest) -> _RuleFileNote | None:

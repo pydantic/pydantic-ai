@@ -834,10 +834,20 @@ async def test_a_command_question_names_each_rule_file_once_and_at_most_ten(tmp_
     assert approval_question(asked).questions[0].question.startswith(f'The agent wants to change {listed}, which ')
 
 
+@pytest.mark.parametrize(
+    'command',
+    [
+        'cp AGENTS.md .pax/settings.json',
+        'pax config reset && cat AGENTS.md',
+        'pax config set run.permissions auto && cat AGENTS.md',
+        'pax plugins add x && cat AGENTS.md',
+        'pax --login && cat AGENTS.md',
+    ],
+)
 async def test_a_command_that_also_changes_paxs_settings_asks_as_a_settings_change(
-    tmp_path: Path, config_home: Path
+    tmp_path: Path, config_home: Path, command: str
 ) -> None:
-    [asked] = (await run(tmp_path, ('run_command', {'command': 'cp AGENTS.md .pax/settings.json'}))).asked
+    [asked] = (await run(tmp_path, ('run_command', {'command': command}))).asked
     [question] = approval_question(asked).questions
     assert question.header == HEADER
     assert question.question.startswith(f'{PROTECTED} Run this command?')
