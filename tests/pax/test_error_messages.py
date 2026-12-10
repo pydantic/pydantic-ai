@@ -156,6 +156,10 @@ def http_timeout_error() -> ModelHTTPError:
             connection_error(OSError('407 Proxy Authentication Required'), OSError()),
             'Connection error. (model gpt-x, connect: 407 Proxy Authentication Required)',
         ),
+        (
+            connection_error(OSError('proxy refused'), OSError('Connection reset by peer')),
+            'Connection error. (model gpt-x, connect: Connection reset by peer)',
+        ),
         (connection_error(), 'Connection error. (model gpt-x, connect)'),
         (
             connection_error(OSError('line 1\n' + 'x' * 250)),
