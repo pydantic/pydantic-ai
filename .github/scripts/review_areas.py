@@ -185,7 +185,7 @@ AREAS: tuple[Area, ...] = (
     ),
     Area(
         id='evals-graph',
-        scope='pydantic_evals and pydantic_graph: evaluators, datasets, reporting, graph building and execution.',
+        scope='pydantic_evals and pydantic_graph: evaluators, datasets, reporting, graph nodes.',
         doc='agent_docs/evals.md, agent_docs/graph.md',
         floor=_floor(r'(pydantic_evals|pydantic_graph)/.*|docs/(evals|graph)/.*|tests/(evals|graph)/.*'),
     ),

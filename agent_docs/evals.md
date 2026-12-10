@@ -19,7 +19,7 @@ Logfire is the hosted backend for both. It reads what this package emits through
 - **`evaluators/`** holds the `Evaluator` base (`evaluator.py`, `_base.py`), the runner (`_run_evaluator.py`), and the built-ins: `common.py` (including `LLMJudge`, `StructuredJudge` and `GEval`), `agentic.py`, `report_common.py`. The `judge_*` helpers are in `llm_as_a_judge.py`. `DEFAULT_EVALUATORS` and `DEFAULT_REPORT_EVALUATORS` are the registries a dataset file loads from.
 - **The spec loader is shared.** `EvaluatorSpec` is `pydantic_ai._spec.NamedSpec`. `build_registry`, `load_from_registry` and `build_schema_types` in `pydantic_ai/_spec.py` also load `AgentSpec`. A change there changes dataset files.
 - **`otel/`** captures the spans a task emits into a `SpanTree`, through an in-memory exporter keyed by context. Without `opentelemetry-sdk` or a compatible tracer provider, `EvaluatorContext.span_tree` raises `SpanTreeRecordingError`.
-- **`_task_run.py`** collects `set_eval_attribute` and `increment_eval_metric` calls in a `ContextVar`, and derives `requests`, `cost` and token metrics from the task's spans.
+- **`_task_run.py`** holds the current `TaskRun` in a `ContextVar`, where `set_eval_attribute` and `increment_eval_metric` (`dataset.py`) record, and derives `requests`, `cost` and token metrics from the task's spans.
 - **`_otel_emit.py`** emits online results as `gen_ai.evaluation.result` log events. **`_ci_provenance.py`** adds `vcs.*` and `cicd.*` attributes to the experiment span.
 - **`_online.py`** is the dispatch core both online entry points share: sampling, sinks, concurrency limits, background tasks and threads.
 - **`reporting/`** renders reports with Rich and computes averages and diffs.
