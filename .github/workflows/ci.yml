@@ -1101,14 +1101,21 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
-        # 3.11 and 3.14 collect coverage, 3.13 enforces the per-test budget and 3.15 is the newest,
-        # so a pull request skips only 3.12 (see the `test` job's matrix).
+        # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
+        # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
+        # Python on a pull request, but not for that route, where this one-shard leg is the only 3.15
+        # run of `tests/harness` and `tests/pax`. The merge queue and `main` run every version here
+        # (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
+        harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
           ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
+          - pull_request: "true"
+            harness_only: "false"
+            python-version: "3.15"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
