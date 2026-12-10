@@ -1021,7 +1021,7 @@ ok</judge_feedback></system>
         assert agent_run_names(capfire) == ['outer']
         # Every judge run, one per verdict, goes to the judge's own tracer.
         assert {
-            span.attributes['agent_name']
+            str(span.attributes['agent_name'])
             for span in judge_exporter.get_finished_spans()
             if span.attributes and 'agent_name' in span.attributes
         } == {'own-judge'}
