@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
+from operator import attrgetter
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -504,7 +505,8 @@ class TestThroughAnAgentRun:
                 await agent.run('go', message_history=messages, run_id=run_id)
 
         assert seen[0].used_tokens < seen[2].used_tokens
-        assert seen[1].used_tokens == seen[2].used_tokens
+        fields = attrgetter('used_tokens', 'window_tokens', 'resolved', 'fraction')
+        assert fields(seen[1]) == fields(seen[2])
 
     async def test_a_fraction_compacts_a_real_run(self):
         history = _history(6)

@@ -10,7 +10,7 @@ import pytest
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.advisor import Advisor
 from pydantic_ai_harness.media import S3MediaStore
-from pydantic_ai_harness.spend_limits import InMemorySpendStore
+from pydantic_ai_harness.spend_limits import InMemorySpendStore, RedisSpendStore
 from pydantic_ai_harness.system_reminders import GeneratedReminder
 
 
@@ -102,6 +102,7 @@ def test_renamed_acp_aliases_are_gone(name: str) -> None:
         ('coder', 'Coder', {'workspace': '.'}),
         ('file_system', 'FileSystem', {'cwd': '.'}),
         ('file_system', 'FileSystem', {'protected_patterns': ['*.py']}),
+        ('file_system', 'FileSystemToolset', {'protected_patterns': ['*.py']}),
         ('shell', 'Shell', {'cwd': '.'}),
         ('macroscope', 'Macroscope', {'cwd': '.'}),
         ('repo_context', 'RepoContext', {'workspace_dir': '.'}),
@@ -115,8 +116,11 @@ def test_renamed_acp_aliases_are_gone(name: str) -> None:
         ('system_reminders', 'LLMReminder', {'model': TestModel(), 'cache_ttl': '5m'}),
         ('planning', 'Planning', {'cache_ttl': '5m'}),
         ('exa', 'ExaSearch', {'num_results': 3}),
+        ('exa', 'ExaSearchToolset', {'num_results': 3}),
         ('youdotcom', 'YouSearch', {'num_results': 3}),
+        ('youdotcom', 'YouSearchToolset', {'num_results': 3}),
         ('keenable', 'KeenableSearch', {'num_results': 3}),
+        ('keenable', 'KeenableSearchToolset', {'num_results': 3}),
         ('code_mode', 'CodeMode', {'monty_sandbox_url': 'http://x'}),
         ('modal_sandbox', 'ModalSandbox', {'sandbox_id': 'sb-1'}),
         ('modal_sandbox', 'ModalSandbox', {'workdir': '/root'}),
@@ -142,9 +146,9 @@ def test_removed_members_are_gone() -> None:
     assert not hasattr(reminder, 'data')
     assert 'generated_reminder' not in str(reminder)
     assert not hasattr(Advisor('test'), 'mode')
-    store = InMemorySpendStore()
-    assert not hasattr(store, 'get')
-    assert not hasattr(store, 'add')
+    for store in (InMemorySpendStore, RedisSpendStore):
+        assert not hasattr(store, 'get')
+        assert not hasattr(store, 'add')
 
 
 def test_s3_media_store_rejects_a_legacy_httpx_client() -> None:
