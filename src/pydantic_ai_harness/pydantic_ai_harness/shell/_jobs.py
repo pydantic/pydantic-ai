@@ -443,25 +443,20 @@ class Job:
                     raise
             attempts += 1
             await anyio.sleep(_STATUS_READ_DELAY)
-        try:
-            exit_code = json.loads(text)['exit_code']
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
         # A published exit code never changes; reuse it during drain and final rendering.
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if _parse_exit_code(text) is not None:
             self._final_status = text
         return text
 
+    async def read_status(self) -> tuple[str | None, int | None]:
+        """`(status_text, exit_code)` from one read of `status.json`, so callers report the same snapshot."""
+        text = await self.status_text()
+        return text, _parse_exit_code(text)
+
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
-        text = await self.status_text()
-        try:
-            exit_code = json.loads(text)['exit_code'] if text is not None else None
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-            return True, None
-        return False, exit_code
+        _, exit_code = await self.read_status()
+        return exit_code is None, exit_code
 
     async def size(self, path: str) -> int:
         try:
@@ -574,6 +569,19 @@ class Job:
             await self.workspace.remove(self.directory)
         except FileNotFoundError:
             pass
+
+
+def _parse_exit_code(text: str | None) -> int | None:
+    """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
+    if text is None:
+        return None
+    try:
+        exit_code = json.loads(text)['exit_code']
+    except (ValueError, KeyError, TypeError):
+        return None
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return None
+    return exit_code
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

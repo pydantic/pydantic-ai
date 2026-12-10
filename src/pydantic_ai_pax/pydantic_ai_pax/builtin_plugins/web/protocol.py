@@ -8,7 +8,7 @@ import difflib
 import hashlib
 import json
 import weakref
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Literal, assert_never
@@ -1264,12 +1264,19 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                 pass
 
 
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
 def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> None:
     """Give `part`'s result to its call's item, when the history holds the call."""
     if tool := history.tools.get(part.tool_call_id):
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
         tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
+        metadata: object = part.metadata
+        exit_code = metadata.get('exit_code') if _is_mapping(metadata) else None
+        tool.exit_code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:

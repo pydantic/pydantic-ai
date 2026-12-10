@@ -84,6 +84,7 @@ COMPARED: dict[str, Compared] = {
     'name': Compared('the tool the card names'),
     'args': Compared('the arguments the card shows'),
     'state': Compared("the card's outcome"),
+    'exit_code': Compared("a `shell` command's exit code, saved in its return metadata"),
     'diffs': Compared(
         "by each file's changed lines: a saved edit does not say where in the file it was, so a reload gives each"
         ' replacement an unnumbered hunk of its own'
@@ -94,10 +95,6 @@ COMPARED: dict[str, Compared] = {
 }
 KNOWN_LIVE_ONLY: dict[str, LiveOnly] = {
     'output': LiveOnly("a shell command's printout as it ran; the saved result holds what the model got back"),
-    'exit_code': LiveOnly(
-        "a `shell` command's exit code; the saved history keeps it only inside the result's text, which another tool"
-        ' named `shell` can imitate'
-    ),
     'calls': LiveOnly("the tools a `run_code` cell called from its sandbox; the saved history holds the cell's result"),
     'diffs': LiveOnly(
         'the saved history holds no file content from before a write, so a reload cannot rebuild its diff',
