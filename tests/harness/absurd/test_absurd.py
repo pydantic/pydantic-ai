@@ -31,7 +31,7 @@ from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ToolReturn
+from pydantic_ai import Agent, ImageUrl, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -71,6 +71,18 @@ from ._task import checkpoints, reenter_running_task, running_task_context, wake
 @dataclass(kw_only=True)
 class _ToolProgress(CustomEvent, name='absurd_test_tool_progress'):
     label: str
+
+
+_FILE_SHAPED: dict[str, JsonValue] = {
+    'kind': 'image-url',
+    'url': 'https://example.com/chart.png',
+    'media_type': 'image/png',
+}
+"""Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
+
+
+def _tool_return_contents(messages: list[ModelMessage]) -> list[object]:
+    return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -849,6 +861,122 @@ class TestToolResults:
 
         assert first == replayed == ['event:tool', 'enqueued:note from the tool', 'message:note from the tool']
         assert calls['calls'] == 1
+
+    async def test_file_items_and_file_shaped_data_round_trip_through_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> list[object]:
+            calls['calls'] += 1
+            return [ImageUrl('https://example.com/cat.png'), dict(_FILE_SHAPED)]
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        [content] = _tool_return_contents(first.all_messages())
+        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
+        assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
+        # The record of the file items goes with the result, so it is stored under the reserved key.
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
+            {
+                '__pydantic_ai_harness_absurd_tool_result__': {
+                    'result': [
+                        {
+                            'url': 'https://example.com/cat.png',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': '750ff4',
+                        },
+                        {'kind': 'image-url', 'url': 'https://example.com/chart.png', 'media_type': 'image/png'},
+                    ],
+                    'kind': 'tool_return',
+                    'content_file_digests': ['099f7312342c54fb6b8188c9bd203d651565113cbca9327543667cfb6f7f5672'],
+                }
+            }
+        )
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        [replayed] = _tool_return_contents(second.all_messages())
+        assert replayed == content
+        assert calls['calls'] == 1
+
+    async def test_file_item_in_dict_with_tool_return_kind_round_trips_through_replay(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> dict[str, object]:
+            calls['calls'] += 1
+            return {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
+        replayed = _tool_return_contents(second.all_messages())
+        assert replayed == _tool_return_contents(first.all_messages()) == [expected]
+        assert calls['calls'] == 1
+
+    @pytest.mark.parametrize(
+        'stored',
+        [[_FILE_SHAPED], {'kind': 'tool-return', 'rows': [_FILE_SHAPED]}],
+        ids=['list', 'tool-return-kind'],
+    )
+    async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(
+        self, absurd: AsyncAbsurd, stored: JsonValue
+    ) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        # Served from the checkpoint, so the tool never runs.
+        @toolset.tool_plain
+        def lookup() -> object:  # pragma: no cover
+            calls['calls'] += 1
+            return []
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async def raw_checkpoint() -> JsonValue:
+            # As an earlier version stored a tool result holding a file item: raw, without the record of its files,
+            # so it can't be told apart from data shaped like a file item. A dict shaped like a serialized `ToolReturn`
+            # loads through its own branch, so both are covered.
+            return stored
+
+        async with running_task_context(absurd) as ctx:
+            await ctx.step('files__function_toolset__tools.call_tool:lookup', raw_checkpoint)
+        async with reenter_running_task(absurd, ctx.task_id):
+            result = await agent.run('go')
+
+        [content] = _tool_return_contents(result.all_messages())
+        assert content == stored
+        assert calls['calls'] == 0
 
 
 class TestCrashMidRun:
