@@ -34,7 +34,7 @@ from opentelemetry.context import Context
 from typing_extensions import TypeAliasType
 
 from .. import _agent_graph, _instructions, _system_prompt
-from .._capability_parts import LookalikeNaming, render_capability_part
+from .._capability_parts import LookalikeNaming, neutralized_structured_body, render_capability_part
 from .._deferred import ToolApproved
 from .._deferred_capabilities import LoadCapabilityCallPart, registered_loaded_capability_ids
 from .._enqueue import (
@@ -671,7 +671,8 @@ def _rendered_pending_parts(
             if not isinstance(part, CapabilityPart):
                 yield part, True
                 continue
-            rendered = render_capability_part(part)
+            # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths.
+            rendered = render_capability_part(neutralized_structured_body(part))
             lookalikes.extend((source, tags, rendered.naming) for source, tags in rendered.lookalikes)
             for rendered_part in rendered.parts:
                 yield rendered_part, False
