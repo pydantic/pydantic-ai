@@ -15,7 +15,8 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, capture_run_messages
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import chat
@@ -319,11 +320,14 @@ async def test_browser_restore_of_current_session_is_chosen_without_a_notice(
     assert service.chosen
 
 
-async def test_fork_of_interrupted_session_is_silent(tmp_path: Path) -> None:
+@pytest.mark.parametrize('has_history', [False, True])
+async def test_fork_of_interrupted_session_is_silent(tmp_path: Path, has_history: bool) -> None:
     session = session_in(tmp_path)
     store = session.conversations
     assert store is not None
-    interrupted = await store.save(summary=replace(session.summary, outcome='failed'), messages=[])
+    if has_history:
+        await session.prompt('earlier work')
+    interrupted = await store.save(summary=replace(session.summary, outcome='failed'), messages=session.messages)
     context = CommandContext(
         settings=Settings(model=None, session_namer=False),
         store=SettingsStore(tmp_path / 'config.db'),
@@ -331,11 +335,16 @@ async def test_fork_of_interrupted_session_is_silent(tmp_path: Path) -> None:
     )
     original = await store.get(conversation_id=interrupted.id)
     restored = session_in(tmp_path)
-    notice = await Sessions(session=restored, store=store, context=context).start(resume=interrupted.id, fork=True)
+    with capture_run_messages() as requests:
+        notice = await Sessions(session=restored, store=store, context=context).start(resume=interrupted.id, fork=True)
+    expected: list[ModelMessage] = (
+        [*original.messages[:-1], replace(original.messages[-1], state='interrupted')] if has_history else []
+    )
+    assert requests == []
     assert notice == ''
     assert restored.conversation_id != interrupted.id
-    assert restored.messages == original.messages
-    assert (await store.get(conversation_id=restored.conversation_id)).messages == original.messages
+    assert restored.messages == expected
+    assert (await store.get(conversation_id=restored.conversation_id)).messages == expected
     assert await store.get(conversation_id=interrupted.id) == original
     assert len(await store.listing()) == 2
 

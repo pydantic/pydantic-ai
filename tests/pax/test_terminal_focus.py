@@ -18,7 +18,7 @@ from pydantic import JsonValue
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, capture_run_messages
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -175,13 +175,7 @@ async def test_resume_of_a_session_live_in_the_browser_shows_it_without_forking(
 async def test_startup_browser_does_not_fork_after_focusing_another_live_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    requests: list[list[ModelMessage]] = []
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        requests.append(messages)
-        return ModelResponse([TextPart('unexpected turn')])
-
-    agent = Agent(FunctionModel(respond))
+    agent = Agent(TestModel())
     desk = Desk(tmp_path, agent=agent)
     desk.agents['home'] = agent
     home = desk.home
@@ -201,18 +195,19 @@ async def test_startup_browser_does_not_fork_after_focusing_another_live_session
 
     monkeypatch.setattr(SessionBrowser, 'run', pick_saved)
     try:
-        async with desk.live.serving():
-            opened = await desk.live.open(saved.id)
-            other = desk.runtimes[opened.id]
-            assert await home.sessions.start(resume='', fork=True) == ''
-            assert desk.terminal.shown is other
-            assert home.session.conversation_id == own_id
-            assert home.session.messages == own_history
-            assert not home.sessions.chosen
-            assert other.session.conversation_id == saved.id
-            assert other.session.messages == history
-            assert [entry.id for entry in await desk.process.conversations.listing()] == [saved.id]
-            assert requests == []
+        with capture_run_messages() as requests:
+            async with desk.live.serving():
+                opened = await desk.live.open(saved.id)
+                other = desk.runtimes[opened.id]
+                assert await home.sessions.start(resume='', fork=True) == ''
+                assert desk.terminal.shown is other
+                assert home.session.conversation_id == own_id
+                assert home.session.messages == own_history
+                assert not home.sessions.chosen
+                assert other.session.conversation_id == saved.id
+                assert other.session.messages == history
+                assert [entry.id for entry in await desk.process.conversations.listing()] == [saved.id]
+                assert requests == []
     finally:
         await home.close('exit')
 
@@ -221,13 +216,7 @@ async def test_startup_browser_does_not_fork_after_focusing_another_live_session
 async def test_busy_resume_focusing_an_existing_live_fork_is_silent_in_the_same_workspace(
     tmp_path: Path, same_workspace: bool
 ) -> None:
-    requests: list[list[ModelMessage]] = []
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        requests.append(messages)
-        return ModelResponse([TextPart('unexpected turn')])
-
-    agent = Agent(FunctionModel(respond))
+    agent = Agent(TestModel())
     desk = Desk(tmp_path, agent=agent)
     home = desk.home
     workspace = desk.folder('home' if same_workspace else 'other')
@@ -249,18 +238,19 @@ async def test_busy_resume_focusing_an_existing_live_fork_is_silent_in_the_same_
     before = await desk.process.conversations.get(conversation_id=original.id)
     own_id = home.session.conversation_id
     try:
-        async with desk.live.serving():
-            opened = await desk.live.open(fork.id)
-            other = desk.runtimes[opened.id]
-            assert await home.sessions.resume(original.id) == ''
-            assert desk.terminal.shown is other
-            assert home.session.conversation_id == own_id
-            assert other.session.conversation_id == fork.id
-            assert other.session.messages == history
-            assert ('Showing session' in desk.shown()) is not same_workspace
-            assert await desk.process.conversations.get(conversation_id=original.id) == before
-            assert {entry.id for entry in await desk.process.conversations.listing()} == {original.id, fork.id}
-            assert requests == []
+        with capture_run_messages() as requests:
+            async with desk.live.serving():
+                opened = await desk.live.open(fork.id)
+                other = desk.runtimes[opened.id]
+                assert await home.sessions.resume(original.id) == ''
+                assert desk.terminal.shown is other
+                assert home.session.conversation_id == own_id
+                assert other.session.conversation_id == fork.id
+                assert other.session.messages == history
+                assert ('Showing session' in desk.shown()) is not same_workspace
+                assert await desk.process.conversations.get(conversation_id=original.id) == before
+                assert {entry.id for entry in await desk.process.conversations.listing()} == {original.id, fork.id}
+                assert requests == []
     finally:
         await home.close('exit')
 
