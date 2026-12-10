@@ -53,7 +53,6 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
-from pydantic_ai_pax.runtime.background_commands import shell_finished_event
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
@@ -278,8 +277,8 @@ class TaskRouter:
         self._observe_partial(record, event)
         if event is not None:
             progress.observe(event)
-        if self.on_shell_command is not None and (finished := shell_finished_event(event)) is not None:
-            self.on_shell_command(record.conversation_id, update.workspace, finished)
+        if self.on_shell_command is not None and isinstance(event, CommandFinishedEvent):
+            self.on_shell_command(record.conversation_id, update.workspace, event)
         view = self.view(record.conversation_id)
         # A child runs with its parent's plugins; a resumed task, with those of the session that resumed it.
         if record.parent_id is not None and (parent := self.started.get(record.parent_id)) is not None:

@@ -10,10 +10,8 @@ from typing import Literal
 
 import anyio
 
-from pydantic_ai import AgentStreamEvent
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, CommandStatus
-from pydantic_ai_harness.sub_agents import TaskProgressEvent
 from pydantic_ai_pax.ui.rendering.status import BackgroundCommandCounts
 
 DEFAULT_POLL_INTERVAL = 2.0
@@ -29,13 +27,6 @@ DEFAULT_MAX_UNKNOWN_BACKOFF = 60.0
 """Upper bound in seconds on exponential backoff between retries for repeatedly-`unknown` entries."""
 
 CommandKey = tuple[WorkspaceRef, str]
-
-
-def shell_finished_event(event: AgentStreamEvent | None) -> CommandFinishedEvent | None:
-    """Return `event` when it is a `CommandFinishedEvent`, unwrapping forwarded `TaskProgressEvent`s."""
-    while isinstance(event, TaskProgressEvent):
-        event = event.event
-    return event if isinstance(event, CommandFinishedEvent) else None
 
 
 @dataclass(kw_only=True)

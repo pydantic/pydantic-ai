@@ -16,13 +16,16 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     Workspace,
+    WorkspaceBackend,
     WorkspaceCommand,
     WorkspaceError,
     WorkspaceRef,
@@ -372,19 +375,15 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         assert await observer.refresh() == BackgroundCommandCounts(running=1)
         assert len(store.statuses('conv-1')) == 1
 
-        # Forwarded TaskProgressEvent unwraps and forwards `workspace` via TaskRouter.observe, and replays deduplicate.
+        # Top-level CommandFinishedEvent on DelegationTaskEvent forwards `workspace` via TaskRouter.observe and deduplicates.
         assert workspace.ref is not None
         assert set(store.statuses('conv-1')) == {(workspace.ref, str(job))}
         record = DelegationTask(id='t1', conversation_id='conv-1', agent_name='self', prompt='p', status='running')
         router = TaskRouter(directory=None, on_shell_command=store.record)
-        forwarded2 = DelegationTaskEvent(
-            task=record,
-            event=TaskProgressEvent(task_id='t1', agent_name='self', event=event2),
-            workspace=workspace,
-        )
-        await router.observe(forwarded2)
+        delegated2 = DelegationTaskEvent(task=record, event=event2, workspace=workspace)
+        await router.observe(delegated2)
         assert set(store.statuses('conv-1')) == {(workspace.ref, str(job)), (workspace.ref, str(job2))}
-        await router.observe(forwarded2)
+        await router.observe(delegated2)
         assert len(store.statuses('conv-1')) == 2
 
         # Finishing one of two jobs keeps the other tracked; finishing the last drops the conversation entry.
@@ -606,13 +605,7 @@ async def test_rejects_forwarded_out_of_workspace_status_paths_without_probing(t
             str(work / f'.pydantic-ai-harness/shell/{"a" * 16}\x00{"a" * 15}/status.json'),
         ):
             assert store.record('conv-1', workspace, _event(bad_path)) is False
-            await router.observe(
-                DelegationTaskEvent(
-                    task=record,
-                    event=TaskProgressEvent(task_id='t-bad', agent_name='remote', event=_event(bad_path)),
-                    workspace=workspace,
-                )
-            )
+            await router.observe(DelegationTaskEvent(task=record, event=_event(bad_path), workspace=workspace))
         assert await observer.refresh() == BackgroundCommandCounts()
         assert (backend.read_calls, backend.run_calls) == (0, 0)
     finally:
@@ -829,6 +822,129 @@ async def test_observer_contains_backend_exceptions_and_caps_probe_concurrency(t
         assert cap_observer.counts() == BackgroundCommandCounts()
     finally:
         cap_observer.close()
+
+
+async def test_forwarded_task_progress_events_are_not_attributed_to_parent_workspace(tmp_path: Path) -> None:
+    """Forwarded `TaskProgressEvent`s are not unwrapped onto the parent's workspace; top-level events use their own."""
+    parent_dir = tmp_path / 'parent'
+    child_dir = tmp_path / 'child'
+    parent_dir.mkdir()
+    child_dir.mkdir()
+
+    class _ContainerWorkspace(_ControllableWorkspace):
+        """Simulates a container workspace with a distinct `WorkspaceRef` whose paths live under `/workspace`."""
+
+        def __init__(self, root: Path, container_id: str) -> None:
+            super().__init__(root)
+            self._container_ref = WorkspaceRef(provider='docker', id=container_id)
+
+        @property
+        def ref(self) -> WorkspaceRef:
+            return self._container_ref
+
+        def _translate(self, path: str) -> str:
+            prefix = '/workspace'
+            if path == prefix:
+                return str(self._working_dir)
+            if path.startswith(prefix + '/'):
+                return str(self._working_dir / path[len(prefix) + 1 :])
+            return path
+
+        async def read_bytes(self, path: str) -> bytes:
+            return await super().read_bytes(self._translate(path))
+
+        async def run(
+            self,
+            command: WorkspaceCommand,
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            if not isinstance(command, str):
+                command = [self._translate(arg) for arg in command]
+            return await super().run(command, shell=shell, env=env, timeout=timeout)
+
+    parent_backend = _ContainerWorkspace(parent_dir, 'parent-container')
+    child_backend = _ContainerWorkspace(child_dir, 'child-container')
+    child_ws = Workspace(child_backend)
+
+    # Launch a real detached job in `child_dir`, and refer to it with a container-style `/workspace/...` status_path.
+    real_child_job, real_child_event = await _launch_detached(Workspace(LocalWorkspaceBackend(child_dir)), 'sleep 60')
+    child_rel = real_child_job.relative_to(child_dir).as_posix()
+    child_event = CommandFinishedEvent(
+        pid=real_child_event.pid,
+        output_path=f'/workspace/{child_rel}/output.log',
+        status_path=f'/workspace/{child_rel}/status.json',
+        exit_code=None,
+        truncated=False,
+    )
+    grandchild_id = 'c' * 32
+    grandchild_event = CommandFinishedEvent(
+        pid=999,
+        output_path=f'/workspace/.pydantic-ai-harness/shell/{grandchild_id}/output.log',
+        status_path=f'/workspace/.pydantic-ai-harness/shell/{grandchild_id}/status.json',
+        exit_code=None,
+        truncated=False,
+    )
+
+    class _ParentContainerAndForwardedProgress(AbstractCapability[object]):
+        def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return parent_backend
+
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            await ctx.emit(TaskProgressEvent(task_id='remote-child', agent_name='remote', event=child_event))
+            return request_context
+
+    store_db = SettingsStore(tmp_path / 'config.db')
+    shell = create_shell(
+        Agent(TestModel(custom_output_text='ok'), capabilities=[_ParentContainerAndForwardedProgress()]),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, footer_fields=['activity', 'background_commands']),
+        store=store_db,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=parent_dir,
+        agent_folder=parent_dir,
+        headless=True,
+        load_plugins=False,
+    )
+    try:
+        # 1. Parent session receives a forwarded TaskProgressEvent(CommandFinishedEvent) from a child in another workspace.
+        #    Must not be recorded against the parent workspace (which would probe a missing file and mark it lost).
+        result = await shell.run_turn(TurnStart(text='check'), headless=True)
+        assert result.outcome == 'completed', result.error
+        cid = shell.session.summary.id
+        assert shell.process.background_commands.statuses(cid) == {}
+        assert (parent_backend.read_calls, parent_backend.run_calls) == (0, 0)
+
+        # 2. TaskRouter.observe must also not unwrap a forwarded TaskProgressEvent (grandchild) onto the child's workspace.
+        child_record = DelegationTask(
+            id='child-1', conversation_id=cid, agent_name='worker', prompt='p', status='running'
+        )
+        await shell.process.tasks.observe(
+            DelegationTaskEvent(
+                task=child_record,
+                event=TaskProgressEvent(task_id='grandchild-1', agent_name='sub', event=grandchild_event),
+                workspace=child_ws,
+            )
+        )
+        assert shell.process.background_commands.statuses(cid) == {}
+        assert (child_backend.read_calls, child_backend.run_calls) == (0, 0)
+
+        # 3. A top-level CommandFinishedEvent on DelegationTaskEvent records against the child's own workspace ref.
+        await shell.process.tasks.observe(DelegationTaskEvent(task=child_record, event=child_event, workspace=child_ws))
+        assert list(shell.process.background_commands.statuses(cid)) == [(child_backend.ref, f'/workspace/{child_rel}')]
+        assert await shell.background_commands.refresh() == BackgroundCommandCounts(running=1)
+        assert (parent_backend.read_calls, parent_backend.run_calls) == (0, 0)
+    finally:
+        await _kill_job_dir(real_child_job)
+        await shell.close('exit')
 
 
 async def test_opened_unwraps_a_single_body_exception() -> None:

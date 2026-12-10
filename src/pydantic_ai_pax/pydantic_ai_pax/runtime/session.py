@@ -80,7 +80,6 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
-from pydantic_ai_pax.runtime.background_commands import shell_finished_event
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
@@ -2181,9 +2180,5 @@ class Session(Generic[DepsT, OutputT]):
         self._run_context = None
 
     def _observe_shell_command(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
-        if (
-            self.on_shell_command is not None
-            and ctx.workspace.attached
-            and (finished := shell_finished_event(event)) is not None
-        ):
-            self.on_shell_command(ctx.workspace, finished)
+        if self.on_shell_command is not None and ctx.workspace.attached and isinstance(event, CommandFinishedEvent):
+            self.on_shell_command(ctx.workspace, event)
