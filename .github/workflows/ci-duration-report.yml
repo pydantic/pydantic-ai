@@ -19,7 +19,9 @@ concurrency:
 
 jobs:
   report:
-    if: github.event.label.name == 'trigger:ci-duration-report' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.label.name == 'trigger:ci-duration-report' && github.event.pull_request.head.repo.full_name == github.repository
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
