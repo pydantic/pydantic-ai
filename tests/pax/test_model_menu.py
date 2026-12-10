@@ -28,10 +28,17 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
+from pydantic_ai_pax.models.model_options import model_options, validate_model_options
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
-from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, open_add_model_menu, run_model_flow
+from pydantic_ai_pax.ui.menus.model_menu import (
+    ModelMenu,
+    ModelSettingsSource,
+    open_add_model_menu,
+    run_model_flow,
+    setting_label,
+)
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     ModelPickerAction,
@@ -122,6 +129,17 @@ def test_settings_form_validates_and_converts() -> None:
     assert model_settings_from_json({'nope': 1}).to_model_settings() is None
     with pytest.raises(ValidationError):
         ModelSettingsForm.model_validate({'nope': 1})
+
+
+def test_the_claude_code_mcp_servers_setting_is_offered_for_claude_agent_models_only() -> None:
+    """The form, the menu and the availability check run before any request, so there is nothing to record."""
+    form = ModelSettingsForm(claude_agent_inherit_mcp_servers=True)
+    assert form.to_model_settings() == {'claude_agent_inherit_mcp_servers': True}
+    assert 'claude_agent_inherit_mcp_servers' in model_options(model='claude-agent:claude-opus-5-5')
+    assert 'claude_agent_inherit_mcp_servers' not in model_options(model='anthropic:claude-opus-5-5')
+    assert setting_label('claude_agent_inherit_mcp_servers') == 'Claude Code MCP Servers'
+    with pytest.raises(ValueError, match='claude_agent_inherit_mcp_servers is not supported'):
+        validate_model_options(model='anthropic:claude-opus-5-5', form=form)
 
 
 def test_store_round_trips_model_settings(tmp_path: Path) -> None:

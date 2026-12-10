@@ -51,6 +51,7 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.permissions import (
     PLAN_UNANSWERED,
@@ -618,6 +619,28 @@ async def test_mid_turn_toggle_drops_permissions_to_read_only(tmp_path: Path) ->
     assert not (tmp_path / 'mid_turn.txt').exists()
     # Once the turn ends, `pending_on` clears and next turn binds `PlanMode` itself.
     assert shell.plan_mode.pending_on is False
+
+
+async def test_claude_code_mcp_servers_are_held_off_in_plan_mode_and_read_only(tmp_path: Path) -> None:
+    """A `claude-agent` model's Claude Code MCP servers bypass Pax's tool checks, so restricted turns leave them out."""
+    seen: list[object] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen.append((info.model_settings or {}).get('claude_agent_inherit_mcp_servers'))
+        return ModelResponse(parts=[TextPart('hi')])
+
+    saved = ModelSettingsForm(claude_agent_inherit_mcp_servers=True).to_model_settings()
+    agent = Agent(_streamed(respond), model_settings=saved)
+    shell, _ = _shell(tmp_path, agent)
+    shell.session.plugins = shell.run_plugins()
+    await shell.session.prompt('normal')
+    shell.plan_mode.set_active(True)
+    await shell.session.prompt('plan')
+    shell.plan_mode.set_active(False)
+    shell.context.set_setting(['run.permissions', 'read-only'])
+    await shell.session.prompt('read only')
+    assert seen == [True, False, False]
 
 
 async def test_headless_denies_unanswered_plan_approval_and_terminal_agent_gets_fallback(tmp_path: Path) -> None:
