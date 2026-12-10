@@ -78,6 +78,7 @@ from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
+    CapabilityPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
     NativeToolCallPart,
@@ -156,6 +157,7 @@ SECRETS = {
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
+    'operator_tag': 'sentinel_operator_tag',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
@@ -308,6 +310,17 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
     assert isinstance(serialized, str)
     assert json.loads(serialized) == serialize_any(parameters)
+
+
+@pytest.mark.usefixtures('native_tool_type_without_schema')
+def test_the_operator_tags_are_withheld_from_the_inferred_request_parameters_without_content() -> None:
+    """The inferred shape ignores `Field(exclude=True)`, so the redaction drops the field the schema would."""
+    parameters = ModelRequestParameters(native_tools=[CodeExecutionTool()], _lookalike_operator_tags=('status_report',))
+    with_content = model_request_parameters_attributes(parameters)['model_request_parameters']
+    without_content = model_request_parameters_attributes(parameters, include_content=False)['model_request_parameters']
+    assert isinstance(with_content, str) and isinstance(without_content, str)
+    assert 'status_report' in with_content
+    assert 'status_report' not in without_content
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:
@@ -1129,6 +1142,40 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
 
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
+
+
+@dataclass(kw_only=True)
+class _FramedPart(DataCapabilityPart, namespace='test_redaction', name='framed', tag=SECRETS['operator_tag']):
+    pass
+
+
+@dataclass
+class _FramedCapability(AbstractCapability[object]):
+    """Frames its parts in a tag, so a copy of it in the application's own prompt text is recorded on the request span."""
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        return (_FramedPart,)
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_the_operator_tag_a_framed_capability_finds(
+    include_content: bool,
+) -> None:
+    """The tag is found by scanning the application's prompt text, so it follows the content controls."""
+    settings, exporter = redacted_setup(include_content)
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        system_prompt=f'Reply in <{SECRETS["operator_tag"]}> blocks.',
+        capabilities=[_FramedCapability(), Instrumentation(settings=settings)],
+    )
+    with pytest.warns(UserWarning, match='tag, which the active'):
+        await agent.run('Go.')
+
+    check(exporter, include_content, {'operator_tag'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])

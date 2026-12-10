@@ -17,6 +17,7 @@ from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -477,6 +478,10 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             # engine's potentially unbounded retry policy and stalling the agent run.
             reminder._log_failure(exc, ctx.run_id)  # pyright: ignore[reportPrivateUsage]
             return None, type(exc).__name__
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `SystemReminders` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (GeneratedReminderPart,)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

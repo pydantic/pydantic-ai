@@ -16,7 +16,7 @@ from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import EnqueuedMessagesEvent
+from pydantic_ai.messages import CapabilityPart, EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
@@ -129,6 +129,10 @@ class Timers(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return _INSTRUCTIONS
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `Timers` is active, a copy of `<scheduled_wakeup>` in a user's text or another tool's result gets a note.
+        return (TimerFiredPart,)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         return _TimersToolset(self, self._require_registry, id=self.id)

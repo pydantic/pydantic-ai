@@ -14,6 +14,7 @@ from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilityPart,
     CapabilityPartSource,
     DataCapabilityPart,
     ModelMessage,
@@ -591,6 +592,10 @@ class Memory(AbstractCapability[AgentDepsT]):
             description=description,
             defer_loading=defer_loading,
         )
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `Memory` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (MemorySnapshotPart,)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

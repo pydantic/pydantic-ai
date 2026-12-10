@@ -9,12 +9,12 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelResponse
+from pydantic_ai.messages import CapabilityPart, EnqueuedMessagesEvent, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.peers._inbox import LocalPeerInbox
-from pydantic_ai_harness.peers._message import make_peer_message
+from pydantic_ai_harness.peers._message import PeerMessagePart, make_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
 from pydantic_ai_harness.peers._types import MAX_MESSAGE_BYTES, PeerConnection, PeerInbox, PeerInfo
 
@@ -118,6 +118,10 @@ class Peers(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two networks under one id must agree: merging recipients would widen the agent's access."""
         return one_per_id(capabilities)
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `Peers` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (PeerMessagePart,)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

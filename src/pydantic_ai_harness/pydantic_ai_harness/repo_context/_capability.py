@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, on_e
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
+    CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
@@ -832,6 +833,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if self._cached_working_dir is None:
             self._cached_working_dir = Path(await workspace.working_dir())
         return self._cached_working_dir
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `RepoContext` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (
+            ContextFilePart,
+            ContextFilePathPart,
+        )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
