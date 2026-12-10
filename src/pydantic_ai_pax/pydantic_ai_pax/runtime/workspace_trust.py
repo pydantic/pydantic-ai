@@ -53,7 +53,7 @@ DepsT = TypeVar('DepsT')
 def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Path:
     """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
 
-    `LocalWorkspace('.')` pins its root when the agent is imported, before `--worktree` or `--resume` moves Pax to
+    `LocalWorkspace('.')` pins its root when the agent is imported, before `--resume` moves Pax to
     another folder, so the session's folder is the wrong one to compare it with. `agent_folder` is where the launch
     imported the agent, `None` for the stock agent or a launcher that passes its own to `chat`.
     """
@@ -77,6 +77,11 @@ def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[Lo
     return list(found.values())
 
 
+def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set[str]:
+    """The `working_dir` of each `LocalWorkspace` a run with `capabilities` keeps."""
+    return {str(workspace.working_dir) for workspace in _local_workspaces(capabilities)}
+
+
 def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
     """Whether `workspace`, at the default `'operator'` authority, is the launch directory, or reached through a link into it.
 
@@ -98,19 +103,24 @@ def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bo
     )
 
 
-def needs_folder_trust(capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path) -> bool:
+def needs_folder_trust(
+    capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path, *, workspaceless: bool = False
+) -> bool:
     """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
 
     Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
     root is the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
     `LocalWorkspace` at all, as with the stock agent (today's question, also when another capability supplies the
-    workspace). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is
-    the agent code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root
-    other than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
-    told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
+    workspace), unless the run has no workspace at all (`workspaceless`: an `--agent` agent with none, which Pax adds
+    none to). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is the agent
+    code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root other than
+    the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be told from the
+    default. With several `LocalWorkspace`s Pax asks if any of them needs it.
     """
     local = _local_workspaces(capabilities)
-    return not local or any(_is_pax_pick(workspace, launch_directory) for workspace in local)
+    if not local:
+        return not workspaceless
+    return any(_is_pax_pick(workspace, launch_directory) for workspace in local)
 
 
 def trust_folder(
@@ -118,7 +128,7 @@ def trust_folder(
 ) -> Path:
     """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
 
-    `LocalWorkspace('.')` stays where `--agent` was imported when `--worktree` or `--resume` moves the session, so the
+    `LocalWorkspace('.')` stays where `--agent` was imported when `--resume` moves the session, so the
     question is about the folder it works in.
     """
     picked = folder_pax_picked(session_folder, agent_folder=agent_folder)

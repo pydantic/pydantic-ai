@@ -3206,6 +3206,10 @@ requests, hooks, or telemetry.
 `/model settings` opens a searchable list of added models. Enter configures a
 model without changing the active model. Esc returns from settings to this list;
 Esc again closes it. `/model settings PROVIDER:NAME` opens that model directly.
+If it is neither saved nor the configured decision model, Pax asks **Create model**
+or **Cancel**. Creating it saves it and opens its settings without changing the
+active model; **Cancel** or Esc leaves it unsaved. A missing provider SDK or unknown
+fallback chain is reported before the prompt opens.
 Tab completes added models.
 `Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with

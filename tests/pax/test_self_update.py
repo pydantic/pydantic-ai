@@ -1488,7 +1488,7 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_cli_execs_the_new_build_with_resolved_agent_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A relative `--agent` spec path is resolved at launch so `/update` finds it from a `--worktree` checkout."""
+    """A relative `--agent` spec path is resolved at launch so `/update` finds it from another folder."""
     spec = tmp_path / 'agent.yml'
     spec.write_text('model: test\n', encoding='utf-8')
     other = tmp_path / 'worktree'
