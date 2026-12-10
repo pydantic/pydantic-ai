@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -9,7 +10,8 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from pydantic_evals.evaluators import EvaluationResult, Evaluator, EvaluatorContext
+    from pydantic_evals import Case, Dataset
+    from pydantic_evals.evaluators import EvaluationReason, EvaluationResult, Evaluator, EvaluatorContext
     from pydantic_evals.reporting import (
         EvaluationReport,
         EvaluationReportAdapter,
@@ -19,6 +21,12 @@ with try_import() as imports_successful:
         ReportCaseAdapter,
         ReportCaseAggregate,
     )
+
+    @dataclass
+    class _LongerThanOne(Evaluator[str, str, None]):
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> EvaluationReason:
+            return EvaluationReason(value=len(ctx.output) > 1, reason='too short')
+
 
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
 
@@ -267,3 +275,37 @@ async def test_render_config():
     assert 'diff_checker' in value_config
     assert 'diff_formatter' in value_config
     assert 'diff_style' in value_config
+
+
+def test_assert_passed() -> None:
+    dataset = Dataset[str, str, None](
+        name='length', cases=[Case(name='long', inputs='hello')], evaluators=[_LongerThanOne()]
+    )
+
+    dataset.evaluate_sync(str.upper, progress=False).assert_passed()
+
+
+def test_assert_passed_fails() -> None:
+    dataset = Dataset[str, str, None](
+        name='length',
+        cases=[Case(name='long', inputs='hello'), Case(name='short', inputs='a')],
+        evaluators=[_LongerThanOne()],
+    )
+    report = dataset.evaluate_sync(str.upper, progress=False)
+
+    with pytest.raises(AssertionError) as exc_info:
+        report.assert_passed()
+    assert str(exc_info.value) == snapshot("""\
+Evaluation 'upper' failed its pass criteria:
+
+- assertion pass rate 0.50 is below required 1.00
+- 1 failed assertion
+
+Failed assertions:
+- short: _LongerThanOne - too short\
+""")
+
+    report.assert_passed(min_assertion_pass_rate=0.5)
+    report.assert_passed(min_assertion_pass_rate=None)
+    with pytest.raises(ValueError, match='`min_assertion_pass_rate` must be between 0 and 1'):
+        report.assert_passed(min_assertion_pass_rate=1.5)

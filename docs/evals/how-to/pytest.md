@@ -1,14 +1,74 @@
 # Pytest Integration
 
-Use `pytest.mark.eval` to run a [`Dataset`][pydantic_evals.dataset.Dataset] as part of a pytest suite.
+Run a [`Dataset`][pydantic_evals.dataset.Dataset] as part of your pytest suite, with the fixtures you already have.
 
-Install the optional pytest integration:
+## Use Your Existing Fixtures
+
+Evaluate the dataset in an ordinary test and call
+[`report.assert_passed()`][pydantic_evals.reporting.EvaluationReport.assert_passed] on the result. This needs no
+pytest plugin: fixtures, parametrization and markers work as in any other test.
+
+```python {title="test_support_eval.py"}
+import pytest
+
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import Contains
+
+
+class SupportApp:
+    async def answer(self, question: str, *, model: str) -> str:
+        return f'You can request a refund within 30 days. You asked: {question}'
+
+
+@pytest.fixture
+def support_app() -> SupportApp:
+    return SupportApp()
+
+
+@pytest.fixture
+def refund_cases() -> Dataset[str, str, None]:
+    return Dataset(
+        name='refunds',
+        cases=[Case(name='window', inputs='Can I get my money back?')],
+        evaluators=[Contains(value='30 days')],
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('model', ['{{ openai:small }}', '{{ openai:medium }}'])
+async def test_refunds(support_app: SupportApp, refund_cases: Dataset[str, str, None], model: str):
+    async def answer(question: str) -> str:
+        return await support_app.answer(question, model=model)
+
+    report = await refund_cases.evaluate(answer, progress=False)
+    report.assert_passed()
+```
+
+Each parameter value is its own test, so you can rerun one model by its node ID. The dataset fixture can just as well
+load its cases from a file.
+
+[`assert_passed()`][pydantic_evals.reporting.EvaluationReport.assert_passed] raises an `AssertionError` when:
+
+- any task case raised an exception
+- no assertions were produced
+- the assertion pass rate is below `1.0`
+- any evaluator raised an exception
+- any report evaluator raised an exception
+
+Its keyword arguments adjust these criteria, for example `report.assert_passed(min_assertion_pass_rate=0.95)`. Call
+[`report.print()`][pydantic_evals.reporting.EvaluationReport.print] before it to see the full report.
+
+## Use the `eval` Marker
+
+The optional plugin adds `pytest.mark.eval` to run a dataset as a test and show its report in pytest's terminal summary.
+
+Install it:
 
 ```bash
 pip install 'pydantic-evals[pytest]'
 ```
 
-## Enable the Plugin
+### Enable the Plugin
 
 pytest doesn't load the plugin on its own, so suites that don't use it are unaffected. Enable it in the
 `conftest.py` at the root of your tests:
@@ -27,7 +87,7 @@ addopts = "-p pydantic_evals.pytest"
 The plugin only acts on tests marked with `pytest.mark.eval(dataset, ...)` whose first argument is a
 [`Dataset`][pydantic_evals.dataset.Dataset]. An `eval` marker without a dataset is left to your project.
 
-## Mark a Task Function
+### Mark a Task Function
 
 The recommended pattern is to mark the task function directly. The marked function receives each
 [`Case.inputs`][pydantic_evals.dataset.Case.inputs] value as its first positional parameter and returns the task
@@ -69,7 +129,7 @@ By default, the test fails when:
 - any evaluator raises an exception
 - any report evaluator raises an exception
 
-## Configure Pass Criteria
+### Configure Pass Criteria
 
 Set marker keyword arguments to adjust the pass criteria and forward evaluation options:
 
@@ -146,7 +206,7 @@ async def test_uppercase(text: str) -> str:
     return text.upper()
 ```
 
-## Use Pytest Fixtures
+### Use Pytest Fixtures
 
 If the eval task needs pytest fixtures, use `task_factory=True`. In this mode, the marked function receives pytest
 fixtures and returns the task callable.
@@ -218,7 +278,7 @@ def test_uppercase_eval(task: Callable[[str], str]):
 
 A direct task can't be parametrized, as its only required parameter takes the case inputs.
 
-## Helper Functions
+### Helper Functions
 
 In addition to the marker, [`assert_evaluation_passes()`][pydantic_evals.pytest.assert_evaluation_passes] and
 [`assert_evaluation_passes_sync()`][pydantic_evals.pytest.assert_evaluation_passes_sync] can be used from ordinary

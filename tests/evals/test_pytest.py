@@ -361,7 +361,7 @@ def test_eval_mark_reports_failed_assertions(pytester: pytest.Pytester) -> None:
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(
         [
-            "*Evaluation 'test_uppercase' failed pytest criteria:*",
+            "*Evaluation 'test_uppercase' failed its pass criteria:*",
             '*assertion pass rate 0.00 is below required 1.00*',
             '*basic: EqualsExpected*',
         ]
@@ -571,7 +571,7 @@ def test_suite_without_eval_tests_leaves_global_state_alone(
 ) -> None:
     logfire = pytest.importorskip('logfire')
 
-    def configure(*args: Any, **kwargs: Any) -> None:  # pragma: no cover
+    def configure(*args: object, **kwargs: object) -> None:  # pragma: no cover
         raise AssertionError('`logfire.configure` must not be called by the pytest plugin')
 
     monkeypatch.setattr(logfire, 'configure', configure)
@@ -593,7 +593,7 @@ def test_suite_without_eval_tests_leaves_global_state_alone(
 def test_eval_mark_does_not_configure_logfire(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     logfire = pytest.importorskip('logfire')
 
-    def configure(*args: Any, **kwargs: Any) -> None:  # pragma: no cover
+    def configure(*args: object, **kwargs: object) -> None:  # pragma: no cover
         raise AssertionError('`logfire.configure` must not be called by the pytest plugin')
 
     monkeypatch.setattr(logfire, 'configure', configure)

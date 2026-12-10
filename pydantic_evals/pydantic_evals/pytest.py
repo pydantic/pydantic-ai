@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import pytest
 from typing_extensions import TypedDict, TypeVar
 
-from ._utils import get_event_loop
+from ._utils import check_min_assertion_pass_rate, get_event_loop
 from .dataset import Case, Dataset
 from .reporting import EvaluationReport
 
@@ -124,8 +124,7 @@ class _EvaluationTestConfig:
     report_check: ReportCheck[Any, Any, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.min_assertion_pass_rate is not None and not 0 <= self.min_assertion_pass_rate <= 1:
-            raise ValueError('`min_assertion_pass_rate` must be between 0 and 1.')
+        check_min_assertion_pass_rate(self.min_assertion_pass_rate)
 
 
 @dataclass(kw_only=True)
@@ -507,99 +506,31 @@ def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) ->
 def _assert_report_passes(
     report: EvaluationReport[InputsT, OutputT, MetadataT], config: _EvaluationTestConfig, *, include_report: bool = True
 ) -> None:
-    problems = _collect_report_problems(report, config)
-    if problems:
-        pytest.fail(_format_failure_message(report, config, problems, include_report=include_report), pytrace=False)
+    try:
+        report.assert_passed(
+            min_assertion_pass_rate=config.min_assertion_pass_rate,
+            require_assertions=config.require_assertions,
+            fail_on_task_failures=config.fail_on_task_failures,
+            fail_on_evaluator_failures=config.fail_on_evaluator_failures,
+            fail_on_report_evaluator_failures=config.fail_on_report_evaluator_failures,
+            include_reasons=config.include_reasons,
+        )
+    except AssertionError as e:
+        message = str(e)
+        if include_report:
+            rendered = report.render(
+                width=120,
+                include_input=config.include_input,
+                include_metadata=config.include_metadata,
+                include_output=config.include_output,
+                include_expected_output=config.include_expected_output,
+                include_reasons=config.include_reasons,
+                include_error_stacktrace=config.include_error_stacktrace,
+            )
+            message = f'{message}\n\n{rendered}'
+        pytest.fail(message, pytrace=False)
     if config.report_check is not None:
         config.report_check(report)
-
-
-def _collect_report_problems(report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig) -> list[str]:
-    problems: list[str] = []
-
-    if config.fail_on_task_failures and report.failures:
-        problems.append(_pluralize(len(report.failures), 'task failure'))
-
-    problems.extend(_assertion_problems(report, config))
-
-    n_evaluator_failures = sum(len(case.evaluator_failures) for case in report.cases)
-    if config.fail_on_evaluator_failures and n_evaluator_failures:
-        problems.append(_pluralize(n_evaluator_failures, 'evaluator failure'))
-
-    if config.fail_on_report_evaluator_failures and report.report_evaluator_failures:
-        problems.append(_pluralize(len(report.report_evaluator_failures), 'report evaluator failure'))
-
-    return problems
-
-
-def _assertion_problems(report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig) -> list[str]:
-    problems: list[str] = []
-    outcomes = [assertion.value for case in report.cases for assertion in case.assertions.values()]
-    n_assertions = len(outcomes)
-    n_failed_assertions = outcomes.count(False)
-    if config.require_assertions and n_assertions == 0:
-        problems.append('no assertions were produced')
-    if config.min_assertion_pass_rate is None:
-        return problems
-
-    # Every assertion of every run counts once, so `repeat` doesn't change the rate. Without assertions there's no
-    # pass rate to check: `require_assertions` alone decides that case.
-    if n_assertions == 0:
-        return problems
-    assertion_pass_rate = (n_assertions - n_failed_assertions) / n_assertions
-    if assertion_pass_rate < config.min_assertion_pass_rate:
-        # A pass rate below the minimum means at least one assertion failed.
-        problems.append(
-            f'assertion pass rate {assertion_pass_rate:.2f} is below required {config.min_assertion_pass_rate:.2f}'
-        )
-        problems.append(_pluralize(n_failed_assertions, 'failed assertion'))
-    return problems
-
-
-def _format_failure_message(
-    report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig, problems: list[str], *, include_report: bool
-) -> str:
-    lines = [f'Evaluation {report.name!r} failed pytest criteria:', '']
-    lines.extend(f'- {problem}' for problem in problems)
-    failed_assertions = _failed_assertion_lines(report, include_reasons=config.include_reasons)
-    if failed_assertions:
-        lines.append('')
-        lines.append('Failed assertions:')
-        lines.extend(f'- {line}' for line in failed_assertions[:10])
-        if len(failed_assertions) > 10:
-            lines.append(f'- ... {len(failed_assertions) - 10} more')
-    if not include_report:
-        return '\n'.join(lines)
-    lines.append('')
-    lines.append(
-        report.render(
-            width=120,
-            include_input=config.include_input,
-            include_metadata=config.include_metadata,
-            include_output=config.include_output,
-            include_expected_output=config.include_expected_output,
-            include_reasons=config.include_reasons,
-            include_error_stacktrace=config.include_error_stacktrace,
-        )
-    )
-    return '\n'.join(lines)
-
-
-def _failed_assertion_lines(report: EvaluationReport[Any, Any, Any], *, include_reasons: bool) -> list[str]:
-    lines: list[str] = []
-    for case in report.cases:
-        for assertion in case.assertions.values():
-            if assertion.value:
-                continue
-            line = f'{case.name}: {assertion.name}'
-            if include_reasons and assertion.reason:
-                line += f' - {assertion.reason}'
-            lines.append(line)
-    return lines
-
-
-def _pluralize(count: int, singular: str) -> str:
-    return f'{count} {singular}' if count == 1 else f'{count} {singular}s'
 
 
 def _get_eval_mark(obj: object) -> pytest.Mark | None:
