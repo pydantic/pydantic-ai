@@ -874,18 +874,14 @@ class TestToolResults:
             capabilities=[AbsurdDurability()],
         )
 
-        def returned(messages: list[ModelMessage]) -> list[list[object]]:
-            contents: list[list[object]] = []
-            for part in (p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
-                assert isinstance(part.content, list)
-                contents.append(list[object](part.content))
-            return contents
+        def returned(messages: list[ModelMessage]) -> list[object]:
+            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         [content] = returned(first.all_messages())
         assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
-        assert [type(item) for item in content] == [ImageUrl, dict]
+        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
         # The record of the file items goes with the result, so it is stored under the reserved key.
         stored = await checkpoints(absurd, ctx.task_id)
         assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
@@ -912,7 +908,7 @@ class TestToolResults:
 
         [replayed] = returned(second.all_messages())
         assert replayed == content
-        assert [type(item) for item in replayed] == [ImageUrl, dict]
+        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
         assert calls['calls'] == 1
 
     async def test_file_item_in_dict_with_tool_return_kind_round_trips_through_replay(
@@ -933,12 +929,8 @@ class TestToolResults:
             capabilities=[AbsurdDurability()],
         )
 
-        def returned(messages: list[ModelMessage]) -> list[dict[str, object]]:
-            contents: list[dict[str, object]] = []
-            for part in (p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
-                assert isinstance(part.content, dict)
-                contents.append(dict[str, object](part.content))
-            return contents
+        def returned(messages: list[ModelMessage]) -> list[object]:
+            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
@@ -947,7 +939,7 @@ class TestToolResults:
 
         expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
         assert returned(second.all_messages()) == returned(first.all_messages()) == [expected]
-        # A dataclass never equals a dict, so the equality above also shows the rows are still `ImageUrl`s.
+        # A file item never equals a dict, so the equality above also shows the rows are still `ImageUrl`s.
         assert calls['calls'] == 1
 
     async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(self, absurd: AsyncAbsurd) -> None:
@@ -977,16 +969,12 @@ class TestToolResults:
         async with reenter_running_task(absurd, ctx.task_id):
             result = await agent.run('go')
 
-        def returned(messages: list[ModelMessage]) -> list[list[object]]:
-            contents: list[list[object]] = []
-            for part in (p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
-                assert isinstance(part.content, list)
-                contents.append(list[object](part.content))
-            return contents
+        def returned(messages: list[ModelMessage]) -> list[object]:
+            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
 
         [content] = returned(result.all_messages())
         assert content == [_FILE_SHAPED]
-        assert [type(item) for item in content] == [dict]
+        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
         assert calls['calls'] == 0
 
 
