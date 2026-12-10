@@ -2,17 +2,20 @@
 
 A history's content comes from the user, tools and models, so a reader that writes it into another model's prompt as
 role-prefixed lines or joined text lets a line in a tool result pass for the user's. The ones that hand a history to
-another model do it with `render_history_as_data`; the rest are listed below, each with why it is not that.
+another model do it with `render_history_as_data`; the rest are listed below, each with why it is not that. The scan
+covers `SOURCES`: Pydantic AI, Pydantic AI Harness and Pax.
 """
 
 from __future__ import annotations
 
 import ast
 import re
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
 SOURCES = [
+    ROOT / 'pydantic_ai_slim' / 'pydantic_ai',
     ROOT / 'src' / 'pydantic_ai_harness' / 'pydantic_ai_harness',
     ROOT / 'src' / 'pydantic_ai_pax' / 'pydantic_ai_pax',
 ]
@@ -21,9 +24,20 @@ _HISTORY_ANNOTATION = re.compile(r'Model(Message|Request|Response)|Part\b')
 _PART_NAMES = {'UserPromptPart', 'TextPart', 'ToolReturnPart', 'user_prompt_text', 'user_prompt_texts'}
 _ROLE_LINE = re.compile(r'^\s*(user|assistant|system|human|ai)\s*:\s*$', re.IGNORECASE)
 
-# `path:function` -> why it is not a reader that hands a history to a model. The `TrajectoryJudge` renders a JSON
-# array of `{voice: text}` entries, which can't forge a speaker; its goal-pinning clamp has no general `keep` mode (#16538).
+# `path:function` -> why it is not a reader that hands a history to a model. The `TrajectoryJudge` and the decision
+# model render JSON entries keyed by who spoke, which can't forge a speaker; the judge's goal-pinning clamp has no
+# general `keep` mode (#16538).
 READERS: dict[str, str] = {
+    'pydantic_ai/_capability_parts.py:_authored_texts': 'finds lowered text again after rendering, not a prompt',
+    'pydantic_ai/_capability_parts.py:lowered_text_in_system_voice': 'finds lowered text again after rendering, not a prompt',
+    'pydantic_ai/_enqueue.py:hand_built_capability_speech': 'names what a capability built by hand, not a prompt',
+    'pydantic_ai/_history_data.py:_file_elements': 'part of `render_history_as_data`',
+    'pydantic_ai/_utils.py:guard_tool_call_id': 'a tool call id, no history text',
+    'pydantic_ai/models/decision.py:_prompt_text': 'the text of one prompt, in a JSON entry keyed by who spoke',
+    'pydantic_ai/realtime/_session.py:_user_prompt_text': 'the text of one prompt, sent to the session as the user',
+    'pydantic_ai/realtime/openai_live.py:_prompt_text': 'the text of one prompt, seeded into the session as the user',
+    'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
+    'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
     'pydantic_ai_harness/_message_text.py:user_prompt_text': 'text of one part, a building block',
     'pydantic_ai_harness/_message_text.py:tool_return_text': 'text of one part, a building block',
     'pydantic_ai_harness/_message_text.py:capability_part_text': 'text of one part, a building block',
@@ -69,16 +83,23 @@ ROLE_LINES: dict[str, str] = {
 }
 
 
+@cache
+def _modules() -> list[tuple[str, ast.Module]]:
+    """Every module in `SOURCES`, parsed once for both tests."""
+    return [
+        (f'{source.name}/{path.relative_to(source).as_posix()}', ast.parse(path.read_text()))
+        for source in SOURCES
+        for path in sorted(source.rglob('*.py'))
+    ]
+
+
 def _functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
-    found: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
-    for source in SOURCES:
-        for path in sorted(source.rglob('*.py')):
-            tree = ast.parse(path.read_text())
-            relative = f'{source.name}/{path.relative_to(source).as_posix()}'
-            found.extend(
-                (relative, node) for node in ast.walk(tree) if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-            )
-    return found
+    return [
+        (relative, node)
+        for relative, tree in _modules()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
 
 
 def _names(node: ast.AST) -> set[str]:
@@ -88,10 +109,11 @@ def _names(node: ast.AST) -> set[str]:
 
 
 def _reads_history_as_text(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    # The return type first: it is the cheapest check and rules out most functions.
+    if node.returns is None or ast.unparse(node.returns) not in ('str', 'str | None', 'list[str]'):
+        return False
     arguments = [a.annotation for a in (*node.args.args, *node.args.kwonlyargs) if a.annotation is not None]
     if not any(_HISTORY_ANNOTATION.search(ast.unparse(a)) for a in arguments):
-        return False
-    if node.returns is None or ast.unparse(node.returns) not in ('str', 'str | None', 'list[str]'):
         return False
     return bool(_names(node) & _PART_NAMES)
 
@@ -109,19 +131,17 @@ def test_every_reader_that_turns_a_history_into_text_is_listed() -> None:
 
 def test_no_unlisted_code_writes_a_role_line() -> None:
     found: set[str] = set()
-    for source in SOURCES:
-        for path in sorted(source.rglob('*.py')):
-            relative = f'{source.name}/{path.relative_to(source).as_posix()}'
-            for node in ast.walk(ast.parse(path.read_text())):
-                if (
-                    isinstance(node, ast.JoinedStr)
-                    and node.values
-                    and isinstance(first := node.values[0], ast.Constant)
-                    and isinstance(first.value, str)
-                    and _ROLE_LINE.match(first.value)
-                    and any(isinstance(v, ast.FormattedValue) for v in node.values)
-                ):
-                    found.add(f'{relative}:{first.value}')
+    for relative, tree in _modules():
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.JoinedStr)
+                and node.values
+                and isinstance(first := node.values[0], ast.Constant)
+                and isinstance(first.value, str)
+                and _ROLE_LINE.match(first.value)
+                and any(isinstance(v, ast.FormattedValue) for v in node.values)
+            ):
+                found.add(f'{relative}:{first.value}')
 
     assert sorted(found - ROLE_LINES.keys()) == [], (
         'A role-prefixed line (`user: ...`) lets a line in a tool result pass for the user. Use '
