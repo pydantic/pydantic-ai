@@ -394,6 +394,40 @@ async def test_run_stream_exhaustive_tool_validation_starts_nested_runs_as_the_s
     assert seen == ['bob']
 
 
+async def test_a_tool_step_stream_closed_after_a_consumer_error_cleans_up_as_the_runs_user():
+    """When a consumer of a tool step's stream fails, the stream is closed without the drain; the wrappers' cleanup
+    still runs as the run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunOnCleanup(AbstractCapability[object]):
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            try:
+                async for event in stream:
+                    yield event
+            finally:
+                await recorder.run('from the stream cleanup')
+
+    agent = Agent(TestModel(call_tools=['noop']), capabilities=[StartsRunOnCleanup()])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        async with agent.iter('hi', user_id='u-error') as run:
+            async for node in run:
+                if Agent.is_call_tools_node(node):
+                    async with node.stream(run.ctx) as events:
+                        async for _ in events:
+                            raise RuntimeError('consumer failed')
+
+    assert seen and set(seen) == {'u-error'}
+
+
 class _UserRecordingContinuationModel(ScriptedContinuationModel):
     """Starts a run as each streamed segment opens, recording the `user_id` it inherits."""
 

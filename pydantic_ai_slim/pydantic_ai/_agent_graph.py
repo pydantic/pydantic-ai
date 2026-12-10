@@ -6013,7 +6013,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             aclose: Callable[[], Awaitable[None]] | None = getattr(stream, 'aclose', None)
             try:
                 if aclose is not None:  # pragma: no branch
-                    await aclose()
+                    # Closing runs the wrappers' cleanup, after an error or cancellation too, as the run's user.
+                    with _run_user.bind_user_id(ctx.state.user_id):
+                        await aclose()
             finally:
                 self.model_response.workspace_ref = ctx.deps.workspace_ref
 
