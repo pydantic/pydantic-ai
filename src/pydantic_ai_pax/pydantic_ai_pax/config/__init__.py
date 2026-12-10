@@ -332,6 +332,10 @@ class Settings(BaseModel):
             'Use /set to configure the layout or reset it. assistant_age is off by default.'
         ),
     )
+    diff_blocks: bool = Field(
+        default=False,
+        description='Fill added and removed diff lines across the terminal width, instead of only behind their text.',
+    )
     thinking: bool = Field(default=True, description="Show the model's thinking as it streams.")
     task_models: bool = Field(
         default=True,
@@ -467,6 +471,7 @@ SETTING_FIELDS = {
     'display.thinking': 'thinking',
     'display.task_models': 'task_models',
     'display.theme': 'theme',
+    'display.diff_blocks': 'diff_blocks',
     'display.spinner': 'spinner',
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',
@@ -542,7 +547,16 @@ STRING_SETTINGS = frozenset(
 """Keys whose typed value is taken as text rather than parsed as JSON."""
 
 NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
-"""Keys whose typed value is taken as text, except `null`, which resets them."""
+"""Keys whose typed value is taken as text, except `null`, which resets them, and a JSON string."""
+
+
+def parse_setting_text(key: str, raw: str) -> JsonValue:
+    """The value that text typed for `key` stands for, before it is checked against `Settings`."""
+    json_form = raw.strip() == 'null' or raw.lstrip().startswith('"')
+    if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and not json_form):
+        return raw
+    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+    return adapter.validate_json(raw)
 
 
 _BINDING_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
