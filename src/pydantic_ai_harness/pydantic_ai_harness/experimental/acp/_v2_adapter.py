@@ -244,6 +244,7 @@ class _V2TurnState:
     conn: ACPv2Client
     session_id: str
     cwd: str
+    config_generation: int
     agent_message_id: str
     thought_message_id: str
     approval_names: frozenset[str]
@@ -441,6 +442,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 raise session_not_found(session_id)
             resident.config = config
             resident.cwd = cwd
+            resident.config_generation += 1
             resident.always_allow.clear()
             resident.always_reject.clear()
             return resident, list(resident.transcript)
@@ -626,6 +628,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             conn=conn,
             session_id=state.session_id,
             cwd=state.cwd,
+            config_generation=state.config_generation,
             agent_message_id=uuid4().hex,
             thought_message_id=uuid4().hex,
             approval_names=approval_names,
@@ -1022,8 +1025,15 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             raise TurnCancelled
         if not isinstance(outcome, v2_schema.SelectedPermissionOutcomeVariant):
             return ToolDenied('Rejected by the client.')
+        # Ignore `*_always` persistence when the session was resumed into a new config/workspace
+        # while this permission request was still pending, so grants from the old workspace do not
+        # leak into the resumed workspace.
+        same_gen = state.config_generation == turn.config_generation
         return apply_permission_option(
-            outcome.option_id, scope, always_allow=state.always_allow, always_reject=state.always_reject
+            outcome.option_id,
+            scope,
+            always_allow=state.always_allow if same_gen else set(),
+            always_reject=state.always_reject if same_gen else set(),
         )
 
     async def _build_config(self, session_id: str, cwd: str, mcp_servers: V2McpServers) -> ACPSessionConfig[AgentDepsT]:

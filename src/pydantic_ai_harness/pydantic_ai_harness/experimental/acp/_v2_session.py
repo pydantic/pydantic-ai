@@ -99,5 +99,6 @@ class V2SessionState(Generic[AgentDepsT]):
     idempotency_keys: dict[str, str] = field(default_factory=dict[str, str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])
+    config_generation: int = 0
     current_state: V2SessionStateUpdate = field(default_factory=v2_schema.IdleSessionStateUpdate)
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))

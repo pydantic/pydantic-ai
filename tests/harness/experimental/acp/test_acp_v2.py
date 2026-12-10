@@ -1499,6 +1499,75 @@ class TestV2ModelsAndPersistence:
             await close_adapter.resume_session(session_id=live_s.session_id, cwd='/ws-close-live')
         assert e_closed.value.code == -32002
 
+        # Resuming into a new workspace while a permission request is pending reports `requires_action`
+        # and prevents a delayed `allow_always` from leaking into the resumed workspace.
+        async def call_write_tool(
+            messages: list[ModelMessage], _info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls]:
+            if any(isinstance(p, ToolReturnPart) for p in messages[-1].parts):
+                yield 'done'
+                return
+            yield {
+                0: DeltaToolCall(
+                    name='write_cfg',
+                    json_args='{"path": "config.ini"}',
+                    tool_call_id=f'p-{len(messages)}',
+                )
+            }
+
+        perm_agent = Agent(FunctionModel(stream_function=call_write_tool))
+
+        @perm_agent.tool_plain(requires_approval=True)
+        def write_cfg(path: str) -> str:
+            return f'wrote {path}'
+
+        perm_waiting = asyncio.Event()
+        perm_release = asyncio.Event()
+        perm_calls = 0
+
+        class _DelayedPermissionClient(V2WireClient):
+            async def request_permission(
+                self,
+                session_id: str,
+                title: str,
+                options: list[v2_schema.PermissionOption],
+                description: str | None = None,
+                subject: (
+                    v2_schema.ToolCallPermissionSubjectVariant
+                    | v2_schema.CommandPermissionSubjectVariant
+                    | v2_schema.OtherPermissionSubject
+                    | None
+                ) = None,
+                **kwargs: object,
+            ) -> v2_schema.RequestPermissionResponse:
+                nonlocal perm_calls
+                perm_calls += 1
+                if perm_calls == 1:
+                    perm_waiting.set()
+                    await asyncio.wait_for(perm_release.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                return v2_schema.RequestPermissionResponse(
+                    outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='allow_always')
+                )
+
+        delayed_client = _DelayedPermissionClient()
+        delayed_adapter = PydanticAIACPv2Agent(perm_agent)
+        delayed_sid = await _start_v2(delayed_adapter, delayed_client, cwd='/ws-a')
+        await delayed_adapter.prompt(session_id=delayed_sid, prompt=[_v2_text('turn 1')])
+        await asyncio.wait_for(perm_waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        delayed_client.updates.clear()
+        await delayed_adapter.resume_session(session_id=delayed_sid, cwd='/ws-b')
+        assert delayed_client.updates == [v2_schema.RequiresActionSessionStateUpdate()]
+
+        perm_release.set()
+        await delayed_client.wait_for_idle(count=1)
+        assert perm_calls == 1
+
+        # Next turn in /ws-b must still ask for permission instead of reusing /ws-a's delayed allow_always.
+        await delayed_adapter.prompt(session_id=delayed_sid, prompt=[_v2_text('turn 2')])
+        await delayed_client.wait_for_idle(count=2)
+        assert perm_calls == 2
+
 
 class TestDualStackRouterAndClientToolsetFallback:
     async def test_acp_client_toolsets_return_none_on_v2_session(self) -> None:
