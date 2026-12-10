@@ -7,16 +7,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import JsonValue, ValidationError
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
 from pydantic_ai_pax.config import (
-    NULLABLE_STRING_SETTINGS,
     SETTING_FIELDS,
     SETTING_KEYS,
-    STRING_SETTINGS,
     Settings,
+    parse_setting_text,
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
@@ -185,12 +184,7 @@ class CommandContext:
 
         A model whose provider SDK is not installed raises `ValueError` here, not on the next turn.
         """
-        adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-        value: JsonValue = (
-            raw
-            if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and raw != 'null')
-            else adapter.validate_json(raw)
-        )
+        value = parse_setting_text(key, raw)
         # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value

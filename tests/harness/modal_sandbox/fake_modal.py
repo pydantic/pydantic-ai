@@ -664,6 +664,9 @@ class FakeModal:
             control.clients.append(client)
             if control.create_error is not None:
                 raise control.create_error
+            if name is not None and any(s.name == name and s.poll_result is None for s in control.sandboxes):
+                # Like Modal, a name is unique among an app's running sandboxes.
+                raise _EXCEPTIONS['AlreadyExistsError'](f'Sandbox with name {name!r} already exists')
             control.create_kwargs.append(
                 {
                     'app': app,
