@@ -305,6 +305,7 @@ jobs:
           .github/scripts/test_issue_pr_attention_monitor.py
           .github/scripts/test_latest_versions_canary_report.py
           .github/scripts/test_community_demand.py
+          .github/scripts/test_triage_chain.py
           .github/scripts/test_triage_telemetry.py
           .github/scripts/test_feature_digest.py
           .github/scripts/test_agentic_workflow_guard.py
