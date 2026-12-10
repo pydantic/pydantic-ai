@@ -1,4 +1,4 @@
-"""`/sandbox bubblewrap` wraps the folder Pax works in with harness `BubblewrappedWorkspace`, keeping conversations in place.
+"""`/workspace bubblewrap` wraps the folder Pax works in with harness `BubblewrappedWorkspace`, keeping conversations in place.
 
 This container cannot create user namespaces, so no test runs the real `bwrap`. A fake `bwrap` on `PATH`
 records its arguments and runs the command after `--`, so the harness's own launcher, which picks `bwrap`
@@ -20,7 +20,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Combin
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
@@ -34,8 +34,15 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, Transcript, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, runs_unwrapped, shell_line_workspace
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session import (
+    ConversationWorkspace,
+    LocalWrapper,
+    ShellLineWorkspace,
+    runs_unwrapped,
+    shell_line_workspace,
+    wrapped_shell_line_workspace,
+)
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.rendering.status import Status
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='bubblewrap and its launcher need a POSIX shell')
@@ -274,11 +281,128 @@ async def test_a_run_on_another_system_fails_rather_than_run_unwrapped(
     with pytest.raises(
         UserError,
         match=r"^Bubblewrap is on for this folder's commands, but cannot run here\. Bubblewrap runs on Linux only\. "
-        r'/sandbox bubblewrap off runs them without it\.$',
+        r'/workspace bubblewrap off runs them without it\.$',
     ):
         await session.prompt('go')
     assert probe.layers == []
     assert not (folder / 'made.txt').exists()
+
+
+def bang_shell(
+    loaded: LoadedPlugin[None], folder: Path, tmp_path: Path, agent: Agent[None, str] | None = None
+) -> tuple[SessionRuntime[None, str], io.StringIO]:
+    """A headless shell on `folder` with the plugin's capabilities, for `!` lines."""
+    output = io.StringIO()
+    shell = create_shell(
+        agent or Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=loaded.capabilities,
+        usage_limits=None,
+        console=Console(file=output, force_terminal=False, width=200),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=folder,
+    )
+    loaded.host.conversation = shell.session
+    return shell, output
+
+
+def saved_prompts(shell: SessionRuntime[None, str]) -> list[str]:
+    return [
+        part.content
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+
+
+async def test_shell_lines_run_in_bubblewrap(
+    folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `!` line runs in the wrapper the agent's commands run in, with their environment, never straight on this machine."""
+    monkeypatch.setenv('PAX_VISIBLE', 'seen')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-secret')
+    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path)
+    lines = ('!pwd -P', '!echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3', '!!vim', '!touch made', '/exit')
+    for line in lines:
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    text = output.getvalue()
+    assert f'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n{folder}\nDone (' in text
+    assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
+    assert (folder / 'made').exists()
+    assert saved_prompts(shell) == [
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
+        f'$ pwd -P\nExit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
+        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3\nExit code 3\n\nstdout:\n\n\nstderr:\nseen:\n',
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
+        '$ touch made\nExit code 0\n\nstdout:\n\n\nstderr:\n',
+    ]
+    args = bwrap_log.read_text(encoding='utf-8').splitlines()
+    # Probed once with `true`, then one launch per command that ran: none for the refused `!!`.
+    assert args.count('--chdir') == 4
+    assert args[args.index('--chdir') + 1] == str(folder)
+    bind = args.index('--bind')
+    assert args[bind : bind + 3] == ['--bind', str(folder), str(folder)]
+    assert args[args.index('--ro-bind') : args.index('--ro-bind') + 3] == ['--ro-bind', '/', '/']
+
+
+async def test_an_agents_shell_lines_run_in_its_own_wrapped_folder(
+    folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under `--agent`, a `!` line runs in the agent's own `LocalWorkspace`, wrapped, with its root and `env`."""
+    monkeypatch.setenv('PAX_VISIBLE', 'seen')
+    agent_dir = tmp_path / 'agent'
+    agent_dir.mkdir()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[LocalWorkspace(agent_dir, env={'OWN': 'yes'})])
+    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path, agent)
+    shell.session.agent_folder = agent_dir
+    for line in ('!pwd -P; echo "$OWN:$PAX_VISIBLE"', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert f'{agent_dir.resolve()}\nyes:\nDone (' in output.getvalue()
+    args = bwrap_log.read_text(encoding='utf-8').splitlines()
+    assert args[args.index('--chdir') + 1] == str(agent_dir.resolve())
+
+
+async def test_a_shell_line_bubblewrap_cannot_wrap_runs_nowhere(
+    folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With bubblewrap on, a `!` line it cannot wrap is refused and nothing saved, rather than run on this machine."""
+    monkeypatch.setattr(bubblewrap, 'bubblewrap_unsupported', lambda: 'Bubblewrap runs on Linux only.')
+    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path)
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "Bubblewrap is on for this folder's commands, but cannot run here. Bubblewrap runs on Linux only. "
+        '/workspace bubblewrap off runs them without it.'
+    ) in output.getvalue()
+    assert saved_prompts(shell) == []
+    assert not (folder / 'ran').exists() and not bwrap_log.exists()
+
+
+async def test_a_shell_line_runs_unwrapped_where_the_agents_commands_do(
+    folder: Path, bwrap_log: Path, tmp_path: Path
+) -> None:
+    """Bubblewrap wraps no workspace of an `--agent` that brings none, so its `!` lines run on this machine as before."""
+    agent = Agent(TestModel(), deps_type=type(None))
+    shell, output = bang_shell(load(folder, {'bubblewrap': True}), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists() and not bwrap_log.exists()
 
 
 @pytest.mark.parametrize(
@@ -293,7 +417,7 @@ async def test_a_run_on_another_system_fails_rather_than_run_unwrapped(
         (
             'darwin',
             '/usr/bin/bwrap',
-            'Bubblewrap runs on Linux only. /sandbox local runs a new conversation in a VM on this machine instead.',
+            'Bubblewrap runs on Linux only. /workspace local runs a new conversation in a VM on this machine instead.',
         ),
     ],
 )
@@ -335,7 +459,7 @@ def loaded_plugin(plugins: PluginLoader[None]) -> SandboxPlugin:
 async def test_the_command_saves_the_setting_for_every_conversation(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/sandbox bubblewrap` saves the tagged setting without reloading the plugin; `off` saves it back."""
+    """`/workspace bubblewrap` saves the tagged setting without reloading the plugin; `off` saves it back."""
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
     store = SettingsStore(tmp_path / 'settings.db')
     commands = Commands()
@@ -347,12 +471,12 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         monkeypatch.setattr(plugin, '_needs_full', lambda: '')  # This loader has no Pax settings to read.
         await commands.execute_async('/computer-use on')
         open_sandbox = plugin.sandbox(WorkspaceRef(provider='e2b', id='sbx-1'))
-        message = await commands.execute_async('/sandbox bubblewrap')
+        message = await commands.execute_async('/workspace bubblewrap')
         assert message == (
             "Bubblewrap is on: from the next turn, the agent's commands and file tools run in a bubblewrap wrapper "
             'around the folder of each conversation on this machine. They can write only inside that folder and '
             "share this machine's network. It is best effort, not a security boundary: they still run as you, "
-            'and can read your files. ! lines are yours and run without it. /sandbox bubblewrap off turns it off.'
+            'and can read your files. ! lines run in it too. /workspace bubblewrap off turns it off.'
         )
         # Not reloaded: an armed `/computer-use` and the sandboxes it holds stay.
         assert loaded_plugin(plugins) is plugin
@@ -364,19 +488,20 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['computer-use', '']
         await commands.execute_async('/computer-use off')
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['bubblewrap', '']
-        assert await commands.execute_async('/sandbox bubblewrap on') == 'Bubblewrap is already on.'
-        assert await commands.execute_async('/sandbox') == (
-            'This conversation runs on this machine. /sandbox local smol or /sandbox local boxlite or /sandbox e2b '
-            'or /sandbox boxd or /sandbox daytona or /sandbox opensandbox or /sandbox modal or /sandbox render or '
-            '/sandbox sprites or /sandbox kubernetes moves a new conversation into a sandbox. Its commands run in a '
-            'bubblewrap wrapper around this folder; /sandbox bubblewrap off turns it off.'
+        assert await commands.execute_async('/workspace bubblewrap on') == 'Bubblewrap is already on.'
+        assert await commands.execute_async('/workspace') == (
+            'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
+            '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
+            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'sandbox. Its commands run in a bubblewrap wrapper around this folder; /workspace bubblewrap off turns '
+            'it off.'
         )
-        assert await commands.execute_async('/sandbox bubblewrap off') == (
+        assert await commands.execute_async('/workspace bubblewrap off') == (
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
         assert plugin.bubblewrap() is False
         assert store.plugins()[0].settings == {'bubblewrap': False}
-        assert await commands.execute_async('/sandbox bubblewrap off') == 'Bubblewrap is already off.'
+        assert await commands.execute_async('/workspace bubblewrap off') == 'Bubblewrap is already off.'
     finally:
         await plugins.close('exit')
 
@@ -391,7 +516,7 @@ async def test_another_session_follows_the_setting_from_its_next_turn(
     try:
         await plugins.load_all()
         await others.load_all()
-        await here.execute_async('/sandbox bubblewrap')
+        await here.execute_async('/workspace bubblewrap')
         assert loaded_plugin(others).bubblewrap() is False
         await loaded_entry(others).dispatch(TurnStart(text='go'))
         assert loaded_plugin(others).bubblewrap() is True
@@ -408,8 +533,8 @@ async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, mon
     try:
         await plugins.load_all()
         await others.load_all()
-        await here.execute_async('/sandbox bubblewrap')
-        assert await other.execute_async('/sandbox bubblewrap off') == (
+        await here.execute_async('/workspace bubblewrap')
+        assert await other.execute_async('/workspace bubblewrap off') == (
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
         assert store.plugins()[0].settings == {'bubblewrap': False}
@@ -474,12 +599,12 @@ async def test_the_command_refuses_a_machine_that_cannot_run_it(
 
 async def test_the_command_needs_a_session(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
-    with pytest.raises(ValueError, match=r'^/sandbox bubblewrap needs a Pax session\.$'):
+    with pytest.raises(ValueError, match=r'^/workspace bubblewrap needs a Pax session\.$'):
         await plugin_of(load(folder)).command(['bubblewrap', 'on'])
 
 
 def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path: Path) -> None:
-    """`auto mode (no sandbox)` while commands run straight in the folder; bubblewrap or a `/sandbox` drops it."""
+    """`auto mode (no sandbox)` while commands run straight in the folder; bubblewrap or a `/workspace` drops it."""
 
     def footer(loaded: LoadedPlugin[None], messages: list[ModelRequest | ModelResponse] | None = None) -> str:
         shell = create_shell(
@@ -524,18 +649,37 @@ def test_the_footer_label() -> None:
     )
 
 
-def test_a_conversation_workspace_wraps_nothing_by_default() -> None:
+def test_a_conversation_workspace_wraps_nothing_by_default(folder: Path) -> None:
     """The base class supplies no workspace and wraps nothing, so the folder runs plain and `!` lines run here."""
     plain = ConversationWorkspace[None]()
     assert plain.local_wrapper() is None
     assert runs_unwrapped([plain], [], folder=None, attaches=True)
     assert shell_line_workspace([plain], []) is None
+    assert wrapped_shell_line_workspace([plain], folder, folder) is None
+
+
+def test_a_wrapper_that_does_not_wrap_shell_lines_refuses_them(folder: Path) -> None:
+    """A `local_wrapper` without `local_shell_line_workspace` refuses `!` lines rather than leave them unwrapped."""
+
+    class Wrapping(ConversationWorkspace[None]):
+        def local_wrapper(self) -> LocalWrapper[None]:
+            return lambda capability: capability
+
+    class Named(Wrapping):
+        def local_shell_line_workspace(self, local: WorkspaceBackend) -> ShellLineWorkspace:
+            return ShellLineWorkspace(workspace=local, name='the named wrapper')
+
+    place = wrapped_shell_line_workspace([Named()], folder, folder)
+    assert place is not None and place.name == 'the named wrapper'
+    # Wrappers apply innermost first, as around the folder's workspace; one that can't wrap the line stops it.
+    with pytest.raises(UserError, match=r"^This folder's commands run in a wrapper that does not run `!` lines\."):
+        wrapped_shell_line_workspace([Named(), Wrapping()], folder, folder)
 
 
 async def test_the_footer_of_a_session_with_the_shipped_plugins(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pax's own agent with every shipped plugin loaded runs commands unwrapped until `/sandbox bubblewrap`."""
+    """Pax's own agent with every shipped plugin loaded runs commands unwrapped until `/workspace bubblewrap`."""
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
     shell = create_shell(
         create_stock_agent(TestModel()),
@@ -555,9 +699,9 @@ async def test_the_footer_of_a_session_with_the_shipped_plugins(
         # The footer repaints many times a second, so it never builds a run's capabilities.
         monkeypatch.setattr(shell, 'run_plugins', lambda: pytest.fail('the footer built the run capabilities'))
         assert shell.status.text() == 'auto mode (no sandbox)'
-        await shell.commands.execute_async('/sandbox bubblewrap')
+        await shell.commands.execute_async('/workspace bubblewrap')
         assert shell.status.text() == 'auto mode'
-        await shell.commands.execute_async('/sandbox bubblewrap off')
+        await shell.commands.execute_async('/workspace bubblewrap off')
         assert shell.status.text() == 'auto mode (no sandbox)'
     finally:
         await shell.loader.close('exit')
