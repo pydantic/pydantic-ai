@@ -165,42 +165,6 @@ async def test_review_command_submits_prompt_and_preserves_raw_note() -> None:
 
 @posix_only
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_deferred_load_and_review_tool_returns_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bin_dir = tmp_path / 'bin'
-    script = _fake_macroscope(bin_dir, ['review_id=rev-1', ISSUE_LINE, 'issue_status=completed'])
-    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}')
-    plugins, _commands = _loader(tmp_path)
-    try:
-        await plugins.load_all()
-        await plugins.enable('macroscope')
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returns = _tool_returns(messages)
-            if not returns:
-                [load] = info.function_tools
-                assert load.name == 'load_capability'
-                assert f'\n- macroscope: {DESCRIPTION}\n' in (info.instructions or '')
-                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'macroscope'})])
-            if returns[0].tool_name == 'load_capability':
-                assert 'run_macroscope_review' in {tool.name for tool in info.function_tools}
-                return ModelResponse(parts=[ToolCallPart('run_macroscope_review', {'base': 'main'})])
-            return ModelResponse(parts=[TextPart(str(returns[0].content))])
-
-        agent = Agent(
-            FunctionModel(respond),
-            deps_type=type(None),
-            capabilities=[LocalWorkspace(tmp_path), *plugins.capabilities()],
-        )
-        result = await agent.run('Run a review')
-        assert 'rev-1' in result.output
-        assert 'missing null check' in result.output
-        assert Path(f'{script}.args').read_text(encoding='utf-8').split() == ['codereview', '--raw', '--base', 'main']
-    finally:
-        await plugins.close('exit')
-
-
-@posix_only
-@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_missing_cli_surfaces_user_error_at_tool_time_not_on_load(tmp_path: Path) -> None:
     empty_path = _path_without_macroscope(tmp_path / 'empty_bin')
     plugins, _commands = _loader(tmp_path)
@@ -271,6 +235,7 @@ async def test_review_command_end_to_end_in_shell(tmp_path: Path, monkeypatch: p
         assert isinstance(last, ModelRequest)
         returns = _tool_returns(messages)
         if not returns:
+            assert f'\n- macroscope: {DESCRIPTION}\n' in (info.instructions or '')
             prompt = next(
                 part.content
                 for part in last.parts
