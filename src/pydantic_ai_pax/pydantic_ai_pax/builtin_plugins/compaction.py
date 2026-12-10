@@ -7,15 +7,18 @@ The chain is `FallbackCompaction` over `SummarizingCompaction` then `SlidingWind
 failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`,
 which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
 `run.decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
+The `reset` strategy runs `ResetCompaction` alone instead, with a `WorkLog` the plugin also registers.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Self
 
+import anyio.to_thread
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -41,6 +44,7 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     RelevanceCompaction,
     ReportContextUsage,
+    ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
@@ -48,9 +52,18 @@ from pydantic_ai_harness.compaction import (
     estimate_message_tokens,
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
+from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
-from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
+from pydantic_ai_pax.plugins import (
+    Conversation,
+    ConversationChanged,
+    ConversationDeleted,
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    TurnEnd,
+)
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus import dialogs
@@ -63,9 +76,11 @@ class CompactionSettings(BaseModel):
     """What `/plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{...}'` may override."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    strategy: Literal['summarization', 'truncation'] = Field(
+    strategy: Literal['summarization', 'truncation', 'reset'] = Field(
         default='summarization',
-        description='`summarization` summarises older messages and falls back to truncation; `truncation` only drops them.',
+        description='`summarization` summarises older messages and falls back to truncation; `truncation` only drops '
+        'them; `reset` clears the conversation without a model call and points the model at a work log of its '
+        'earlier tool calls.',
     )
     threshold: float = Field(
         default=0.85,
@@ -84,7 +99,8 @@ class CompactionSettings(BaseModel):
     protected_tokens: int = Field(
         default=50_000,
         ge=0,
-        description='Tokens of the most recent messages that are never compacted; /compact caps it at half.',
+        description='Tokens of the most recent messages that are never compacted; /compact caps it at half. '
+        '`reset` keeps the last two messages instead.',
     )
     context_window: int | None = Field(
         default=None,
@@ -132,6 +148,19 @@ COMPACT_AT = 'compact_at'
 SEARCH_HISTORY_FEATURE = 'compaction-search-history'
 """Builds without it would reject a saved `search_history`, so they drop it."""
 
+RESET_STRATEGY_FEATURE = 'compaction-reset'
+"""Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
+
+WORK_LOGS = 'work-logs'
+"""The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
+
+
+def requirements(settings: CompactionSettings) -> Mapping[str, Sequence[str]]:
+    """`CompactionPlugin.requires`, with `strategy` tagged only while it is `reset`, so builds without it keep the others."""
+    if settings.strategy != 'reset':
+        return CompactionPlugin.requires
+    return {**CompactionPlugin.requires, 'strategy': [RESET_STRATEGY_FEATURE]}
+
 
 class CompactionSource(ModelFieldSource[CompactionSettings]):
     """The compaction settings, one row each, saved through the validated model; empty input resets."""
@@ -161,7 +190,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
         recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
         return (
             self._compact_at(),
-            row('strategy', 'Strategy', ('summarization', 'truncation')),
+            row('strategy', 'Strategy', ('summarization', 'truncation', 'reset')),
             row('protected_tokens', 'Protected tokens'),
             row('context_window', 'Context window'),
             row('summarization_model', 'Summarization model'),
@@ -224,6 +253,11 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             self.save(_with_trigger(self.settings, 'reset'))
             return f'Reset {row.label}.'
         return super().reset(row)
+
+    def save(self, settings: CompactionSettings) -> None:
+        # Tagged as the settings being saved need, not as the loaded ones did, so choosing `reset` is tagged at once.
+        self.host.settings(CompactionSettings, requires=requirements(settings))
+        super().save(settings)
 
 
 _TOKEN_COUNT = re.compile(r'(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([km]?)', re.IGNORECASE)
@@ -313,6 +347,7 @@ def _trigger(settings: CompactionSettings) -> str:
 def build_chain(
     config: CompactionSettings,
     *,
+    work_log: WorkLog[None] | None = None,
     judge: Model | None = None,
     explicit: bool = False,
     summarization_capabilities: Sequence[AbstractCapability[None]] = (),
@@ -326,37 +361,44 @@ def build_chain(
     (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their compaction
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
     fits its target, which would leave `/compact` nothing to do below the threshold.
+
+    The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
+    the agent: it calls no model, so no `judge` leads it and no failure of its own falls back to truncation.
     """
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
         fallback_on = (*fallback_on, UnexpectedModelBehavior)
-    sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-        max_messages=1, keep_tokens=config.protected_tokens
-    )
     max_tokens = config.threshold_tokens
     max_fraction = config.threshold if max_tokens is None else None
     summarizer: SummarizingCompaction[None] | None = None
-    if config.strategy == 'summarization':
-        summarizer = SummarizingCompaction(
-            model=config.summarization_model,
-            max_messages=1,
-            keep_tokens=config.protected_tokens,
-            summarization_capabilities=summarization_capabilities,
-        )
-    chain: list[CompactionStrategy[None]] = [] if summarizer is None else [summarizer]
-    if judge is not None:
-        relevance = RelevanceCompaction[None](
-            judge,
-            summarizer=summarizer,
-            max_tokens=max_tokens,
-            max_fraction=max_fraction,
-            context_window=config.context_window,
-            keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
-            judge_capabilities=judge_capabilities,
-        )
-        chain = [relevance, *chain]
+    chain: list[CompactionStrategy[None]]
+    if config.strategy == 'reset':
+        if work_log is None:
+            raise ValueError('The `reset` strategy needs the `WorkLog` registered on the agent.')
+        chain = [ResetCompaction(work_log)]
+    else:
+        if config.strategy == 'summarization':
+            summarizer = SummarizingCompaction(
+                model=config.summarization_model,
+                max_messages=1,
+                keep_tokens=config.protected_tokens,
+                summarization_capabilities=summarization_capabilities,
+            )
+        sliding = SlidingWindowCompaction[None](max_messages=1, keep_tokens=config.protected_tokens)
+        chain = [sliding] if summarizer is None else [summarizer, sliding]
+        if judge is not None:
+            relevance = RelevanceCompaction[None](
+                judge,
+                summarizer=summarizer,
+                max_tokens=max_tokens,
+                max_fraction=max_fraction,
+                context_window=config.context_window,
+                keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+                judge_capabilities=judge_capabilities,
+            )
+            chain = [relevance, *chain]
     return FallbackCompaction(
-        fallback_chain=[*chain, sliding],
+        fallback_chain=chain,
         max_tokens=max_tokens,
         max_fraction=max_fraction,
         context_window=config.context_window,
@@ -416,12 +458,26 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         'search_history': [SEARCH_HISTORY_FEATURE],
     }
 
+    @classmethod
+    def from_host(cls, host: PluginHost[None]) -> Self:
+        settings = host.settings(CompactionSettings)
+        return cls(host, host.settings(CompactionSettings, requires=requirements(settings)))
+
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
         self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
-        self.chain = build_chain(settings, summarization_capabilities=self._recorder)
+        database = host.settings_database
+        # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log.
+        self._work_logs = None if database is None else FileWorkLogStore(database.with_name(WORK_LOGS))
+        self.work_log: WorkLog[None] | None = None
+        """The `reset` strategy's log of the model's tool calls, in memory on a host without a settings database."""
+        if settings.strategy == 'reset':
+            self.work_log = WorkLog(self._work_logs or InMemoryWorkLogStore())
+        self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
 
     async def prepare(self) -> None:
+        if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
+            return
         try:
             judge = await decision_model(self.host)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
@@ -437,6 +493,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
+            *(() if self.work_log is None else (self.work_log,)),
             self.chain,
             ReportContextUsage(context_window=self.settings.context_window),
             _ContextGauge(
@@ -519,7 +576,17 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         return SettingsMenu(source=CompactionSource(self.host))
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        if self._work_logs is not None:
+            # Another session or Pax may have appended to its log since this one did: read the log's keys again.
+            self._work_logs.forget(event.conversation_id)
         await self._discard_left_behind()
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        """Delete the conversation's work log with it: the log holds the full results of its tool calls."""
+        if self._work_logs is not None:
+            log = Path(self._work_logs.locate(event.conversation_id))
+            await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
+            self._work_logs.forget(event.conversation_id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         await self._discard_left_behind()
@@ -572,6 +639,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 tail = min(self.settings.protected_tokens, tokens // 2)
                 chain = build_chain(
                     self.settings.model_copy(update={'protected_tokens': tail}),
+                    work_log=self.work_log,
                     explicit=True,
                     summarization_capabilities=self._recorder,
                 )

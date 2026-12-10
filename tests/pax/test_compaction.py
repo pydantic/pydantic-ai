@@ -41,6 +41,8 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     RelevanceCompaction,
+    ResetCompaction,
+    ResetNoticePart,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
@@ -50,6 +52,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog, WorkLogRecord
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.builtin_plugins.compaction import (
     CompactionPlugin,
@@ -65,6 +68,7 @@ from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     LoadedPlugin,
     PluginHost,
     SessionEnd,
@@ -84,6 +88,7 @@ from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.pax.decision_models import (
     NAME,
     BrokenDecisionModel,
@@ -96,10 +101,17 @@ from tests.pax.test_app_edges import inputs
 
 
 def make_plugin(
-    conversation: Transcript | Session[None, str] | None = None, **settings: JsonValue
+    conversation: Transcript | Session[None, str] | None = None,
+    settings_database: Path | None = None,
+    /,
+    **settings: JsonValue,
 ) -> LoadedPlugin[None]:
     host = PluginHost[None](
-        name='compaction', console=Console(file=io.StringIO()), settings=dict(settings), conversation=conversation
+        name='compaction',
+        console=Console(file=io.StringIO()),
+        settings=dict(settings),
+        conversation=conversation,
+        settings_database=settings_database,
     )
     return collect(CompactionPlugin.from_host(host))
 
@@ -319,6 +331,133 @@ async def test_truncation_strategy_drops_older_messages_without_a_summary() -> N
         notice = await plugin.commands.execute_async('/compact')
     assert notice.startswith('Compacted 4 messages down to 2;') and not summary_run
     assert_truncated_without_a_summary(transcript)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_reset_strategy_clears_the_conversation_and_points_at_its_work_log(tmp_path: Path) -> None:
+    """Above the trigger, the history is cleared with no summary call, and the notice names the log the plugin keeps.
+
+    The log is a file beside the settings database, so the plugin loaded again with a one-token trigger, as
+    `/auto-compact` does, finds the tool call the first turn recorded there with its full result.
+    """
+    requests: list[list[ModelMessage]] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append(messages)
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content == 'first':
+            yield {0: DeltaToolCall(name='read', json_args='{}', tool_call_id='r1')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=respond))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    session = Session(agent, deps=None)
+    database = tmp_path / 'config.db'
+    session.plugins = make_plugin(session, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await session.prompt('first')
+    plugin = make_plugin(session, database, strategy='reset', threshold_tokens=1)
+    [work_log, chain, *_] = plugin.capabilities
+    assert isinstance(work_log, WorkLog) and isinstance(work_log.store, FileWorkLogStore)
+    assert isinstance(chain, FallbackCompaction)
+    session.plugins = plugin.capabilities
+    await session.prompt('second')
+
+    assert len(requests) == 3, 'the turns only: no summary was asked for'
+    [notice] = [part for message in session.messages for part in message.parts if isinstance(part, ResetNoticePart)]
+    log = work_log.store.locate(session.conversation_id)
+    assert (notice.number, notice.work_log, notice.work_log_incomplete) == (1, log, False)
+    assert Path(log).parent == tmp_path / 'work-logs'
+    assert 'search_work_log' in str(notice.content) and 'read_work_log' in str(notice.content)
+    sent = [part for message in requests[2] for part in message.parts]
+    assert not any(isinstance(part, ToolReturnPart) for part in sent), 'the model got the cleared history'
+    [entry] = [entry for entry in await work_log.store.read(session.conversation_id) if entry['kind'] == 'tool']
+    assert (entry['tool_name'], entry['content']) == ('read', result)
+
+
+async def test_compact_resets_without_a_model_call() -> None:
+    """`/compact` runs the reset too, with the log in memory on a host without a settings database."""
+    transcript = Transcript(messages=tool_rounds(3, 4000), model=TestModel())
+    plugin = make_plugin(transcript, strategy='reset')
+    assert isinstance(plugin.plugin, CompactionPlugin) and plugin.plugin.work_log is not None
+    assert isinstance(plugin.plugin.work_log.store, InMemoryWorkLogStore)
+    with capture_run_messages() as model_run:
+        notice = await plugin.commands.execute_async('/compact')
+    assert notice.startswith('Compacted 8 messages down to ') and not model_run
+    [reset] = [part for message in transcript.messages for part in message.parts if isinstance(part, ResetNoticePart)]
+    assert reset.number == 1 and reset.work_log is None, 'a log in memory has no file to name'
+
+
+def test_reset_strategy_runs_reset_compaction_alone() -> None:
+    """No summary to write, so no background compaction and no truncation fallback; it needs the agent's work log."""
+    work_log = WorkLog[None](InMemoryWorkLogStore())
+    settings = CompactionSettings(strategy='reset', threshold_tokens=1000, background_compaction=True)
+    chain = build_chain(settings, work_log=work_log)
+    [reset] = chain.fallback_chain
+    assert isinstance(reset, ResetCompaction) and reset.work_log is work_log
+    assert (chain.max_tokens, chain.max_fraction, chain.background_start) == (1000, None, None)
+    with pytest.raises(ValueError, match='needs the `WorkLog` registered on the agent'):
+        build_chain(settings)
+
+
+@pytest.mark.parametrize(('strategy', 'tagged'), [('summarization', False), ('truncation', False), ('reset', True)])
+def test_only_a_saved_reset_is_tagged_for_older_builds(strategy: str, tagged: bool) -> None:
+    """A build without `reset` drops a saved `reset` and summarizes, while it keeps the strategies it knows."""
+    host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
+    CompactionPlugin.from_host(host)
+    assert host.requirements.get('strategy') == (frozenset({'compaction-reset'}) if tagged else None)
+    source = CompactionSource(host)
+    [row] = [row for row in source.rows() if row.key == 'strategy']
+    source.apply(row, 'truncation' if tagged else 'reset')
+    assert host.requirements.get('strategy') == (None if tagged else frozenset({'compaction-reset'})), (
+        'tagged as saved, before the plugin loads again'
+    )
+
+
+def work_log_record(key: str) -> WorkLogRecord:
+    return WorkLogRecord(
+        key=key,
+        run_id=None,
+        step=1,
+        context=0,
+        kind='tool',
+        tool_name='read',
+        tool_call_id=key,
+        parent_tool_call_id=None,
+        args=None,
+        outcome='success',
+        content=key,
+        chars=len(key),
+        timestamp='2026-12-10T00:00:00+00:00',
+    )
+
+
+async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
+    """A conversation shown again rereads its log, which another session may have written; deleting it deletes it."""
+    database = tmp_path / 'config.db'
+    here, there = (make_plugin(None, database, strategy='reset') for _ in range(2))
+    logs: list[FileWorkLogStore] = []
+    for loaded in (here, there):
+        assert isinstance(loaded.plugin, CompactionPlugin) and loaded.plugin.work_log is not None
+        store = loaded.plugin.work_log.store
+        assert isinstance(store, FileWorkLogStore)
+        logs.append(store)
+    mine, theirs = logs
+    assert await mine.append('c', work_log_record('1')) == 1
+    assert await theirs.append('c', work_log_record('2')) == 2
+    await here.dispatch(ConversationChanged(conversation_id='c', title=None))
+    assert await mine.append('c', work_log_record('3')) == 3
+
+    # Deleted with its conversation, whatever the strategy, and nothing left to delete is not an error.
+    await make_plugin(None, database).dispatch(ConversationDeleted(conversation_id='c'))
+    assert not Path(mine.locate('c')).exists()
+    await here.dispatch(ConversationDeleted(conversation_id='c'))
+    assert await mine.append('c', work_log_record('4')) == 1
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
@@ -657,7 +796,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     assert background.choices == ('true', 'false') and not background.allow_custom
     assert search.choices == ('true', 'false') and not search.allow_custom
     assert source.problem(start, '1') == 'Input should be less than 1'
-    assert strategy.choices == ('summarization', 'truncation') and not strategy.allow_custom
+    assert strategy.choices == ('summarization', 'truncation', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
     assert source.apply(summarizer, 'openai:gpt-5-mini') == 'Saved Summarization model.'
@@ -1476,6 +1615,14 @@ async def test_relevance_compaction_triggers_at_the_token_count_too() -> None:
     assert isinstance(relevance, RelevanceCompaction)
     assert (relevance.max_fraction, relevance.max_tokens) == (None, 150_000)
     assert (compaction.chain.max_fraction, compaction.chain.max_tokens) == (None, 150_000)
+
+
+async def test_a_decision_model_leaves_the_reset_strategy_alone() -> None:
+    """A reset calls no model, so `run.decision_model` adds no judged step ahead of it."""
+    plugin_host = decision_host('compaction', decision_model=NAME, judge=StubDecisionModel(), strategy='reset')
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [ResetCompaction]
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])

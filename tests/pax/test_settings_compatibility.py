@@ -44,6 +44,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models.model_settings import model_settings_from_json
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -1455,6 +1456,59 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
     )
     assert store.plugins() == saved
     await loader.close('exit')
+
+
+@pytest.mark.parametrize(('chosen', 'older'), [('reset', 'summarization'), ('truncation', 'truncation')])
+async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, older: str
+) -> None:
+    """Choosing `reset` tags it as it is saved, so a build without it summarizes instead of failing to load
+    `compaction`; another strategy is saved untagged, and such a build keeps it."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_ai_pax.builtin_plugins.compaction", "enabled": true, '
+                '"settings": {}}',
+            ),
+        )
+
+    def build() -> PluginLoader[None]:
+        return PluginLoader(
+            store=store,
+            console=Console(file=io.StringIO(), width=200),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    async def choose(menu: SettingsMenu) -> str:
+        [row] = [row for row in menu.source.rows() if row.key == 'strategy']
+        return menu.source.apply(row, chosen)
+
+    this_build = build()
+    await this_build.load_all()
+    assert await this_build.edit_settings('compaction', choose) == 'Saved Strategy.'
+    [entry] = [entry for entry in this_build.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert (entry.loaded.plugin.work_log is not None) == (chosen == 'reset')
+    assert stored_requirements(store.plugin_requirements('compaction'), {'strategy': chosen}) == (
+        {'strategy': frozenset({'compaction-reset'})} if chosen == 'reset' else {}
+    )
+    await this_build.close('exit')
+
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset'})
+    older_build = build()
+    await older_build.load_all()
+
+    [entry] = [entry for entry in older_build.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert entry.loaded.plugin.settings.strategy == older
+    assert entry.ignored == (
+        'compaction: ignored saved strategy (needs compaction-reset); using defaults.' if chosen == 'reset' else None
+    )
+    await older_build.close('exit')
 
 
 @pytest.mark.parametrize(
