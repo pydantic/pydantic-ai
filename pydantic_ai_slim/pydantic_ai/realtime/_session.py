@@ -943,6 +943,8 @@ class RealtimeSession:
         self._processed_history = ProcessedHistory(self._seeded)
         self._history_processing: asyncio.Task[None] | None = None
         self._process_history_again = False
+        self._history_processing_failed = False
+        """Whether a run of the history processors failed: they don't run again, as a standard run doesn't retry them."""
         # When the provider's VAD reported the user's current speech segment starting, in OTel's
         # nanosecond clock, so the `user speech` span can be backdated to it (see
         # `_record_user_speech_span`). `None` while nobody is speaking.
@@ -1902,7 +1904,7 @@ class RealtimeSession:
         One run at a time: asked again while one is under way, they run again after it, over everything new by then.
         The session goes on recording meanwhile.
         """
-        if self._process_history is None or self._closed:
+        if self._process_history is None or self._closed or self._history_processing_failed:
             return
         if self._history_processing is not None and not self._history_processing.done():
             self._process_history_again = True
@@ -1925,7 +1927,8 @@ class RealtimeSession:
             return
         if task is not None:
             await asyncio.wait((task,))
-        await self._process_history_while_due()
+        if not self._history_processing_failed:
+            await self._process_history_while_due()
 
     async def _process_history_while_due(self) -> None:
         """Run the history processors until nothing new is left for them, parking a failure as the session's.
@@ -1939,6 +1942,7 @@ class RealtimeSession:
             try:
                 await self._run_history_processors()
             except Exception as e:
+                self._history_processing_failed = True
                 self._park_error(e, abandons_exchange=False)
                 return
             if not self._process_history_again:

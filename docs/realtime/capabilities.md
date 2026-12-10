@@ -249,8 +249,8 @@ back, not what the model remembers. So a processor that drops the turn that load
 [deferred capability](#deferred-capability-loading) doesn't take that capability's tools away mid-session.
 
 If a processor raises after an exchange, its error is raised from `async for`, as a
-[tool's failure](lifecycle.md#errors) is, and the session keeps what the processors returned before. If one raises as
-the session closes, the error goes through `on_run_error`, as one before connecting does. A session closed by
+[tool's failure](lifecycle.md#errors) is, and the session keeps what the processors returned before. They don't run
+again, as a standard run doesn't retry a processor that raised. If one raises as the session closes, the error goes through `on_run_error`, as one before connecting does. A session closed by
 cancellation stops them rather than running them again.
 
 ### WebRTC signaling

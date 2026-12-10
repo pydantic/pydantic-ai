@@ -90,6 +90,7 @@ from pydantic_ai.realtime import (
 )
 from pydantic_ai.realtime._utils import InstructionChangeContext
 from pydantic_ai.realtime.codec import (
+    InputRejected,
     OutputTranscript,
     RealtimeCodecEvent,
     RealtimeConnection,
@@ -1225,14 +1226,15 @@ async def test_barge_in_cut_after_the_exchange_reaches_the_processed_history(
 async def test_history_processor_failing_mid_session_fails_the_session() -> None:
     """A processor failing after an exchange is the session's failure, as a failing tool's is.
 
-    The session keeps what the processors made of its history before, and they run again as it closes.
+    The session keeps what the processors made of its history before. They don't run again, even as it closes: a
+    standard run doesn't retry a processor that raised, and the failure isn't raised a second time from `close()`.
     """
     calls = 0
 
     def flaky(messages: list[ModelMessage]) -> list[ModelMessage]:
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls > 1:
             raise RuntimeError('history rejected')
         return _redact(messages)
 
@@ -1248,7 +1250,7 @@ async def test_history_processor_failing_mid_session_fails_the_session() -> None
                 pass
         assert _replies(session.all_messages()) == ['[redacted]', 'Two.']
 
-    assert calls == 3
+    assert calls == 2
     assert session.result is not None
     assert _replies(session.result.all_messages()) == ['[redacted]', 'Two.']
 
@@ -1308,6 +1310,65 @@ async def test_cancelled_session_stops_processing_history(processing: bool) -> N
 
 def _copy_all(messages: list[ModelMessage]) -> list[ModelMessage]:
     return copy.deepcopy(messages)
+
+
+async def test_a_processors_copy_of_a_change_the_provider_later_refused_is_not_replayed() -> None:
+    """A change the provider refuses after a processor copied it never reached the model, so a reconnect leaves it out.
+
+    Until the processors run again without it, the copy is still in what they made of the history.
+    """
+    state = {'mood': 'cheerful'}
+    rerun_started, release_rerun = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def copy_all(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            rerun_started.set()
+            await release_rerun.wait()
+        return _copy_all(messages)
+
+    agent = Agent(
+        instructions='You are a voice assistant.', capabilities=[ProcessHistory(copy_all)], deps_type=type(None)
+    )
+
+    @agent.instructions(name='mood')
+    async def mood() -> str:
+        return f'Be {state["mood"]}.'
+
+    conn = _Exchanges(_said('Reply 0.'), _said('Reply 1.'), [InputRejected(0, refused='content')])
+    releases = iter(conn.releases)
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        events = aiter(session)
+        changes = session._instruction_changes  # pyright: ignore[reportPrivateUsage]
+        state['mood'] = 'calm'
+        await _consume_until(events, _is_turn_complete)
+        await session._await_instruction_refresh()  # pyright: ignore[reportPrivateUsage]
+        assert changes
+        next(releases).set()
+        await _consume_until(events, _is_turn_complete)
+        await _until(
+            lambda: any(message == changes[0] and message is not changes[0] for message in session.all_messages())
+        )
+        next(releases).set()
+        await rerun_started.wait()
+        assert not any(message is changes[0] for message in session._core.all_messages())  # pyright: ignore[reportPrivateUsage]
+        assert any(message == changes[0] for message in session.all_messages())
+        replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
+        release_rerun.set()
+
+    # Only the change the session sent again once the first was refused, where it was sent: after both replies.
+    assert _replies(replayed) == ['Reply 0.', 'Reply 1.']
+    assert isinstance(replayed[0], ModelResponse) and isinstance(replayed[1], ModelResponse)
+    resent = replayed[2]
+    assert isinstance(resent, ModelRequest) and len(replayed) == 3
+    assert resent.parts == [
+        UserPromptPart(
+            wrap(SYSTEM_TAG, '<pyai:context id="agent:mood">\nBe calm.\n</pyai:context>'),
+            timestamp=resent.parts[0].timestamp,
+        )
+    ]
 
 
 async def test_a_processors_copy_of_an_instruction_change_is_still_the_change() -> None:
