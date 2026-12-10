@@ -970,7 +970,7 @@ async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, mo
 
     Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
     """
-    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
     monkeypatch.chdir(tmp_path)
     shells: list[SessionRuntime[object, object]] = []
     providers: list[OpenAICodexProvider] = []
