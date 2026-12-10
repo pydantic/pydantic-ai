@@ -54,6 +54,10 @@ engine:
   env:
     OPENAI_BASE_URL: https://api.refuseless.com/v1
     OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
+    # `pydantic.md` uses `secret-strategy: universal-llm-consumer`, which otherwise injects
+    # `CODEX_API_KEY: ${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}` for `openai/` models.
+    # Pin it empty so repository OpenAI/Codex secrets are never exposed to this job or sent to Refuseless.
+    CODEX_API_KEY: ""
     PAI_AGENT: pydantic_ai_gh_aw_shim.agent:agent
     PAI_RESULT_METADATA: pydantic_ai_gh_aw_shim.agent:result_metadata
     PAI_OTEL_EXPORT_PATH: /tmp/gh-aw/pydantic-ai-private-otel.jsonl

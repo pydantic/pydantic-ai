@@ -1069,6 +1069,23 @@ def test_compiled_runner_contract_requires_the_refuseless_key(tmp_path: Path, cr
 
 
 @pytest.mark.parametrize(
+    'credential',
+    [
+        pytest.param('${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}', id='codex-fallback'),
+        pytest.param('${{ secrets.OPENAI_API_KEY }}', id='openai-key'),
+    ],
+)
+def test_compiled_runner_contract_rejects_leaked_codex_or_openai_secrets(tmp_path: Path, credential: str):
+    """`universal-llm-consumer` must not pass `CODEX_API_KEY` or `OPENAI_API_KEY` secrets to Refuseless."""
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    workflow['jobs']['agent']['steps'][0]['env']['CODEX_API_KEY'] = credential
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'isolation from repository `CODEX_API_KEY` and `OPENAI_API_KEY` secrets' in violations[0].message
+
+
+@pytest.mark.parametrize(
     ('old', 'new', 'expected_text'),
     [
         pytest.param(

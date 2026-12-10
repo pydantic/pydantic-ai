@@ -657,6 +657,12 @@ def check_compiled_runner_contract(lock: Path) -> list[Violation]:
             missing.append('the `/v1` api-proxy base path')
         if not env.get('PYDANTIC_AI_TASK_ID') or 'PYDANTIC_AI_TASK_ID' in exclusions:
             missing.append('task identity available inside the agent sandbox')
+        if any(
+            secret in str(value)
+            for value in env.values()
+            for secret in ('secrets.CODEX_API_KEY', 'secrets.OPENAI_API_KEY')
+        ):
+            missing.append('isolation from repository `CODEX_API_KEY` and `OPENAI_API_KEY` secrets')
     return [Violation(str(lock), 'compiled-runner-contract', 'Missing ' + ', '.join(missing) + '.')] if missing else []
 
 
@@ -785,7 +791,7 @@ def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
     """No lock may compile gh-aw's daily AI-credits guardrail.
 
     With a threshold set, the guardrail spends hundreds of REST calls per activation on
-    the repo's `GITHUB_TOKEN` to total AI credits, which do not measure the Z.AI quota.
+    the repo's `GITHUB_TOKEN` to total AI credits.
     gh-aw drops it only for `max-daily-ai-credits: -1` in the workflow's own frontmatter.
     An imported `-1` only skips the scan at run time and still compiles the guardrail
     with its conclusion-job cache steps, so this reads the lock.

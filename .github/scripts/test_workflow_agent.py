@@ -679,6 +679,7 @@ def test_workflow_model_resolves_openai_chat_deepseek(monkeypatch: pytest.Monkey
     monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
     monkeypatch.setenv('OPENAI_API_KEY', 'awf-copilot-proxy')
     monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
     context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
 
     model = workflow.workflow_model(context, 'openai-chat:deepseek-v4.1-flash-fast')
@@ -693,6 +694,8 @@ def test_workflow_model_resolves_openai_chat_deepseek(monkeypatch: pytest.Monkey
     assert workflow.workflow_model(context, 'openai-chat:deepseek-v4.1-flash-fast') is model
     with pytest.raises(ValueError, match='cannot change its configured model'):
         workflow.workflow_model(context, 'openai-chat:other-model')
+    with pytest.raises(ValueError, match='cannot change its configured model'):
+        workflow.workflow_model(context, 'anthropic:deepseek-v4.1-flash-fast')
 
 
 def test_workflow_model_resolves_non_deepseek_openai_chat(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -700,6 +703,7 @@ def test_workflow_model_resolves_non_deepseek_openai_chat(monkeypatch: pytest.Mo
     monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
     context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
 
     model = workflow.workflow_model(context, 'openai-chat:qwen/qwen3-coder')
@@ -714,6 +718,7 @@ def test_workflow_model_still_accepts_anthropic_and_rejects_unknown(monkeypatch:
     """`anthropic:` remains supported and unrecognized providers raise `ValueError`."""
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'http://host.docker.internal:10001')
     monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
     context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
 
     model = workflow.workflow_model(context, 'anthropic:claude-sonnet-4-6')
@@ -721,5 +726,6 @@ def test_workflow_model_still_accepts_anthropic_and_rejects_unknown(monkeypatch:
     assert model.model_name == 'claude-sonnet-4-6'
 
     monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
     with pytest.raises(ValueError, match='expects an `openai-chat:` or `anthropic:` model ID'):
         workflow.workflow_model(context, 'google-gla:gemini-2.5-pro')

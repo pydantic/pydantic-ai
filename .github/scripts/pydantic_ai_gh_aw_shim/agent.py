@@ -122,12 +122,14 @@ class WorkflowPolicy(AbstractCapability[object]):
 
 _model: AnthropicModel | OpenAIChatModel | None = None
 """The configured model, whose client each run enters."""
+_model_id: str | None = None
+"""The full `provider:name` model ID resolved into `_model`."""
 
 
 def workflow_model(ctx: ModelResolutionContext[object], model_id: str) -> Model:
     """Resolve Pax's explicit model with the workflow's existing transport policy."""
     del ctx
-    global _model
+    global _model, _model_id
     provider, separator, name = model_id.partition(':')
     if provider not in {'openai-chat', 'anthropic'} or not separator or not name:
         raise ValueError(f'The workflow expects an `openai-chat:` or `anthropic:` model ID, got {model_id!r}')
@@ -135,7 +137,8 @@ def workflow_model(ctx: ModelResolutionContext[object], model_id: str) -> Model:
         model, _ = cli.build_model(cli.Args(model=model_id))
         assert isinstance(model, (AnthropicModel, OpenAIChatModel))
         _model = model
-    if _model.model_name != name:
+        _model_id = model_id
+    if _model_id != model_id:
         raise ValueError('A workflow cannot change its configured model during execution')
     return _model
 
